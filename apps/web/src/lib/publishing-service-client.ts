@@ -25,24 +25,32 @@ export function publishingServiceConnection() {
 }
 
 export async function loadImportedProducts(): Promise<ImportedProductSummary[]> {
-  const response = await publishingServiceFetch("/v1/imported-products");
-  if (!response.ok) {
+  try {
+    const response = await publishingServiceFetch("/v1/imported-products");
+    if (!response.ok) {
+      return [];
+    }
+    const body = (await response.json()) as { items?: unknown };
+    return Array.isArray(body.items) ? body.items as ImportedProductSummary[] : [];
+  } catch {
     return [];
   }
-  const body = (await response.json()) as { items?: unknown };
-  return Array.isArray(body.items) ? body.items as ImportedProductSummary[] : [];
 }
 
 export async function loadImportedProduct(
   importedProductId: string,
 ): Promise<ImportedProductSummary | undefined> {
-  const response = await publishingServiceFetch(
-    `/v1/imported-products/${encodeURIComponent(importedProductId)}`,
-  );
-  if (!response.ok) {
+  try {
+    const response = await publishingServiceFetch(
+      `/v1/imported-products/${encodeURIComponent(importedProductId)}`,
+    );
+    if (!response.ok) {
+      return undefined;
+    }
+    return await response.json() as ImportedProductSummary;
+  } catch {
     return undefined;
   }
-  return await response.json() as ImportedProductSummary;
 }
 
 export async function publishingServiceFetch(
