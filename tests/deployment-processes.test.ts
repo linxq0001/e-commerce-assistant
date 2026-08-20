@@ -32,20 +32,14 @@ describe("independent deployment processes", () => {
     const rootDirectory = resolve(import.meta.dirname, "..");
     const dataRoot = await mkdtemp(join(tmpdir(), "deployment-process-test-"));
     temporaryDirectories.push(dataRoot);
-    await Promise.all([
-      execFile("npm", [
-        "run",
-        "build",
-        "--workspace",
-        "@commerce/collection-service",
-      ], { cwd: rootDirectory }),
-      execFile("npm", [
-        "run",
-        "build",
-        "--workspace",
-        "@commerce/publishing-service",
-      ], { cwd: rootDirectory }),
-    ]);
+    await Promise.all(
+      ["@commerce/collection-service", "@commerce/publishing-service"].map(
+        (workspace) =>
+          execFile("npm", ["run", "build", "--workspace", workspace], {
+            cwd: rootDirectory,
+          }),
+      ),
+    );
 
     const collectionEnvironment = {
       COLLECTION_DATA_DIR: join(dataRoot, "collection"),
