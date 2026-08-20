@@ -2,18 +2,19 @@
 
 ## 项目结构与模块组织
 
-本仓库目前是空白脚手架。实现代码统一放在 `src/`，测试放在 `tests/`，静态资源放在 `assets/`。测试目录应镜像源码路径，例如使用 `tests/catalog/search.test.ts` 测试 `src/catalog/search.ts`。架构决策记录在 `docs/adr/`，Agent 配置放在 `docs/agents/`。
+本仓库采用 npm workspaces。统一前端位于 `apps/web/`，采集与发布微服务位于 `services/`，无领域所有权的服务运行基础位于 `packages/service-runtime/`。每个部署单元的测试放在自身 `tests/` 并镜像对应 `src/`；跨部署验收测试放在根 `tests/`。架构决策记录在 `docs/adr/`，Agent 配置放在 `docs/agents/`。
 
 生成文件、本地凭据、依赖目录和临时文件不应提交到版本控制。本地 issue 资料放在 `.scratch/<feature-slug>/`。
 
 ## 构建、测试与开发命令
 
-仓库尚未配置构建系统或包清单。引入工具链时，应提供少量标准命令，并在同一次变更中更新本指南。若采用 Node.js，建议提供：
-
-- `npm run dev`：启动本地开发服务器。
+- `npm run dev`：启动统一前端、两个微服务 API 和各自 worker。
 - `npm test`：运行完整测试套件。
+- `npm run typecheck`：检查所有 workspace 的 TypeScript 类型。
 - `npm run lint`：检查格式和静态分析规则。
-- `npm run build`：生成可部署构建产物。
+- `npm run build`：生成三个可独立运行的部署产物。
+- `npm run migrate:collection`：只迁移采集服务数据库。
+- `npm run migrate:publishing`：只迁移发布服务数据库。
 
 本文记录的命令必须能从仓库根目录运行。
 
@@ -46,4 +47,3 @@
 ### Domain docs
 
 探索领域模型、命名概念或评估架构决策前，按单上下文布局读取 `docs/agents/domain.md`。
-
