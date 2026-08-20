@@ -13,4 +13,15 @@ describe("source URL normalization", () => {
       canonicalUrl: url,
     });
   });
+
+  test("rejects keyword-search query parameters on list-shaped URLs", () => {
+    expect(normalizeSourceUrl(
+      "https://us.shein.com/Women-Jewelry-c-3634.html?keyword=necklace",
+      "list",
+    )).toBeUndefined();
+    expect(normalizeSourceUrl(
+      "https://shop.1688.com/page/offerlist.htm?keywords=necklace",
+      "list",
+    )).toBeUndefined();
+  });
 });

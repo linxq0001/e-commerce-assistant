@@ -43,6 +43,8 @@ export function migrateCollectionStore(database: DatabaseSync): void {
       discovery_cursor TEXT,
       discovered_count INTEGER NOT NULL DEFAULT 0,
       capped INTEGER NOT NULL DEFAULT 0,
+      discovery_error_code TEXT,
+      discovery_error_detail TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     ) STRICT;
@@ -113,6 +115,8 @@ export function migrateCollectionStore(database: DatabaseSync): void {
   ensureColumn(database, "collection_items", "correction_reason", "TEXT");
   ensureColumn(database, "collection_items", "supersedes_snapshot_id", "TEXT");
   ensureColumn(database, "collection_items", "standard_category_id", "TEXT");
+  ensureColumn(database, "collection_batches", "discovery_error_code", "TEXT");
+  ensureColumn(database, "collection_batches", "discovery_error_detail", "TEXT");
   migrateOperationLog(database);
   database.exec(`
     UPDATE collection_items
@@ -120,6 +124,11 @@ export function migrateCollectionStore(database: DatabaseSync): void {
       error_detail = 'The collection process stopped before this item completed.',
       updated_at = CURRENT_TIMESTAMP
     WHERE status = 'collecting';
+
+    UPDATE collection_batches
+    SET discovery_status = 'queued', status = 'interrupted',
+      updated_at = CURRENT_TIMESTAMP
+    WHERE discovery_status = 'discovering';
   `);
 }
 
@@ -245,7 +254,8 @@ export function getCollectionBatch(database: DatabaseSync, batchId: string) {
     .prepare(`
       SELECT batch_id AS batchId, kind, status, discovered_count AS discoveredCount,
         capped, discovery_status AS discoveryStatus, created_at AS createdAt,
-        updated_at AS updatedAt
+        discovery_error_code AS discoveryErrorCode,
+        discovery_error_detail AS discoveryErrorDetail, updated_at AS updatedAt
       FROM collection_batches WHERE batch_id = ?
     `)
     .get(batchId) as Record<string, unknown> | undefined;
@@ -399,144 +409,6 @@ export function confirmCollectionItemCategory(
   );
 }
 
-export function listSharedProducts(
-  database: DatabaseSync,
-  filters: {
-    platform?: string | null;
-    standardCategoryId?: string | null;
-    qualityIssue?: string | null;
-    archived?: string | null;
-    limit?: number;
-    offset?: number;
-  } = {},
-) {
-  const rows = database
-    .prepare(`
-      SELECT sp.source_product_id AS sourceProductId, sp.archived,
-        sp.active_snapshot_id AS activeSnapshotId, ps.snapshot_json AS snapshotJson
-      FROM source_products sp
-      JOIN product_snapshots ps ON ps.snapshot_id = sp.active_snapshot_id
-      WHERE (? IS NULL OR sp.platform = ?)
-        AND (? IS NULL OR json_extract(ps.snapshot_json, '$.standardCategoryId') = ?)
-        AND (? IS NULL OR EXISTS (
-          SELECT 1 FROM json_each(ps.snapshot_json, '$.qualityIssues') issue
-          WHERE json_extract(issue.value, '$.code') = ?
-        ))
-        AND (? IS NULL OR sp.archived = ?)
-      ORDER BY sp.created_at DESC, sp.rowid DESC
-      LIMIT ? OFFSET ?
-    `)
-    .all(
-      filters.platform ?? null,
-      filters.platform ?? null,
-      filters.standardCategoryId ?? null,
-      filters.standardCategoryId ?? null,
-      filters.qualityIssue ?? null,
-      filters.qualityIssue ?? null,
-      filters.archived ?? null,
-      filters.archived === "true" ? 1 : filters.archived === "false" ? 0 : null,
-      filters.limit ?? 100,
-      filters.offset ?? 0,
-    ) as Array<{
-    sourceProductId: string;
-    archived: number;
-    activeSnapshotId: string;
-    snapshotJson: string;
-  }>;
-  return rows.map((row) => toSharedProduct(row));
-}
-
-export function getSharedProduct(database: DatabaseSync, sourceProductId: string) {
-  const row = database
-    .prepare(`
-      SELECT sp.source_product_id AS sourceProductId, sp.archived,
-        sp.active_snapshot_id AS activeSnapshotId, ps.snapshot_json AS snapshotJson
-      FROM source_products sp
-      JOIN product_snapshots ps ON ps.snapshot_id = sp.active_snapshot_id
-      WHERE sp.source_product_id = ?
-    `)
-    .get(sourceProductId) as
-    | { sourceProductId: string; archived: number; activeSnapshotId: string; snapshotJson: string }
-    | undefined;
-  return row
-    ? { ...toSharedProduct(row), snapshot: JSON.parse(row.snapshotJson) }
-    : undefined;
-}
-
-export function getActiveSnapshotPackageData(
-  database: DatabaseSync,
-  sourceProductId: string,
-) {
-  const row = database
-    .prepare(`
-      SELECT sp.active_snapshot_id AS snapshotId, ps.snapshot_json AS snapshotJson,
-        ps.supersedes_snapshot_id AS supersedesSnapshotId
-      FROM source_products sp
-      JOIN product_snapshots ps ON ps.snapshot_id = sp.active_snapshot_id
-      WHERE sp.source_product_id = ?
-    `)
-    .get(sourceProductId) as
-    | { snapshotId: string; snapshotJson: string; supersedesSnapshotId: string | null }
-    | undefined;
-  if (!row) return undefined;
-  const assets = database
-    .prepare(`
-      SELECT asset_ref AS assetRef, kind, sha256, byte_size AS byteSize,
-        mime_type AS mimeType, storage_path AS storagePath
-      FROM snapshot_assets WHERE snapshot_id = ? ORDER BY asset_ref
-    `)
-    .all(row.snapshotId) as Array<{
-    assetRef: string;
-    kind: "original-media" | "raw-evidence";
-    sha256: string;
-    byteSize: number;
-    mimeType: string;
-    storagePath: string;
-  }>;
-  return {
-    snapshotId: row.snapshotId,
-    snapshot: JSON.parse(row.snapshotJson),
-    supersedesSnapshotId: row.supersedesSnapshotId,
-    assets,
-  };
-}
-
-export function getSnapshotPackageData(
-  database: DatabaseSync,
-  snapshotId: string,
-) {
-  const row = database
-    .prepare(`
-      SELECT snapshot_id AS snapshotId, snapshot_json AS snapshotJson,
-        supersedes_snapshot_id AS supersedesSnapshotId
-      FROM product_snapshots WHERE snapshot_id = ?
-    `)
-    .get(snapshotId) as
-    | { snapshotId: string; snapshotJson: string; supersedesSnapshotId: string | null }
-    | undefined;
-  if (!row) return undefined;
-  const assets = database
-    .prepare(`
-      SELECT asset_ref AS assetRef, kind, sha256, byte_size AS byteSize,
-        mime_type AS mimeType, storage_path AS storagePath
-      FROM snapshot_assets WHERE snapshot_id = ? ORDER BY asset_ref
-    `)
-    .all(snapshotId) as Array<{
-    assetRef: string;
-    kind: "original-media" | "raw-evidence";
-    sha256: string;
-    byteSize: number;
-    mimeType: string;
-    storagePath: string;
-  }>;
-  return {
-    snapshotId,
-    snapshot: JSON.parse(row.snapshotJson),
-    supersedesSnapshotId: row.supersedesSnapshotId,
-    assets,
-  };
-}
-
 function parseBatchRequest(body: unknown):
   | { kind: "details"; urls: Array<{ original: string; url?: NormalizedSourceUrl }> }
   | { kind: "list"; url: NormalizedSourceUrl } {
@@ -578,29 +450,10 @@ function deriveBatchStatus(
   if (counts.needs_category) return "needs_category";
   if (counts.interrupted) return "interrupted";
   if (counts.failed) return counts.succeeded || counts.duplicate ? "completed_with_errors" : "failed";
+  if (counts.cancelled === itemCount && itemCount > 0) return "cancelled";
+  if (counts.cancelled) return counts.succeeded || counts.duplicate ? "completed_with_errors" : "cancelled";
   if (itemCount > 0) return "succeeded";
   return discoveryStatus === "failed" ? "failed" : "queued";
-}
-
-function toSharedProduct(row: {
-  sourceProductId: string;
-  archived: number;
-  activeSnapshotId: string;
-  snapshotJson: string;
-}) {
-  const snapshot = JSON.parse(row.snapshotJson);
-  return {
-    sourceProductId: row.sourceProductId,
-    activeSnapshotId: row.activeSnapshotId,
-    archived: Boolean(row.archived),
-    source: snapshot.source,
-    standardCategoryId: snapshot.standardCategoryId,
-    title: snapshot.content.sourceTitle,
-    purchasePrice: snapshot.purchasePrice ?? null,
-    skuCount: snapshot.variants.skus.length,
-    media: snapshot.media[0],
-    qualityIssues: snapshot.qualityIssues,
-  };
 }
 
 function sha256(value: string): string {

@@ -115,6 +115,55 @@ describe("shared product management", () => {
     );
   });
 
+  test("rejects stale or overlapping corrective collections", async () => {
+    const harness = await startHarness((platform, url) =>
+      fixtureProduct(platform, url, "Corrected necklace"),
+    );
+    await connect(harness.baseUrl, "1688");
+    await collect(harness, "https://detail.1688.com/offer/1001.html", "initial-stale");
+    const original = (await pool(harness.baseUrl))[0];
+    const correction = await request(
+      harness.baseUrl,
+      `/v1/shared-products/${original.sourceProductId}/corrections`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": "stale-correction" },
+        body: JSON.stringify({ reason: "Verify a possible stale capture" }),
+      },
+    );
+    const { batchId } = await correction.json() as { batchId: string };
+    await harness.mutateDatabase((database) => {
+      database.prepare(`
+        INSERT INTO product_snapshots (
+          snapshot_id, source_product_id, snapshot_json, created_at
+        ) SELECT 'concurrent-snapshot', source_product_id, snapshot_json,
+          '2026-08-20T11:00:00.000Z'
+        FROM product_snapshots WHERE snapshot_id = ?
+      `).run(original.activeSnapshotId);
+      database.prepare(`
+        UPDATE source_products SET active_snapshot_id = 'concurrent-snapshot'
+        WHERE source_product_id = ?
+      `).run(original.sourceProductId);
+    });
+
+    await harness.worker.runUntilIdle();
+
+    expect((await pool(harness.baseUrl))[0].activeSnapshotId).toBe("concurrent-snapshot");
+    expect(await json(request(harness.baseUrl, `/v1/collection-batches/${batchId}`)))
+      .toMatchObject({ status: "failed", counts: { failed: 1 } });
+
+    const retryBlocked = await request(
+      harness.baseUrl,
+      `/v1/shared-products/${original.sourceProductId}/corrections`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": "overlap" },
+        body: JSON.stringify({ reason: "Do not overlap a retryable correction" }),
+      },
+    );
+    expect(retryBlocked.status).toBe(409);
+  });
+
   test("explains cross-platform duplicate hints without merging or deleting products", async () => {
     const harness = await startHarness((platform, url) =>
       fixtureProduct(platform, url, "Minimal alloy necklace"),
@@ -198,7 +247,19 @@ async function startHarness(
       await rm(dataDir, { recursive: true, force: true });
     },
   });
-  return { baseUrl, worker };
+  return {
+    baseUrl,
+    worker,
+    async mutateDatabase(work: (database: import("node:sqlite").DatabaseSync) => void) {
+      const { DatabaseSync } = await import("node:sqlite");
+      const database = new DatabaseSync(join(dataDir, "collection-service.sqlite"));
+      try {
+        work(database);
+      } finally {
+        database.close();
+      }
+    },
+  };
 }
 
 function fixtureProduct(

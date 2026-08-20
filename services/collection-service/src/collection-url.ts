@@ -22,9 +22,11 @@ export function normalizeSourceUrl(
   }
   url.protocol = "https:";
   url.hash = "";
-  url.search = "";
   const host = url.hostname.toLowerCase();
   const path = url.pathname;
+  if (["keyword", "keywords", "search", "searchText", "q"].some((key) => url.searchParams.has(key))) {
+    return undefined;
+  }
 
   let result: NormalizedSourceUrl | undefined;
   if (host === "1688.com" || host.endsWith(".1688.com")) {
@@ -77,6 +79,10 @@ export function normalizeSourceUrl(
           )
         ? { platform: "aliexpress", kind: "list", canonicalUrl: url.toString() }
         : undefined;
+  }
+
+  if (result?.kind === "detail") {
+    url.search = "";
   }
 
   return result && (!expectedKind || result.kind === expectedKind)

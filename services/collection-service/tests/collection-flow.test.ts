@@ -79,7 +79,17 @@ describe("durable collection flow", () => {
       snapshot: {
         schemaVersion: "1.0.0",
         source: { platform: "aliexpress", productId: "3003" },
-        variants: { skus: [expect.objectContaining({ sourceSkuId: "3003-sku" })] },
+        media: [
+          expect.objectContaining({ role: "main", width: 1400, height: 1400 }),
+          expect.objectContaining({ role: "gallery" }),
+          expect.objectContaining({ role: "gallery" }),
+        ],
+        variants: {
+          skus: [expect.objectContaining({
+            sourceSkuId: "3003-sku",
+            mediaIds: ["media-1", "media-2"],
+          })],
+        },
       },
       assets: expect.arrayContaining([
         expect.objectContaining({ kind: "original-media" }),
@@ -182,6 +192,45 @@ describe("durable collection flow", () => {
     expect(
       await json(request(harness.baseUrl, `/v1/collection-batches/${body.batchId}`)),
     ).toMatchObject({ status: "succeeded", counts: { succeeded: 1 } });
+  });
+
+  test("recovers an interrupted list discovery from its persisted cursor", async () => {
+    const harness = await startHarness({ discoveredCount: 2 });
+    await connect(harness.baseUrl, "shein");
+    const created = await createBatch(harness.baseUrl, "list-restart", {
+      listUrl: "https://us.shein.com/Women-Jewelry-c-3634.html",
+    });
+    const { batchId } = (await created.json()) as { batchId: string };
+    harness.worker.close();
+    await harness.mutateDatabase(
+      "UPDATE collection_batches SET discovery_status = 'discovering' WHERE batch_id = ?",
+      batchId,
+    );
+
+    await harness.restartWorker();
+    expect(await json(request(harness.baseUrl, `/v1/collection-batches/${batchId}`)))
+      .toMatchObject({ discoveryStatus: "queued" });
+    await harness.worker.runUntilIdle();
+    expect(await json(request(harness.baseUrl, `/v1/collection-batches/${batchId}`)))
+      .toMatchObject({ status: "succeeded", discoveredCount: 2 });
+  });
+
+  test("reports a fully cancelled batch as cancelled", async () => {
+    const harness = await startHarness();
+    const created = await createBatch(harness.baseUrl, "cancelled", {
+      urls: ["https://detail.1688.com/offer/1001.html"],
+    });
+    const { batchId } = (await created.json()) as { batchId: string };
+    const batch = await json(request(harness.baseUrl, `/v1/collection-batches/${batchId}`));
+    const cancelled = await request(
+      harness.baseUrl,
+      `/v1/collection-items/${batch.items[0].itemId}/cancel`,
+      { method: "POST" },
+    );
+
+    expect(cancelled.status).toBe(200);
+    expect(await json(request(harness.baseUrl, `/v1/collection-batches/${batchId}`)))
+      .toMatchObject({ status: "cancelled", counts: { cancelled: 1 } });
   });
 
   test("waits for a supported standard category and continues after confirmation", async () => {
@@ -306,7 +355,12 @@ function fixtureProduct(
     attributes: [{ name: "Material", value: "Alloy" }],
     variants: {
       axes: [],
-      skus: [{ sourceSkuId: `${productId}-sku`, enabled: true, selections: [] }],
+      skus: [{
+        sourceSkuId: `${productId}-sku`,
+        enabled: true,
+        selections: [],
+        mediaCandidateIndexes: [0, 2],
+      }],
     },
     priceCandidates: [
       { amount: "2.50", currency: platform === "1688" ? "CNY" : "USD", executable: true, discounted: false },
@@ -320,6 +374,7 @@ function fixtureProduct(
         height: 200,
         mimeType: "image/jpeg",
         body: new Uint8Array([0xff, 0xd8, 1]),
+        logicalId: "main",
       },
       {
         url: `https://images.example/${platform}/${productId}.jpg`,
@@ -328,6 +383,25 @@ function fixtureProduct(
         height: 1400,
         mimeType: "image/jpeg",
         body: new Uint8Array([0xff, 0xd8, 2, 3]),
+        logicalId: "main",
+      },
+      {
+        url: `https://images.example/${platform}/${productId}-gallery-a.jpg`,
+        role: "gallery",
+        width: 1200,
+        height: 1000,
+        mimeType: "image/jpeg",
+        body: new Uint8Array([0xff, 0xd8, 4]),
+        logicalId: "gallery-a",
+      },
+      {
+        url: `https://images.example/${platform}/${productId}-gallery-b.jpg`,
+        role: "gallery",
+        width: 1100,
+        height: 1100,
+        mimeType: "image/jpeg",
+        body: new Uint8Array([0xff, 0xd8, 5]),
+        logicalId: "gallery-b",
       },
     ],
     rawEvidence: new TextEncoder().encode(JSON.stringify({ platform, productId })),

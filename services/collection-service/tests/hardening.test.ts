@@ -11,6 +11,7 @@ import type {
   CollectionSourceAdapter,
   SourcePlatform,
 } from "../src/browser-session.js";
+import { SourceLoginRequiredError } from "../src/browser-session.js";
 import { createCollectionService } from "../src/service.js";
 import { createCollectionWorker } from "../src/worker-runtime.js";
 
@@ -21,6 +22,80 @@ afterEach(async () => {
 });
 
 describe("collection service hardening", () => {
+  test("publishes a complete authenticated OpenAPI operation for every collection route", async () => {
+    const harness = await startHarness();
+    const response = await request(harness.baseUrl, "/v1/openapi.json");
+    const document = await response.json() as {
+      openapi: string;
+      paths: Record<string, Record<string, {
+        operationId?: string;
+        security?: unknown[];
+        responses?: Record<string, { content?: Record<string, unknown> }>;
+        parameters?: Array<{ name?: string; in?: string; required?: boolean }>;
+      }>>;
+    };
+    const expectedPaths = [
+      "/v1/collection-connections",
+      "/v1/collection-connections/{platform}",
+      "/v1/collection-batches",
+      "/v1/collection-batches/{batchId}",
+      "/v1/collection-items/{itemId}/retry",
+      "/v1/collection-items/{itemId}/cancel",
+      "/v1/collection-items/{itemId}/standard-category",
+      "/v1/shared-products",
+      "/v1/shared-products/{sourceProductId}",
+      "/v1/shared-products/{sourceProductId}/snapshot-package",
+      "/v1/product-snapshots/{snapshotId}/snapshot-package",
+      "/v1/shared-products/{sourceProductId}/corrections",
+      "/v1/shared-products/{sourceProductId}/snapshots",
+      "/v1/shared-products/{sourceProductId}/snapshot-comparison",
+      "/v1/shared-products/{sourceProductId}/archive",
+      "/v1/shared-products/{sourceProductId}/assets",
+      "/v1/duplicate-hints",
+      "/v1/duplicate-hints/{hintId}",
+      "/v1/backups",
+      "/v1/restores",
+      "/v1/operations",
+    ];
+
+    expect(document.openapi).toBe("3.1.0");
+    expect(Object.keys(document.paths)).toEqual(expect.arrayContaining(expectedPaths));
+    for (const [path, methods] of Object.entries(document.paths)) {
+      for (const operation of Object.values(methods)) {
+        expect(operation.operationId, path).toEqual(expect.any(String));
+        expect(operation.security, path).toEqual([{ bearerAuth: [] }]);
+        expect(Object.keys(operation.responses ?? {}), path).toContain("401");
+        expect(Object.keys(operation.responses ?? {}).some((status) => /^2\d\d$/.test(status)), path)
+          .toBe(true);
+        if (expectedPaths.includes(path)) {
+          expect(Object.values(operation.responses ?? {}).every((entry) => entry.content), path)
+            .toBe(true);
+        }
+        for (const parameterName of [...path.matchAll(/\{([^}]+)\}/g)].map((match) => match[1]!)) {
+          expect(operation.parameters, `${path} is missing ${parameterName}`).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                name: parameterName,
+                in: "path",
+                required: true,
+              }),
+            ]),
+          );
+        }
+      }
+    }
+    expect(document.paths["/v1/shared-products"]!.get?.parameters).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "platform", in: "query" }),
+        expect.objectContaining({ name: "standardCategoryId", in: "query" }),
+        expect.objectContaining({ name: "qualityIssue", in: "query" }),
+        expect.objectContaining({ name: "archived", in: "query" }),
+        expect.objectContaining({ name: "limit", in: "query" }),
+        expect.objectContaining({ name: "offset", in: "query" }),
+      ]),
+    );
+  });
+
   test("filters and paginates a ten-thousand-product pool before applying the limit", async () => {
     const harness = await startHarness();
     const database = new DatabaseSync(join(harness.dataDir, "collection-service.sqlite"));
@@ -67,6 +142,9 @@ describe("collection service hardening", () => {
     expect(await response.json()).toMatchObject({
       items: [expect.objectContaining({ sourceProductId: "product-0" })],
     });
+    const hints = await request(harness.baseUrl, "/v1/duplicate-hints?limit=9");
+    expect(hints.status).toBe(200);
+    expect(await hints.json()).toEqual({ items: [] });
   });
 
   test("uses one context and at most three pages per source while sources progress independently", async () => {
@@ -146,6 +224,141 @@ describe("collection service hardening", () => {
     expect(operations).toContain("product_snapshot_captured");
     expect(operations).not.toContain("collection-secret");
     expect(operations).not.toMatch(/cookie|password/i);
+  });
+
+  test("returns without spinning when another worker owns the profile lease", async () => {
+    const harness = await startHarness();
+    await connect(harness.baseUrl, "1688");
+    await request(harness.baseUrl, "/v1/collection-batches", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "lease-conflict" },
+      body: JSON.stringify({ urls: ["https://detail.1688.com/offer/1001.html"] }),
+    });
+    const database = new DatabaseSync(join(harness.dataDir, "collection-service.sqlite"));
+    database.prepare(`
+      UPDATE collection_connections SET lease_owner = 'other-worker',
+        lease_expires_at = '2999-01-01T00:00:00.000Z' WHERE platform = '1688'
+    `).run();
+    database.close();
+
+    const result = await Promise.race([
+      harness.worker.runUntilIdle().then(() => "returned"),
+      new Promise<string>((resolve) => setTimeout(() => resolve("timed-out"), 100)),
+    ]);
+
+    expect(result).toBe("returned");
+    const batches = await (await request(harness.baseUrl, "/v1/collection-batches")).json() as {
+      items: Array<{ counts: Record<string, number> }>;
+    };
+    expect(batches.items[0]?.counts.queued).toBe(1);
+  });
+
+  test("moves the whole claimed source group to login wait when one page detects login", async () => {
+    let captures = 0;
+    let openCount = 0;
+    let stopOtherCaptures!: () => void;
+    const contextClosed = new Promise<void>((resolve) => { stopOtherCaptures = resolve; });
+    const workerContextClose = vi.fn(async () => stopOtherCaptures());
+    const boundary: BrowserSessionBoundary = {
+      openPersistentContext: vi.fn(async () => {
+        openCount += 1;
+        return {
+          close: openCount === 1 ? vi.fn(async () => undefined) : workerContextClose,
+        } as unknown as BrowserContext;
+      }),
+    };
+    const createAdapter = (platform: SourcePlatform): CollectionSourceAdapter => ({
+      platform,
+      connect: vi.fn(async () => "connected" as const),
+      captureProduct: vi.fn(async (_context, url) => {
+        captures += 1;
+        if (platform === "1688" && captures === 1) {
+          throw new SourceLoginRequiredError(platform);
+        }
+        await contextClosed;
+        throw new Error(`capture aborted for ${url}`);
+      }),
+      discoverProducts: vi.fn(),
+    });
+    const harness = await startHarness(boundary, {
+      "1688": createAdapter("1688"),
+      shein: createAdapter("shein"),
+      aliexpress: createAdapter("aliexpress"),
+    });
+    await connect(harness.baseUrl, "1688");
+    const created = await request(harness.baseUrl, "/v1/collection-batches", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "login-group" },
+      body: JSON.stringify({
+        urls: [1, 2, 3].map((id) => `https://detail.1688.com/offer/${id}.html`),
+      }),
+    });
+    const { batchId } = await created.json() as { batchId: string };
+
+    await harness.worker.runUntilIdle();
+
+    const batch = await (await request(
+      harness.baseUrl,
+      `/v1/collection-batches/${batchId}`,
+    )).json() as { counts: Record<string, number> };
+    expect(batch.counts.needs_login).toBe(3);
+    expect(workerContextClose).toHaveBeenCalled();
+    expect((await (await request(harness.baseUrl, "/v1/shared-products")).json() as { items: unknown[] }).items)
+      .toEqual([]);
+  });
+
+  test("marks claimed items interrupted when the browser context cannot start", async () => {
+    let openCount = 0;
+    const boundary: BrowserSessionBoundary = {
+      openPersistentContext: vi.fn(async () => {
+        openCount += 1;
+        if (openCount > 1) throw new Error("browser failed to start");
+        return { close: vi.fn() } as unknown as BrowserContext;
+      }),
+    };
+    const harness = await startHarness(boundary);
+    await connect(harness.baseUrl, "1688");
+    const created = await request(harness.baseUrl, "/v1/collection-batches", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "context-start" },
+      body: JSON.stringify({ urls: ["https://detail.1688.com/offer/1001.html"] }),
+    });
+    const { batchId } = await created.json() as { batchId: string };
+
+    await harness.worker.runUntilIdle();
+
+    const batch = await (await request(
+      harness.baseUrl,
+      `/v1/collection-batches/${batchId}`,
+    )).json() as { status: string; items: Array<{ status: string; errorCode: string }> };
+    expect(batch).toMatchObject({
+      status: "interrupted",
+      items: [{ status: "interrupted", errorCode: "browser_context_start_failed" }],
+    });
+  });
+
+  test("persists a stable list discovery error for the API and workspace", async () => {
+    const adapters = defaultAdapters();
+    adapters.shein.discoverProducts = vi.fn(async () => {
+      throw new Error("sensitive source detail");
+    });
+    const harness = await startHarness(undefined, adapters);
+    await connect(harness.baseUrl, "shein");
+    const created = await request(harness.baseUrl, "/v1/collection-batches", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "list-error" },
+      body: JSON.stringify({ listUrl: "https://us.shein.com/Women-Jewelry-c-3634.html" }),
+    });
+    const { batchId } = await created.json() as { batchId: string };
+
+    await harness.worker.runUntilIdle();
+
+    expect(await (await request(harness.baseUrl, `/v1/collection-batches/${batchId}`)).json())
+      .toMatchObject({
+        status: "failed",
+        discoveryErrorCode: "list_discovery_failed",
+        discoveryErrorDetail: "The authorized list could not be discovered.",
+      });
   });
 });
 

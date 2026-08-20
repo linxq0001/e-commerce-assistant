@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { BrowserContext } from "playwright-core";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { close, listen } from "../../../tests/support/http-service.js";
@@ -10,6 +11,12 @@ import type {
   SourcePlatform,
 } from "../src/browser-session.js";
 import { createCollectionService } from "../src/service.js";
+import {
+  acquireCollectionProfileLease,
+  migrateCollectionConnections,
+  releaseCollectionProfileLease,
+  renewCollectionProfileLease,
+} from "../src/collection-connections.js";
 
 const resources: Array<{ close: () => Promise<void> }> = [];
 
@@ -99,6 +106,36 @@ describe("collection connections", () => {
 
     release();
     expect((await first).status).toBe(200);
+  });
+
+  test("renews a live profile lease so a second process cannot take it after the original expiry", () => {
+    const database = new DatabaseSync(":memory:");
+    migrateCollectionConnections(database);
+    const owner = acquireCollectionProfileLease(
+      database,
+      "1688",
+      new Date("2026-08-20T00:00:00.000Z"),
+    );
+    expect(owner).toEqual(expect.any(String));
+    expect(renewCollectionProfileLease(
+      database,
+      "1688",
+      owner!,
+      new Date("2026-08-20T00:10:00.000Z"),
+    )).toBe(true);
+    expect(acquireCollectionProfileLease(
+      database,
+      "1688",
+      new Date("2026-08-20T00:16:00.000Z"),
+    )).toBeUndefined();
+
+    releaseCollectionProfileLease(database, "1688", owner!);
+    expect(acquireCollectionProfileLease(
+      database,
+      "1688",
+      new Date("2026-08-20T00:16:00.000Z"),
+    )).toEqual(expect.any(String));
+    database.close();
   });
 });
 

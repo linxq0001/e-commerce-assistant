@@ -2,6 +2,7 @@ import Link from "next/link";
 import type {
   CollectionBatch,
   CollectionConnection,
+  CollectionWorkspaceFilters,
   DuplicateHint,
   SharedProduct,
 } from "@/lib/collection-service-client";
@@ -13,6 +14,10 @@ interface CollectionWorkspaceProps {
   duplicateHintCount: number;
   duplicateHints?: DuplicateHint[];
   error?: string;
+  notice?: string;
+  filters?: CollectionWorkspaceFilters;
+  hasNextPage?: boolean;
+  hasNextHintPage?: boolean;
 }
 
 const platformLabels = {
@@ -43,6 +48,10 @@ export function CollectionWorkspace({
   duplicateHintCount,
   duplicateHints = [],
   error,
+  notice,
+  filters = {},
+  hasNextPage = false,
+  hasNextHintPage = false,
 }: CollectionWorkspaceProps) {
   return (
     <main className="min-h-[100dvh] bg-[#eaf2f0] text-[#16252b]">
@@ -59,10 +68,19 @@ export function CollectionWorkspace({
               从授权页面保存一次不可变商品快照。来源事实、原图和证据先校验，再进入共享商品池。
             </p>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <a href="/api/collection/backups" className="rounded-full border border-[#789b96] px-4 py-2 text-sm font-medium hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2">
               导出采集备份
             </a>
+            <details className="relative">
+              <summary className="cursor-pointer list-none rounded-full border border-[#789b96] px-4 py-2 text-sm font-medium hover:bg-white">恢复备份</summary>
+              <form action="/api/collection/restores" method="post" encType="multipart/form-data" className="fixed left-4 right-4 top-28 z-20 rounded-2xl border border-[#b8cfca] bg-white p-4 shadow-xl sm:absolute sm:left-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-72">
+                <label htmlFor="collection-backup" className="block text-sm font-medium">采集备份 ZIP</label>
+                <input id="collection-backup" name="backup" type="file" accept="application/zip,.zip" required className="mt-2 block w-full text-xs" />
+                <p className="mt-2 text-xs leading-5 text-[#607a7b]">只能恢复到空采集数据集；完成后三个来源都需要重新登录。</p>
+                <button className="mt-3 w-full rounded-full bg-[#0c7c78] px-3 py-2 text-sm font-semibold text-white">验证并恢复</button>
+              </form>
+            </details>
             <Link href="/imports" className="rounded-full bg-[#16252b] px-4 py-2 text-sm font-medium text-white hover:bg-[#263c42] focus-visible:outline-2 focus-visible:outline-offset-2">
               去发布侧导入
             </Link>
@@ -73,6 +91,9 @@ export function CollectionWorkspace({
           <p role="alert" className="mt-5 rounded-2xl border border-[#e2695b]/40 bg-[#fff0ed] px-4 py-3 text-sm text-[#883d34]">
             {error}
           </p>
+        ) : null}
+        {notice ? (
+          <p role="status" className="mt-5 rounded-2xl border border-[#0c7c78]/30 bg-[#dceae6] px-4 py-3 text-sm text-[#075c59]">{notice}</p>
         ) : null}
 
         <section className="mt-6 grid gap-5 xl:grid-cols-[300px_minmax(0,1fr)]">
@@ -156,13 +177,37 @@ export function CollectionWorkspace({
             <div><p className="font-mono text-[10px] uppercase tracking-[0.2em] text-[#77d1c9]">已校验快照</p><h2 className="mt-2 font-[Iowan_Old_Style,Songti_SC,serif] text-3xl tracking-[-0.04em]">共享商品池</h2></div>
             <p className="rounded-full border border-[#d7a33d]/45 bg-[#d7a33d]/10 px-3 py-1.5 text-xs text-[#f2c96f]">{duplicateHintCount} 组疑似重复</p>
           </div>
+          <form method="get" className="mt-5 grid gap-2 rounded-2xl border border-white/10 bg-white/[0.04] p-3 sm:grid-cols-2 xl:grid-cols-5">
+            <select name="platform" defaultValue={filters.platform ?? ""} aria-label="来源平台筛选" className="rounded-full border border-white/15 bg-[#263c42] px-3 py-2 text-xs">
+              <option value="">全部来源</option><option value="1688">1688</option><option value="shein">SHEIN</option><option value="aliexpress">AliExpress</option>
+            </select>
+            <select name="standardCategoryId" defaultValue={filters.standardCategoryId ?? ""} aria-label="标准类目筛选" className="rounded-full border border-white/15 bg-[#263c42] px-3 py-2 text-xs">
+              <option value="">全部类目</option><option value="adult-fashion-jewelry.necklace">项链</option><option value="adult-fashion-jewelry.earring">耳饰</option><option value="adult-fashion-jewelry.bracelet">手链</option><option value="adult-fashion-jewelry.ring">戒指</option>
+            </select>
+            <input name="qualityIssue" defaultValue={filters.qualityIssue ?? ""} placeholder="质量问题代码" aria-label="质量问题筛选" className="rounded-full border border-white/15 bg-[#263c42] px-3 py-2 text-xs placeholder:text-[#91a7a4]" />
+            <select name="archived" defaultValue={filters.archived ?? ""} aria-label="归档状态筛选" className="rounded-full border border-white/15 bg-[#263c42] px-3 py-2 text-xs">
+              <option value="">全部归档状态</option><option value="false">未归档</option><option value="true">已归档</option>
+            </select>
+            <button className="rounded-full border border-[#77d1c9] px-3 py-2 text-xs font-semibold text-[#77d1c9] hover:bg-white/10">筛选商品池</button>
+          </form>
           {duplicateHints.length ? (
             <div className="mt-5 grid gap-2 sm:grid-cols-2">
-              {duplicateHints.slice(0, 4).map((hint) => (
+              {duplicateHints.map((hint) => (
                 <div key={hint.hintId} className="flex flex-wrap items-center gap-3 rounded-2xl border border-[#d7a33d]/30 bg-white/[0.04] px-4 py-3 text-xs">
-                  <span className="min-w-0 flex-1 text-[#dceae6]">
+                  <div className="min-w-0 flex-1 text-[#dceae6]">
+                    <div className="mb-2 flex flex-wrap gap-2">
+                      {(hint.products ?? hint.sourceProductIds.map((sourceProductId) => ({ sourceProductId, platform: "", title: sourceProductId.slice(0, 8), mediaAssetRef: undefined }))).map((product) => (
+                        <Link key={product.sourceProductId} href={`/collection/products/${encodeURIComponent(product.sourceProductId)}`} className="flex min-w-0 items-center gap-2 rounded-xl bg-black/15 pr-2 hover:bg-black/25">
+                          {product.mediaAssetRef ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img src={`/api/collection/shared-products/${encodeURIComponent(product.sourceProductId)}/assets?ref=${encodeURIComponent(product.mediaAssetRef)}`} alt="" className="size-9 rounded-xl object-cover" />
+                          ) : null}
+                          <span className="max-w-36 truncate"><span className="block font-mono text-[8px] text-[#f2c96f]">{product.platform}</span>{product.title}</span>
+                        </Link>
+                      ))}
+                    </div>
                     {hint.evidence.map((evidence) => evidence.signal === "identical_original_media" ? "原图内容一致" : `标题相似 ${Math.round((evidence.score ?? 0) * 100)}%`).join(" · ")}
-                  </span>
+                  </div>
                   <span className="font-mono text-[9px] text-[#f2c96f]">{hint.decision === "pending" ? "待判断" : hint.decision === "ignored" ? "已忽略" : "已查看"}</span>
                   {hint.decision === "pending" ? (
                     <div className="flex gap-1">
@@ -172,6 +217,10 @@ export function CollectionWorkspace({
                   ) : null}
                 </div>
               ))}
+              <nav aria-label="疑似重复分页" className="flex items-center justify-center gap-2 sm:col-span-2">
+                {(filters.hintOffset ?? 0) > 0 ? <Link href={hintPageHref(filters, Math.max(0, (filters.hintOffset ?? 0) - 8))} className="rounded-full border border-white/20 px-3 py-1.5">上一组</Link> : null}
+                {hasNextHintPage ? <Link href={hintPageHref(filters, (filters.hintOffset ?? 0) + 8)} className="rounded-full border border-white/20 px-3 py-1.5">下一组</Link> : null}
+              </nav>
             </div>
           ) : null}
           {products.length ? (
@@ -181,6 +230,13 @@ export function CollectionWorkspace({
           ) : (
             <p className="mt-6 rounded-2xl border border-dashed border-white/20 px-4 py-12 text-center text-sm text-[#b9ceca]">通过校验的商品会带着原图、来源价格和质量问题出现在这里。</p>
           )}
+          {products.length ? (
+            <nav aria-label="商品池分页" className="mt-6 flex items-center justify-center gap-3 text-xs">
+              {(filters.offset ?? 0) > 0 ? <Link href={poolPageHref(filters, Math.max(0, (filters.offset ?? 0) - 24))} className="rounded-full border border-white/20 px-4 py-2">上一页</Link> : null}
+              <span className="font-mono text-[#b9ceca]">第 {Math.floor((filters.offset ?? 0) / 24) + 1} 页</span>
+              {hasNextPage ? <Link href={poolPageHref(filters, (filters.offset ?? 0) + 24)} className="rounded-full border border-white/20 px-4 py-2">下一页</Link> : null}
+            </nav>
+          ) : null}
         </section>
       </div>
     </main>
@@ -195,13 +251,19 @@ function BatchRow({ batch }: { batch: CollectionBatch }) {
         <span className="text-xs text-[#607a7b]">成功 {batch.counts.succeeded ?? 0} · 重复 {batch.counts.duplicate ?? 0} · 失败 {batch.counts.failed ?? 0}</span>
       </div>
       <div className="mt-3 grid gap-2">
-        {batch.items.slice(0, 6).map((item) => (
+        {batch.discoveryErrorDetail ? (
+          <p className="rounded-xl bg-[#fff0ed] px-3 py-2 text-xs text-[#883d34]">{batch.discoveryErrorDetail}</p>
+        ) : null}
+        {batch.items.map((item) => (
           <div key={item.itemId} className="flex min-w-0 items-center gap-3 rounded-xl bg-[#eef5f3] px-3 py-2 text-xs">
             <span className="shrink-0 font-mono text-[#0c7c78]">{item.platform}</span>
             <span className="min-w-0 flex-1 truncate text-[#4c6668]">{item.errorDetail ?? item.submittedUrl}</span>
             <span className="shrink-0 font-medium">{statusLabels[item.status] ?? item.status}</span>
             {item.status === "failed" || item.status === "interrupted" || item.status === "needs_login" ? (
               <form action={`/api/collection/items/${item.itemId}/retry`} method="post"><button className="rounded-full border border-[#9db8b3] px-2 py-1 hover:bg-white">重试</button></form>
+            ) : null}
+            {item.status === "queued" ? (
+              <form action={`/api/collection/items/${item.itemId}/cancel`} method="post"><button className="rounded-full border border-[#e2695b]/50 px-2 py-1 text-[#883d34] hover:bg-white">取消</button></form>
             ) : null}
             {item.status === "needs_category" ? (
               <form action={`/api/collection/items/${item.itemId}/standard-category`} method="post" className="flex shrink-0 gap-1">
@@ -235,9 +297,13 @@ function ProductCard({ product }: { product: SharedProduct }) {
         <h3 className="mt-2 line-clamp-2 min-h-10 text-sm font-semibold leading-5">{product.title.text}</h3>
         <div className="mt-3 flex items-center justify-between text-xs text-[#607a7b]"><span>{product.skuCount} 个 SKU</span><span>{product.purchasePrice ? `${product.purchasePrice.money.currency} ${product.purchasePrice.money.amount}` : "价格待核对"}</span></div>
         <div className="mt-4 flex gap-2">
+          <Link href={`/collection/products/${encodeURIComponent(product.sourceProductId)}`} className="rounded-full border border-[#0c7c78] px-3 py-2 text-center text-xs font-semibold text-[#075c59]">查看详情</Link>
           <a href={`/api/collection/shared-products/${product.sourceProductId}/snapshot-package`} className="flex-1 rounded-full bg-[#0c7c78] px-3 py-2 text-center text-xs font-semibold text-white">导出快照包</a>
           <form action={`/api/collection/shared-products/${product.sourceProductId}/archive`} method="post"><button className="rounded-full border border-[#9db8b3] px-3 py-2 text-xs">归档</button></form>
         </div>
+        <p className="mt-3 min-h-5 text-[10px] leading-4 text-[#883d34]">
+          {product.qualityIssues.length ? product.qualityIssues.map((issue) => issue.code).join(" · ") : "无数据质量问题"}
+        </p>
         <details className="mt-3 border-t border-[#c8d9d5] pt-3 text-xs">
           <summary className="cursor-pointer text-[#607a7b]">纠正这次采集</summary>
           <form action={`/api/collection/shared-products/${product.sourceProductId}/corrections`} method="post" className="mt-2 flex gap-2">
@@ -248,6 +314,28 @@ function ProductCard({ product }: { product: SharedProduct }) {
       </div>
     </article>
   );
+}
+
+function poolPageHref(filters: CollectionWorkspaceFilters, offset: number): string {
+  const query = new URLSearchParams();
+  for (const key of ["platform", "standardCategoryId", "qualityIssue", "archived"] as const) {
+    const value = filters[key];
+    if (value) query.set(key, value);
+  }
+  if (offset) query.set("offset", String(offset));
+  if (filters.hintOffset) query.set("hintOffset", String(filters.hintOffset));
+  return `/collection${query.size ? `?${query}` : ""}`;
+}
+
+function hintPageHref(filters: CollectionWorkspaceFilters, hintOffset: number): string {
+  const query = new URLSearchParams();
+  for (const key of ["platform", "standardCategoryId", "qualityIssue", "archived"] as const) {
+    const value = filters[key];
+    if (value) query.set(key, value);
+  }
+  if (filters.offset) query.set("offset", String(filters.offset));
+  if (hintOffset) query.set("hintOffset", String(hintOffset));
+  return `/collection${query.size ? `?${query}` : ""}`;
 }
 
 function HintDecision({

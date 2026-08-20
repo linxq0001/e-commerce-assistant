@@ -11,7 +11,8 @@ import {
 } from "./browser-session.js";
 import { recordCollectionOperation } from "./operation-log.js";
 
-const profileLeaseMilliseconds = 15 * 60 * 1_000;
+export const profileLeaseMilliseconds = 15 * 60 * 1_000;
+const profileLeaseRenewalMilliseconds = 60 * 1_000;
 
 export interface CollectionConnectionDependencies {
   dataDir: string;
@@ -55,21 +56,13 @@ export async function connectCollectionSource(
   platform: SourcePlatform,
   dependencies: CollectionConnectionDependencies,
 ): Promise<void> {
-  const leaseOwner = randomUUID();
-  const now = dependencies.now();
-  const leaseExpiresAt = new Date(
-    now.getTime() + profileLeaseMilliseconds,
-  ).toISOString();
-  const acquired = database
-    .prepare(`
-      UPDATE collection_connections
-      SET lease_owner = ?, lease_expires_at = ?
-      WHERE platform = ?
-        AND (lease_owner IS NULL OR lease_expires_at <= ?)
-    `)
-    .run(leaseOwner, leaseExpiresAt, platform, now.toISOString());
+  const leaseOwner = acquireCollectionProfileLease(
+    database,
+    platform,
+    dependencies.now(),
+  );
 
-  if (acquired.changes === 0) {
+  if (!leaseOwner) {
     sendProblem(response, {
       type: "urn:commerce-assistant:problem:profile-in-use",
       title: "Collection profile in use",
@@ -82,6 +75,12 @@ export async function connectCollectionSource(
   }
 
   let context;
+  const stopLeaseHeartbeat = startCollectionProfileLeaseHeartbeat(
+    database,
+    platform,
+    leaseOwner,
+    dependencies.now,
+  );
   try {
     context = await dependencies.browserSessions.openPersistentContext({
       platform,
@@ -109,7 +108,7 @@ export async function connectCollectionSource(
     }
 
     const verifiedAt = dependencies.now().toISOString();
-    database
+    const verified = database
       .prepare(`
         UPDATE collection_connections
         SET status = 'connected', last_verified_at = ?,
@@ -117,6 +116,17 @@ export async function connectCollectionSource(
         WHERE platform = ? AND lease_owner = ?
       `)
       .run(verifiedAt, platform, leaseOwner);
+    if (verified.changes !== 1) {
+      sendProblem(response, {
+        type: "urn:commerce-assistant:problem:profile-lease-lost",
+        title: "Collection profile lease lost",
+        status: 409,
+        code: "profile_lease_lost",
+        detail: `The ${platform} collection profile lease expired during verification.`,
+        retryable: true,
+      });
+      return;
+    }
     recordCollectionOperation(
       database,
       "collection_connection_verified",
@@ -131,13 +141,65 @@ export async function connectCollectionSource(
       lastVerifiedAt: verifiedAt,
     });
   } finally {
+    stopLeaseHeartbeat();
     await context?.close();
-    database
-      .prepare(`
-        UPDATE collection_connections
-        SET lease_owner = NULL, lease_expires_at = NULL
-        WHERE platform = ? AND lease_owner = ?
-      `)
-      .run(platform, leaseOwner);
+    releaseCollectionProfileLease(database, platform, leaseOwner);
   }
+}
+
+export function acquireCollectionProfileLease(
+  database: DatabaseSync,
+  platform: SourcePlatform,
+  now: Date,
+): string | undefined {
+  const owner = randomUUID();
+  const expiresAt = new Date(now.getTime() + profileLeaseMilliseconds).toISOString();
+  const result = database
+    .prepare(`
+      UPDATE collection_connections SET lease_owner = ?, lease_expires_at = ?
+      WHERE platform = ? AND (lease_owner IS NULL OR lease_expires_at <= ?)
+    `)
+    .run(owner, expiresAt, platform, now.toISOString());
+  return result.changes === 1 ? owner : undefined;
+}
+
+export function renewCollectionProfileLease(
+  database: DatabaseSync,
+  platform: SourcePlatform,
+  owner: string,
+  now: Date,
+): boolean {
+  const expiresAt = new Date(now.getTime() + profileLeaseMilliseconds).toISOString();
+  return database
+    .prepare(`
+      UPDATE collection_connections SET lease_expires_at = ?
+      WHERE platform = ? AND lease_owner = ?
+    `)
+    .run(expiresAt, platform, owner).changes === 1;
+}
+
+export function releaseCollectionProfileLease(
+  database: DatabaseSync,
+  platform: SourcePlatform,
+  owner: string,
+): void {
+  database
+    .prepare(`
+      UPDATE collection_connections SET lease_owner = NULL, lease_expires_at = NULL
+      WHERE platform = ? AND lease_owner = ?
+    `)
+    .run(platform, owner);
+}
+
+export function startCollectionProfileLeaseHeartbeat(
+  database: DatabaseSync,
+  platform: SourcePlatform,
+  owner: string,
+  now: () => Date,
+): () => void {
+  const timer = setInterval(() => {
+    renewCollectionProfileLease(database, platform, owner, now());
+  }, profileLeaseRenewalMilliseconds);
+  timer.unref();
+  return () => clearInterval(timer);
 }

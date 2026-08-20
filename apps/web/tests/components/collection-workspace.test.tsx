@@ -22,6 +22,8 @@ describe("collection workspace", () => {
             items: [
               { itemId: "item-1", platform: "1688", status: "succeeded", submittedUrl: "https://detail.1688.com/offer/1.html", errorDetail: null },
               { itemId: "item-2", platform: "1688", status: "failed", submittedUrl: "https://detail.1688.com/offer/2.html", errorDetail: "Main image missing" },
+              { itemId: "item-3", platform: "1688", status: "queued", submittedUrl: "https://detail.1688.com/offer/3.html", errorDetail: null },
+              { itemId: "item-4", platform: "1688", status: "needs_category", submittedUrl: "https://detail.1688.com/offer/4.html", errorDetail: null },
             ],
           },
         ]}
@@ -36,10 +38,16 @@ describe("collection workspace", () => {
             purchasePrice: { money: { amount: "12.00", currency: "CNY" } },
             skuCount: 3,
             media: { assetRef: "media/main.jpg", width: 1400, height: 1400 },
-            qualityIssues: [],
+            qualityIssues: [{ code: "original_media_low_resolution", message: "Low resolution" }],
           },
         ]}
         duplicateHintCount={1}
+        duplicateHints={[{
+          hintId: "hint-1",
+          sourceProductIds: ["product-1", "product-2"],
+          evidence: [{ signal: "identical_original_media" }],
+          decision: "pending",
+        }]}
       />,
     );
 
@@ -48,6 +56,15 @@ describe("collection workspace", () => {
     expect(html).toContain("Main image missing");
     expect(html).toContain("共享商品池");
     expect(html).toContain("合金项链");
+    expect(html).toContain("筛选商品池");
+    expect(html).toContain("查看详情");
+    expect(html).toContain("original_media_low_resolution");
+    expect(html).toContain("取消");
+    expect(html).toContain("确认");
+    expect(html).toContain("重试");
+    expect(html).toContain("恢复备份");
+    expect(html).toContain("确认查看");
+    expect(html).toContain("忽略");
     expect(html).toContain("1 组疑似重复");
     expect(html).not.toContain("collection-secret");
   });

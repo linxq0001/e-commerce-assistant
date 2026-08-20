@@ -60,7 +60,8 @@ export function createCorrectiveCollection(
   const inFlight = database
     .prepare(`
       SELECT 1 FROM collection_items
-      WHERE correction_source_product_id = ? AND status IN ('queued', 'collecting')
+      WHERE correction_source_product_id = ?
+        AND status NOT IN ('succeeded', 'duplicate', 'cancelled')
     `)
     .get(sourceProductId);
   if (inFlight) {
@@ -182,7 +183,10 @@ export function compareSnapshots(
   };
 }
 
-export function listDuplicateHints(database: DatabaseSync) {
+export function listDuplicateHints(
+  database: DatabaseSync,
+  options: { limit?: number; offset?: number; targetHintId?: string } = {},
+) {
   const rows = database
     .prepare(`
       SELECT sp.source_product_id AS sourceProductId, sp.platform,
@@ -199,7 +203,7 @@ export function listDuplicateHints(database: DatabaseSync) {
     sourceProductId: string;
     platform: string;
     snapshotJson: string;
-    mainMediaSha256: string;
+    mainMediaSha256: string | null;
   }>;
   const products = rows.map((row) => {
     const snapshot = JSON.parse(row.snapshotJson);
@@ -220,27 +224,21 @@ export function listDuplicateHints(database: DatabaseSync) {
     ]),
   );
   const candidatePairs = new Set<string>();
-  const indexes = [
-    groupProductIndexes(products, (product) =>
-      `${product.category}:media:${product.mainMediaSha256}`,
-    ),
-    groupProductIndexes(products, (product) =>
-      [...product.tokens].map((token) => `${product.category}:token:${token}`),
-    ),
-  ];
-  for (const index of indexes) {
-    for (const group of index.values()) {
-      for (let left = 0; left < group.length; left += 1) {
-        for (let right = left + 1; right < group.length; right += 1) {
-          const leftIndex = group[left]!;
-          const rightIndex = group[right]!;
-          if (products[leftIndex]!.platform !== products[rightIndex]!.platform) {
-            candidatePairs.add(`${leftIndex}:${rightIndex}`);
-          }
-        }
-      }
-    }
-  }
+  const limit = Math.max(1, Math.min(options.limit ?? 100, 100));
+  const offset = Math.max(0, Math.min(options.offset ?? 0, 10_000));
+  const maximumPairs = options.targetHintId
+    ? 50_000
+    : Math.min(50_000, Math.max(100, (offset + limit + 1) * 10));
+  const mediaIndex = groupProductIndexes(products, (product) =>
+    product.mainMediaSha256
+      ? `${product.category}:media:${product.mainMediaSha256}`
+      : [],
+  );
+  const titleIndex = groupProductIndexes(products, (product) =>
+    [...product.tokens].map((token) => `${product.category}:token:${token}`),
+  );
+  addCrossPlatformPairs(candidatePairs, mediaIndex, products, maximumPairs);
+  addCrossPlatformPairs(candidatePairs, titleIndex, products, maximumPairs, 200);
   const hints = [];
   for (const pair of candidatePairs) {
       const [leftIndex, rightIndex] = pair.split(":").map(Number) as [number, number];
@@ -259,14 +257,22 @@ export function listDuplicateHints(database: DatabaseSync) {
       }
       if (!evidence.length) continue;
       const hintId = stableHintId(left.sourceProductId, right.sourceProductId);
+      if (options.targetHintId && hintId !== options.targetHintId) continue;
       hints.push({
         hintId,
         sourceProductIds: [left.sourceProductId, right.sourceProductId],
+        products: [left, right].map((product) => ({
+          sourceProductId: product.sourceProductId,
+          platform: product.platform,
+          title: product.title,
+          mediaAssetRef: product.snapshot.media[0]?.assetRef as string | undefined,
+        })),
         evidence,
         decision: decisions.get(hintId) ?? "pending",
       });
+      if (options.targetHintId || hints.length >= offset + limit) break;
   }
-  return hints;
+  return options.targetHintId ? hints : hints.slice(offset, offset + limit);
 }
 
 export function decideDuplicateHint(
@@ -282,7 +288,7 @@ export function decideDuplicateHint(
       400,
     );
   }
-  if (!listDuplicateHints(database).some((hint) => hint.hintId === hintId)) {
+  if (!listDuplicateHints(database, { targetHintId: hintId }).length) {
     throw new CollectionRequestError("not_found", "The duplicate hint does not exist.", 404);
   }
   database
@@ -301,6 +307,39 @@ export function decideDuplicateHint(
     { decision },
     now,
   );
+}
+
+function addCrossPlatformPairs<T extends { platform: string }>(
+  pairs: Set<string>,
+  index: Map<string, number[]>,
+  products: T[],
+  maximumPairs: number,
+  maximumGroupSize = Number.POSITIVE_INFINITY,
+): void {
+  for (const group of index.values()) {
+    if (group.length > maximumGroupSize) continue;
+    const byPlatform = new Map<string, number[]>();
+    for (const productIndex of group) {
+      const platform = products[productIndex]!.platform;
+      const platformIndexes = byPlatform.get(platform) ?? [];
+      platformIndexes.push(productIndex);
+      byPlatform.set(platform, platformIndexes);
+    }
+    const platformGroups = [...byPlatform.values()];
+    for (let leftPlatform = 0; leftPlatform < platformGroups.length; leftPlatform += 1) {
+      for (let rightPlatform = leftPlatform + 1; rightPlatform < platformGroups.length; rightPlatform += 1) {
+        for (const leftIndex of platformGroups[leftPlatform]!) {
+          for (const rightIndex of platformGroups[rightPlatform]!) {
+            const [first, second] = leftIndex < rightIndex
+              ? [leftIndex, rightIndex]
+              : [rightIndex, leftIndex];
+            pairs.add(`${first}:${second}`);
+            if (pairs.size >= maximumPairs) return;
+          }
+        }
+      }
+    }
+  }
 }
 
 export function archiveSharedProduct(database: DatabaseSync, sourceProductId: string) {

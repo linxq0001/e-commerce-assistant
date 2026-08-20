@@ -91,12 +91,10 @@ export async function parseCapturedProductDocument(
   const mediaCandidates = await Promise.all(
     structured.images.slice(0, 24).map(async (image, index) => {
       const loaded = await loadMedia(image.url);
-      const dimensions =
-        image.width && image.height
-          ? { width: image.width, height: image.height }
-          : readImageDimensions(loaded.body);
+      const dimensions = readImageDimensions(loaded.body);
       return {
         url: image.url,
+        logicalId: image.role === "main" || index === 0 ? "main" : mediaIdentity(image.url),
         role: image.role ?? (index === 0 ? "main" : "gallery"),
         width: dimensions.width,
         height: dimensions.height,
@@ -115,7 +113,7 @@ export async function parseCapturedProductDocument(
             .filter((offer) => offer.sku)
             .map((offer) => ({
               sourceSkuId: offer.sku!,
-              enabled: offer.executable !== false,
+              enabled: offer.executable === true,
               selections: [],
             })),
         }
@@ -148,11 +146,14 @@ export async function parseCapturedProductDocument(
     priceCandidates: offers.map((offer) => ({
       amount: offer.amount,
       currency: offer.currency,
-      executable: offer.executable !== false,
-      discounted: offer.discounted === true,
+      executable: offer.executable === true,
+      ...(offer.discounted !== undefined ? { discounted: offer.discounted } : {}),
     })),
     mediaCandidates,
     rawEvidence: new TextEncoder().encode(html),
+    rawEvidenceKind: "html",
+    rawEvidenceMimeType: "text/html; charset=utf-8",
+    rawEvidenceExtension: "html",
   };
 }
 
@@ -172,46 +173,92 @@ function createAdapter(platform: SourcePlatform): CollectionSourceAdapter {
       return "needs_login";
     },
     captureProduct: async (context, url) => {
-      const page = await pageFor(context);
-      await page.goto(url, { waitUntil: "domcontentloaded" });
-      if (await loginRequired(page)) throw new SourceLoginRequiredError(platform);
-      const finalUrl = page.url();
-      return parseCapturedProductDocument(
-        platform,
-        finalUrl,
-        await page.content(),
-        async (mediaUrl) => {
-          const response = await page.request.get(mediaUrl);
-          if (!response.ok()) throw new Error(`Original media download failed with ${response.status()}.`);
-          const mimeType = response.headers()["content-type"]?.split(";")[0];
-          return {
-            body: await response.body(),
-            ...(mimeType ? { mimeType } : {}),
-          };
-        },
-      );
+      return withNewPage(context, async (page) => {
+        await page.goto(url, { waitUntil: "domcontentloaded" });
+        if (await loginRequired(page)) throw new SourceLoginRequiredError(platform);
+        const finalUrl = page.url();
+        return parseCapturedProductDocument(
+          platform,
+          finalUrl,
+          await page.content(),
+          async (mediaUrl) => {
+            const response = await page.request.get(mediaUrl);
+            if (!response.ok()) throw new Error(`Original media download failed with ${response.status()}.`);
+            const mimeType = response.headers()["content-type"]?.split(";")[0];
+            return {
+              body: await response.body(),
+              ...(mimeType ? { mimeType } : {}),
+            };
+          },
+        );
+      });
     },
     discoverProducts: async (context, url, cursor) => {
-      const page = await pageFor(context);
-      await page.goto(cursor ?? url, { waitUntil: "domcontentloaded" });
-      if (await loginRequired(page)) throw new SourceLoginRequiredError(platform);
-      const links = await page.locator("a[href]").evaluateAll((anchors) =>
-        anchors.map((anchor) => (anchor as unknown as { href: string }).href),
-      );
-      const directProducts = [...new Set(links)]
-        .filter((link) => normalizeSourceUrl(link, "detail")?.platform === platform);
-      const next = await page.locator('a[rel="next"], a.next, a[class*="next"]').first();
-      const nextCursor = (await next.count()) ? await next.getAttribute("href") : null;
-      return {
-        productUrls: directProducts,
-        ...(nextCursor ? { nextCursor: new URL(nextCursor, page.url()).toString() } : {}),
-      };
+      return withNewPage(context, async (page) => {
+        await page.goto(cursor ?? url, { waitUntil: "domcontentloaded" });
+        if (await loginRequired(page)) throw new SourceLoginRequiredError(platform);
+        const links = await page.locator("a[href]").evaluateAll((anchors) =>
+          anchors.map((anchor) => (anchor as unknown as { href: string }).href),
+        );
+        const directProducts = [...new Set(links)]
+          .filter((link) => normalizeSourceUrl(link, "detail")?.platform === platform);
+        const next = await page.locator('a[rel="next"], a.next, a[class*="next"]').first();
+        const nextHref = (await next.count()) ? await next.getAttribute("href") : null;
+        const nextCursor = nextHref ? new URL(nextHref, page.url()).toString() : undefined;
+        return {
+          productUrls: directProducts,
+          ...(nextCursor && sameListScope(url, nextCursor) ? { nextCursor } : {}),
+        };
+      });
     },
   };
 }
 
 async function pageFor(context: BrowserContext): Promise<Page> {
   return context.pages()[0] ?? context.newPage();
+}
+
+async function withNewPage<T>(
+  context: BrowserContext,
+  work: (page: Page) => Promise<T>,
+): Promise<T> {
+  const page = await context.newPage();
+  try {
+    return await work(page);
+  } finally {
+    await page.close();
+  }
+}
+
+function sameListScope(initialUrl: string, nextUrl: string): boolean {
+  const initial = new URL(initialUrl);
+  const next = new URL(nextUrl);
+  const initialList = normalizeSourceUrl(initialUrl, "list");
+  const nextList = normalizeSourceUrl(nextUrl, "list");
+  if (
+    !initialList ||
+    !nextList ||
+    initialList.platform !== nextList.platform ||
+    initial.hostname !== next.hostname ||
+    initial.pathname !== next.pathname
+  ) {
+    return false;
+  }
+  const paginationParameters = /^(?:page|pageNo|pageNum|pageno|cursor|offset|start)$/i;
+  const identityParameters = (url: URL) => [...url.searchParams.entries()]
+    .filter(([name]) => !paginationParameters.test(name))
+    .sort(([leftName, leftValue], [rightName, rightValue]) =>
+      leftName.localeCompare(rightName) || leftValue.localeCompare(rightValue),
+    );
+  return JSON.stringify(identityParameters(initial)) === JSON.stringify(identityParameters(next));
+}
+
+function mediaIdentity(input: string): string {
+  const url = new URL(input);
+  for (const parameter of ["w", "width", "h", "height", "resize", "quality", "q"]) {
+    url.searchParams.delete(parameter);
+  }
+  return url.toString();
 }
 
 async function loginRequired(page: Page): Promise<boolean> {
@@ -260,13 +307,23 @@ function parseJsonLdProduct(html: string): StructuredProductDocument | undefined
         images: rawImages.map((image: string | { url?: string; contentUrl?: string }) => ({
           url: typeof image === "string" ? image : String(image.url ?? image.contentUrl),
         })),
-        offers: rawOffers.map((offer: Record<string, unknown>) => ({
-          ...(offer.sku ? { sku: String(offer.sku) } : {}),
-          amount: String(offer.price ?? offer.highPrice ?? offer.lowPrice ?? "0"),
-          currency: String(offer.priceCurrency ?? "USD").toUpperCase(),
-          executable: offer.availability !== "https://schema.org/OutOfStock",
-          discounted: false,
-        })),
+        offers: rawOffers.flatMap((offer: Record<string, unknown>) => {
+          const amount = typeof offer.price === "string" || typeof offer.price === "number"
+            ? String(offer.price)
+            : undefined;
+          const currency = typeof offer.priceCurrency === "string" && offer.priceCurrency.trim()
+            ? offer.priceCurrency.toUpperCase()
+            : undefined;
+          const executable = explicitAvailability(offer.availability);
+          return amount && currency && executable !== undefined
+            ? [{
+                ...(offer.sku ? { sku: String(offer.sku) } : {}),
+                amount,
+                currency,
+                executable,
+              }]
+            : [];
+        }),
         attributes: Array.isArray(product.additionalProperty)
           ? product.additionalProperty.map((property: Record<string, unknown>) => ({
               name: String(property.name),
@@ -286,9 +343,58 @@ function parseDomFallback(html: string): StructuredProductDocument {
     /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html)?.[1] ??
     /<meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)/i.exec(html)?.[1] ??
     "";
-  const images = [...html.matchAll(/<img[^>]*(?:data-src|src)=["'](https?:\/\/[^"']+)["']/gi)]
-    .map((match) => ({ url: decodeHtml(match[1]!) }));
-  return { title: stripTags(decodeHtml(title)).trim(), images };
+  const images = [...html.matchAll(/<img[^>]*(?:data-src|src)=["'](https?:\/\/[^"']+)["'][^>]*>/gi)]
+    .map((match, index) => ({
+      url: decodeHtml(match[1]!),
+      role: (htmlAttribute(match[0], "data-collection-role") ?? (index === 0 ? "main" : "gallery")) as CapturedMediaCandidate["role"],
+    }));
+  const skuTags = [...html.matchAll(/<[^>]*data-collection-sku[^>]*>/gi)];
+  const skus = skuTags.flatMap((match) => {
+    const sourceSkuId = htmlAttribute(match[0], "data-sku-id");
+    const enabled = htmlAttribute(match[0], "data-enabled");
+    return sourceSkuId && enabled ? [{
+      sourceSkuId,
+      enabled: enabled === "true",
+      selections: [],
+    }] : [];
+  });
+  const attributes = [...html.matchAll(/<[^>]*data-collection-attribute[^>]*>/gi)]
+    .flatMap((match) => {
+      const name = htmlAttribute(match[0], "data-name");
+      const value = htmlAttribute(match[0], "data-value");
+      return name && value ? [{ name, value }] : [];
+    });
+  const price = htmlMetaContent(html, "price");
+  const currency = htmlMetaContent(html, "priceCurrency");
+  const availability = explicitAvailability(htmlMetaContent(html, "availability"));
+  return {
+    title: stripTags(decodeHtml(title)).trim(),
+    images,
+    attributes,
+    variants: { axes: [], skus },
+    offers: price && currency && availability !== undefined
+      ? [{ amount: price, currency: currency.toUpperCase(), executable: availability }]
+      : [],
+  };
+}
+
+function explicitAvailability(value: unknown): boolean | undefined {
+  if (typeof value !== "string") return undefined;
+  if (/\bInStock$/i.test(value)) return true;
+  if (/\bOutOfStock$/i.test(value)) return false;
+  return undefined;
+}
+
+function htmlAttribute(fragment: string, name: string): string | undefined {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`${escaped}=["']([^"']+)["']`, "i").exec(fragment)?.[1];
+}
+
+function htmlMetaContent(html: string, itemprop: string): string | undefined {
+  const tag = [...html.matchAll(/<meta[^>]+>/gi)]
+    .map((match) => match[0])
+    .find((candidate) => htmlAttribute(candidate, "itemprop") === itemprop);
+  return tag ? htmlAttribute(tag, "content") : undefined;
 }
 
 function inferStandardCategory(text: string): CapturedProduct["standardCategoryId"] | undefined {
@@ -306,11 +412,23 @@ function normalizeImageMimeType(
   declared: string | undefined,
   body: Uint8Array,
 ): CapturedMediaCandidate["mimeType"] {
-  if (declared === "image/png" || declared === "image/webp" || declared === "image/jpeg") return declared;
-  if (body[0] === 0x89 && body[1] === 0x50) return "image/png";
-  if (String.fromCharCode(...body.slice(8, 12)) === "WEBP") return "image/webp";
-  if (body[0] === 0xff && body[1] === 0xd8) return "image/jpeg";
-  throw new Error("The original media has an unsupported content type.");
+  const detected =
+    body[0] === 0x89 && body[1] === 0x50
+      ? "image/png"
+      : String.fromCharCode(...body.slice(8, 12)) === "WEBP"
+        ? "image/webp"
+        : body[0] === 0xff && body[1] === 0xd8
+          ? "image/jpeg"
+          : undefined;
+  if (!detected) throw new Error("The original media has an unsupported content type.");
+  if (
+    declared &&
+    ["image/png", "image/webp", "image/jpeg"].includes(declared) &&
+    declared !== detected
+  ) {
+    throw new Error("The original media content does not match its declared MIME type.");
+  }
+  return detected;
 }
 
 function readImageDimensions(body: Uint8Array): { width: number; height: number } {
@@ -330,6 +448,27 @@ function readImageDimensions(body: Uint8Array): { width: number; height: number 
         };
       }
       offset += 2 + length;
+    }
+  }
+  if (String.fromCharCode(...body.slice(8, 12)) === "WEBP" && body.length >= 30) {
+    const chunk = String.fromCharCode(...body.slice(12, 16));
+    if (chunk === "VP8X") {
+      return {
+        width: 1 + body[24]! + (body[25]! << 8) + (body[26]! << 16),
+        height: 1 + body[27]! + (body[28]! << 8) + (body[29]! << 16),
+      };
+    }
+    if (chunk === "VP8L" && body[20] === 0x2f) {
+      return {
+        width: 1 + body[21]! + ((body[22]! & 0x3f) << 8),
+        height: 1 + ((body[22]! & 0xc0) >> 6) + (body[23]! << 2) + ((body[24]! & 0x0f) << 10),
+      };
+    }
+    if (chunk === "VP8 " && body[23] === 0x9d && body[24] === 0x01 && body[25] === 0x2a) {
+      return {
+        width: (body[26]! + (body[27]! << 8)) & 0x3fff,
+        height: (body[28]! + (body[29]! << 8)) & 0x3fff,
+      };
     }
   }
   throw new Error("The original media dimensions could not be verified.");

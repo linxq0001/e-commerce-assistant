@@ -74,31 +74,48 @@ export function persistCapturedSnapshot(
   }
 
   const sourceProductId = input.sourceProductId ?? randomUUID();
+  if (
+    input.supersedesSnapshotId &&
+    (!existing ||
+      existing.sourceProductId !== sourceProductId ||
+      existing.activeSnapshotId !== input.supersedesSnapshotId)
+  ) {
+    throw new CaptureValidationError(
+      "corrective_snapshot_conflict",
+      "The active snapshot changed before this corrective capture completed.",
+    );
+  }
   const snapshotId = randomUUID();
   const timestamp = input.now.toISOString();
   const selectedMedia = selectOriginalMedia(input.captured.mediaCandidates);
-  const storedMedia = selectedMedia.map((media, index) => {
+  const storedMedia = selectedMedia.map(({ media, candidateIndexes }, index) => {
     const hash = sha256(media.body);
     const extension = extensionForMime(media.mimeType);
     const assetRef = `media/${hash}.${extension}`;
     return {
       media,
+      candidateIndexes,
       mediaId: `media-${index + 1}`,
       asset: storeAsset(dataDir, assetRef, "original-media", media.mimeType, media.body),
     };
   });
   const evidenceHash = sha256(input.captured.rawEvidence);
-  const evidenceRef = `evidence/${evidenceHash}.json`;
+  const evidenceExtension = input.captured.rawEvidenceExtension ?? "json";
+  const evidenceRef = `evidence/${evidenceHash}.${evidenceExtension}`;
   const evidenceAsset = storeAsset(
     dataDir,
     evidenceRef,
     "raw-evidence",
-    "application/json",
+    input.captured.rawEvidenceMimeType ?? "application/json",
     input.captured.rawEvidence,
   );
   const mainMediaIds = storedMedia
     .filter(({ media }) => media.role === "main")
     .map(({ mediaId }) => mediaId);
+  const mediaIdByCandidateIndex = new Map<number, string>();
+  for (const { mediaId, candidateIndexes } of storedMedia) {
+    for (const index of candidateIndexes) mediaIdByCandidateIndex.set(index, mediaId);
+  }
   const qualityIssues = storedMedia
     .filter(({ media }) => media.width < 1_000 || media.height < 1_000)
     .map((_, index) => ({
@@ -181,9 +198,11 @@ export function persistCapturedSnapshot(
           axisCode: normalizeVariantCode(selection.axisCode),
         })),
         mediaIds:
-          sku.mediaCandidateIndexes?.flatMap(
-            (index) => storedMedia[index]?.mediaId ?? [],
-          ) ?? mainMediaIds,
+          sku.mediaCandidateIndexes
+            ? [...new Set(sku.mediaCandidateIndexes.flatMap(
+                (index) => mediaIdByCandidateIndex.get(index) ?? [],
+              ))]
+            : mainMediaIds,
       })),
     },
     ...(purchasePrice ? { purchasePrice } : {}),
@@ -193,7 +212,7 @@ export function persistCapturedSnapshot(
       rawDocuments: [
         {
           evidenceId: "evidence-1",
-          kind: "json",
+          kind: input.captured.rawEvidenceKind ?? "json",
           assetRef: evidenceAsset.assetRef,
           sha256: evidenceAsset.sha256,
           sourceUrl: input.captured.canonicalUrl,
@@ -260,12 +279,18 @@ export function persistCapturedSnapshot(
       );
     }
     if (existing) {
-      database
+      const switched = database
         .prepare(`
           UPDATE source_products SET active_snapshot_id = ?
           WHERE source_product_id = ? AND active_snapshot_id = ?
         `)
         .run(snapshotId, sourceProductId, input.supersedesSnapshotId ?? null);
+      if (switched.changes !== 1) {
+        throw new CaptureValidationError(
+          "corrective_snapshot_conflict",
+          "The active snapshot changed before this corrective capture completed.",
+        );
+      }
     }
     if (input.itemId) {
       database
@@ -324,15 +349,25 @@ function validateCapturedProduct(captured: CapturedProduct): void {
 }
 
 function selectOriginalMedia(candidates: CapturedMediaCandidate[]) {
-  const byRole = new Map<string, CapturedMediaCandidate>();
-  for (const candidate of candidates) {
-    const existing = byRole.get(candidate.role);
-    if (!existing || candidate.width * candidate.height > existing.width * existing.height) {
-      byRole.set(candidate.role, candidate);
+  const groups = new Map<
+    string,
+    { media: CapturedMediaCandidate; candidateIndexes: number[] }
+  >();
+  candidates.forEach((candidate, candidateIndex) => {
+    const groupKey = candidate.logicalId ??
+      (candidate.role === "main" ? "main" : `${candidate.role}:${candidate.url}`);
+    const existing = groups.get(groupKey);
+    if (!existing) {
+      groups.set(groupKey, { media: candidate, candidateIndexes: [candidateIndex] });
+      return;
     }
-  }
-  return [...byRole.values()].sort((left, right) =>
-    left.role === "main" ? -1 : right.role === "main" ? 1 : 0,
+    existing.candidateIndexes.push(candidateIndex);
+    if (candidate.width * candidate.height > existing.media.width * existing.media.height) {
+      existing.media = candidate;
+    }
+  });
+  return [...groups.values()].sort((left, right) =>
+    left.media.role === "main" ? -1 : right.media.role === "main" ? 1 : 0,
   );
 }
 
@@ -342,7 +377,7 @@ function selectPurchasePrice(
   evidenceRef: string,
 ) {
   const executable = captured.priceCandidates.filter((candidate) => candidate.executable);
-  const nonDiscounted = executable.filter((candidate) => !candidate.discounted);
+  const nonDiscounted = executable.filter((candidate) => candidate.discounted === false);
   const candidates = nonDiscounted.length ? nonDiscounted : executable;
   if (!candidates.length) return undefined;
   const selected = candidates.reduce((highest, candidate) =>

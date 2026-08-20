@@ -20,6 +20,7 @@ export interface CapturedMediaCandidate {
   height: number;
   mimeType: "image/jpeg" | "image/png" | "image/webp";
   body: Uint8Array;
+  logicalId?: string;
 }
 
 export interface CapturedProduct {
@@ -54,10 +55,13 @@ export interface CapturedProduct {
     amount: string;
     currency: string;
     executable: boolean;
-    discounted: boolean;
+    discounted?: boolean;
   }>;
   mediaCandidates: CapturedMediaCandidate[];
   rawEvidence: Uint8Array;
+  rawEvidenceKind?: "html" | "json" | "network-response";
+  rawEvidenceMimeType?: string;
+  rawEvidenceExtension?: string;
 }
 
 export interface DiscoveredProducts {

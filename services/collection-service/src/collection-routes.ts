@@ -1,7 +1,4 @@
-import type { IncomingMessage } from "node:http";
-import { randomUUID } from "node:crypto";
 import { sendJson, sendProblem, type LocalServiceExtension } from "@commerce/service-runtime";
-import { strToU8, zipSync } from "fflate";
 import { sourcePlatforms, type SourcePlatform } from "./browser-session.js";
 import {
   connectCollectionSource,
@@ -10,19 +7,20 @@ import {
   type CollectionConnectionDependencies,
 } from "./collection-connections.js";
 import {
-  CollectionRequestError,
   cancelCollectionItem,
   confirmCollectionItemCategory,
   createCollectionBatch,
-  getActiveSnapshotPackageData,
   getCollectionBatch,
-  getSharedProduct,
-  getSnapshotPackageData,
   listCollectionBatches,
-  listSharedProducts,
   migrateCollectionStore,
   retryCollectionItem,
 } from "./collection-store.js";
+import {
+  getActiveSnapshotPackageData,
+  getSharedProduct,
+  getSnapshotPackageData,
+  listSharedProducts,
+} from "./shared-product-store.js";
 import { readSnapshotAsset } from "./snapshot-builder.js";
 import {
   CollectionBackupError,
@@ -38,6 +36,15 @@ import {
   listSnapshotHistory,
 } from "./shared-product-management.js";
 import { listCollectionOperations } from "./operation-log.js";
+import { extendCollectionOpenApi } from "./collection-openapi.js";
+import { sendSnapshotPackage } from "./snapshot-package-response.js";
+import {
+  parseBoundedInteger,
+  readRequestBody,
+  readRequestJson,
+  sendCollectionError,
+  sendNotFound,
+} from "./collection-http.js";
 
 export function createCollectionServiceExtension(
   dependencies: CollectionConnectionDependencies,
@@ -47,61 +54,7 @@ export function createCollectionServiceExtension(
       migrateCollectionConnections(database);
       migrateCollectionStore(database);
     },
-    extendOpenApi: (document) => {
-      const paths = document.paths as Record<string, unknown>;
-      paths["/v1/collection-connections"] = {
-        get: { operationId: "listCollectionConnections" },
-      };
-      paths["/v1/collection-connections/{platform}"] = {
-        post: { operationId: "connectCollectionSource" },
-      };
-      paths["/v1/collection-batches"] = {
-        get: { operationId: "listCollectionBatches" },
-        post: { operationId: "createCollectionBatch" },
-      };
-      paths["/v1/collection-batches/{batchId}"] = {
-        get: { operationId: "getCollectionBatch" },
-      };
-      paths["/v1/collection-items/{itemId}/retry"] = {
-        post: { operationId: "retryCollectionItem" },
-      };
-      paths["/v1/collection-items/{itemId}/cancel"] = {
-        post: { operationId: "cancelCollectionItem" },
-      };
-      paths["/v1/collection-items/{itemId}/standard-category"] = {
-        post: { operationId: "confirmCollectionItemCategory" },
-      };
-      paths["/v1/shared-products"] = {
-        get: { operationId: "listSharedProducts" },
-      };
-      paths["/v1/shared-products/{sourceProductId}"] = {
-        get: { operationId: "getSharedProduct" },
-      };
-      paths["/v1/shared-products/{sourceProductId}/snapshot-package"] = {
-        get: { operationId: "exportSnapshotPackage" },
-      };
-      paths["/v1/product-snapshots/{snapshotId}/snapshot-package"] = {
-        get: { operationId: "exportHistoricalSnapshotPackage" },
-      };
-      paths["/v1/shared-products/{sourceProductId}/corrections"] = {
-        post: { operationId: "createCorrectiveCollection" },
-      };
-      paths["/v1/shared-products/{sourceProductId}/snapshots"] = {
-        get: { operationId: "listSnapshotHistory" },
-      };
-      paths["/v1/duplicate-hints"] = {
-        get: { operationId: "listDuplicateHints" },
-      };
-      paths["/v1/backups"] = {
-        get: { operationId: "createCollectionBackup" },
-      };
-      paths["/v1/restores"] = {
-        post: { operationId: "restoreCollectionBackup" },
-      };
-      paths["/v1/operations"] = {
-        get: { operationId: "listCollectionOperations" },
-      };
-    },
+    extendOpenApi: extendCollectionOpenApi,
     handleRequest: async (request, response, database) => {
       const url = new URL(request.url ?? "/", "http://collection-service.local");
       if (request.method === "GET" && url.pathname === "/v1/collection-connections") {
@@ -220,7 +173,12 @@ export function createCollectionServiceExtension(
       }
 
       if (request.method === "GET" && url.pathname === "/v1/duplicate-hints") {
-        sendJson(response, 200, { items: listDuplicateHints(database) });
+        sendJson(response, 200, {
+          items: listDuplicateHints(database, {
+            limit: parseBoundedInteger(url.searchParams.get("limit"), 20, 100),
+            offset: parseBoundedInteger(url.searchParams.get("offset"), 0, 10_000),
+          }),
+        });
         return true;
       }
 
@@ -467,105 +425,4 @@ export function createCollectionServiceExtension(
       return false;
     },
   };
-}
-
-async function readRequestJson(request: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    if (chunks.reduce((sum, value) => sum + value.byteLength, 0) > 1_000_000) {
-      throw new CollectionRequestError("invalid_request", "The request body is too large.", 400);
-    }
-  }
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    throw new CollectionRequestError("invalid_request", "Provide valid JSON.", 400);
-  }
-}
-
-async function readRequestBody(request: IncomingMessage): Promise<Uint8Array> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks);
-}
-
-function sendCollectionError(
-  response: Parameters<NonNullable<LocalServiceExtension["handleRequest"]>>[1],
-  error: unknown,
-) {
-  if (!(error instanceof CollectionRequestError)) throw error;
-  sendProblem(response, {
-    type: `urn:commerce-assistant:problem:${error.code}`,
-    title: error.code.split("_").map((part) => part[0]!.toUpperCase() + part.slice(1)).join(" "),
-    status: error.status,
-    code: error.code,
-    detail: error.message,
-    retryable: false,
-  });
-}
-
-function sendNotFound(
-  response: Parameters<NonNullable<LocalServiceExtension["handleRequest"]>>[1],
-  detail: string,
-) {
-  sendProblem(response, {
-    type: "urn:commerce-assistant:problem:not-found",
-    title: "Not found",
-    status: 404,
-    code: "not_found",
-    detail,
-    retryable: false,
-  });
-}
-
-function parseBoundedInteger(
-  value: string | null,
-  fallback: number,
-  maximum: number,
-): number {
-  const parsed = value === null ? fallback : Number(value);
-  return Number.isInteger(parsed) && parsed >= 0 && parsed <= maximum
-    ? parsed
-    : fallback;
-}
-
-function sendSnapshotPackage(
-  response: Parameters<NonNullable<LocalServiceExtension["handleRequest"]>>[1],
-  packageData: NonNullable<ReturnType<typeof getSnapshotPackageData>>,
-  dependencies: CollectionConnectionDependencies,
-) {
-  const manifestAssets = packageData.assets.map((asset) => ({
-    assetRef: asset.assetRef,
-    kind: asset.kind,
-    sha256: asset.sha256,
-    byteSize: asset.byteSize,
-    mimeType: asset.mimeType,
-  }));
-  const manifest = {
-    schemaVersion: "1.0.0",
-    packageId: randomUUID(),
-    snapshot: packageData.snapshot,
-    ...(packageData.supersedesSnapshotId
-      ? { supersedesSnapshotId: packageData.supersedesSnapshotId }
-      : {}),
-    assets: manifestAssets,
-    createdAt: dependencies.now().toISOString(),
-  };
-  const files: Record<string, Uint8Array> = {
-    "manifest.json": strToU8(JSON.stringify(manifest)),
-  };
-  for (const asset of packageData.assets) {
-    files[asset.assetRef] = readSnapshotAsset(
-      dependencies.dataDir,
-      asset.storagePath,
-    );
-  }
-  response.writeHead(200, {
-    "content-type": "application/zip",
-    "content-disposition": `attachment; filename="snapshot-${packageData.snapshotId}.zip"`,
-  });
-  response.end(zipSync(files));
 }
