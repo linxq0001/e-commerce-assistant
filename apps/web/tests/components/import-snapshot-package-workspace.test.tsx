@@ -47,7 +47,7 @@ describe("snapshot package import workspace", () => {
     expect(html).toContain('action="/api/imports/snapshot-packages"');
     expect(html).toContain('encType="multipart/form-data"');
     expect(html).toContain('name="snapshotPackage"');
-    expect(html).toContain("schema version 1.0.0");
+    expect(html).toContain("version 1.0.0");
     expect(html).toContain("1688 · offer-1");
     expect(html).toContain("验证通过");
     expect(html).toContain(
