@@ -4,7 +4,7 @@
 
 **Blocked by:** 05 — 保证采集幂等、重试与重启恢复
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 - [ ] 商家可通过可见 CloakBrowser 窗口建立并验证独立 SHEIN 采集连接，且不复用 1688 或目标店铺 Profile。
 - [ ] SHEIN 商品详情 URL 的规范化、商品 ID 识别和重复判断符合统一来源商品规则。
@@ -15,3 +15,7 @@
 - [ ] 详情和列表任务复用持久队列、幂等、重试、Profile 租约、三页面并发和原子媒体提交能力。
 - [ ] SHEIN 脱敏 fixture 通过统一 JSON Schema，并覆盖结构化数据、DOM 回退、原图选择和缺失规格失败。
 - [ ] 同一目标发布映射消费语义相同的 1688 与 SHEIN 快照时，不需要根据来源平台增加分支。
+
+## Answer
+
+已完成独立 SHEIN Profile、URL/列表规则、JSON-LD 与结构化 fixture 解析、来源币种保留、AggregateOffer 防猜测、统一快照契约和共享队列能力。脱敏 fixture 已通过；真实 SHEIN 登录、页面选择器及原图下载等待 `manual-collection-smoke.md` 人工验证。

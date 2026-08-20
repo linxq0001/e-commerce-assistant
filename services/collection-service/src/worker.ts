@@ -7,6 +7,7 @@ const worker = createCollectionWorker({
   dataDir: resolve(
     process.env.COLLECTION_DATA_DIR ?? "../../data/collection-service",
   ),
+  pollIntervalMs: 500,
 });
 
 await runWorkerProcess(collectionServiceDefinition.serviceName, worker);

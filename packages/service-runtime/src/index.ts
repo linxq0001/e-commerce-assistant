@@ -5,7 +5,7 @@ export {
   runHttpServiceProcess,
   runWorkerProcess,
 } from "./process.js";
-export { migrateLocalService } from "./service-database.js";
+export { migrateLocalService, openServiceDatabase } from "./service-database.js";
 export { createLocalWorker } from "./worker-runtime.js";
 export type {
   LocalService,
