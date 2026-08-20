@@ -3,14 +3,17 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   LocalServiceDefinition,
+  LocalServiceExtension,
   LocalWorkerOptions,
 } from "./types.js";
 
 export function migrateLocalService(
   definition: LocalServiceDefinition,
   options: LocalWorkerOptions,
+  extension?: LocalServiceExtension,
 ): void {
   const database = openServiceDatabase(definition, options);
+  extension?.migrateDatabase?.(database);
   database.close();
 }
 

@@ -1,4 +1,5 @@
-import type { Server } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import type { DatabaseSync } from "node:sqlite";
 
 export interface LocalServiceOptions {
   dataDir: string;
@@ -26,4 +27,14 @@ export interface LocalWorker {
 export interface ServiceProcessOptions {
   host: string;
   port: number;
+}
+
+export interface LocalServiceExtension {
+  migrateDatabase?: (database: DatabaseSync) => void;
+  extendOpenApi?: (document: Record<string, unknown>) => void;
+  handleRequest?: (
+    request: IncomingMessage,
+    response: ServerResponse,
+    database: DatabaseSync,
+  ) => boolean | Promise<boolean>;
 }

@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 — 建立三个独立部署单元
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 发布服务接受符合 `ProductSnapshotPackageV1` 的离线商品快照包，并在导入页面展示 Schema 版本、来源商品、媒体数量和校验结果。
 - [ ] 导入同时校验 `ProductSnapshotV1`、包内相对资产引用、文件存在性、文件大小、SHA-256 和媒体类型。

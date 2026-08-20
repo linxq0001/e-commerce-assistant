@@ -35,6 +35,13 @@ export default async function HomePage() {
           publishing={statuses.publishing}
         />
 
+        <a
+          href="/imports"
+          className="mt-6 inline-flex min-h-10 items-center rounded-md bg-stone-900 px-4 text-sm font-medium text-stone-50 transition-colors hover:bg-stone-800"
+        >
+          打开离线商品导入
+        </a>
+
         <footer className="mt-10 border-t border-stone-300 pt-5 text-sm text-stone-500">
           本地私有部署，服务只监听 127.0.0.1。
         </footer>

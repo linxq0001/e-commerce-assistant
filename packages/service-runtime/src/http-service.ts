@@ -7,10 +7,11 @@ import {
 import type {
   LocalService,
   LocalServiceDefinition,
+  LocalServiceExtension,
   LocalServiceOptions,
 } from "./types.js";
 
-interface ProblemDetails {
+export interface ProblemDetails {
   type: string;
   title: string;
   status: number;
@@ -22,14 +23,16 @@ interface ProblemDetails {
 export function createLocalService(
   definition: LocalServiceDefinition,
   options: LocalServiceOptions,
+  extension?: LocalServiceExtension,
 ): LocalService {
   if (options.token.length === 0) {
     throw new Error("A non-empty service token is required.");
   }
 
   const database = openServiceDatabase(definition, options);
+  extension?.migrateDatabase?.(database);
 
-  const server = createServer((request, response) => {
+  const server = createServer(async (request, response) => {
     if (!hasValidToken(request.headers.authorization, options.token)) {
       sendProblem(response, {
         type: "urn:commerce-assistant:problem:authentication-required",
@@ -54,8 +57,26 @@ export function createLocalService(
     }
 
     if (request.method === "GET" && request.url === "/v1/openapi.json") {
-      sendJson(response, 200, createOpenApiDocument(definition));
+      sendJson(response, 200, createOpenApiDocument(definition, extension));
       return;
+    }
+
+    if (extension?.handleRequest) {
+      try {
+        if (await extension.handleRequest(request, response, database)) {
+          return;
+        }
+      } catch {
+        sendProblem(response, {
+          type: "urn:commerce-assistant:problem:internal-error",
+          title: "Internal error",
+          status: 500,
+          code: "internal_error",
+          detail: "The service could not complete the request.",
+          retryable: true,
+        });
+        return;
+      }
     }
 
     sendProblem(response, {
@@ -74,8 +95,11 @@ export function createLocalService(
   };
 }
 
-function createOpenApiDocument(definition: LocalServiceDefinition): object {
-  return {
+function createOpenApiDocument(
+  definition: LocalServiceDefinition,
+  extension?: LocalServiceExtension,
+): object {
+  const document: Record<string, unknown> = {
     openapi: "3.1.0",
     info: {
       title: definition.apiTitle,
@@ -112,6 +136,8 @@ function createOpenApiDocument(definition: LocalServiceDefinition): object {
       },
     },
   };
+  extension?.extendOpenApi?.(document);
+  return document;
 }
 
 function hasValidToken(
@@ -128,7 +154,7 @@ function hasValidToken(
   return provided.length === expected.length && timingSafeEqual(provided, expected);
 }
 
-function sendJson(
+export function sendJson(
   response: ServerResponse,
   status: number,
   body: unknown,
@@ -137,7 +163,7 @@ function sendJson(
   response.end(JSON.stringify(body));
 }
 
-function sendProblem(response: ServerResponse, problem: ProblemDetails): void {
+export function sendProblem(response: ServerResponse, problem: ProblemDetails): void {
   response.writeHead(problem.status, {
     "content-type": "application/problem+json; charset=utf-8",
   });

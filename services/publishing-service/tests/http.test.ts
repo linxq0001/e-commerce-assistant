@@ -67,6 +67,9 @@ describe("publishing service HTTP API", () => {
       info: { title: "Publishing Service API", version: "1.0.0" },
       paths: {
         "/v1/health": expect.any(Object),
+        "/v1/imports/snapshot-packages": expect.objectContaining({
+          post: expect.objectContaining({ operationId: "importSnapshotPackage" }),
+        }),
       },
     });
   });

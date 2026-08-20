@@ -1,4 +1,5 @@
 export { createLocalService } from "./http-service.js";
+export { sendJson, sendProblem } from "./http-service.js";
 export {
   parseServicePort,
   runHttpServiceProcess,
@@ -9,6 +10,7 @@ export { createLocalWorker } from "./worker-runtime.js";
 export type {
   LocalService,
   LocalServiceDefinition,
+  LocalServiceExtension,
   LocalServiceOptions,
   LocalWorker,
   LocalWorkerOptions,
