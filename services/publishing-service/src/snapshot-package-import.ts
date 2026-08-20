@@ -106,10 +106,10 @@ export function importSnapshotPackage(
   const stagingDirectory = join(dataDir, "staging", randomUUID());
   const storageDirectory = randomUUID();
   const finalDirectory = join(dataDir, "imports", storageDirectory);
-  writeStagedAssets(stagingDirectory, manifest.assets, files);
 
   let committed = false;
   try {
+    writeStagedAssets(stagingDirectory, manifest.assets, files);
     database.exec("BEGIN IMMEDIATE;");
     const existingIdempotency = database
       .prepare(
@@ -340,6 +340,12 @@ function validatePackage(archive: Uint8Array): {
     if (file.byteLength !== asset.byteSize || sha256(file) !== asset.sha256) {
       throw invalidPackage(`The asset integrity check failed for ${asset.assetRef}.`);
     }
+    if (
+      asset.kind === "original-media" &&
+      detectImageMimeType(file) !== asset.mimeType
+    ) {
+      throw invalidPackage(`The media type check failed for ${asset.assetRef}.`);
+    }
   }
 
   if (declaredReferences.size !== expectedAssets.size) {
@@ -395,4 +401,44 @@ function sha256(value: Uint8Array): string {
 
 function invalidPackage(message: string): PackageImportError {
   return new PackageImportError("invalid_snapshot_package", message, 422);
+}
+
+function detectImageMimeType(file: Uint8Array): string | undefined {
+  if (file.length >= 3 && file[0] === 0xff && file[1] === 0xd8 && file[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    file.length >= 8 &&
+    file[0] === 0x89 &&
+    file[1] === 0x50 &&
+    file[2] === 0x4e &&
+    file[3] === 0x47 &&
+    file[4] === 0x0d &&
+    file[5] === 0x0a &&
+    file[6] === 0x1a &&
+    file[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (
+    file.length >= 6 &&
+    String.fromCharCode(...file.slice(0, 6)).match(/^GIF8[79]a$/)
+  ) {
+    return "image/gif";
+  }
+  if (
+    file.length >= 12 &&
+    String.fromCharCode(...file.slice(0, 4)) === "RIFF" &&
+    String.fromCharCode(...file.slice(8, 12)) === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  if (
+    file.length >= 12 &&
+    String.fromCharCode(...file.slice(4, 8)) === "ftyp" &&
+    ["avif", "avis"].includes(String.fromCharCode(...file.slice(8, 12)))
+  ) {
+    return "image/avif";
+  }
+  return undefined;
 }

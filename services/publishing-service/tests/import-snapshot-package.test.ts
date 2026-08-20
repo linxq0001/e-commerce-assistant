@@ -1,10 +1,14 @@
-import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { strToU8, zipSync } from "fflate";
 import { afterEach, describe, expect, test } from "vitest";
 import { close, listen } from "../../../tests/support/http-service.js";
+import {
+  createSnapshotPackage,
+  type PackageFiles,
+  type SnapshotPackage,
+  validJpeg,
+} from "../../../tests/support/snapshot-package.js";
 import { createPublishingService } from "../src/service.js";
 
 const resources: Array<{ close: () => Promise<void> }> = [];
@@ -46,7 +50,7 @@ describe("offline snapshot package import", () => {
     expect(mediaResponse.status).toBe(200);
     expect(mediaResponse.headers.get("content-type")).toContain("image/jpeg");
     expect(new Uint8Array(await mediaResponse.arrayBuffer())).toEqual(
-      new Uint8Array([1, 2, 3, 4]),
+      validJpeg,
     );
   });
 
@@ -104,6 +108,9 @@ describe("offline snapshot package import", () => {
     ["mismatched media type", (manifest: SnapshotPackage) => {
       manifest.assets[0]!.mimeType = "text/plain";
     }],
+    ["media bytes that do not match the declared type", (_manifest: SnapshotPackage, files: PackageFiles) => {
+      files["media/main.jpg"] = new Uint8Array([1, 2, 3, 4]);
+    }],
   ])("rejects a package with %s without retaining an import", async (_name, mutate) => {
     const baseUrl = await startPublishingService();
     const archive = createSnapshotPackage(mutate);
@@ -157,113 +164,4 @@ function importPackage(
     },
     body: archive,
   });
-}
-
-type PackageFiles = Record<string, Uint8Array>;
-
-interface SnapshotPackage {
-  schemaVersion: "1.0.0";
-  packageId: string;
-  snapshot: Record<string, unknown>;
-  assets: Array<{
-    assetRef: string;
-    kind: "original-media" | "raw-evidence";
-    sha256: string;
-    byteSize: number;
-    mimeType: string;
-  }>;
-  createdAt: string;
-}
-
-function createSnapshotPackage(
-  mutate?: (manifest: SnapshotPackage, files: PackageFiles) => void,
-): Uint8Array {
-  const media = new Uint8Array([1, 2, 3, 4]);
-  const evidence = strToU8('{"source":"fixture"}');
-  const files: PackageFiles = {
-    "media/main.jpg": media,
-    "evidence/source.json": evidence,
-  };
-  const manifest: SnapshotPackage = {
-    schemaVersion: "1.0.0",
-    packageId: "package-1",
-    snapshot: {
-      schemaVersion: "1.0.0",
-      snapshotId: "imported-snapshot-1",
-      source: {
-        platform: "1688",
-        productId: "source-product-1",
-        canonicalUrl: "https://detail.1688.com/offer/1.html",
-        submittedUrl: "https://detail.1688.com/offer/1.html",
-        parserVersion: "fixture-1",
-      },
-      standardCategoryId: "adult-fashion-jewelry.necklace",
-      content: { sourceTitle: { language: "zh-CN", text: "Fixture necklace" } },
-      media: [
-        {
-          mediaId: "media-1",
-          role: "main",
-          sourceUrl: "https://img.1688.com/main.jpg",
-          assetRef: "media/main.jpg",
-          mimeType: "image/jpeg",
-          sha256: sha256(media),
-          width: 1200,
-          height: 1200,
-          byteSize: media.byteLength,
-        },
-      ],
-      jewelry: { itemType: "necklace", normalizedAttributes: [] },
-      variants: {
-        axes: [],
-        skus: [
-          {
-            sourceSkuId: "sku-1",
-            enabled: true,
-            selections: [],
-            mediaIds: ["media-1"],
-          },
-        ],
-      },
-      sourceAttributes: [],
-      qualityIssues: [],
-      evidence: {
-        rawDocuments: [
-          {
-            evidenceId: "evidence-1",
-            kind: "json",
-            assetRef: "evidence/source.json",
-            sha256: sha256(evidence),
-          },
-        ],
-      },
-      capturedAt: "2026-08-20T00:00:00.000Z",
-    },
-    assets: [
-      {
-        assetRef: "media/main.jpg",
-        kind: "original-media",
-        sha256: sha256(media),
-        byteSize: media.byteLength,
-        mimeType: "image/jpeg",
-      },
-      {
-        assetRef: "evidence/source.json",
-        kind: "raw-evidence",
-        sha256: sha256(evidence),
-        byteSize: evidence.byteLength,
-        mimeType: "application/json",
-      },
-    ],
-    createdAt: "2026-08-20T00:00:00.000Z",
-  };
-
-  mutate?.(manifest, files);
-  return zipSync({
-    "manifest.json": strToU8(JSON.stringify(manifest)),
-    ...files,
-  });
-}
-
-function sha256(value: Uint8Array): string {
-  return createHash("sha256").update(value).digest("hex");
 }

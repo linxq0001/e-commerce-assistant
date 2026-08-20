@@ -26,7 +26,13 @@ export function openServiceDatabase(
     join(options.dataDir, `${definition.serviceName}.sqlite`),
   );
   database.exec("PRAGMA busy_timeout = 5000;");
-  database.exec("PRAGMA journal_mode = WAL;");
+  try {
+    database.exec("PRAGMA journal_mode = WAL;");
+  } catch (error) {
+    if (!isDatabaseLocked(error)) {
+      throw error;
+    }
+  }
   database.exec("PRAGMA foreign_keys = ON;");
   database.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -52,6 +58,11 @@ export function openServiceDatabase(
     VALUES (1, CURRENT_TIMESTAMP);
   `);
   return database;
+}
+
+function isDatabaseLocked(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ERR_SQLITE_ERROR" &&
+    "errcode" in error && error.errcode === 5;
 }
 
 export function getWorkerStatus(

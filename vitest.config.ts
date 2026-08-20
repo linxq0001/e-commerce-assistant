@@ -7,12 +7,16 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./apps/web/src", import.meta.url)),
+      "server-only": fileURLToPath(
+        new URL("./tests/support/server-only.ts", import.meta.url),
+      ),
     },
   },
   test: {
     environment: "node",
     include: [
       "apps/*/tests/**/*.test.{ts,tsx}",
+      "packages/*/tests/**/*.test.ts",
       "services/*/tests/**/*.test.ts",
       "tests/**/*.test.ts",
     ],
