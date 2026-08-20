@@ -7,6 +7,7 @@ export default defineConfig({
   target: "node24",
   bundle: true,
   noExternal: ["@commerce/service-runtime"],
+  removeNodeProtocol: false,
   clean: true,
   sourcemap: true,
 });

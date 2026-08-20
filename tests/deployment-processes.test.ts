@@ -1,7 +1,12 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import {
+  execFile as execFileCallback,
+  spawn,
+  type ChildProcess,
+} from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, test } from "vitest";
 
 interface RunningProcess {
@@ -11,6 +16,7 @@ interface RunningProcess {
 
 const processes: RunningProcess[] = [];
 const temporaryDirectories: string[] = [];
+const execFile = promisify(execFileCallback);
 
 afterEach(async () => {
   await Promise.all(processes.splice(0).map(stopProcess));
@@ -26,6 +32,20 @@ describe("independent deployment processes", () => {
     const rootDirectory = resolve(import.meta.dirname, "..");
     const dataRoot = await mkdtemp(join(tmpdir(), "deployment-process-test-"));
     temporaryDirectories.push(dataRoot);
+    await Promise.all([
+      execFile("npm", [
+        "run",
+        "build",
+        "--workspace",
+        "@commerce/collection-service",
+      ], { cwd: rootDirectory }),
+      execFile("npm", [
+        "run",
+        "build",
+        "--workspace",
+        "@commerce/publishing-service",
+      ], { cwd: rootDirectory }),
+    ]);
 
     const collectionEnvironment = {
       COLLECTION_DATA_DIR: join(dataRoot, "collection"),
@@ -40,22 +60,22 @@ describe("independent deployment processes", () => {
 
     const collectionApi = startProcess(
       rootDirectory,
-      "services/collection-service/src/main.ts",
+      "services/collection-service/dist/main.js",
       collectionEnvironment,
     );
     const collectionWorker = startProcess(
       rootDirectory,
-      "services/collection-service/src/worker.ts",
+      "services/collection-service/dist/worker.js",
       collectionEnvironment,
     );
     const publishingApi = startProcess(
       rootDirectory,
-      "services/publishing-service/src/main.ts",
+      "services/publishing-service/dist/main.js",
       publishingEnvironment,
     );
     const publishingWorker = startProcess(
       rootDirectory,
-      "services/publishing-service/src/worker.ts",
+      "services/publishing-service/dist/worker.js",
       publishingEnvironment,
     );
     processes.push(
@@ -104,7 +124,7 @@ function startProcess(
   entry: string,
   environment: Record<string, string>,
 ): RunningProcess {
-  const child = spawn(process.execPath, ["--import", "tsx", entry], {
+  const child = spawn(process.execPath, [entry], {
     cwd,
     env: { ...process.env, ...environment },
     stdio: ["ignore", "pipe", "pipe"],
