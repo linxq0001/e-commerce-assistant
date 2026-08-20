@@ -7,5 +7,8 @@ const dataDir = resolve(
 );
 migrateLocalService(collectionServiceDefinition, { dataDir });
 console.info(
-  JSON.stringify({ event: "migration_complete", service: "collection-service" }),
+  JSON.stringify({
+    event: "migration_complete",
+    service: collectionServiceDefinition.serviceName,
+  }),
 );

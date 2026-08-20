@@ -3,6 +3,7 @@ import {
   parseServicePort,
   runHttpServiceProcess,
 } from "@commerce/service-runtime";
+import { publishingServiceDefinition } from "./definition.js";
 import { createPublishingService } from "./service.js";
 
 const token = process.env.PUBLISHING_SERVICE_TOKEN;
@@ -17,7 +18,7 @@ const service = createPublishingService({
   token,
 });
 
-await runHttpServiceProcess("publishing-service", service, {
+await runHttpServiceProcess(publishingServiceDefinition.serviceName, service, {
   host: "127.0.0.1",
   port: parseServicePort(process.env.PUBLISHING_SERVICE_PORT, 4_102),
 });

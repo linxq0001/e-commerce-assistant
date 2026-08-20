@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, test } from "vitest";
-import { ServiceOverview } from "../src/components/service-overview.js";
+import { ServiceOverview } from "../../src/components/service-overview.js";
 
 describe("service overview", () => {
   test("keeps collection available when publishing is offline", () => {

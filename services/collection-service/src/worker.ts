@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { runWorkerProcess } from "@commerce/service-runtime";
+import { collectionServiceDefinition } from "./definition.js";
 import { createCollectionWorker } from "./worker-runtime.js";
 
 const worker = createCollectionWorker({
@@ -8,4 +9,4 @@ const worker = createCollectionWorker({
   ),
 });
 
-await runWorkerProcess("collection-service", worker);
+await runWorkerProcess(collectionServiceDefinition.serviceName, worker);

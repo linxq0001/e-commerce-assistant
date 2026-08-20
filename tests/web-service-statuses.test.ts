@@ -3,10 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, test } from "vitest";
-import { createCollectionService } from "../../../services/collection-service/src/service.js";
-import { close, listen } from "../../../tests/support/http-service.js";
-import { ServiceOverview } from "../src/components/service-overview.js";
-import { loadServiceStatuses } from "../src/lib/service-statuses.js";
+import { ServiceOverview } from "../apps/web/src/components/service-overview.js";
+import { loadServiceStatuses } from "../apps/web/src/lib/service-statuses.js";
+import { createCollectionService } from "../services/collection-service/src/service.js";
+import { close, listen } from "./support/http-service.js";
 
 const resources: Array<{ close: () => Promise<void> }> = [];
 

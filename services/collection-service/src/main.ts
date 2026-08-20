@@ -3,6 +3,7 @@ import {
   parseServicePort,
   runHttpServiceProcess,
 } from "@commerce/service-runtime";
+import { collectionServiceDefinition } from "./definition.js";
 import { createCollectionService } from "./service.js";
 
 const token = process.env.COLLECTION_SERVICE_TOKEN;
@@ -17,7 +18,7 @@ const service = createCollectionService({
   token,
 });
 
-await runHttpServiceProcess("collection-service", service, {
+await runHttpServiceProcess(collectionServiceDefinition.serviceName, service, {
   host: "127.0.0.1",
   port: parseServicePort(process.env.COLLECTION_SERVICE_PORT, 4_101),
 });
