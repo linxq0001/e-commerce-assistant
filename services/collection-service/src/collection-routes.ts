@@ -37,6 +37,7 @@ import {
 } from "./shared-product-management.js";
 import { listCollectionOperations } from "./operation-log.js";
 import { extendCollectionOpenApi } from "./collection-openapi.js";
+import { matchCollectionRoute } from "./collection-route-directory.js";
 import { sendSnapshotPackage } from "./snapshot-package-response.js";
 import {
   parseBoundedInteger,
@@ -57,12 +58,14 @@ export function createCollectionServiceExtension(
     extendOpenApi: extendCollectionOpenApi,
     handleRequest: async (request, response, database) => {
       const url = new URL(request.url ?? "/", "http://collection-service.local");
-      if (request.method === "GET" && url.pathname === "/v1/collection-connections") {
+      const route = matchCollectionRoute(request.method, url.pathname);
+      if (!route) return false;
+      if (route.id === "listCollectionConnections") {
         sendJson(response, 200, { items: listCollectionConnections(database) });
         return true;
       }
 
-      if (request.method === "POST" && url.pathname === "/v1/collection-batches") {
+      if (route.id === "createCollectionBatch") {
         const idempotencyKey = request.headers["idempotency-key"];
         if (typeof idempotencyKey !== "string" || !idempotencyKey.trim()) {
           sendProblem(response, {
@@ -89,7 +92,7 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      if (request.method === "GET" && url.pathname === "/v1/collection-batches") {
+      if (route.id === "listCollectionBatches") {
         sendJson(response, 200, {
           items: listCollectionBatches(
             database,
@@ -99,20 +102,21 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      const batchMatch = /^\/v1\/collection-batches\/([^/]+)$/.exec(url.pathname);
-      if (request.method === "GET" && batchMatch) {
-        const batch = getCollectionBatch(database, decodeURIComponent(batchMatch[1]!));
+      if (route.id === "getCollectionBatch") {
+        const batch = getCollectionBatch(
+          database,
+          decodeURIComponent(route.parameters.batchId!),
+        );
         if (batch) sendJson(response, 200, batch);
         else sendNotFound(response, "The collection batch does not exist.");
         return true;
       }
 
-      const retryMatch = /^\/v1\/collection-items\/([^/]+)\/retry$/.exec(url.pathname);
-      if (request.method === "POST" && retryMatch) {
+      if (route.id === "retryCollectionItem") {
         try {
           retryCollectionItem(
             database,
-            decodeURIComponent(retryMatch[1]!),
+            decodeURIComponent(route.parameters.itemId!),
             dependencies.now(),
           );
           sendJson(response, 202, { status: "queued" });
@@ -122,12 +126,11 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      const cancelMatch = /^\/v1\/collection-items\/([^/]+)\/cancel$/.exec(url.pathname);
-      if (request.method === "POST" && cancelMatch) {
+      if (route.id === "cancelCollectionItem") {
         try {
           cancelCollectionItem(
             database,
-            decodeURIComponent(cancelMatch[1]!),
+            decodeURIComponent(route.parameters.itemId!),
             dependencies.now(),
           );
           sendJson(response, 200, { status: "cancelled" });
@@ -137,17 +140,14 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      const categoryMatch = /^\/v1\/collection-items\/([^/]+)\/standard-category$/.exec(
-        url.pathname,
-      );
-      if (request.method === "POST" && categoryMatch) {
+      if (route.id === "confirmCollectionItemCategory") {
         try {
           const body = (await readRequestJson(request)) as {
             standardCategoryId?: unknown;
           };
           confirmCollectionItemCategory(
             database,
-            decodeURIComponent(categoryMatch[1]!),
+            decodeURIComponent(route.parameters.itemId!),
             body?.standardCategoryId,
             dependencies.now(),
           );
@@ -158,31 +158,43 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      if (request.method === "GET" && url.pathname === "/v1/shared-products") {
+      if (route.id === "listSharedProducts") {
         sendJson(response, 200, {
           items: listSharedProducts(database, {
             platform: url.searchParams.get("platform"),
             standardCategoryId: url.searchParams.get("standardCategoryId"),
             qualityIssue: url.searchParams.get("qualityIssue"),
             archived: url.searchParams.get("archived"),
-            limit: parseBoundedInteger(url.searchParams.get("limit"), 100, 1_000),
-            offset: parseBoundedInteger(url.searchParams.get("offset"), 0, 1_000_000),
+            limit: parseBoundedInteger(
+              url.searchParams.get("limit"),
+              100,
+              1_000,
+            ),
+            offset: parseBoundedInteger(
+              url.searchParams.get("offset"),
+              0,
+              1_000_000,
+            ),
           }),
         });
         return true;
       }
 
-      if (request.method === "GET" && url.pathname === "/v1/duplicate-hints") {
+      if (route.id === "listDuplicateHints") {
         sendJson(response, 200, {
           items: listDuplicateHints(database, {
             limit: parseBoundedInteger(url.searchParams.get("limit"), 20, 100),
-            offset: parseBoundedInteger(url.searchParams.get("offset"), 0, 10_000),
+            offset: parseBoundedInteger(
+              url.searchParams.get("offset"),
+              0,
+              10_000,
+            ),
           }),
         });
         return true;
       }
 
-      if (request.method === "GET" && url.pathname === "/v1/operations") {
+      if (route.id === "listCollectionOperations") {
         sendJson(response, 200, {
           items: listCollectionOperations(
             database,
@@ -192,7 +204,7 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      if (request.method === "GET" && url.pathname === "/v1/backups") {
+      if (route.id === "createCollectionBackup") {
         const archive = await createCollectionBackup(
           database,
           dependencies.dataDir,
@@ -206,7 +218,7 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      if (request.method === "POST" && url.pathname === "/v1/restores") {
+      if (route.id === "restoreCollectionBackup") {
         if (!request.headers["content-type"]?.startsWith("application/zip")) {
           sendProblem(response, {
             type: "urn:commerce-assistant:problem:unsupported-media-type",
@@ -224,12 +236,18 @@ export function createCollectionServiceExtension(
             dependencies.dataDir,
             await readRequestBody(request),
           );
-          sendJson(response, 200, { restored: true, connections: "needs_login" });
+          sendJson(response, 200, {
+            restored: true,
+            connections: "needs_login",
+          });
         } catch (error) {
           if (!(error instanceof CollectionBackupError)) throw error;
           sendProblem(response, {
             type: `urn:commerce-assistant:problem:${error.code}`,
-            title: error.status === 422 ? "Invalid backup package" : "Restore conflict",
+            title:
+              error.status === 422
+                ? "Invalid backup package"
+                : "Restore conflict",
             status: error.status,
             code: error.code,
             detail: error.message,
@@ -239,13 +257,14 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      const hintMatch = /^\/v1\/duplicate-hints\/([^/]+)$/.exec(url.pathname);
-      if (request.method === "POST" && hintMatch) {
+      if (route.id === "decideDuplicateHint") {
         try {
-          const body = (await readRequestJson(request)) as { decision?: unknown };
+          const body = (await readRequestJson(request)) as {
+            decision?: unknown;
+          };
           decideDuplicateHint(
             database,
-            decodeURIComponent(hintMatch[1]!),
+            decodeURIComponent(route.parameters.hintId!),
             body?.decision,
             dependencies.now(),
           );
@@ -256,10 +275,7 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      const correctionMatch = /^\/v1\/shared-products\/([^/]+)\/corrections$/.exec(
-        url.pathname,
-      );
-      if (request.method === "POST" && correctionMatch) {
+      if (route.id === "createCorrectiveCollection") {
         const idempotencyKey = request.headers["idempotency-key"];
         if (typeof idempotencyKey !== "string" || !idempotencyKey.trim()) {
           sendProblem(response, {
@@ -276,7 +292,7 @@ export function createCollectionServiceExtension(
           const body = (await readRequestJson(request)) as { reason?: unknown };
           const result = createCorrectiveCollection(
             database,
-            decodeURIComponent(correctionMatch[1]!),
+            decodeURIComponent(route.parameters.sourceProductId!),
             body?.reason,
             idempotencyKey,
             dependencies.now(),
@@ -288,11 +304,10 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      const historyMatch = /^\/v1\/shared-products\/([^/]+)\/snapshots$/.exec(
-        url.pathname,
-      );
-      if (request.method === "GET" && historyMatch) {
-        const sourceProductId = decodeURIComponent(historyMatch[1]!);
+      if (route.id === "listSnapshotHistory") {
+        const sourceProductId = decodeURIComponent(
+          route.parameters.sourceProductId!,
+        );
         if (!getSharedProduct(database, sourceProductId)) {
           sendNotFound(response, "The shared product does not exist.");
         } else {
@@ -303,46 +318,41 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      const comparisonMatch = /^\/v1\/shared-products\/([^/]+)\/snapshot-comparison$/.exec(
-        url.pathname,
-      );
-      if (request.method === "GET" && comparisonMatch) {
+      if (route.id === "compareSnapshots") {
         const from = url.searchParams.get("from");
         const to = url.searchParams.get("to");
         const comparison =
           from && to
             ? compareSnapshots(
                 database,
-                decodeURIComponent(comparisonMatch[1]!),
+                decodeURIComponent(route.parameters.sourceProductId!),
                 from,
                 to,
               )
             : undefined;
         if (comparison) sendJson(response, 200, comparison);
-        else sendNotFound(response, "Both snapshots must belong to the shared product.");
+        else
+          sendNotFound(
+            response,
+            "Both snapshots must belong to the shared product.",
+          );
         return true;
       }
 
-      const archiveMatch = /^\/v1\/shared-products\/([^/]+)\/archive$/.exec(
-        url.pathname,
-      );
-      if (request.method === "POST" && archiveMatch) {
+      if (route.id === "archiveSharedProduct") {
         const archived = archiveSharedProduct(
           database,
-          decodeURIComponent(archiveMatch[1]!),
+          decodeURIComponent(route.parameters.sourceProductId!),
         );
         if (archived) sendJson(response, 200, { archived: true });
         else sendNotFound(response, "The shared product does not exist.");
         return true;
       }
 
-      const packageMatch = /^\/v1\/shared-products\/([^/]+)\/snapshot-package$/.exec(
-        url.pathname,
-      );
-      if (request.method === "GET" && packageMatch) {
+      if (route.id === "exportSnapshotPackage") {
         const packageData = getActiveSnapshotPackageData(
           database,
-          decodeURIComponent(packageMatch[1]!),
+          decodeURIComponent(route.parameters.sourceProductId!),
         );
         if (!packageData) {
           sendNotFound(response, "The shared product does not exist.");
@@ -352,13 +362,10 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      const historicalPackageMatch = /^\/v1\/product-snapshots\/([^/]+)\/snapshot-package$/.exec(
-        url.pathname,
-      );
-      if (request.method === "GET" && historicalPackageMatch) {
+      if (route.id === "exportHistoricalSnapshotPackage") {
         const packageData = getSnapshotPackageData(
           database,
-          decodeURIComponent(historicalPackageMatch[1]!),
+          decodeURIComponent(route.parameters.snapshotId!),
         );
         if (!packageData) {
           sendNotFound(response, "The product snapshot does not exist.");
@@ -368,15 +375,16 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      const assetMatch = /^\/v1\/shared-products\/([^/]+)\/assets$/.exec(url.pathname);
-      if (request.method === "GET" && assetMatch) {
+      if (route.id === "getSharedProductAsset") {
         const packageData = getActiveSnapshotPackageData(
           database,
-          decodeURIComponent(assetMatch[1]!),
+          decodeURIComponent(route.parameters.sourceProductId!),
         );
         const assetRef = url.searchParams.get("ref");
         const asset = packageData?.assets.find(
-          (candidate) => candidate.assetRef === assetRef && candidate.kind === "original-media",
+          (candidate) =>
+            candidate.assetRef === assetRef &&
+            candidate.kind === "original-media",
         );
         if (!asset) {
           sendNotFound(response, "The original media does not exist.");
@@ -385,24 +393,25 @@ export function createCollectionServiceExtension(
             "content-type": asset.mimeType,
             "cache-control": "private, max-age=3600",
           });
-          response.end(readSnapshotAsset(dependencies.dataDir, asset.storagePath));
+          response.end(
+            readSnapshotAsset(dependencies.dataDir, asset.storagePath),
+          );
         }
         return true;
       }
 
-      const productMatch = /^\/v1\/shared-products\/([^/]+)$/.exec(url.pathname);
-      if (request.method === "GET" && productMatch) {
-        const product = getSharedProduct(database, decodeURIComponent(productMatch[1]!));
+      if (route.id === "getSharedProduct") {
+        const product = getSharedProduct(
+          database,
+          decodeURIComponent(route.parameters.sourceProductId!),
+        );
         if (product) sendJson(response, 200, product);
         else sendNotFound(response, "The shared product does not exist.");
         return true;
       }
 
-      const connectionMatch = /^\/v1\/collection-connections\/([^/]+)$/.exec(
-        url.pathname,
-      );
-      if (request.method === "POST" && connectionMatch) {
-        const platform = decodeURIComponent(connectionMatch[1]!);
+      if (route.id === "connectCollectionSource") {
+        const platform = decodeURIComponent(route.parameters.platform!);
         if (!sourcePlatforms.includes(platform as SourcePlatform)) {
           sendProblem(response, {
             type: "urn:commerce-assistant:problem:unsupported-source-platform",

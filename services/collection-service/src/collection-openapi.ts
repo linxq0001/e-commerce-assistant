@@ -1,3 +1,8 @@
+import {
+  getCollectionRoute,
+  type CollectionRouteId,
+} from "./collection-route-directory.js";
+
 const bearerSecurity = [{ bearerAuth: [] }];
 const identifierParameter = (name: string) => ({
   name,
@@ -58,6 +63,18 @@ function operation(
   };
 }
 
+function setOperation(
+  paths: Record<string, unknown>,
+  routeId: CollectionRouteId,
+  definition: Record<string, unknown>,
+): void {
+  const route = getCollectionRoute(routeId);
+  const pathItem =
+    (paths[route.path] as Record<string, unknown> | undefined) ?? {};
+  pathItem[route.method.toLowerCase()] = definition;
+  paths[route.path] = pathItem;
+}
+
 export function extendCollectionOpenApi(document: Record<string, unknown>): void {
   const paths = document.paths as Record<string, unknown>;
   const components = document.components as Record<string, unknown>;
@@ -76,13 +93,17 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
       },
     },
   };
-  paths["/v1/collection-connections"] = {
-    get: operation("listCollectionConnections", {
+  setOperation(
+    paths,
+    "listCollectionConnections",
+    operation("listCollectionConnections", {
       "200": { description: "Collection connections returned." },
     }),
-  };
-  paths["/v1/collection-connections/{platform}"] = {
-    post: operation(
+  );
+  setOperation(
+    paths,
+    "connectCollectionSource",
+    operation(
       "connectCollectionSource",
       {
         "200": { description: "Collection source verified." },
@@ -91,14 +112,28 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
       },
       { parameters: [identifierParameter("platform")] },
     ),
-  };
-  paths["/v1/collection-batches"] = {
-    get: operation(
+  );
+  setOperation(
+    paths,
+    "listCollectionBatches",
+    operation(
       "listCollectionBatches",
       { "200": { description: "Collection batches returned." } },
-      { parameters: [queryParameter("limit", { type: "integer", minimum: 0, maximum: 100 })] },
+      {
+        parameters: [
+          queryParameter("limit", {
+            type: "integer",
+            minimum: 0,
+            maximum: 100,
+          }),
+        ],
+      },
     ),
-    post: operation(
+  );
+  setOperation(
+    paths,
+    "createCollectionBatch",
+    operation(
       "createCollectionBatch",
       {
         "200": { description: "Existing idempotent batch returned." },
@@ -115,7 +150,12 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
               type: "object",
               required: ["urls"],
               properties: {
-                urls: { type: "array", minItems: 1, maxItems: 100, items: { type: "string", format: "uri" } },
+                urls: {
+                  type: "array",
+                  minItems: 1,
+                  maxItems: 100,
+                  items: { type: "string", format: "uri" },
+                },
               },
             },
             {
@@ -127,9 +167,11 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
         }),
       },
     ),
-  };
-  paths["/v1/collection-batches/{batchId}"] = {
-    get: operation(
+  );
+  setOperation(
+    paths,
+    "getCollectionBatch",
+    operation(
       "getCollectionBatch",
       {
         "200": { description: "Collection batch returned." },
@@ -137,32 +179,40 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
       },
       { parameters: [identifierParameter("batchId")] },
     ),
-  };
-  for (const [suffix, operationId, description] of [
-    ["retry", "retryCollectionItem", "Collection item queued for retry."],
-    ["cancel", "cancelCollectionItem", "Collection item cancelled."],
+  );
+  for (const [operationId, description] of [
+    ["retryCollectionItem", "Collection item queued for retry."],
+    ["cancelCollectionItem", "Collection item cancelled."],
   ] as const) {
-    paths[`/v1/collection-items/{itemId}/${suffix}`] = {
-      post: operation(
+    setOperation(
+      paths,
+      operationId,
+      operation(
         operationId,
         {
           "200": { description },
           "202": { description },
           "404": { description: "Collection item not found." },
-          "409": { description: "Collection item is not eligible for this action." },
+          "409": {
+            description: "Collection item is not eligible for this action.",
+          },
         },
         { parameters: [identifierParameter("itemId")] },
       ),
-    };
+    );
   }
-  paths["/v1/collection-items/{itemId}/standard-category"] = {
-    post: operation(
+  setOperation(
+    paths,
+    "confirmCollectionItemCategory",
+    operation(
       "confirmCollectionItemCategory",
       {
         "202": { description: "Category confirmed and collection requeued." },
         "400": { description: "Category is unsupported." },
         "404": { description: "Collection item not found." },
-        "409": { description: "Collection item is not waiting for a category." },
+        "409": {
+          description: "Collection item is not waiting for a category.",
+        },
       },
       {
         parameters: [identifierParameter("itemId")],
@@ -173,23 +223,37 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
         }),
       },
     ),
-  };
-  paths["/v1/shared-products"] = {
-    get: operation(
+  );
+  setOperation(
+    paths,
+    "listSharedProducts",
+    operation(
       "listSharedProducts",
       { "200": { description: "Filtered shared products returned." } },
-      { parameters: [
-        queryParameter("platform", { enum: ["1688", "shein", "aliexpress"] }),
-        queryParameter("standardCategoryId", { type: "string" }),
-        queryParameter("qualityIssue", { type: "string" }),
-        queryParameter("archived", { type: "boolean" }),
-        queryParameter("limit", { type: "integer", minimum: 0, maximum: 1_000 }),
-        queryParameter("offset", { type: "integer", minimum: 0, maximum: 1_000_000 }),
-      ] },
+      {
+        parameters: [
+          queryParameter("platform", { enum: ["1688", "shein", "aliexpress"] }),
+          queryParameter("standardCategoryId", { type: "string" }),
+          queryParameter("qualityIssue", { type: "string" }),
+          queryParameter("archived", { type: "boolean" }),
+          queryParameter("limit", {
+            type: "integer",
+            minimum: 0,
+            maximum: 1_000,
+          }),
+          queryParameter("offset", {
+            type: "integer",
+            minimum: 0,
+            maximum: 1_000_000,
+          }),
+        ],
+      },
     ),
-  };
-  paths["/v1/shared-products/{sourceProductId}"] = {
-    get: operation(
+  );
+  setOperation(
+    paths,
+    "getSharedProduct",
+    operation(
       "getSharedProduct",
       {
         "200": { description: "Shared product returned." },
@@ -197,9 +261,11 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
       },
       { parameters: [identifierParameter("sourceProductId")] },
     ),
-  };
-  paths["/v1/shared-products/{sourceProductId}/snapshot-package"] = {
-    get: operation(
+  );
+  setOperation(
+    paths,
+    "exportSnapshotPackage",
+    operation(
       "exportSnapshotPackage",
       {
         "200": binaryResponse("Validated snapshot ZIP package returned."),
@@ -207,9 +273,11 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
       },
       { parameters: [identifierParameter("sourceProductId")] },
     ),
-  };
-  paths["/v1/product-snapshots/{snapshotId}/snapshot-package"] = {
-    get: operation(
+  );
+  setOperation(
+    paths,
+    "exportHistoricalSnapshotPackage",
+    operation(
       "exportHistoricalSnapshotPackage",
       {
         "200": binaryResponse("Historical snapshot ZIP package returned."),
@@ -217,9 +285,11 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
       },
       { parameters: [identifierParameter("snapshotId")] },
     ),
-  };
-  paths["/v1/shared-products/{sourceProductId}/corrections"] = {
-    post: operation(
+  );
+  setOperation(
+    paths,
+    "createCorrectiveCollection",
+    operation(
       "createCorrectiveCollection",
       {
         "200": { description: "Existing idempotent correction returned." },
@@ -229,7 +299,10 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
         "409": { description: "Correction overlaps or idempotency conflicts." },
       },
       {
-        parameters: [identifierParameter("sourceProductId"), idempotencyParameter],
+        parameters: [
+          identifierParameter("sourceProductId"),
+          idempotencyParameter,
+        ],
         requestBody: jsonBody({
           type: "object",
           required: ["reason"],
@@ -237,9 +310,11 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
         }),
       },
     ),
-  };
-  paths["/v1/shared-products/{sourceProductId}/snapshots"] = {
-    get: operation(
+  );
+  setOperation(
+    paths,
+    "listSnapshotHistory",
+    operation(
       "listSnapshotHistory",
       {
         "200": { description: "Snapshot history returned." },
@@ -247,9 +322,11 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
       },
       { parameters: [identifierParameter("sourceProductId")] },
     ),
-  };
-  paths["/v1/shared-products/{sourceProductId}/snapshot-comparison"] = {
-    get: operation(
+  );
+  setOperation(
+    paths,
+    "compareSnapshots",
+    operation(
       "compareSnapshots",
       {
         "200": { description: "Snapshot comparison returned." },
@@ -258,14 +335,26 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
       {
         parameters: [
           identifierParameter("sourceProductId"),
-          { name: "from", in: "query", required: true, schema: { type: "string" } },
-          { name: "to", in: "query", required: true, schema: { type: "string" } },
+          {
+            name: "from",
+            in: "query",
+            required: true,
+            schema: { type: "string" },
+          },
+          {
+            name: "to",
+            in: "query",
+            required: true,
+            schema: { type: "string" },
+          },
         ],
       },
     ),
-  };
-  paths["/v1/shared-products/{sourceProductId}/archive"] = {
-    post: operation(
+  );
+  setOperation(
+    paths,
+    "archiveSharedProduct",
+    operation(
       "archiveSharedProduct",
       {
         "200": { description: "Shared product archived." },
@@ -273,9 +362,11 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
       },
       { parameters: [identifierParameter("sourceProductId")] },
     ),
-  };
-  paths["/v1/shared-products/{sourceProductId}/assets"] = {
-    get: operation(
+  );
+  setOperation(
+    paths,
+    "getSharedProductAsset",
+    operation(
       "getSharedProductAsset",
       {
         "200": binaryResponse("Original media returned.", "image/*"),
@@ -284,23 +375,42 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
       {
         parameters: [
           identifierParameter("sourceProductId"),
-          { name: "ref", in: "query", required: true, schema: { type: "string" } },
+          {
+            name: "ref",
+            in: "query",
+            required: true,
+            schema: { type: "string" },
+          },
         ],
       },
     ),
-  };
-  paths["/v1/duplicate-hints"] = {
-    get: operation(
+  );
+  setOperation(
+    paths,
+    "listDuplicateHints",
+    operation(
       "listDuplicateHints",
       { "200": { description: "Duplicate hints returned." } },
-      { parameters: [
-        queryParameter("limit", { type: "integer", minimum: 0, maximum: 100 }),
-        queryParameter("offset", { type: "integer", minimum: 0, maximum: 10_000 }),
-      ] },
+      {
+        parameters: [
+          queryParameter("limit", {
+            type: "integer",
+            minimum: 0,
+            maximum: 100,
+          }),
+          queryParameter("offset", {
+            type: "integer",
+            minimum: 0,
+            maximum: 10_000,
+          }),
+        ],
+      },
     ),
-  };
-  paths["/v1/duplicate-hints/{hintId}"] = {
-    post: operation(
+  );
+  setOperation(
+    paths,
+    "decideDuplicateHint",
+    operation(
       "decideDuplicateHint",
       {
         "200": { description: "Duplicate hint decision saved." },
@@ -315,17 +425,23 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
         }),
       },
     ),
-  };
-  paths["/v1/backups"] = {
-    get: operation("createCollectionBackup", {
+  );
+  setOperation(
+    paths,
+    "createCollectionBackup",
+    operation("createCollectionBackup", {
       "200": binaryResponse("Collection backup ZIP returned."),
     }),
-  };
-  paths["/v1/restores"] = {
-    post: operation(
+  );
+  setOperation(
+    paths,
+    "restoreCollectionBackup",
+    operation(
       "restoreCollectionBackup",
       {
-        "200": { description: "Collection backup restored; connections need login." },
+        "200": {
+          description: "Collection backup restored; connections need login.",
+        },
         "409": { description: "Restore target is not empty." },
         "415": { description: "Backup must be a ZIP archive." },
         "422": { description: "Backup package is invalid." },
@@ -333,16 +449,28 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
       {
         requestBody: {
           required: true,
-          content: { "application/zip": { schema: { type: "string", format: "binary" } } },
+          content: {
+            "application/zip": { schema: { type: "string", format: "binary" } },
+          },
         },
       },
     ),
-  };
-  paths["/v1/operations"] = {
-    get: operation(
+  );
+  setOperation(
+    paths,
+    "listCollectionOperations",
+    operation(
       "listCollectionOperations",
       { "200": { description: "Sanitized collection operations returned." } },
-      { parameters: [queryParameter("limit", { type: "integer", minimum: 0, maximum: 500 })] },
+      {
+        parameters: [
+          queryParameter("limit", {
+            type: "integer",
+            minimum: 0,
+            maximum: 500,
+          }),
+        ],
+      },
     ),
-  };
+  );
 }

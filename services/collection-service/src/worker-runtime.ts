@@ -14,10 +14,8 @@ import {
   type SourcePlatform,
 } from "./browser-session.js";
 import {
-  acquireCollectionProfileLease,
   migrateCollectionConnections,
-  releaseCollectionProfileLease,
-  startCollectionProfileLeaseHeartbeat,
+  withCollectionProfile,
 } from "./collection-connections.js";
 import {
   insertCollectionItem,
@@ -123,7 +121,7 @@ async function processListDiscovery(
     | undefined;
   if (!batch) return false;
   const timestamp = now().toISOString();
-  database
+  const claimed = database
     .prepare(`
       UPDATE collection_batches
       SET discovery_status = 'discovering', updated_at = ?,
@@ -131,6 +129,7 @@ async function processListDiscovery(
       WHERE batch_id = ? AND discovery_status = 'queued'
     `)
     .run(timestamp, batch.batchId);
+  if (claimed.changes !== 1) return false;
   if (!connectionReady(database, batch.platform)) {
     database
       .prepare(`
@@ -143,66 +142,79 @@ async function processListDiscovery(
       .run(timestamp, batch.batchId);
     return false;
   }
-  const leaseOwner = acquireCollectionProfileLease(database, batch.platform, now());
-  if (!leaseOwner) {
-    database
-      .prepare("UPDATE collection_batches SET discovery_status = 'queued' WHERE batch_id = ?")
-      .run(batch.batchId);
-    return false;
-  }
-  let context: Awaited<ReturnType<BrowserSessionBoundary["openPersistentContext"]>> | undefined;
-  const stopLeaseHeartbeat = startCollectionProfileLeaseHeartbeat(
-    database,
-    batch.platform,
-    leaseOwner,
-    now,
-  );
   try {
-    context = await browserSessions.openPersistentContext({
-      platform: batch.platform,
-      profileDirectory: `${dataDir}/profiles/${batch.platform}`,
-      visible: false,
-    });
-    const discovered = await adapters[batch.platform].discoverProducts(
-      context,
-      batch.listUrl,
-      batch.discoveryCursor ?? undefined,
+    const profile = await withCollectionProfile(
+      database,
+      batch.platform,
+      { dataDir, browserSessions, now },
+      false,
+      async (context) => {
+        const discovered = await adapters[batch.platform].discoverProducts(
+          context,
+          batch.listUrl,
+          batch.discoveryCursor ?? undefined,
+        );
+        database.exec("BEGIN IMMEDIATE;");
+        try {
+          const remaining = Math.max(0, 100 - batch.discoveredCount);
+          const accepted = discovered.productUrls.slice(0, remaining);
+          let inserted = 0;
+          for (const submittedUrl of accepted) {
+            const normalized = normalizeSourceUrl(submittedUrl, "detail");
+            if (
+              normalized?.platform === batch.platform &&
+              insertCollectionItem(
+                database,
+                batch.batchId,
+                submittedUrl,
+                normalized,
+                timestamp,
+              )
+            ) {
+              inserted += 1;
+            }
+          }
+          const count = batch.discoveredCount + inserted;
+          const capped =
+            count >= 100 &&
+            (discovered.productUrls.length > remaining ||
+              Boolean(discovered.nextCursor));
+          const done = capped || !discovered.nextCursor;
+          database
+            .prepare(
+              `
+              UPDATE collection_batches
+              SET discovery_status = ?, discovery_cursor = ?, discovered_count = ?,
+                capped = ?, status = 'queued', updated_at = ? WHERE batch_id = ?
+            `,
+            )
+            .run(
+              done ? "completed" : "queued",
+              done ? null : (discovered.nextCursor ?? null),
+              count,
+              capped ? 1 : 0,
+              timestamp,
+              batch.batchId,
+            );
+          database.exec("COMMIT;");
+        } catch (error) {
+          try {
+            database.exec("ROLLBACK;");
+          } catch {
+            // Preserve the discovery error when SQLite already rolled back.
+          }
+          throw error;
+        }
+      },
     );
-    const remaining = Math.max(0, 100 - batch.discoveredCount);
-    const accepted = discovered.productUrls.slice(0, remaining);
-    let inserted = 0;
-    for (const submittedUrl of accepted) {
-      const normalized = normalizeSourceUrl(submittedUrl, "detail");
-      if (
-        normalized?.platform === batch.platform &&
-        insertCollectionItem(
-          database,
-          batch.batchId,
-          submittedUrl,
-          normalized,
-          timestamp,
+    if (!profile.acquired) {
+      database
+        .prepare(
+          "UPDATE collection_batches SET discovery_status = 'queued' WHERE batch_id = ?",
         )
-      ) {
-        inserted += 1;
-      }
+        .run(batch.batchId);
+      return false;
     }
-    const count = batch.discoveredCount + inserted;
-    const capped = count >= 100 && (discovered.productUrls.length > remaining || Boolean(discovered.nextCursor));
-    const done = capped || !discovered.nextCursor;
-    database
-      .prepare(`
-        UPDATE collection_batches
-        SET discovery_status = ?, discovery_cursor = ?, discovered_count = ?,
-          capped = ?, status = 'queued', updated_at = ? WHERE batch_id = ?
-      `)
-      .run(
-        done ? "completed" : "queued",
-        done ? null : (discovered.nextCursor ?? null),
-        count,
-        capped ? 1 : 0,
-        timestamp,
-        batch.batchId,
-      );
   } catch (error) {
     if (error instanceof SourceLoginRequiredError) {
       database
@@ -228,10 +240,6 @@ async function processListDiscovery(
         `)
         .run(timestamp, batch.batchId);
     }
-  } finally {
-    stopLeaseHeartbeat();
-    await context?.close();
-    releaseCollectionProfileLease(database, batch.platform, leaseOwner);
   }
   return true;
 }
@@ -284,130 +292,147 @@ async function processQueuedItems(
         for (const item of items) markNeedsLogin.run(timestamp, item.itemId);
         return;
       }
-      const leaseOwner = acquireCollectionProfileLease(database, platform, now());
-      if (!leaseOwner) return;
-      const claim = database.prepare(`
-        UPDATE collection_items SET status = 'collecting', updated_at = ?
-        WHERE item_id = ? AND status = 'queued'
-      `);
-      const claimed = items.filter((item) => claim.run(timestamp, item.itemId).changes === 1);
-      if (!claimed.length) {
-        releaseCollectionProfileLease(database, platform, leaseOwner);
-        return;
-      }
-      didWork = true;
-      let context: Awaited<ReturnType<BrowserSessionBoundary["openPersistentContext"]>> | undefined;
-      const stopLeaseHeartbeat = startCollectionProfileLeaseHeartbeat(
-        database,
-        platform,
-        leaseOwner,
-        now,
-      );
+      let claimed: typeof items = [];
       try {
-        context = await browserSessions.openPersistentContext({
+        const profile = await withCollectionProfile(
+          database,
           platform,
-          profileDirectory: `${dataDir}/profiles/${platform}`,
-          visible: false,
-        });
-        const captures = await Promise.all(
-          claimed.map(async (item) => {
-            try {
-              const adapterCapture = await adapters[platform].captureProduct(
-                context!,
-                item.submittedUrl,
-              );
-              const captured =
-                item.standardCategoryId && !adapterCapture.standardCategoryId
-                  ? { ...adapterCapture, standardCategoryId: item.standardCategoryId }
-                  : adapterCapture;
-              return { item, captured } as const;
-            } catch (error) {
-              if (error instanceof SourceLoginRequiredError) {
-                await context?.close().catch(() => undefined);
-              }
-              return { item, error } as const;
-            }
-          }),
-        );
-        const loginCapture = captures.find(
-          (capture) => "error" in capture && capture.error instanceof SourceLoginRequiredError,
-        );
-        const loginError =
-          loginCapture &&
-          "error" in loginCapture &&
-          loginCapture.error instanceof SourceLoginRequiredError
-            ? loginCapture.error
-            : undefined;
-        if (loginError) {
-          database
-            .prepare("UPDATE collection_connections SET status = 'needs_login' WHERE platform = ?")
-            .run(platform);
-          const markNeedsLogin = database.prepare(`
+          { dataDir, browserSessions, now },
+          false,
+          async (context) => {
+            const captures = await Promise.all(
+              claimed.map(async (item) => {
+                try {
+                  const adapterCapture = await adapters[
+                    platform
+                  ].captureProduct(context!, item.submittedUrl);
+                  const captured =
+                    item.standardCategoryId &&
+                    !adapterCapture.standardCategoryId
+                      ? {
+                          ...adapterCapture,
+                          standardCategoryId: item.standardCategoryId,
+                        }
+                      : adapterCapture;
+                  return { item, captured } as const;
+                } catch (error) {
+                  if (error instanceof SourceLoginRequiredError) {
+                    await context?.close().catch(() => undefined);
+                  }
+                  return { item, error } as const;
+                }
+              }),
+            );
+            const loginCapture = captures.find(
+              (capture) =>
+                "error" in capture &&
+                capture.error instanceof SourceLoginRequiredError,
+            );
+            const loginError =
+              loginCapture &&
+              "error" in loginCapture &&
+              loginCapture.error instanceof SourceLoginRequiredError
+                ? loginCapture.error
+                : undefined;
+            if (loginError) {
+              database
+                .prepare(
+                  "UPDATE collection_connections SET status = 'needs_login' WHERE platform = ?",
+                )
+                .run(platform);
+              const markNeedsLogin = database.prepare(`
             UPDATE collection_items
             SET status = 'needs_login', error_code = 'collection_connection_needs_login',
               error_detail = ?, updated_at = ? WHERE item_id = ?
           `);
-          for (const { item } of captures) {
-            markNeedsLogin.run(loginError.message, now().toISOString(), item.itemId);
-          }
-          return;
-        }
-        for (const capture of captures) {
-          const { item } = capture;
-          try {
-            if ("error" in capture) throw capture.error;
-            const { captured } = capture;
-            const result = persistCapturedSnapshot(database, dataDir, {
-              itemId: item.itemId,
-              platform,
-              submittedUrl: item.submittedUrl,
-              parserVersion: adapters[platform].parserVersion ?? `${platform}-1.0.0`,
-              captured,
-              now: now(),
-              ...(item.correctionSourceProductId
-                ? { sourceProductId: item.correctionSourceProductId }
-                : {}),
-              ...(item.supersedesSnapshotId
-                ? { supersedesSnapshotId: item.supersedesSnapshotId }
-                : {}),
-              ...(item.correctionReason
-                ? { correctionReason: item.correctionReason }
-                : {}),
-            });
-            if (result.duplicate) {
-              database
-                .prepare(`
+              for (const { item } of captures) {
+                markNeedsLogin.run(
+                  loginError.message,
+                  now().toISOString(),
+                  item.itemId,
+                );
+              }
+              return;
+            }
+            for (const capture of captures) {
+              const { item } = capture;
+              try {
+                if ("error" in capture) throw capture.error;
+                const { captured } = capture;
+                const result = persistCapturedSnapshot(database, dataDir, {
+                  itemId: item.itemId,
+                  platform,
+                  submittedUrl: item.submittedUrl,
+                  parserVersion:
+                    adapters[platform].parserVersion ?? `${platform}-1.0.0`,
+                  captured,
+                  now: now(),
+                  ...(item.correctionSourceProductId
+                    ? { sourceProductId: item.correctionSourceProductId }
+                    : {}),
+                  ...(item.supersedesSnapshotId
+                    ? { supersedesSnapshotId: item.supersedesSnapshotId }
+                    : {}),
+                  ...(item.correctionReason
+                    ? { correctionReason: item.correctionReason }
+                    : {}),
+                });
+                if (result.duplicate) {
+                  database
+                    .prepare(
+                      `
                   UPDATE collection_items
                   SET status = 'duplicate', source_product_id = ?,
                     platform_product_id = ?, canonical_url = ?, updated_at = ?
                   WHERE item_id = ?
-                `)
-                .run(
-                  result.sourceProductId,
-                  captured.productId,
-                  captured.canonicalUrl,
-                  now().toISOString(),
-                  item.itemId,
-                );
-            }
-          } catch (error) {
-            const code =
-              error instanceof CaptureValidationError
-                ? error.code
-                : "source_capture_failed";
-            const detail =
-              error instanceof Error ? error.message : "The source capture failed.";
-            const status =
-              code === "standard_category_required" ? "needs_category" : "failed";
-            database
-              .prepare(`
+                `,
+                    )
+                    .run(
+                      result.sourceProductId,
+                      captured.productId,
+                      captured.canonicalUrl,
+                      now().toISOString(),
+                      item.itemId,
+                    );
+                }
+              } catch (error) {
+                const code =
+                  error instanceof CaptureValidationError
+                    ? error.code
+                    : "source_capture_failed";
+                const detail =
+                  error instanceof Error
+                    ? error.message
+                    : "The source capture failed.";
+                const status =
+                  code === "standard_category_required"
+                    ? "needs_category"
+                    : "failed";
+                database
+                  .prepare(
+                    `
                 UPDATE collection_items
                 SET status = ?, error_code = ?, error_detail = ?, updated_at = ?
                 WHERE item_id = ?
-              `)
-              .run(status, code, detail, now().toISOString(), item.itemId);
-          }
-        }
+              `,
+                  )
+                  .run(status, code, detail, now().toISOString(), item.itemId);
+              }
+            }
+          },
+          () => {
+            const claim = database.prepare(`
+              UPDATE collection_items SET status = 'collecting', updated_at = ?
+              WHERE item_id = ? AND status = 'queued'
+            `);
+            claimed = items.filter(
+              (item) => claim.run(timestamp, item.itemId).changes === 1,
+            );
+            if (claimed.length) didWork = true;
+            return claimed.length > 0;
+          },
+        );
+        if (!profile.acquired || !profile.opened) return;
       } catch {
         const interrupt = database.prepare(`
           UPDATE collection_items
@@ -415,11 +440,8 @@ async function processQueuedItems(
             error_detail = 'The browser session could not start; retry this item.',
             updated_at = ? WHERE item_id = ? AND status = 'collecting'
         `);
-        for (const item of claimed) interrupt.run(now().toISOString(), item.itemId);
-      } finally {
-        stopLeaseHeartbeat();
-        await context?.close();
-        releaseCollectionProfileLease(database, platform, leaseOwner);
+        for (const item of claimed)
+          interrupt.run(now().toISOString(), item.itemId);
       }
     }),
   );

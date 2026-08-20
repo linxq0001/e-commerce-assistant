@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
+import type { BrowserContext } from "playwright-core";
 import { sendJson, sendProblem } from "@commerce/service-runtime";
 import {
   collectionProfileDirectory,
@@ -14,11 +15,14 @@ import { recordCollectionOperation } from "./operation-log.js";
 export const profileLeaseMilliseconds = 15 * 60 * 1_000;
 const profileLeaseRenewalMilliseconds = 60 * 1_000;
 
-export interface CollectionConnectionDependencies {
+export interface CollectionProfileDependencies {
   dataDir: string;
   browserSessions: BrowserSessionBoundary;
-  adapters: Record<SourcePlatform, CollectionSourceAdapter>;
   now: () => Date;
+}
+
+export interface CollectionConnectionDependencies extends CollectionProfileDependencies {
+  adapters: Record<SourcePlatform, CollectionSourceAdapter>;
 }
 
 export function migrateCollectionConnections(database: DatabaseSync): void {
@@ -56,13 +60,72 @@ export async function connectCollectionSource(
   platform: SourcePlatform,
   dependencies: CollectionConnectionDependencies,
 ): Promise<void> {
-  const leaseOwner = acquireCollectionProfileLease(
+  const profile = await withCollectionProfile(
     database,
     platform,
-    dependencies.now(),
+    dependencies,
+    true,
+    async (context, leaseOwner) => {
+      const status = await dependencies.adapters[platform].connect(context);
+      if (status === "needs_login") {
+        database
+          .prepare(
+            `
+            UPDATE collection_connections
+            SET status = 'needs_login'
+            WHERE platform = ? AND lease_owner = ?
+          `,
+          )
+          .run(platform, leaseOwner);
+        sendProblem(response, {
+          type: "urn:commerce-assistant:problem:collection-connection-needs-login",
+          title: "Collection connection needs login",
+          status: 409,
+          code: "collection_connection_needs_login",
+          detail: `Complete login for the ${platform} collection connection.`,
+          retryable: true,
+        });
+        return;
+      }
+
+      const verifiedAt = dependencies.now().toISOString();
+      const verified = database
+        .prepare(
+          `
+          UPDATE collection_connections
+          SET status = 'connected', last_verified_at = ?
+          WHERE platform = ? AND lease_owner = ?
+        `,
+        )
+        .run(verifiedAt, platform, leaseOwner);
+      if (verified.changes !== 1) {
+        sendProblem(response, {
+          type: "urn:commerce-assistant:problem:profile-lease-lost",
+          title: "Collection profile lease lost",
+          status: 409,
+          code: "profile_lease_lost",
+          detail: `The ${platform} collection profile lease expired during verification.`,
+          retryable: true,
+        });
+        return;
+      }
+      recordCollectionOperation(
+        database,
+        "collection_connection_verified",
+        "collection_connection",
+        platform,
+        { status: "connected" },
+        dependencies.now(),
+      );
+      sendJson(response, 200, {
+        platform,
+        status: "connected",
+        lastVerifiedAt: verifiedAt,
+      });
+    },
   );
 
-  if (!leaseOwner) {
+  if (!profile.acquired) {
     sendProblem(response, {
       type: "urn:commerce-assistant:problem:profile-in-use",
       title: "Collection profile in use",
@@ -71,79 +134,61 @@ export async function connectCollectionSource(
       detail: `The ${platform} collection profile is already in use.`,
       retryable: true,
     });
-    return;
   }
+}
 
-  let context;
+export async function withCollectionProfile<T>(
+  database: DatabaseSync,
+  platform: SourcePlatform,
+  dependencies: CollectionProfileDependencies,
+  visible: boolean,
+  work: (context: BrowserContext, leaseOwner: string) => Promise<T>,
+  prepare?: () => boolean,
+): Promise<{ acquired: boolean; opened: boolean; value?: T }> {
+  const leaseOwner = acquireCollectionProfileLease(
+    database,
+    platform,
+    dependencies.now(),
+  );
+  if (!leaseOwner) return { acquired: false, opened: false };
+
+  let context: BrowserContext | undefined;
+  let leaseLost = false;
   const stopLeaseHeartbeat = startCollectionProfileLeaseHeartbeat(
     database,
     platform,
     leaseOwner,
     dependencies.now,
+    () => {
+      leaseLost = true;
+      if (context) void Promise.resolve(context.close()).catch(() => undefined);
+    },
   );
   try {
+    if (prepare && !prepare()) return { acquired: true, opened: false };
     context = await dependencies.browserSessions.openPersistentContext({
       platform,
-      profileDirectory: collectionProfileDirectory(dependencies.dataDir, platform),
-      visible: true,
+      profileDirectory: collectionProfileDirectory(
+        dependencies.dataDir,
+        platform,
+      ),
+      visible,
     });
-    const status = await dependencies.adapters[platform].connect(context);
-    if (status === "needs_login") {
-      database
-        .prepare(`
-          UPDATE collection_connections
-          SET status = 'needs_login', lease_owner = NULL, lease_expires_at = NULL
-          WHERE platform = ? AND lease_owner = ?
-        `)
-        .run(platform, leaseOwner);
-      sendProblem(response, {
-        type: "urn:commerce-assistant:problem:collection-connection-needs-login",
-        title: "Collection connection needs login",
-        status: 409,
-        code: "collection_connection_needs_login",
-        detail: `Complete login for the ${platform} collection connection.`,
-        retryable: true,
-      });
-      return;
-    }
-
-    const verifiedAt = dependencies.now().toISOString();
-    const verified = database
-      .prepare(`
-        UPDATE collection_connections
-        SET status = 'connected', last_verified_at = ?,
-          lease_owner = NULL, lease_expires_at = NULL
-        WHERE platform = ? AND lease_owner = ?
-      `)
-      .run(verifiedAt, platform, leaseOwner);
-    if (verified.changes !== 1) {
-      sendProblem(response, {
-        type: "urn:commerce-assistant:problem:profile-lease-lost",
-        title: "Collection profile lease lost",
-        status: 409,
-        code: "profile_lease_lost",
-        detail: `The ${platform} collection profile lease expired during verification.`,
-        retryable: true,
-      });
-      return;
-    }
-    recordCollectionOperation(
-      database,
-      "collection_connection_verified",
-      "collection_connection",
-      platform,
-      { status: "connected" },
-      dependencies.now(),
-    );
-    sendJson(response, 200, {
-      platform,
-      status: "connected",
-      lastVerifiedAt: verifiedAt,
-    });
+    if (leaseLost) throw new Error(`The ${platform} profile lease was lost.`);
+    const value = await work(context, leaseOwner);
+    if (leaseLost) throw new Error(`The ${platform} profile lease was lost.`);
+    return {
+      acquired: true,
+      opened: true,
+      value,
+    };
   } finally {
-    stopLeaseHeartbeat();
-    await context?.close();
-    releaseCollectionProfileLease(database, platform, leaseOwner);
+    try {
+      await context?.close();
+    } finally {
+      stopLeaseHeartbeat();
+      releaseCollectionProfileLease(database, platform, leaseOwner);
+    }
   }
 }
 
@@ -196,9 +241,18 @@ export function startCollectionProfileLeaseHeartbeat(
   platform: SourcePlatform,
   owner: string,
   now: () => Date,
+  onLeaseLost?: () => void,
 ): () => void {
+  let leaseLost = false;
   const timer = setInterval(() => {
-    renewCollectionProfileLease(database, platform, owner, now());
+    if (leaseLost) return;
+    try {
+      if (renewCollectionProfileLease(database, platform, owner, now())) return;
+    } catch {
+      // Treat database renewal failures as a lost lease.
+    }
+    leaseLost = true;
+    onLeaseLost?.();
   }, profileLeaseRenewalMilliseconds);
   timer.unref();
   return () => clearInterval(timer);

@@ -16,6 +16,7 @@ import {
   migrateCollectionConnections,
   releaseCollectionProfileLease,
   renewCollectionProfileLease,
+  withCollectionProfile,
 } from "../src/collection-connections.js";
 
 const resources: Array<{ close: () => Promise<void> }> = [];
@@ -108,6 +109,47 @@ describe("collection connections", () => {
     expect((await first).status).toBe(200);
   });
 
+  test("keeps the profile lease until the verified context closes", async () => {
+    let finishClose!: () => void;
+    const firstContextClosed = new Promise<void>((resolve) => {
+      finishClose = resolve;
+    });
+    let openedContexts = 0;
+    const boundary: BrowserSessionBoundary = {
+      openPersistentContext: vi.fn(async () => {
+        openedContexts += 1;
+        return {
+          close:
+            openedContexts === 1
+              ? vi.fn(async () => firstContextClosed)
+              : vi.fn(),
+        } as unknown as BrowserContext;
+      }),
+    };
+    const { baseUrl } = await startService({
+      boundary,
+      adapters: createAdapters({ "1688": "connected" }),
+    });
+
+    const verified = await request(
+      baseUrl,
+      "/v1/collection-connections/1688",
+      { method: "POST" },
+    );
+    expect(verified.status).toBe(200);
+
+    const conflict = await request(
+      baseUrl,
+      "/v1/collection-connections/1688",
+      { method: "POST" },
+    );
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ code: "profile_in_use" });
+    expect(boundary.openPersistentContext).toHaveBeenCalledOnce();
+
+    finishClose();
+  });
+
   test("renews a live profile lease so a second process cannot take it after the original expiry", () => {
     const database = new DatabaseSync(":memory:");
     migrateCollectionConnections(database);
@@ -135,6 +177,211 @@ describe("collection connections", () => {
       "1688",
       new Date("2026-08-20T00:16:00.000Z"),
     )).toEqual(expect.any(String));
+    database.close();
+  });
+
+  test("owns profile context cleanup and lease release around a caller operation", async () => {
+    const database = new DatabaseSync(":memory:");
+    migrateCollectionConnections(database);
+    const close = vi.fn();
+    const boundary: BrowserSessionBoundary = {
+      openPersistentContext: vi.fn(
+        async () => ({ close }) as unknown as BrowserContext,
+      ),
+    };
+
+    const result = await withCollectionProfile(
+      database,
+      "1688",
+      {
+        dataDir: "/tmp/collection",
+        browserSessions: boundary,
+        now: () => new Date("2026-08-21T00:00:00.000Z"),
+      },
+      false,
+      async () => "captured",
+    );
+
+    expect(result).toMatchObject({
+      acquired: true,
+      opened: true,
+      value: "captured",
+    });
+    expect(close).toHaveBeenCalledOnce();
+    expect(
+      acquireCollectionProfileLease(
+        database,
+        "1688",
+        new Date("2026-08-21T00:00:00.000Z"),
+      ),
+    ).toEqual(expect.any(String));
+    database.close();
+  });
+
+  test("releases the profile lease when context cleanup fails", async () => {
+    const database = new DatabaseSync(":memory:");
+    migrateCollectionConnections(database);
+    const boundary: BrowserSessionBoundary = {
+      openPersistentContext: vi.fn(
+        async () =>
+          ({
+            close: vi.fn(async () => {
+              throw new Error("context close failed");
+            }),
+          }) as unknown as BrowserContext,
+      ),
+    };
+
+    await expect(
+      withCollectionProfile(
+        database,
+        "1688",
+        {
+          dataDir: "/tmp/collection",
+          browserSessions: boundary,
+          now: () => new Date("2026-08-21T00:00:00.000Z"),
+        },
+        false,
+        async () => undefined,
+      ),
+    ).rejects.toThrow("context close failed");
+    expect(
+      acquireCollectionProfileLease(
+        database,
+        "1688",
+        new Date("2026-08-21T00:00:00.000Z"),
+      ),
+    ).toEqual(expect.any(String));
+    database.close();
+  });
+
+  test("renews the profile lease while the context is closing", async () => {
+    vi.useFakeTimers();
+    const database = new DatabaseSync(":memory:");
+    migrateCollectionConnections(database);
+    let now = new Date("2026-08-21T00:00:00.000Z");
+    let finishClose!: () => void;
+    let closeStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      closeStarted = resolve;
+    });
+    const closing = new Promise<void>((resolve) => {
+      finishClose = resolve;
+    });
+    const boundary: BrowserSessionBoundary = {
+      openPersistentContext: vi.fn(
+        async () =>
+          ({
+            close: vi.fn(async () => {
+              closeStarted();
+              await closing;
+            }),
+          }) as unknown as BrowserContext,
+      ),
+    };
+
+    try {
+      const profile = withCollectionProfile(
+        database,
+        "1688",
+        { dataDir: "/tmp/collection", browserSessions: boundary, now: () => now },
+        false,
+        async () => undefined,
+      );
+      await started;
+      now = new Date("2026-08-21T00:16:00.000Z");
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(
+        acquireCollectionProfileLease(database, "1688", now),
+      ).toBeUndefined();
+
+      finishClose();
+      await profile;
+    } finally {
+      database.close();
+      vi.useRealTimers();
+    }
+  });
+
+  test("closes the context when profile lease renewal fails", async () => {
+    vi.useFakeTimers();
+    const database = new DatabaseSync(":memory:");
+    migrateCollectionConnections(database);
+    let finishWork!: () => void;
+    let workStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      workStarted = resolve;
+    });
+    const pendingWork = new Promise<void>((resolve) => {
+      finishWork = resolve;
+    });
+    const closeContext = vi.fn();
+    const boundary: BrowserSessionBoundary = {
+      openPersistentContext: vi.fn(
+        async () => ({ close: closeContext }) as unknown as BrowserContext,
+      ),
+    };
+    const profile = withCollectionProfile(
+      database,
+      "1688",
+      {
+        dataDir: "/tmp/collection",
+        browserSessions: boundary,
+        now: () => new Date("2026-08-21T00:00:00.000Z"),
+      },
+      false,
+      async () => {
+        workStarted();
+        await pendingWork;
+      },
+    );
+
+    try {
+      await started;
+      database
+        .prepare(
+          "UPDATE collection_connections SET lease_owner = 'other-worker' WHERE platform = '1688'",
+        )
+        .run();
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(closeContext).toHaveBeenCalled();
+    } finally {
+      finishWork();
+      await profile.catch(() => undefined);
+      database.close();
+      vi.useRealTimers();
+    }
+  });
+
+  test("releases the lease without opening a context when preparation has no work", async () => {
+    const database = new DatabaseSync(":memory:");
+    migrateCollectionConnections(database);
+    const boundary = createBoundary();
+
+    const result = await withCollectionProfile(
+      database,
+      "1688",
+      {
+        dataDir: "/tmp/collection",
+        browserSessions: boundary,
+        now: () => new Date("2026-08-21T00:00:00.000Z"),
+      },
+      false,
+      async () => undefined,
+      () => false,
+    );
+
+    expect(result).toEqual({ acquired: true, opened: false });
+    expect(boundary.openPersistentContext).not.toHaveBeenCalled();
+    expect(
+      acquireCollectionProfileLease(
+        database,
+        "1688",
+        new Date("2026-08-21T00:00:00.000Z"),
+      ),
+    ).toEqual(expect.any(String));
     database.close();
   });
 });

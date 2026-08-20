@@ -12,6 +12,7 @@ import type {
   SourcePlatform,
 } from "../src/browser-session.js";
 import { SourceLoginRequiredError } from "../src/browser-session.js";
+import { collectionRoutes } from "../src/collection-route-directory.js";
 import { createCollectionService } from "../src/service.js";
 import { createCollectionWorker } from "../src/worker-runtime.js";
 
@@ -34,32 +35,16 @@ describe("collection service hardening", () => {
         parameters?: Array<{ name?: string; in?: string; required?: boolean }>;
       }>>;
     };
-    const expectedPaths = [
-      "/v1/collection-connections",
-      "/v1/collection-connections/{platform}",
-      "/v1/collection-batches",
-      "/v1/collection-batches/{batchId}",
-      "/v1/collection-items/{itemId}/retry",
-      "/v1/collection-items/{itemId}/cancel",
-      "/v1/collection-items/{itemId}/standard-category",
-      "/v1/shared-products",
-      "/v1/shared-products/{sourceProductId}",
-      "/v1/shared-products/{sourceProductId}/snapshot-package",
-      "/v1/product-snapshots/{snapshotId}/snapshot-package",
-      "/v1/shared-products/{sourceProductId}/corrections",
-      "/v1/shared-products/{sourceProductId}/snapshots",
-      "/v1/shared-products/{sourceProductId}/snapshot-comparison",
-      "/v1/shared-products/{sourceProductId}/archive",
-      "/v1/shared-products/{sourceProductId}/assets",
-      "/v1/duplicate-hints",
-      "/v1/duplicate-hints/{hintId}",
-      "/v1/backups",
-      "/v1/restores",
-      "/v1/operations",
-    ];
+    const expectedPaths = [...new Set(collectionRoutes.map(([, , path]) => path))];
+    const expectedPathSet = new Set<string>(expectedPaths);
 
     expect(document.openapi).toBe("3.1.0");
     expect(Object.keys(document.paths)).toEqual(expect.arrayContaining(expectedPaths));
+    for (const [operationId, method, path] of collectionRoutes) {
+      expect(document.paths[path]![method.toLowerCase()]?.operationId).toBe(
+        operationId,
+      );
+    }
     for (const [path, methods] of Object.entries(document.paths)) {
       for (const operation of Object.values(methods)) {
         expect(operation.operationId, path).toEqual(expect.any(String));
@@ -67,7 +52,7 @@ describe("collection service hardening", () => {
         expect(Object.keys(operation.responses ?? {}), path).toContain("401");
         expect(Object.keys(operation.responses ?? {}).some((status) => /^2\d\d$/.test(status)), path)
           .toBe(true);
-        if (expectedPaths.includes(path)) {
+        if (expectedPathSet.has(path)) {
           expect(Object.values(operation.responses ?? {}).every((entry) => entry.content), path)
             .toBe(true);
         }
@@ -359,6 +344,57 @@ describe("collection service hardening", () => {
         discoveryErrorCode: "list_discovery_failed",
         discoveryErrorDetail: "The authorized list could not be discovered.",
       });
+  });
+
+  test("rolls back discovered items when the cursor checkpoint fails", async () => {
+    const adapters = defaultAdapters();
+    adapters.shein.discoverProducts = vi.fn(async () => ({
+      productUrls: [
+        "https://us.shein.com/Necklace-p-1001.html",
+        "https://us.shein.com/Necklace-p-1002.html",
+      ],
+      nextCursor: "page-2",
+    }));
+    const harness = await startHarness(undefined, adapters);
+    await connect(harness.baseUrl, "shein");
+    const created = await request(harness.baseUrl, "/v1/collection-batches", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "idempotency-key": "checkpoint-failure",
+      },
+      body: JSON.stringify({
+        listUrl: "https://us.shein.com/Women-Jewelry-c-3634.html",
+      }),
+    });
+    const { batchId } = (await created.json()) as { batchId: string };
+    const database = new DatabaseSync(
+      join(harness.dataDir, "collection-service.sqlite"),
+    );
+    database.exec(`
+      CREATE TRIGGER fail_collection_checkpoint
+      BEFORE UPDATE OF discovered_count ON collection_batches
+      WHEN NEW.discovered_count > OLD.discovered_count
+      BEGIN
+        SELECT RAISE(ABORT, 'checkpoint failed');
+      END;
+    `);
+    database.close();
+
+    await harness.worker.runOnce();
+
+    expect(
+      await (
+        await request(
+          harness.baseUrl,
+          `/v1/collection-batches/${batchId}`,
+        )
+      ).json(),
+    ).toMatchObject({
+      discoveryStatus: "failed",
+      discoveredCount: 0,
+      items: [],
+    });
   });
 });
 
