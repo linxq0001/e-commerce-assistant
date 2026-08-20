@@ -1,0 +1,554 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.e-commerce-assistant/schemas/product-snapshot.v1.schema.json",
+  "title": "ProductSnapshotV1",
+  "description": "与采集来源和发布目标平台无关的成人时尚首饰商品快照。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "snapshotId",
+    "source",
+    "standardCategoryId",
+    "content",
+    "media",
+    "jewelry",
+    "variants",
+    "sourceAttributes",
+    "qualityIssues",
+    "evidence",
+    "capturedAt"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0"
+    },
+    "snapshotId": {
+      "$ref": "#/$defs/id"
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "platform",
+        "productId",
+        "canonicalUrl",
+        "submittedUrl",
+        "parserVersion"
+      ],
+      "properties": {
+        "platform": {
+          "$ref": "#/$defs/sourcePlatform"
+        },
+        "productId": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "canonicalUrl": {
+          "$ref": "#/$defs/uri"
+        },
+        "submittedUrl": {
+          "$ref": "#/$defs/uri"
+        },
+        "parserVersion": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "sourceCategory": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "path"],
+          "properties": {
+            "id": {
+              "type": ["string", "null"]
+            },
+            "name": {
+              "$ref": "#/$defs/nonEmptyString"
+            },
+            "path": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/nonEmptyString"
+              }
+            }
+          }
+        }
+      }
+    },
+    "standardCategoryId": {
+      "enum": [
+        "adult-fashion-jewelry.necklace",
+        "adult-fashion-jewelry.earring",
+        "adult-fashion-jewelry.bracelet",
+        "adult-fashion-jewelry.ring"
+      ]
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sourceTitle"],
+      "properties": {
+        "sourceTitle": {
+          "$ref": "#/$defs/localizedText"
+        },
+        "sourceDescription": {
+          "$ref": "#/$defs/localizedText"
+        }
+      }
+    },
+    "media": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/media"
+      }
+    },
+    "jewelry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["itemType", "normalizedAttributes"],
+      "properties": {
+        "itemType": {
+          "enum": ["necklace", "earring", "bracelet", "ring"]
+        },
+        "normalizedAttributes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/normalizedAttribute"
+          }
+        }
+      }
+    },
+    "variants": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["axes", "skus"],
+      "properties": {
+        "axes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/variantAxis"
+          }
+        },
+        "skus": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/sourceSku"
+          }
+        }
+      }
+    },
+    "purchasePrice": {
+      "$ref": "#/$defs/priceObservation"
+    },
+    "sourceAttributes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/sourceAttribute"
+      }
+    },
+    "qualityIssues": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/qualityIssue"
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rawDocuments"],
+      "properties": {
+        "rawDocuments": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/evidenceDocument"
+          }
+        }
+      }
+    },
+    "capturedAt": {
+      "$ref": "#/$defs/dateTime"
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "uri": {
+      "type": "string",
+      "format": "uri"
+    },
+    "dateTime": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "sourcePlatform": {
+      "enum": ["1688", "shein", "aliexpress"]
+    },
+    "targetPlatform": {
+      "enum": ["shein-us-marketplace", "aliexpress-global"]
+    },
+    "localizedText": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["language", "text"],
+      "properties": {
+        "language": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 35
+        },
+        "text": {
+          "$ref": "#/$defs/nonEmptyString"
+        }
+      }
+    },
+    "money": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["amount", "currency"],
+      "properties": {
+        "amount": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        }
+      }
+    },
+    "priceObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["money", "basis", "observedAt"],
+      "properties": {
+        "money": {
+          "$ref": "#/$defs/money"
+        },
+        "basis": {
+          "enum": [
+            "non_discounted_unit",
+            "highest_executable_unit"
+          ]
+        },
+        "observedAt": {
+          "$ref": "#/$defs/dateTime"
+        },
+        "evidenceRef": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "media": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mediaId",
+        "role",
+        "sourceUrl",
+        "assetRef",
+        "mimeType",
+        "sha256",
+        "width",
+        "height",
+        "byteSize"
+      ],
+      "properties": {
+        "mediaId": {
+          "$ref": "#/$defs/id"
+        },
+        "role": {
+          "enum": ["main", "gallery", "detail", "sku"]
+        },
+        "sourceUrl": {
+          "$ref": "#/$defs/uri"
+        },
+        "assetRef": {
+          "type": "string",
+          "pattern": "^media/(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "mimeType": {
+          "enum": ["image/jpeg", "image/png", "image/webp"]
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "byteSize": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sourceSkuIds": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "lowResolutionForTargets": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/targetPlatform"
+          }
+        }
+      }
+    },
+    "sourceValueRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attributeName", "value"],
+      "properties": {
+        "attributeId": {
+          "type": ["string", "null"]
+        },
+        "attributeName": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "valueId": {
+          "type": ["string", "null"]
+        },
+        "value": {
+          "$ref": "#/$defs/nonEmptyString"
+        }
+      }
+    },
+    "normalizedAttribute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "values", "confidence"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^jewelry\\.[a-z][a-z0-9_.-]*$"
+        },
+        "values": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label"],
+            "properties": {
+              "valueId": {
+                "type": ["string", "null"]
+              },
+              "label": {
+                "$ref": "#/$defs/nonEmptyString"
+              },
+              "numericValue": {
+                "type": "number"
+              },
+              "unit": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "confidence": {
+          "enum": ["deterministic", "suggested", "confirmed"]
+        },
+        "sourceRefs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sourceValueRef"
+          }
+        }
+      }
+    },
+    "variantAxis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "values"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^variant\\.[a-z][a-z0-9_.-]*$"
+        },
+        "values": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["valueId", "label", "confidence"],
+            "properties": {
+              "valueId": {
+                "$ref": "#/$defs/id"
+              },
+              "label": {
+                "$ref": "#/$defs/nonEmptyString"
+              },
+              "confidence": {
+                "enum": ["deterministic", "suggested", "confirmed"]
+              },
+              "sourceRefs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/sourceValueRef"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "sourceSku": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceSkuId",
+        "enabled",
+        "selections",
+        "mediaIds"
+      ],
+      "properties": {
+        "sourceSkuId": {
+          "$ref": "#/$defs/id"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "selections": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["axisCode", "valueId"],
+            "properties": {
+              "axisCode": {
+                "type": "string",
+                "pattern": "^variant\\.[a-z][a-z0-9_.-]*$"
+              },
+              "valueId": {
+                "$ref": "#/$defs/id"
+              }
+            }
+          }
+        },
+        "mediaIds": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "observedPrice": {
+          "$ref": "#/$defs/priceObservation"
+        },
+        "observedInventory": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "package": {
+          "$ref": "#/$defs/package"
+        }
+      }
+    },
+    "package": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "weightGrams": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "lengthMillimeters": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "widthMillimeters": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "heightMillimeters": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "sourceAttribute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "value"],
+      "properties": {
+        "attributeId": {
+          "type": ["string", "null"]
+        },
+        "name": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "valueId": {
+          "type": ["string", "null"]
+        },
+        "value": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "normalizedCode": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "qualityIssue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "severity", "message"],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "severity": {
+          "enum": ["warning", "blocking"]
+        },
+        "message": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/nonEmptyString"
+          }
+        }
+      }
+    },
+    "evidenceDocument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["evidenceId", "kind", "assetRef", "sha256"],
+      "properties": {
+        "evidenceId": {
+          "$ref": "#/$defs/id"
+        },
+        "kind": {
+          "enum": ["html", "json", "network-response"]
+        },
+        "assetRef": {
+          "type": "string",
+          "pattern": "^evidence/(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "sourceUrl": {
+          "$ref": "#/$defs/uri"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.e-commerce-assistant/schemas/product-snapshot-package.v1.schema.json",
+  "title": "ProductSnapshotPackageV1",
+  "description": "采集微服务与发布微服务之间可移植、可校验的商品快照传输清单。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "packageId",
+    "snapshot",
+    "assets",
+    "createdAt"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0"
+    },
+    "packageId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "snapshot": {
+      "$ref": "product-snapshot.v1.schema.json"
+    },
+    "supersedesSnapshotId": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "assets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "assetRef",
+          "kind",
+          "sha256",
+          "byteSize",
+          "mimeType"
+        ],
+        "properties": {
+          "assetRef": {
+            "type": "string",
+            "pattern": "^(?:media|evidence)/(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._-]*$"
+          },
+          "kind": {
+            "enum": ["original-media", "raw-evidence"]
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "byteSize": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "mimeType": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "kind": { "const": "original-media" }
+              },
+              "required": ["kind"]
+            },
+            "then": {
+              "properties": {
+                "assetRef": { "pattern": "^media/" }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "kind": { "const": "raw-evidence" }
+              },
+              "required": ["kind"]
+            },
+            "then": {
+              "properties": {
+                "assetRef": { "pattern": "^evidence/" }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}
