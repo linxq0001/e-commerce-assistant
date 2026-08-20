@@ -5,13 +5,34 @@ import {
 } from "@commerce/service-runtime";
 import { publishingServiceDefinition } from "./definition.js";
 import { createPublishingServiceExtension } from "./publishing-routes.js";
+import {
+  unavailablePublishingAdapters,
+  type PublishingAdapters,
+} from "./publishing-browser.js";
+import type { PublishingAiBoundary } from "./publishing-ai.js";
+import type { CollectionServiceConnection } from "./collection-service-import.js";
+
+export interface PublishingServiceOptions extends LocalServiceOptions {
+  adapters?: PublishingAdapters;
+  now?: () => Date;
+  randomInventory?: () => number;
+  ai?: PublishingAiBoundary;
+  collectionService?: CollectionServiceConnection;
+}
 
 export function createPublishingService(
-  options: LocalServiceOptions,
+  options: PublishingServiceOptions,
 ): LocalService {
   return createLocalService(
     publishingServiceDefinition,
     options,
-    createPublishingServiceExtension(options.dataDir),
+    createPublishingServiceExtension({
+      dataDir: options.dataDir,
+      adapters: options.adapters ?? unavailablePublishingAdapters(),
+      now: options.now ?? (() => new Date()),
+      randomInventory: options.randomInventory ?? (() => 100 + Math.floor(Math.random() * 201)),
+      ai: options.ai,
+      collectionService: options.collectionService,
+    }),
   );
 }

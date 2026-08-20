@@ -37,6 +37,7 @@ export default async function HomePage() {
 
         <div className="mt-6 flex flex-wrap gap-3">
           <a href="/collection" className="inline-flex min-h-10 items-center rounded-md bg-stone-900 px-4 text-sm font-medium text-stone-50 transition-colors hover:bg-stone-800">打开采集工作台</a>
+          <a href="/publishing" className="inline-flex min-h-10 items-center rounded-md border border-stone-300 px-4 text-sm font-medium text-stone-900 transition-colors hover:bg-stone-100">打开发布调度台</a>
           <a href="/imports" className="inline-flex min-h-10 items-center rounded-md border border-stone-400 px-4 text-sm font-medium text-stone-800 transition-colors hover:bg-white">打开离线商品导入</a>
         </div>
 

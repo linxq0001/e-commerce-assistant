@@ -198,7 +198,14 @@ export function createCollectionServiceExtension(
         sendJson(response, 200, {
           items: listCollectionOperations(
             database,
-            parseBoundedInteger(url.searchParams.get("limit"), 100, 500),
+            {
+              limit: parseBoundedInteger(url.searchParams.get("limit"), 100, 500),
+              service: url.searchParams.get("service"),
+              action: url.searchParams.get("action"),
+              from: url.searchParams.get("from"),
+              to: url.searchParams.get("to"),
+              result: url.searchParams.get("result"),
+            },
           ),
         });
         return true;

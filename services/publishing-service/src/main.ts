@@ -16,6 +16,14 @@ const service = createPublishingService({
     process.env.PUBLISHING_DATA_DIR ?? "../../data/publishing-service",
   ),
   token,
+  ...(process.env.COLLECTION_SERVICE_URL && process.env.COLLECTION_SERVICE_TOKEN
+    ? {
+        collectionService: {
+          baseUrl: process.env.COLLECTION_SERVICE_URL,
+          token: process.env.COLLECTION_SERVICE_TOKEN,
+        },
+      }
+    : {}),
 });
 
 await runHttpServiceProcess(publishingServiceDefinition.serviceName, service, {

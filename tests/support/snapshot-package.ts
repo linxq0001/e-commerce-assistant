@@ -18,7 +18,7 @@ export interface SnapshotPackage {
 }
 
 export const validJpeg = new Uint8Array([
-  0xff, 0xd8, 0xff, 0xe0, 0, 16, 74, 70, 73, 70,
+  0xff, 0xd8, 0xff, 0xc0, 0, 8, 8, 0x04, 0xb0, 0x04, 0xb0, 0,
 ]);
 
 export function createSnapshotPackage(

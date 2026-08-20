@@ -111,6 +111,10 @@ describe("offline snapshot package import", () => {
     ["media bytes that do not match the declared type", (_manifest: SnapshotPackage, files: PackageFiles) => {
       files["media/main.jpg"] = new Uint8Array([1, 2, 3, 4]);
     }],
+    ["media dimensions that do not match the bytes", (manifest: SnapshotPackage) => {
+      const media = (manifest.snapshot.media as Array<{ width: number }>)[0]!;
+      media.width = 9999;
+    }],
   ])("rejects a package with %s without retaining an import", async (_name, mutate) => {
     const baseUrl = await startPublishingService();
     const archive = createSnapshotPackage(mutate);

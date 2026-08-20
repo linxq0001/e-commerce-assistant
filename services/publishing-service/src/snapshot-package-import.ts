@@ -12,6 +12,7 @@ import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { strFromU8, unzipSync } from "fflate";
+import { addSqliteColumnIfMissing, inspectImage } from "@commerce/service-runtime";
 import packageSchemaJson from "../../../docs/schemas/product-snapshot-package.v1.schema.json" with { type: "json" };
 import snapshotSchemaJson from "../../../docs/schemas/product-snapshot.v1.schema.json" with { type: "json" };
 
@@ -35,6 +36,8 @@ interface ProductSnapshotPackage {
       mimeType: string;
       sha256: string;
       byteSize: number;
+      width: number;
+      height: number;
     }>;
     evidence: {
       rawDocuments: Array<{ assetRef: string; sha256: string }>;
@@ -84,6 +87,7 @@ export function migrateSnapshotImports(database: DatabaseSync): void {
       snapshot_json TEXT NOT NULL,
       assets_json TEXT NOT NULL,
       storage_directory TEXT NOT NULL UNIQUE,
+      superseded_by_imported_product_id TEXT,
       imported_at TEXT NOT NULL
     ) STRICT;
 
@@ -93,6 +97,12 @@ export function migrateSnapshotImports(database: DatabaseSync): void {
       imported_product_id TEXT NOT NULL REFERENCES imported_products(imported_product_id)
     ) STRICT;
   `);
+  addSqliteColumnIfMissing(
+    database,
+    "imported_products",
+    "superseded_by_imported_product_id",
+    "TEXT",
+  );
 }
 
 export function importSnapshotPackage(
@@ -184,6 +194,12 @@ export function importSnapshotPackage(
         "INSERT INTO import_idempotency (idempotency_key, package_sha256, imported_product_id) VALUES (?, ?, ?)",
       )
       .run(idempotencyKey, packageSha256, manifest.snapshot.snapshotId);
+    markReplacedSourceDrafts(
+      database,
+      manifest.snapshot.snapshotId,
+      manifest.snapshot.source.platform,
+      manifest.snapshot.source.productId,
+    );
     database.exec("COMMIT;");
     committed = true;
     return { importedProductId: manifest.snapshot.snapshotId, idempotent: false };
@@ -306,7 +322,12 @@ function validatePackage(archive: Uint8Array): {
   }
 
   const typedManifest = manifest as unknown as ProductSnapshotPackage;
-  const expectedAssets = new Map<string, { kind: SnapshotAsset["kind"]; mimeType?: string }>();
+  const expectedAssets = new Map<string, {
+    kind: SnapshotAsset["kind"];
+    mimeType?: string;
+    width?: number;
+    height?: number;
+  }>();
   for (const media of typedManifest.snapshot.media) {
     if (expectedAssets.has(media.assetRef)) {
       throw invalidPackage("The snapshot references the same asset more than once.");
@@ -314,6 +335,8 @@ function validatePackage(archive: Uint8Array): {
     expectedAssets.set(media.assetRef, {
       kind: "original-media",
       mimeType: media.mimeType,
+      width: media.width,
+      height: media.height,
     });
   }
   for (const evidence of typedManifest.snapshot.evidence.rawDocuments) {
@@ -340,11 +363,15 @@ function validatePackage(archive: Uint8Array): {
     if (file.byteLength !== asset.byteSize || sha256(file) !== asset.sha256) {
       throw invalidPackage(`The asset integrity check failed for ${asset.assetRef}.`);
     }
-    if (
-      asset.kind === "original-media" &&
-      detectImageMimeType(file) !== asset.mimeType
-    ) {
-      throw invalidPackage(`The media type check failed for ${asset.assetRef}.`);
+    if (asset.kind === "original-media") {
+      try {
+        const image = inspectImage(file, asset.mimeType);
+        if (image.width !== expected.width || image.height !== expected.height) {
+          throw new Error("dimensions mismatch");
+        }
+      } catch {
+        throw invalidPackage(`The media metadata check failed for ${asset.assetRef}.`);
+      }
     }
   }
 
@@ -399,46 +426,38 @@ function sha256(value: Uint8Array): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function invalidPackage(message: string): PackageImportError {
-  return new PackageImportError("invalid_snapshot_package", message, 422);
+function markReplacedSourceDrafts(
+  database: DatabaseSync,
+  importedProductId: string,
+  sourcePlatform: string,
+  sourceProductId: string,
+): void {
+  database.prepare(`
+    UPDATE imported_products SET superseded_by_imported_product_id = ?
+    WHERE source_platform = ? AND source_product_id = ?
+      AND imported_product_id <> ?
+      AND superseded_by_imported_product_id IS NULL
+  `).run(importedProductId, sourcePlatform, sourceProductId, importedProductId);
+  const hasDrafts = database.prepare(`
+    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'publishing_drafts'
+  `).get();
+  if (!hasDrafts) return;
+  database.prepare(`
+    UPDATE publishing_drafts SET status = 'source_replaced'
+    WHERE draft_id IN (
+      SELECT d.draft_id FROM publishing_drafts d
+      JOIN placement_tasks t ON t.task_id = d.task_id
+      JOIN imported_products p ON p.imported_product_id = t.imported_product_id
+      WHERE p.superseded_by_imported_product_id = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM publication_attempts a
+          WHERE a.draft_id = d.draft_id AND a.status = 'published'
+        )
+    )
+  `).run(importedProductId);
 }
 
-function detectImageMimeType(file: Uint8Array): string | undefined {
-  if (file.length >= 3 && file[0] === 0xff && file[1] === 0xd8 && file[2] === 0xff) {
-    return "image/jpeg";
-  }
-  if (
-    file.length >= 8 &&
-    file[0] === 0x89 &&
-    file[1] === 0x50 &&
-    file[2] === 0x4e &&
-    file[3] === 0x47 &&
-    file[4] === 0x0d &&
-    file[5] === 0x0a &&
-    file[6] === 0x1a &&
-    file[7] === 0x0a
-  ) {
-    return "image/png";
-  }
-  if (
-    file.length >= 6 &&
-    String.fromCharCode(...file.slice(0, 6)).match(/^GIF8[79]a$/)
-  ) {
-    return "image/gif";
-  }
-  if (
-    file.length >= 12 &&
-    String.fromCharCode(...file.slice(0, 4)) === "RIFF" &&
-    String.fromCharCode(...file.slice(8, 12)) === "WEBP"
-  ) {
-    return "image/webp";
-  }
-  if (
-    file.length >= 12 &&
-    String.fromCharCode(...file.slice(4, 8)) === "ftyp" &&
-    ["avif", "avis"].includes(String.fromCharCode(...file.slice(8, 12)))
-  ) {
-    return "image/avif";
-  }
-  return undefined;
+
+function invalidPackage(message: string): PackageImportError {
+  return new PackageImportError("invalid_snapshot_package", message, 422);
 }

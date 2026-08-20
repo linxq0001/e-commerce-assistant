@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { migrateLocalService } from "@commerce/service-runtime";
 import { publishingServiceDefinition } from "./definition.js";
 import { createPublishingServiceExtension } from "./publishing-routes.js";
+import { unavailablePublishingAdapters } from "./publishing-browser.js";
 
 const dataDir = resolve(
   process.env.PUBLISHING_DATA_DIR ?? "../../data/publishing-service",
@@ -9,7 +10,14 @@ const dataDir = resolve(
 migrateLocalService(
   publishingServiceDefinition,
   { dataDir },
-  createPublishingServiceExtension(dataDir),
+  createPublishingServiceExtension({
+    dataDir,
+    adapters: unavailablePublishingAdapters(),
+    now: () => new Date(),
+    randomInventory: () => 100,
+    ai: undefined,
+    collectionService: undefined,
+  }),
 );
 console.info(
   JSON.stringify({
