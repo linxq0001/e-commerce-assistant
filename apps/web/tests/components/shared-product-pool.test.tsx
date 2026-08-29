@@ -32,6 +32,7 @@ describe("shared product pool", () => {
     expect(html).toContain("全选本页");
     expect(html).toContain(">认领</button>");
     expect(html).not.toContain("认领到 SHEIN");
+    expect(html).not.toContain(">归档</button>");
     expect(html).toContain('action="/api/publishing/shared-product-claims"');
     expect(html).toContain('href="/collection?platform=1688"');
     expect(html).not.toContain("rounded-[1.4rem]");
