@@ -24,6 +24,7 @@ export function SharedProductPool({
   error,
 }: SharedProductPoolProps) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [claimingProductId, setClaimingProductId] = useState<string | null>(null);
   const selected = useMemo(() => new Set(selectedIds), [selectedIds]);
   const allSelected = products.length > 0 && products.every((product) => selected.has(product.sourceProductId));
   const toggleProduct = (sourceProductId: string) => {
@@ -84,7 +85,7 @@ export function SharedProductPool({
                     </tr>
                   </thead>
                   <tbody>
-                    {products.map((product) => <ProductRow key={product.sourceProductId} product={product} returnSearch={poolQuery(filters)} selected={selected.has(product.sourceProductId)} onToggle={() => toggleProduct(product.sourceProductId)} />)}
+                    {products.map((product) => <ProductRow key={product.sourceProductId} product={product} returnSearch={poolQuery(filters)} selected={selected.has(product.sourceProductId)} claiming={claimingProductId === product.sourceProductId} onToggle={() => toggleProduct(product.sourceProductId)} onClaim={() => setClaimingProductId(product.sourceProductId)} onCancelClaim={() => setClaimingProductId(null)} />)}
                   </tbody>
                 </table>
               </div>
@@ -108,7 +109,24 @@ function PoolFilters({ filters }: { filters: CollectionWorkspaceFilters }) {
   </form>;
 }
 
-function ProductRow({ product, returnSearch, selected, onToggle }: { product: SharedProduct; returnSearch: string; selected: boolean; onToggle: () => void }) {
+function ProductRow({
+  product,
+  returnSearch,
+  selected,
+  claiming,
+  onToggle,
+  onClaim,
+  onCancelClaim,
+}: {
+  product: SharedProduct;
+  returnSearch: string;
+  selected: boolean;
+  claiming: boolean;
+  onToggle: () => void;
+  onClaim: () => void;
+  onCancelClaim: () => void;
+}) {
+  const [selectedPlatform, setSelectedPlatform] = useState(false);
   const price = product.purchasePrice ? `${product.purchasePrice.money.currency} ${product.purchasePrice.money.amount}` : "价格待核对";
   return <tr className="border-t border-[#e2cfd0] align-top hover:bg-[#fffaf7]">
     <td className="px-4 py-4"><input form="shared-product-bulk-claim" name="sourceProductId" value={product.sourceProductId} aria-label={`选择 ${product.title.text}`} type="checkbox" checked={selected} onChange={onToggle} /></td>
@@ -117,7 +135,7 @@ function ProductRow({ product, returnSearch, selected, onToggle }: { product: Sh
     <td className="px-3 py-4 text-xs"><p>{product.standardCategoryId ?? "未标准化类目"}</p><p className="mt-2 font-medium text-[#835c71]">{price}</p></td>
     <td className="px-3 py-4 text-xs text-[#835c71]">{product.skuCount} 个 SKU<br />{product.imageCount} 图 / {product.videoCount} 视频</td>
     <td className="px-3 py-4 text-xs text-[#7b283a]">{product.qualityIssues.length ? product.qualityIssues.map((issue) => issue.code).join(" · ") : "无数据质量问题"}</td>
-    <td className="px-4 py-4"><div className="flex flex-col items-start gap-2"><form action="/api/publishing/shared-product-claims" method="post"><input type="hidden" name="sourceProductId" value={product.sourceProductId} /><input type="hidden" name="platform" value={targetPlatform} /><input type="hidden" name="returnSearch" value={returnSearch} /><button className="rounded-full border border-[#c24b61] px-3 py-2 text-xs font-semibold text-[#7b283a]">认领到 SHEIN</button></form><form action={`/api/collection/shared-products/${encodeURIComponent(product.sourceProductId)}/archive`} method="post"><button className="rounded-full border border-[#cbaeb5] px-3 py-2 text-xs">归档</button></form></div></td>
+    <td className="px-4 py-4"><div className="flex flex-col items-start gap-2">{claiming ? <form action="/api/publishing/shared-product-claims" method="post" className="w-44 rounded-xl border border-[#c24b61]/35 bg-[#fff0e7] p-3"><input type="hidden" name="sourceProductId" value={product.sourceProductId} /><input type="hidden" name="returnSearch" value={returnSearch} /><p className="font-mono text-[10px] tracking-[0.12em] text-[#c24b61]">选择认领平台</p><label className="mt-2 flex items-center gap-2 text-xs font-medium"><input type="checkbox" name="platform" value={targetPlatform} checked={selectedPlatform} onChange={(event) => setSelectedPlatform(event.currentTarget.checked)} />SHEIN US Marketplace</label><div className="mt-3 flex gap-2"><button disabled={!selectedPlatform} className="rounded-full bg-[#c24b61] px-3 py-1.5 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-45">确认认领</button><button type="button" onClick={onCancelClaim} className="rounded-full border border-[#cbaeb5] px-3 py-1.5 text-xs">取消</button></div></form> : <button type="button" onClick={onClaim} className="rounded-full border border-[#c24b61] px-3 py-2 text-xs font-semibold text-[#7b283a]">认领</button>}<form action={`/api/collection/shared-products/${encodeURIComponent(product.sourceProductId)}/archive`} method="post"><button className="rounded-full border border-[#cbaeb5] px-3 py-2 text-xs">归档</button></form></div></td>
   </tr>;
 }
 
