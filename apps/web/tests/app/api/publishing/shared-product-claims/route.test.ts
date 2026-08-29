@@ -1,0 +1,38 @@
+import { beforeEach, describe, expect, test, vi } from "vitest";
+
+const publishingServiceFetch = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/publishing-service-client", () => ({ publishingServiceFetch }));
+
+import { POST } from "../../../../../src/app/api/publishing/shared-product-claims/route.js";
+
+beforeEach(() => publishingServiceFetch.mockReset());
+
+describe("shared product claim route", () => {
+  test("claims selected products into one platform pool and returns to the filtered shared pool", async () => {
+    publishingServiceFetch.mockResolvedValue(new Response(JSON.stringify({ items: [
+      { platformProductId: "platform-product-1", existing: false },
+      { platformProductId: "platform-product-2", existing: true },
+    ] }), { status: 201, headers: { "content-type": "application/json" } }));
+    const form = new FormData();
+    form.append("sourceProductId", "product-1");
+    form.append("sourceProductId", "product-1");
+    form.append("sourceProductId", "product-2");
+    form.set("platform", "shein-us-marketplace");
+    form.set("returnSearch", "platform=1688&archived=false");
+
+    const response = await POST(new Request("http://web.local/api/publishing/shared-product-claims", {
+      method: "POST",
+      body: form,
+    }));
+
+    expect(publishingServiceFetch).toHaveBeenCalledWith(
+      "/v1/platform-products/claims",
+      expect.objectContaining({ body: JSON.stringify({
+        sourceProductIds: ["product-1", "product-2"],
+        platform: "shein-us-marketplace",
+      }) }),
+    );
+    expect(response.status).toBe(303);
+    expect(decodeURIComponent(response.headers.get("location")!.replaceAll("+", " "))).toContain("/shared-products?platform=1688&archived=false&notice=认领完成：1 个新增，1 个已存在");
+  });
+});

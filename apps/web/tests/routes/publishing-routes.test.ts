@@ -6,7 +6,6 @@ vi.mock("@/lib/publishing-service-client", () => ({ publishingServiceFetch }));
 import { POST as claimProducts } from "../../src/app/api/publishing/claims/route.js";
 import { GET as downloadBackup } from "../../src/app/api/publishing/backups/route.js";
 import { POST as restoreBackup } from "../../src/app/api/publishing/restores/route.js";
-import { POST as importCollectionSnapshot } from "../../src/app/api/publishing/imports/collection-snapshot/route.js";
 import { POST as createStore } from "../../src/app/api/publishing/stores/route.js";
 import { POST as connectStore } from "../../src/app/api/publishing/stores/[storeId]/connect/route.js";
 import { POST as readRules } from "../../src/app/api/publishing/stores/[storeId]/rules/route.js";
@@ -25,8 +24,8 @@ describe("publishing web route handlers", () => {
       { ok: true }, { ok: true }, { ok: false, code: "platform_rules_required" }, { ok: true },
     ] }), { status: 201, headers: { "content-type": "application/json" } }));
     const form = new FormData();
-    form.append("importedProductId", "product-1");
-    form.append("importedProductId", "product-2");
+    form.append("sourceProductId", "product-1");
+    form.append("sourceProductId", "product-2");
     form.append("storeId", "store-a");
     form.append("storeId", "store-b");
     form.set("categoryId", "necklaces");
@@ -39,10 +38,10 @@ describe("publishing web route handlers", () => {
     expect(response.status).toBe(303);
     const [, init] = publishingServiceFetch.mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(String(init.body))).toEqual({ targets: [
-      { importedProductId: "product-1", storeId: "store-a", categoryId: "necklaces" },
-      { importedProductId: "product-1", storeId: "store-b", categoryId: "necklaces" },
-      { importedProductId: "product-2", storeId: "store-a", categoryId: "necklaces" },
-      { importedProductId: "product-2", storeId: "store-b", categoryId: "necklaces" },
+      { sourceProductId: "product-1", storeId: "store-a", categoryId: "necklaces" },
+      { sourceProductId: "product-1", storeId: "store-b", categoryId: "necklaces" },
+      { sourceProductId: "product-2", storeId: "store-a", categoryId: "necklaces" },
+      { sourceProductId: "product-2", storeId: "store-b", categoryId: "necklaces" },
     ] });
     expect(JSON.stringify(init)).not.toContain("publishing-secret");
     const location = decodeURIComponent(response.headers.get("location")!.replaceAll("+", " "));
@@ -81,25 +80,27 @@ describe("publishing web route handlers", () => {
     expect(publishingServiceFetch).not.toHaveBeenCalled();
   });
 
-  test("forwards collection import and store management actions", async () => {
-    publishingServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
-    await importCollectionSnapshot(formRequest(
-      "http://web.local/api/publishing/imports/collection-snapshot",
-      { snapshotId: "snapshot-1" },
-    ));
-    expect(publishingServiceFetch).toHaveBeenLastCalledWith(
-      "/v1/imports/collection-snapshot",
-      expect.objectContaining({ body: JSON.stringify({ snapshotId: "snapshot-1" }) }),
-    );
-
+  test("forwards store management actions", async () => {
+    publishingServiceFetch
+      .mockResolvedValueOnce(new Response(JSON.stringify({ storeId: "store-1" }), { status: 201 }))
+      .mockResolvedValueOnce(new Response("{}", { status: 200 }));
     await createStore(formRequest("http://web.local/api/publishing/stores", {
-      name: "Ali", platform: "aliexpress-global",
+      name: "SHEIN US", platform: "shein-us-marketplace", platformStoreId: "GS10001",
     }));
-    expect(publishingServiceFetch).toHaveBeenLastCalledWith(
+    expect(publishingServiceFetch).toHaveBeenNthCalledWith(
+      1,
       "/v1/target-stores",
-      expect.objectContaining({ body: JSON.stringify({ name: "Ali", platform: "aliexpress-global" }) }),
+      expect.objectContaining({ body: JSON.stringify({
+        name: "SHEIN US", platform: "shein-us-marketplace", platformStoreId: "GS10001",
+      }) }),
+    );
+    expect(publishingServiceFetch).toHaveBeenNthCalledWith(
+      2,
+      "/v1/target-stores/store-1/connect",
+      { method: "POST" },
     );
 
+    publishingServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
     await connectStore(
       new Request("http://web.local/api/publishing/stores/store-1/connect", { method: "POST" }),
       { params: Promise.resolve({ storeId: "store-1" }) },
@@ -129,6 +130,16 @@ describe("publishing web route handlers", () => {
         logisticsTemplate: "standard", serviceTemplate: "standard",
       }) }),
     );
+  });
+
+  test("accepts only SHEIN stores from the current add-store flow", async () => {
+    const response = await createStore(formRequest("http://web.local/api/publishing/stores", {
+      name: "Other store", platform: "aliexpress-global",
+    }));
+
+    expect(response.status).toBe(303);
+    expect(decodeURIComponent(response.headers.get("location")!)).toContain("目前仅支持添加 SHEIN 店铺。");
+    expect(publishingServiceFetch).not.toHaveBeenCalled();
   });
 
   test("forwards draft edits and explicit AI suggestion decisions", async () => {
