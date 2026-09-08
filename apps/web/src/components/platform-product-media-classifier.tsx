@@ -1,3 +1,7 @@
+"use client";
+
+import { useState } from "react";
+
 type PlatformProduct = {
   platformProductId: string;
   platform?: string;
@@ -127,6 +131,3 @@ function mappingLabel(source: "source" | "path" | "manual" | "unassigned") {
 function roleLabel(role: ImageResource["role"]) {
   return role === "detail" ? "详情图" : role === "gallery" ? "主图区图片" : "主图";
 }
-"use client";
-
-import { useState } from "react";
