@@ -26,7 +26,15 @@ export interface PublishingWorkspaceData {
       title?: { value?: string; source?: string };
       description?: { value?: string; source?: string };
       skus?: Array<{ sourceSkuId: string; name?: string; nameSource?: string; enabled?: boolean }>;
-      media?: Array<{ assetRef?: string; sourceAssetRef?: string; width?: number; height?: number }>;
+      media?: Array<{
+        assetRef?: string;
+        sourceAssetRef?: string;
+        width?: number;
+        height?: number;
+        role?: "main" | "gallery" | "sku" | "detail" | null;
+        skcId?: string | null;
+        mappingSource?: "source" | "path" | "manual" | "unassigned";
+      }>;
     };
   }>;
   stores: Array<{

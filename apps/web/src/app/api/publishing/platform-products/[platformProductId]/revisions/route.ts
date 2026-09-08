@@ -11,6 +11,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
     name: skuNames[index] ?? "",
     enabled: enabledSkuIds.has(String(value)),
   }));
+  const mediaSkcIds = form.getAll("mediaAssignmentSkcId").map(String);
+  const mediaAssignments = form.getAll("mediaAssignmentSourceAssetRef").map((value, index) => ({
+    sourceAssetRef: String(value),
+    skcId: mediaSkcIds[index] || null,
+  }));
   const response = await publishingServiceFetch(`/v1/platform-products/${encodeURIComponent(platformProductId)}/revisions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -18,6 +23,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
       title: { value: String(form.get("title") ?? "") },
       description: { value: String(form.get("description") ?? "") },
       skus,
+      ...(mediaAssignments.length ? { mediaAssignments } : {}),
     }),
   });
   if (!response.ok) return publishingActionRedirect(request.url, response, "平台商品编辑失败");
