@@ -11,15 +11,7 @@ type PlatformProductContent = {
   description: { value: string; source: string };
   sourceTitle: string;
   skus: Array<{ sourceSkuId: string; name: string; nameSource: string; enabled: boolean }>;
-  media: Array<{
-    assetRef: string;
-    sourceAssetRef: string;
-    width: number;
-    height: number;
-    role: string | null;
-    skcId: string | null;
-    mappingSource: "source" | "path" | "manual" | "unassigned";
-  }>;
+  media: Array<{ assetRef: string; sourceAssetRef: string; width: number; height: number }>;
 };
 
 export async function claimPlatformProducts(
@@ -175,24 +167,14 @@ function initialContent(product: CollectedProduct): PlatformProductContent {
     description: { value: "", source: "collected_product" },
     sourceTitle: product.title.text,
     skus: product.variants.skus.map((sku) => ({ sourceSkuId: sku.sourceSkuId, name: "", nameSource: "collected_product", enabled: sku.enabled })),
-    media: product.resources.filter((resource) => resource.kind === "image").map((resource) => {
-      const mapping = sourceMediaMapping(resource.skcId, resource.resourceRef);
-      return {
-        assetRef: resource.localPath,
-        sourceAssetRef: resource.resourceRef,
-        width: resource.width ?? 0,
-        height: resource.height ?? 0,
-        role: resource.role,
-        ...mapping,
-      };
-    }),
+    media: product.resources.filter((resource) => resource.kind === "image").map((resource) => ({
+      assetRef: resource.localPath, sourceAssetRef: resource.resourceRef, width: resource.width ?? 0, height: resource.height ?? 0,
+    })),
   };
 }
 
 function normalizeContent(value: unknown, current: PlatformProductContent): PlatformProductContent {
-  const candidate = value as Partial<PlatformProductContent> & {
-    mediaAssignments?: Array<{ sourceAssetRef?: unknown; skcId?: unknown }>;
-  };
+  const candidate = value as Partial<PlatformProductContent>;
   const field = (name: "title" | "description") => {
     const next = candidate[name];
     if (!next || typeof next.value !== "string") return current[name];
@@ -202,13 +184,6 @@ function normalizeContent(value: unknown, current: PlatformProductContent): Plat
     if (!sku || typeof sku.sourceSkuId !== "string") return [];
     return [[sku.sourceSkuId, sku]] as const;
   }));
-  const mediaAssignments = new Map((Array.isArray(candidate.mediaAssignments) ? candidate.mediaAssignments : []).flatMap((assignment) => {
-    if (!assignment || typeof assignment.sourceAssetRef !== "string") return [];
-    const skcId = typeof assignment.skcId === "string" && assignment.skcId.trim() && assignment.skcId !== "unassigned"
-      ? assignment.skcId.trim()
-      : null;
-    return [[assignment.sourceAssetRef, skcId]] as const;
-  }));
   return {
     ...current,
     title: field("title"), description: field("description"),
@@ -216,19 +191,7 @@ function normalizeContent(value: unknown, current: PlatformProductContent): Plat
       const next = skuChanges.get(sku.sourceSkuId) as Partial<PlatformProductContent["skus"][number]> | undefined;
       return next ? { ...sku, ...(typeof next.name === "string" ? { name: next.name } : {}), ...(typeof next.enabled === "boolean" ? { enabled: next.enabled } : {}), nameSource: "manual" } : sku;
     }),
-    media: current.media.map((media) => {
-      const mapped = media.mappingSource ? media : { ...media, ...sourceMediaMapping(null, media.sourceAssetRef) };
-      if (!mediaAssignments.has(media.sourceAssetRef)) return mapped;
-      return { ...mapped, skcId: mediaAssignments.get(media.sourceAssetRef)!, mappingSource: "manual" };
-    }),
   };
-}
-
-function sourceMediaMapping(skcId: string | null, resourceRef: string) {
-  if (skcId?.trim() && skcId !== "unassigned") return { skcId, mappingSource: "source" as const };
-  const pathSkcId = /^skc\/([^/]+)\/(?:images|videos)\//.exec(resourceRef)?.[1];
-  if (pathSkcId && pathSkcId !== "unassigned") return { skcId: pathSkcId, mappingSource: "path" as const };
-  return { skcId: null, mappingSource: "unassigned" as const };
 }
 
 function applyPlatformContentToDraft(database: DatabaseSync, draftId: string, content: PlatformProductContent, now: Date) {

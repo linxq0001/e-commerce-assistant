@@ -1,5 +1,4 @@
 import Link from "next/link";
-import { PlatformProductMediaClassifier } from "@/components/platform-product-media-classifier";
 import { PlatformProductSpecSelector } from "@/components/platform-product-spec-selector";
 import { loadCollectionProduct } from "@/lib/collection-service-client";
 import { loadPlatformProduct } from "@/lib/publishing-service-client";
@@ -93,19 +92,11 @@ export default async function CollectionProductPage({
           </div>
         </section>
 
-        {isClaimedProductView && platformProduct ? <>
-          <PlatformProductSpecSelector
-            platformProduct={platformProduct}
-            variants={product.variants}
-            returnPath={returnPath}
-          />
-          <PlatformProductMediaClassifier
-            platformProduct={platformProduct}
-            images={images}
-            variants={{ axes: product.variants.axes }}
-            returnPath={returnPath}
-          />
-        </> : <section className="mt-10 border-t-2 border-[#351b35] pt-5">
+        {isClaimedProductView && platformProduct ? <PlatformProductSpecSelector
+          platformProduct={platformProduct}
+          variants={product.variants}
+          returnPath={returnPath}
+        /> : <section className="mt-10 border-t-2 border-[#351b35] pt-5">
           <div><p className="font-mono text-[10px] uppercase tracking-[0.2em] text-[#c24b61]">规格与采购</p><h2 className="mt-2 text-2xl font-semibold">可采购规格</h2></div>
           <div className="mt-6 border-y border-[#e2cfd0] py-5">
             {product.variants.axes.length ? <div className="space-y-6">{product.variants.axes.map((axis, index) => <div key={axis.code}><p className="text-sm font-semibold">{axis.name ?? `规格 ${index + 1}`}</p><div className="mt-3 flex flex-wrap gap-2">{axis.values.map((value) => <StatusPill key={value.valueId}>{value.label}</StatusPill>)}</div></div>)}</div> : <EmptyValue text="没有可用规格" />}

@@ -12,54 +12,6 @@ const resources: Array<{ close: () => Promise<void> }> = [];
 afterEach(async () => Promise.all(resources.splice(0).map((item) => item.close())));
 
 describe("claim and draft revisions", () => {
-  test("maps SKC image paths and saves a manual assignment without changing source media", async () => {
-    const baseUrl = await startService();
-    const claimed = await request(baseUrl, "/v1/platform-products/claims", {
-      method: "POST",
-      headers: { "content-type": "application/json", "idempotency-key": "classification-claim" },
-      body: JSON.stringify({ sourceProductIds: ["classification-product"], platform: "shein-us-marketplace" }),
-    });
-
-    expect(claimed.status).toBe(201);
-    const claimedBody = await claimed.json() as { items: Array<{
-      platformProductId: string;
-      content: { media: Array<{ sourceAssetRef: string; skcId: string | null; mappingSource: string }> };
-    }> };
-    const platformProductId = claimedBody.items[0]!.platformProductId;
-    expect(claimedBody.items[0]!.content.media).toEqual(expect.arrayContaining([
-      expect.objectContaining({ sourceAssetRef: "skc/red/images/red-sku.jpg", skcId: "red", mappingSource: "path" }),
-      expect.objectContaining({ sourceAssetRef: "skc/unassigned/images/detail.jpg", skcId: null, mappingSource: "unassigned" }),
-    ]));
-
-    const saved = await request(baseUrl, `/v1/platform-products/${platformProductId}/revisions`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ mediaAssignments: [{ sourceAssetRef: "skc/unassigned/images/detail.jpg", skcId: "black" }] }),
-    });
-
-    expect(saved.status).toBe(201);
-    expect(await saved.json()).toMatchObject({ version: 2, content: {
-      media: expect.arrayContaining([
-        expect.objectContaining({ sourceAssetRef: "skc/red/images/red-sku.jpg", skcId: "red", mappingSource: "path" }),
-        expect.objectContaining({ sourceAssetRef: "skc/unassigned/images/detail.jpg", skcId: "black", mappingSource: "manual" }),
-      ]),
-    } });
-
-    const storeId = await createReadyStore(baseUrl, "shein-us-marketplace", "classification-store");
-    const dispatched = await request(baseUrl, `/v1/platform-products/${platformProductId}/placements`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "idempotency-key": "classification-dispatch" },
-      body: JSON.stringify({ storeId, categoryId: "necklaces" }),
-    });
-    const dispatchBody = await dispatched.json() as { items: Array<{ draftId: string }> };
-    const draft = await (await request(baseUrl, `/v1/drafts/${dispatchBody.items[0]!.draftId}`)).json() as {
-      revision: { content: { media: Array<{ sourceAssetRef: string; skcId: string | null; mappingSource: string }> } };
-    };
-    expect(draft.revision.content.media).toEqual(expect.arrayContaining([
-      expect.objectContaining({ sourceAssetRef: "skc/unassigned/images/detail.jpg", skcId: "black", mappingSource: "manual" }),
-    ]));
-  });
-
   test("claims an editable platform product before dispatching it to a matching store", async () => {
     const baseUrl = await startService();
     const sheinStore = await createReadyStore(baseUrl, "shein-us-marketplace", "platform-pool-shein");

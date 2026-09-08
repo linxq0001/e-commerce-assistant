@@ -13,15 +13,7 @@ export interface DraftContent {
     price?: { confirmed?: unknown; amount?: unknown } | null;
   }>;
   defaults?: Record<string, unknown>;
-  media?: Array<{
-    assetRef?: unknown;
-    sourceAssetRef?: unknown;
-    width?: number;
-    height?: number;
-    role?: unknown;
-    skcId?: unknown;
-    mappingSource?: unknown;
-  }>;
+  media?: Array<{ assetRef?: unknown; width?: number; height?: number }>;
   [key: string]: unknown;
 }
 
@@ -53,22 +45,16 @@ export function prepareDraftContent(
   `).get(draftId) as { defaultsJson: string };
   content.defaults = JSON.parse(store.defaultsJson) as Record<string, unknown>;
   const mediaByPath = new Map((database.prepare(`
-    SELECT storage_path AS assetRef, source_asset_ref AS sourceAssetRef, width, height
+    SELECT storage_path AS assetRef, width, height
     FROM store_media WHERE draft_id = ?
-  `).all(draftId) as Array<{ assetRef: string; sourceAssetRef: string; width: number; height: number }>)
+  `).all(draftId) as Array<{ assetRef: string; width: number; height: number }>)
     .map((media) => [media.assetRef, media]));
-  content.media = (content.media ?? []).map((media) => {
-    const stored = mediaByPath.get(String(media.assetRef ?? ""));
-    if (!stored) return { assetRef: "invalid", width: 0, height: 0 };
-    return {
-      ...stored,
-      ...(typeof media.role === "string" || media.role === null ? { role: media.role } : {}),
-      ...(typeof media.skcId === "string" || media.skcId === null ? { skcId: media.skcId } : {}),
-      ...(media.mappingSource === "source" || media.mappingSource === "path" || media.mappingSource === "manual" || media.mappingSource === "unassigned"
-        ? { mappingSource: media.mappingSource }
-        : {}),
-    };
-  });
+  content.media = (content.media ?? []).map((media) =>
+    mediaByPath.get(String(media.assetRef ?? "")) ?? {
+      assetRef: "invalid",
+      width: 0,
+      height: 0,
+    });
   return content;
 }
 
