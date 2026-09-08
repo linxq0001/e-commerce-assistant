@@ -4,6 +4,7 @@ import { sendProblem } from "@commerce/service-runtime";
 import type { PublishingAiBoundary } from "./publishing-ai.js";
 import type { PublishingAdapters } from "./publishing-browser.js";
 import type { CollectionServiceConnection } from "./collection-service-import.js";
+import type { StoreServiceClient } from "./store-service-client.js";
 import { PublishingRequestError } from "./target-store.js";
 
 export interface PublishingRouteDependencies {
@@ -13,6 +14,7 @@ export interface PublishingRouteDependencies {
   randomInventory: () => number;
   ai: PublishingAiBoundary | undefined;
   collectionService: CollectionServiceConnection | undefined;
+  storeService: StoreServiceClient | undefined;
 }
 
 export interface PublishingHttpContext {

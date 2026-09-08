@@ -1,28 +1,37 @@
 import "server-only";
 import { collectionServiceFetch } from "./collection-service-client";
 
-export interface ImportedProductSummary {
-  importedProductId: string;
-  schemaVersion: string;
+export interface CollectedProductSummary {
+  sourceProductId: string;
   source: { platform: string; productId: string };
-  mediaCount: number;
-  verification: "verified";
-  assets: ImportedAsset[];
-}
-
-export interface ImportedAsset {
-  assetRef: string;
-  kind: "original-media" | "raw-evidence";
-  sha256: string;
-  byteSize: number;
-  mimeType: string;
+  title: { language: string; text: string };
+  imageCount: number;
+  videoCount: number;
+  resources: Array<{ resourceRef: string; kind: "image" | "video"; skcId: string | null }>;
 }
 
 export interface PublishingWorkspaceData {
   available: boolean;
-  products: ImportedProductSummary[];
+  products: CollectedProductSummary[];
+  platformProducts: Array<{
+    platformProductId: string;
+    sourceProductId: string;
+    platform: string;
+    revisionId: string;
+    version: number;
+    createdAt?: string;
+    revisionCreatedAt?: string;
+    content: {
+      sourceTitle?: string;
+      title?: { value?: string; source?: string };
+      description?: { value?: string; source?: string };
+      skus?: Array<{ sourceSkuId: string; name?: string; nameSource?: string; enabled?: boolean }>;
+      media?: Array<{ assetRef?: string; sourceAssetRef?: string; width?: number; height?: number }>;
+    };
+  }>;
   stores: Array<{
     storeId: string;
+    platformStoreId: string;
     name: string;
     platform: string;
     connectionStatus: string;
@@ -32,7 +41,7 @@ export interface PublishingWorkspaceData {
   drafts: Array<{
     draftId: string;
     storeId: string;
-    importedProductId: string;
+    sourceProductId: string;
     categoryId: string;
     status: string;
     version: number;
@@ -76,7 +85,7 @@ export interface PublishingWorkspaceData {
   }>;
   placementTasks: Array<{
     taskId: string;
-    importedProductId: string;
+    sourceProductId: string;
     storeId: string;
     categoryId: string | null;
     status: string;
@@ -103,6 +112,15 @@ export interface PublishingWorkspaceData {
   }>;
 }
 
+export interface PublishingStoreOption {
+  storeId: string;
+  name: string;
+  platform: string;
+  connectionStatus: string;
+}
+
+export type PlatformProduct = PublishingWorkspaceData["platformProducts"][number];
+
 export interface OperationFilters {
   service?: string;
   action?: string;
@@ -125,30 +143,23 @@ export function publishingServiceConnection() {
   };
 }
 
-export async function loadImportedProducts(): Promise<ImportedProductSummary[]> {
+export async function loadPublishingStoreOptions(): Promise<PublishingStoreOption[]> {
   try {
-    const response = await publishingServiceFetch("/v1/imported-products");
-    if (!response.ok) {
-      return [];
-    }
-    const body = (await response.json()) as { items?: unknown };
-    return Array.isArray(body.items) ? body.items as ImportedProductSummary[] : [];
+    const response = await publishingServiceFetch("/v1/target-stores");
+    if (!response.ok) return [];
+    const body = await response.json() as { items?: unknown };
+    if (!Array.isArray(body.items)) return [];
+    return body.items.filter(isPublishingStoreOption);
   } catch {
     return [];
   }
 }
 
-export async function loadImportedProduct(
-  importedProductId: string,
-): Promise<ImportedProductSummary | undefined> {
+export async function loadPlatformProduct(platformProductId: string): Promise<PlatformProduct | undefined> {
   try {
-    const response = await publishingServiceFetch(
-      `/v1/imported-products/${encodeURIComponent(importedProductId)}`,
-    );
-    if (!response.ok) {
-      return undefined;
-    }
-    return await response.json() as ImportedProductSummary;
+    const response = await publishingServiceFetch(`/v1/platform-products/${encodeURIComponent(platformProductId)}`);
+    if (!response.ok) return undefined;
+    return await response.json() as PlatformProduct;
   } catch {
     return undefined;
   }
@@ -163,25 +174,28 @@ export async function loadPublishingWorkspace(
     if (filters.draftStatus) draftQuery.set("status", filters.draftStatus);
     if (filters.draftCategoryId) draftQuery.set("categoryId", filters.draftCategoryId);
     if (filters.draftIssue) draftQuery.set("issue", filters.draftIssue);
-    const [products, stores, placementTasks, drafts, attempts, operations] = await Promise.all([
-      publishingServiceFetch("/v1/imported-products"),
+    const [products, stores, platformProducts, placementTasks, drafts, attempts, operations] = await Promise.all([
+      collectionServiceFetch("/v1/shared-products?limit=100"),
       publishingServiceFetch("/v1/target-stores"),
+      publishingServiceFetch("/v1/platform-products"),
       publishingServiceFetch("/v1/placement-tasks?limit=100"),
       publishingServiceFetch(`/v1/drafts?${draftQuery}`),
       publishingServiceFetch("/v1/publication-attempts?limit=100"),
       loadOperations(filters),
     ]);
-    if (!products.ok || !stores.ok || !placementTasks.ok || !drafts.ok || !attempts.ok) {
+    if (!stores.ok || !platformProducts.ok || !placementTasks.ok || !drafts.ok || !attempts.ok) {
       throw new Error("Publishing service unavailable");
     }
-    const [productBody, storeBody, placementTaskBody, draftBody, attemptBody] = await Promise.all([
-      products.json(), stores.json(), placementTasks.json(), drafts.json(), attempts.json(),
+    const [productBody, storeBody, platformProductBody, placementTaskBody, draftBody, attemptBody] = await Promise.all([
+      products.ok ? products.json() : Promise.resolve({ items: [] }),
+      stores.json(), platformProducts.json(), placementTasks.json(), drafts.json(), attempts.json(),
     ]) as [
-      { items?: unknown }, { items?: unknown }, { items?: unknown }, { items?: unknown }, { items?: unknown },
+      { items?: unknown }, { items?: unknown }, { items?: unknown }, { items?: unknown }, { items?: unknown }, { items?: unknown },
     ];
     return {
       available: true,
-      products: Array.isArray(productBody.items) ? productBody.items as ImportedProductSummary[] : [],
+      products: Array.isArray(productBody.items) ? productBody.items as CollectedProductSummary[] : [],
+      platformProducts: Array.isArray(platformProductBody.items) ? platformProductBody.items as PublishingWorkspaceData["platformProducts"] : [],
       stores: Array.isArray(storeBody.items) ? storeBody.items as PublishingWorkspaceData["stores"] : [],
       placementTasks: Array.isArray(placementTaskBody.items)
         ? placementTaskBody.items as PublishingWorkspaceData["placementTasks"]
@@ -194,6 +208,7 @@ export async function loadPublishingWorkspace(
     return {
       available: false,
       products: [],
+      platformProducts: [],
       stores: [],
       placementTasks: [],
       drafts: [],
@@ -246,4 +261,13 @@ export async function publishingServiceFetch(
     },
     cache: "no-store",
   });
+}
+
+function isPublishingStoreOption(value: unknown): value is PublishingStoreOption {
+  if (!value || typeof value !== "object") return false;
+  const store = value as Record<string, unknown>;
+  return typeof store.storeId === "string" &&
+    typeof store.name === "string" &&
+    typeof store.platform === "string" &&
+    typeof store.connectionStatus === "string";
 }

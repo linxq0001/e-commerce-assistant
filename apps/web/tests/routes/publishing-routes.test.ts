@@ -15,6 +15,7 @@ import { POST as createSuggestion } from "../../src/app/api/publishing/drafts/[d
 import { POST as acceptSuggestion } from "../../src/app/api/publishing/drafts/[draftId]/ai-suggestions/[suggestionId]/accept/route.js";
 import { POST as rejectSuggestion } from "../../src/app/api/publishing/drafts/[draftId]/ai-suggestions/[suggestionId]/reject/route.js";
 import { POST as uploadDraftMedia } from "../../src/app/api/publishing/drafts/[draftId]/media/route.js";
+import { POST as savePlatformProduct } from "../../src/app/api/publishing/platform-products/[platformProductId]/revisions/route.js";
 
 beforeEach(() => publishingServiceFetch.mockReset());
 
@@ -193,6 +194,41 @@ describe("publishing web route handlers", () => {
     );
     expect(missingMedia.status).toBe(303);
     expect(publishingServiceFetch).not.toHaveBeenCalled();
+  });
+
+  test("forwards platform product content and SKU edits", async () => {
+    publishingServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
+    const form = new FormData();
+    form.set("title", "Pearl Bow Necklace");
+    form.set("description", "A delicate necklace.");
+    form.append("skuSourceId", "sku-white");
+    form.append("skuName", "White");
+    form.append("skuSourceId", "sku-gold");
+    form.append("skuName", "Gold");
+    form.append("enabledSkuId", "sku-white");
+    form.set("returnPlatform", "shein-us-marketplace");
+
+    const response = await savePlatformProduct(
+      new Request("http://web.local/api/publishing/platform-products/platform-product-1/revisions", {
+        method: "POST",
+        body: form,
+      }),
+      { params: Promise.resolve({ platformProductId: "platform-product-1" }) },
+    );
+
+    expect(publishingServiceFetch).toHaveBeenCalledWith(
+      "/v1/platform-products/platform-product-1/revisions",
+      expect.objectContaining({ body: JSON.stringify({
+        title: { value: "Pearl Bow Necklace" },
+        description: { value: "A delicate necklace." },
+        skus: [
+          { sourceSkuId: "sku-white", name: "White", enabled: true },
+          { sourceSkuId: "sku-gold", name: "Gold", enabled: false },
+        ],
+      }) }),
+    );
+    expect(response.status).toBe(303);
+    expect(response.headers.get("location")).toContain("platform=shein-us-marketplace");
   });
 });
 

@@ -5,17 +5,24 @@ import {
 } from "@commerce/service-runtime";
 import { publishingServiceDefinition } from "./definition.js";
 import { createPublishingService } from "./service.js";
+import { createProductionPublishingAdapters } from "./shein-publishing-adapter.js";
 
 const token = process.env.PUBLISHING_SERVICE_TOKEN;
 if (!token) {
   throw new Error("PUBLISHING_SERVICE_TOKEN is required.");
 }
 
+const storeService = process.env.STORE_SERVICE_URL && process.env.STORE_SERVICE_TOKEN
+  ? { baseUrl: process.env.STORE_SERVICE_URL, token: process.env.STORE_SERVICE_TOKEN }
+  : undefined;
+
 const service = createPublishingService({
   dataDir: resolve(
     process.env.PUBLISHING_DATA_DIR ?? "../../data/publishing-service",
   ),
   token,
+  adapters: createProductionPublishingAdapters(storeService),
+  ...(storeService ? { storeService } : {}),
   ...(process.env.COLLECTION_SERVICE_URL && process.env.COLLECTION_SERVICE_TOKEN
     ? {
         collectionService: {

@@ -1,42 +1,17 @@
-import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { close, listen } from "../../../tests/support/http-service.js";
-import { createSnapshotPackage } from "../../../tests/support/snapshot-package.js";
 import type { PublishingPlatformAdapter } from "../src/publishing-browser.js";
 import { createPublishingService } from "../src/service.js";
+import { startCollectionFixture } from "./collection-fixture.js";
 
 const resources: Array<{ close: () => Promise<void> }> = [];
 afterEach(async () => Promise.all(resources.splice(0).map((item) => item.close())));
 
 describe("publishing administration capabilities", () => {
-  test("imports only from the configured collection service", async () => {
-    const archive = createSnapshotPackage();
-    const collection = createServer((request, response) => {
-      expect(request.url).toBe("/v1/product-snapshots/snapshot-1/snapshot-package");
-      expect(request.headers.authorization).toBe("Bearer collection-secret");
-      response.writeHead(200, { "content-type": "application/zip" });
-      response.end(archive);
-    });
-    const collectionBaseUrl = await listen(collection);
-    resources.push({ close: () => close(collection) });
-    const baseUrl = await startService({
-      collectionService: { baseUrl: collectionBaseUrl, token: "collection-secret" },
-    });
-
-    const imported = await request(baseUrl, "/v1/imports/collection-snapshot", {
-      method: "POST",
-      headers: { "content-type": "application/json", "idempotency-key": "remote-1" },
-      body: JSON.stringify({ snapshotId: "snapshot-1" }),
-    });
-
-    expect(imported.status).toBe(201);
-    expect(await imported.json()).toMatchObject({ importedProductId: "imported-snapshot-1" });
-  });
-
   test("keeps AI suggestions separate until the user accepts one", async () => {
     const generate = vi.fn(async () => ({
       title: "Classic necklace",
@@ -157,7 +132,6 @@ describe("publishing administration capabilities", () => {
     const serialized = JSON.stringify(await operations.json());
     expect(serialized).not.toContain("publishing-secret");
     expect(serialized).not.toContain("profiles/");
-    expect(serialized).toContain("snapshot_imported");
     expect(serialized).toContain("products_claimed");
 
     const restoredBaseUrl = await startService();
@@ -184,7 +158,7 @@ describe("publishing administration capabilities", () => {
       body: zipSync(incompatibleFiles),
     });
     expect(incompatible.status).toBe(422);
-    expect(await (await request(restoredBaseUrl, "/v1/imported-products")).json())
+    expect(await (await request(restoredBaseUrl, "/v1/placement-tasks")).json())
       .toMatchObject({ items: [] });
 
     const restored = await request(restoredBaseUrl, "/v1/restores", {
@@ -193,9 +167,9 @@ describe("publishing administration capabilities", () => {
       body: archive,
     });
     expect(restored.status).toBe(200);
-    const products = await request(restoredBaseUrl, "/v1/imported-products");
-    expect(await products.json()).toMatchObject({
-      items: [expect.objectContaining({ importedProductId: "imported-snapshot-1" })],
+    const tasks = await request(restoredBaseUrl, "/v1/placement-tasks");
+    expect(await tasks.json()).toMatchObject({
+      items: [expect.objectContaining({ sourceProductId: "collected-product-1" })],
     });
   });
 
@@ -225,6 +199,7 @@ interface StartOptions {
 
 async function startService(options: StartOptions = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), "publishing-advanced-"));
+  const collection = await startCollectionFixture((resource) => resources.push(resource));
   const adapter: PublishingPlatformAdapter = {
     platform: "aliexpress-global",
     connect: vi.fn(async () => "connected" as const),
@@ -247,6 +222,7 @@ async function startService(options: StartOptions = {}) {
       "shein-us-marketplace": unavailable,
     },
     randomInventory: () => 150,
+    collectionService: { baseUrl: collection.baseUrl, token: "collection-secret" },
     ...options,
   });
   const baseUrl = await listen(service.server);
@@ -263,20 +239,15 @@ async function createDraft(
   key = "1",
   platform: PublishingPlatformAdapter["platform"] = "aliexpress-global",
 ): Promise<string> {
-  const importedProductId = `imported-snapshot-${key}`;
-  await request(baseUrl, "/v1/imports/snapshot-packages", {
-    method: "POST",
-    headers: { "content-type": "application/zip", "idempotency-key": `import-${key}` },
-    body: createSnapshotPackage(key === "1" ? undefined : (manifest) => {
-      manifest.packageId = `package-${key}`;
-      manifest.snapshot.snapshotId = importedProductId;
-      (manifest.snapshot.source as { productId: string }).productId = `source-${key}`;
-    }),
-  });
+  const sourceProductId = `collected-product-${key}`;
   const store = await request(baseUrl, "/v1/target-stores", {
     method: "POST",
     headers: { "content-type": "application/json", "idempotency-key": `store-${key}` },
-    body: JSON.stringify({ name: `store-${key}`, platform }),
+    body: JSON.stringify({
+      name: `store-${key}`,
+      platform,
+      ...(platform === "shein-us-marketplace" ? { platformStoreId: `GS-${key}` } : {}),
+    }),
   });
   const { storeId } = await store.json() as { storeId: string };
   await request(baseUrl, `/v1/target-stores/${storeId}/connect`, { method: "POST" });
@@ -289,7 +260,7 @@ async function createDraft(
     method: "POST",
     headers: { "content-type": "application/json", "idempotency-key": `claim-${key}` },
     body: JSON.stringify({ targets: [{
-      importedProductId, storeId, categoryId: "necklaces",
+      sourceProductId, storeId, categoryId: "necklaces",
     }] }),
   });
   const body = await claim.json() as { items: Array<{ draftId: string }> };

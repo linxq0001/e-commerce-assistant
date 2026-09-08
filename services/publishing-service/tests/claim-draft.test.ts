@@ -3,25 +3,69 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { close, listen } from "../../../tests/support/http-service.js";
-import { createSnapshotPackage } from "../../../tests/support/snapshot-package.js";
+import { createPng } from "../../../tests/support/media-fixtures.js";
 import type { PublishingPlatformAdapter } from "../src/publishing-browser.js";
 import { createPublishingService } from "../src/service.js";
+import { startCollectionFixture } from "./collection-fixture.js";
 
 const resources: Array<{ close: () => Promise<void> }> = [];
 afterEach(async () => Promise.all(resources.splice(0).map((item) => item.close())));
 
 describe("claim and draft revisions", () => {
+  test("claims an editable platform product before dispatching it to a matching store", async () => {
+    const baseUrl = await startService();
+    const sheinStore = await createReadyStore(baseUrl, "shein-us-marketplace", "platform-pool-shein");
+    const aliStore = await createReadyStore(baseUrl, "aliexpress-global", "platform-pool-ali");
+
+    const claimed = await request(baseUrl, "/v1/platform-products/claims", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "platform-pool-claim" },
+      body: JSON.stringify({ sourceProductIds: ["collected-product-1"], platform: "shein-us-marketplace" }),
+    });
+    expect(claimed.status).toBe(201);
+    const { items } = await claimed.json() as { items: Array<{ platformProductId: string; content: { title: { value: string } } }> };
+    expect(items[0]?.content.title.value).toBeTruthy();
+    const platformProductId = items[0]!.platformProductId;
+    expect((await (await request(baseUrl, "/v1/placement-tasks")).json() as { items: unknown[] }).items).toHaveLength(0);
+
+    const edited = await request(baseUrl, `/v1/platform-products/${platformProductId}/revisions`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: { value: "Edited SHEIN title" }, description: { value: "Edited SHEIN description" } }),
+    });
+    expect(await edited.json()).toMatchObject({ version: 2, content: { title: { value: "Edited SHEIN title" } } });
+
+    const mismatch = await request(baseUrl, `/v1/platform-products/${platformProductId}/placements`, {
+      method: "POST", headers: { "content-type": "application/json", "idempotency-key": "wrong-store" },
+      body: JSON.stringify({ storeId: aliStore, categoryId: "necklaces" }),
+    });
+    expect(mismatch.status).toBe(409);
+    expect(await mismatch.json()).toMatchObject({ code: "platform_mismatch" });
+
+    const dispatched = await request(baseUrl, `/v1/platform-products/${platformProductId}/placements`, {
+      method: "POST", headers: { "content-type": "application/json", "idempotency-key": "right-store" },
+      body: JSON.stringify({ storeId: sheinStore, categoryId: "necklaces" }),
+    });
+    expect(dispatched.status).toBe(201);
+    const dispatchBody = await dispatched.json() as { items: Array<{ draftId: string }> };
+    const draft = await (await request(baseUrl, `/v1/drafts/${dispatchBody.items[0]!.draftId}`)).json() as {
+      revision: { content: { title: { value: string }; description: { value: string } } };
+    };
+    expect(draft.revision.content).toMatchObject({
+      title: { value: "Edited SHEIN title" }, description: { value: "Edited SHEIN description" },
+    });
+  });
+
   test("keeps successful targets when another target fails", async () => {
     const baseUrl = await startService();
-    await importPackage(baseUrl);
+
     const storeId = await createReadyStore(baseUrl, "aliexpress-global", "partial-store");
 
     const response = await request(baseUrl, "/v1/claims", {
       method: "POST",
       headers: { "content-type": "application/json", "idempotency-key": "partial-claim" },
       body: JSON.stringify({ targets: [
-        { importedProductId: "imported-snapshot-1", storeId, categoryId: "necklaces" },
-        { importedProductId: "imported-snapshot-1", storeId: "missing-store", categoryId: "necklaces" },
+        { sourceProductId: "collected-product-1", storeId, categoryId: "necklaces" },
+        { sourceProductId: "collected-product-1", storeId: "missing-store", categoryId: "necklaces" },
       ] }),
     });
 
@@ -34,7 +78,7 @@ describe("claim and draft revisions", () => {
     expect((await drafts.json() as { items: unknown[] }).items).toHaveLength(1);
     const tasks = await request(baseUrl, "/v1/placement-tasks");
     expect(await tasks.json()).toMatchObject({ items: [{
-      importedProductId: "imported-snapshot-1", storeId, status: "drafting",
+      sourceProductId: "collected-product-1", storeId, status: "drafting",
     }] });
     const operations = await request(
       baseUrl,
@@ -48,30 +92,20 @@ describe("claim and draft revisions", () => {
 
   test("reuses a store category mapping for the same standard category", async () => {
     const baseUrl = await startService();
-    await importPackage(baseUrl);
+
     const storeId = await createReadyStore(baseUrl, "aliexpress-global", "mapping-store");
     await request(baseUrl, "/v1/claims", {
       method: "POST",
       headers: { "content-type": "application/json", "idempotency-key": "mapped-claim-1" },
       body: JSON.stringify({ targets: [{
-        importedProductId: "imported-snapshot-1", storeId, categoryId: "necklaces",
+        sourceProductId: "collected-product-1", storeId, categoryId: "necklaces",
       }] }),
     });
-    await request(baseUrl, "/v1/imports/snapshot-packages", {
-      method: "POST",
-      headers: { "content-type": "application/zip", "idempotency-key": "import-2" },
-      body: createSnapshotPackage((manifest) => {
-        manifest.packageId = "package-2";
-        manifest.snapshot.snapshotId = "imported-snapshot-2";
-        (manifest.snapshot.source as { productId: string }).productId = "source-product-2";
-      }),
-    });
-
     const response = await request(baseUrl, "/v1/claims", {
       method: "POST",
       headers: { "content-type": "application/json", "idempotency-key": "mapped-claim-2" },
       body: JSON.stringify({ targets: [{
-        importedProductId: "imported-snapshot-2", storeId,
+        sourceProductId: "collected-product-2", storeId,
       }] }),
     });
 
@@ -82,13 +116,13 @@ describe("claim and draft revisions", () => {
 
   test("verifies uploaded replacement media dimensions on the server", async () => {
     const baseUrl = await startService();
-    await importPackage(baseUrl);
+
     const storeId = await createReadyStore(baseUrl, "aliexpress-global", "media-store");
     const claim = await request(baseUrl, "/v1/claims", {
       method: "POST",
       headers: { "content-type": "application/json", "idempotency-key": "media-claim" },
       body: JSON.stringify({ targets: [{
-        importedProductId: "imported-snapshot-1", storeId, categoryId: "necklaces",
+        sourceProductId: "collected-product-1", storeId, categoryId: "necklaces",
       }] }),
     });
     const { items } = await claim.json() as { items: Array<{ draftId: string }> };
@@ -96,7 +130,7 @@ describe("claim and draft revisions", () => {
     const uploaded = await request(baseUrl, `/v1/drafts/${items[0]!.draftId}/media`, {
       method: "POST",
       headers: { "content-type": "image/png" },
-      body: pngHeader(1400, 1300),
+      body: createPng(1400, 1300),
     });
 
     expect(uploaded.status).toBe(201);
@@ -116,25 +150,12 @@ describe("claim and draft revisions", () => {
   test("builds equivalent platform-neutral drafts from all three source platforms", async () => {
     const baseUrl = await startService();
     const platforms = ["1688", "shein", "aliexpress"];
-    for (const [index, platform] of platforms.entries()) {
-      await request(baseUrl, "/v1/imports/snapshot-packages", {
-        method: "POST",
-        headers: { "content-type": "application/zip", "idempotency-key": `source-${platform}` },
-        body: createSnapshotPackage((manifest) => {
-          manifest.packageId = `package-${index + 1}`;
-          manifest.snapshot.snapshotId = `snapshot-${platform}`;
-          const source = manifest.snapshot.source as { platform: string; productId: string };
-          source.platform = platform;
-          source.productId = `product-${platform}`;
-        }),
-      });
-    }
     const storeId = await createReadyStore(baseUrl, "aliexpress-global", "neutral-store");
     const claim = await request(baseUrl, "/v1/claims", {
       method: "POST",
       headers: { "content-type": "application/json", "idempotency-key": "neutral-claim" },
       body: JSON.stringify({ targets: platforms.map((platform, index) => ({
-        importedProductId: `snapshot-${platform}`,
+        sourceProductId: `collected-product-${platform}`,
         storeId,
         ...(index === 0 ? { categoryId: "necklaces" } : {}),
       })) }),
@@ -152,7 +173,7 @@ describe("claim and draft revisions", () => {
 
   test("creates isolated multi-store drafts and preserves manual revisions", async () => {
     const baseUrl = await startService();
-    await importPackage(baseUrl);
+
     const aliStore = await createReadyStore(baseUrl, "aliexpress-global", "ali");
     const sheinStore = await createReadyStore(baseUrl, "shein-us-marketplace", "shein");
 
@@ -160,7 +181,7 @@ describe("claim and draft revisions", () => {
       method: "POST",
       headers: { "content-type": "application/json", "idempotency-key": "claim-1" },
       body: JSON.stringify({ targets: [aliStore, sheinStore].map((storeId) => ({
-        importedProductId: "imported-snapshot-1",
+        sourceProductId: "collected-product-1",
         storeId,
         categoryId: "necklaces",
       })) }),
@@ -186,7 +207,8 @@ describe("claim and draft revisions", () => {
       inventory: 150,
     });
     expect(draft.revision.content.defaults.currency).toBe("USD");
-    expect(draft.revision.content.media[0]?.assetRef).toContain(`store-media/${aliStore}/`);
+    expect(draft.revision.content.media[0]?.assetRef).toContain("/tmp/collection-resources/");
+    expect(draft.revision.content.media).toHaveLength(1);
 
     const saved = await request(baseUrl, `/v1/drafts/${draft.draftId}/revisions`, {
       method: "POST",
@@ -296,33 +318,17 @@ describe("claim and draft revisions", () => {
       method: "POST",
       headers: { "content-type": "application/json", "idempotency-key": "claim-1" },
       body: JSON.stringify({ targets: [aliStore, sheinStore].map((storeId) => ({
-        importedProductId: "imported-snapshot-1", storeId, categoryId: "necklaces",
+        sourceProductId: "collected-product-1", storeId, categoryId: "necklaces",
       })) }),
     });
     expect(replay.status).toBe(200);
     expect((await replay.json() as { items: unknown[] }).items).toHaveLength(2);
 
-    await request(baseUrl, "/v1/imports/snapshot-packages", {
-      method: "POST",
-      headers: { "content-type": "application/zip", "idempotency-key": "replacement-1" },
-      body: createSnapshotPackage((manifest) => {
-        manifest.packageId = "package-2";
-        manifest.snapshot.snapshotId = "imported-snapshot-2";
-      }),
-    });
-    const blocked = await request(baseUrl, `/v1/drafts/${draft.draftId}`);
-    expect(await blocked.json()).toMatchObject({ status: "source_replaced" });
-    const continued = await request(
-      baseUrl,
-      `/v1/drafts/${draft.draftId}/continue-old-snapshot`,
-      { method: "POST" },
-    );
-    expect(await continued.json()).toMatchObject({ status: "needs_input" });
   });
 
   test("resumes an awaiting-connection task after the store is connected", async () => {
     const baseUrl = await startService();
-    await importPackage(baseUrl);
+
     const created = await request(baseUrl, "/v1/target-stores", {
       method: "POST",
       headers: { "content-type": "application/json", "idempotency-key": "late-store" },
@@ -333,7 +339,7 @@ describe("claim and draft revisions", () => {
       method: "POST",
       headers: { "content-type": "application/json", "idempotency-key": "waiting-claim" },
       body: JSON.stringify({ targets: [{
-        importedProductId: "imported-snapshot-1", storeId, categoryId: "necklaces",
+        sourceProductId: "collected-product-1", storeId, categoryId: "necklaces",
       }] }),
     });
     expect(await waiting.json()).toMatchObject({
@@ -350,7 +356,7 @@ describe("claim and draft revisions", () => {
       method: "POST",
       headers: { "content-type": "application/json", "idempotency-key": "resumed-claim" },
       body: JSON.stringify({ targets: [{
-        importedProductId: "imported-snapshot-1", storeId, categoryId: "necklaces",
+        sourceProductId: "collected-product-1", storeId, categoryId: "necklaces",
       }] }),
     });
     expect(await resumed.json()).toMatchObject({
@@ -361,6 +367,7 @@ describe("claim and draft revisions", () => {
 
 async function startService() {
   const dataDir = await mkdtemp(join(tmpdir(), "publishing-claims-"));
+  const collection = await startCollectionFixture((resource) => resources.push(resource));
   const adapter = (platform: PublishingPlatformAdapter["platform"]): PublishingPlatformAdapter => {
     let ruleReads = 0;
     return {
@@ -394,6 +401,7 @@ async function startService() {
       "shein-us-marketplace": adapter("shein-us-marketplace"),
     },
     randomInventory: () => 150,
+    collectionService: { baseUrl: collection.baseUrl, token: "collection-secret" },
   });
   const baseUrl = await listen(service.server);
   resources.push({ close: async () => {
@@ -407,7 +415,11 @@ async function createReadyStore(baseUrl: string, platform: string, key: string):
   const created = await request(baseUrl, "/v1/target-stores", {
     method: "POST",
     headers: { "content-type": "application/json", "idempotency-key": key },
-    body: JSON.stringify({ name: key, platform }),
+    body: JSON.stringify({
+      name: key,
+      platform,
+      ...(platform === "shein-us-marketplace" ? { platformStoreId: `GS-${key}` } : {}),
+    }),
   });
   const { storeId } = await created.json() as { storeId: string };
   await request(baseUrl, `/v1/target-stores/${storeId}/connect`, { method: "POST" });
@@ -425,28 +437,11 @@ async function createReadyStore(baseUrl: string, platform: string, key: string):
   return storeId;
 }
 
-async function importPackage(baseUrl: string) {
-  await request(baseUrl, "/v1/imports/snapshot-packages", {
-    method: "POST",
-    headers: { "content-type": "application/zip", "idempotency-key": "import-1" },
-    body: createSnapshotPackage(),
-  });
-}
-
 function request(baseUrl: string, path: string, init?: RequestInit) {
   return fetch(`${baseUrl}${path}`, {
     ...init,
     headers: { authorization: "Bearer publishing-secret", ...init?.headers },
   });
-}
-
-function pngHeader(width: number, height: number): Uint8Array {
-  const body = new Uint8Array(24);
-  body.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const view = new DataView(body.buffer);
-  view.setUint32(16, width);
-  view.setUint32(20, height);
-  return body;
 }
 
 function comparableDraftContent(content: Record<string, unknown>) {
@@ -466,6 +461,7 @@ function comparableDraftContent(content: Record<string, unknown>) {
 function withoutStoreSku(sku: Record<string, unknown>) {
   const comparable = { ...sku };
   delete comparable.storeSku;
+  delete comparable.sourceSkuId;
   return comparable;
 }
 

@@ -1,4 +1,5 @@
 import { sendJson, sendProblem } from "@commerce/service-runtime";
+import { randomUUID } from "node:crypto";
 import {
   createPublishingBackup,
   PublishingBackupError,
@@ -12,6 +13,7 @@ import {
   connectTargetStore,
   createTargetStore,
   deleteTargetStore,
+  ensureTargetStoreCanBeDeleted,
   listTargetStores,
   readTargetStoreRules,
   setTargetStoreDefaults,
@@ -82,11 +84,17 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
       return true;
     }
     try {
+      const body = await readRequestJson(request);
+      const storeId = randomUUID();
+      if (dependencies.storeService) {
+        await dependencies.storeService.createStore(body, idempotencyKey, storeId);
+      }
       const result = createTargetStore(
         database,
-        await readRequestJson(request),
+        body,
         idempotencyKey,
         dependencies.now(),
+        storeId,
       );
       recordPublishingOperation(database, "target_store_created", "target_store", result.storeId, {
         idempotent: result.idempotent,
@@ -172,6 +180,8 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
   if (request.method === "DELETE" && storeMatch) {
     try {
       const storeId = decodeURIComponent(storeMatch[1]!);
+      ensureTargetStoreCanBeDeleted(database, storeId);
+      if (dependencies.storeService) await dependencies.storeService.deleteStore(storeId);
       deleteTargetStore(database, dependencies.dataDir, storeId);
       sendJson(response, 200, { deleted: true, storeId });
     } catch (error) { sendPublishingError(response, error); }
