@@ -1,10 +1,37 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { PublishingAdapters, TargetPlatform } from "./publishing-browser.js";
-import { PublishingRequestError, withTargetStoreProfile } from "./target-store.js";
+import {
+  PublishingRequestError,
+  targetStoreProfileDirectory,
+  withTargetStoreProfile,
+} from "./target-store.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
 import { hashJson } from "./json-hash.js";
+import { addSqliteColumnIfMissing } from "@commerce/service-runtime";
+import type { BrowserActionResult, BrowserBinding } from "./publishing-browser.js";
+
+/**
+ * 发布尝试的对外投影。读取路径共用同一份列清单，避免两处 SELECT 各写一遍后走样。
+ */
+const attemptColumns = `
+  a.attempt_id AS attemptId, a.draft_id AS draftId, a.revision_id AS revisionId,
+  a.store_id AS storeId, a.submission_mode AS submissionMode, a.status,
+  a.current_step AS currentStep, a.next_attempt_at AS nextAttemptAt,
+  a.heartbeat_at AS heartbeatAt, a.locked_by AS lockedBy,
+  ${executionStateExpression()},
+  a.platform_product_id AS platformProductId, a.platform_reason AS platformReason,
+  a.browser_challenge_id AS browserChallengeId,
+  a.browser_challenge_kind AS browserChallengeKind,
+  a.browser_challenge_message AS browserChallengeMessage,
+  a.browser_challenge_screenshot AS browserChallengeScreenshot,
+  a.browser_challenge_expires_at AS browserChallengeExpiresAt,
+  a.binding_external_store_id AS bindingExternalStoreId,
+  a.binding_platform_store_id AS bindingPlatformStoreId,
+  a.binding_target_id AS bindingTargetId,
+  a.binding_revision_id AS bindingRevisionId,
+  a.binding_product_code AS bindingProductCode,
+  a.submitted_at AS submittedAt, a.last_synced_at AS lastSyncedAt, a.created_at AS createdAt`;
 
 export function migratePublicationLifecycle(database: DatabaseSync): void {
   database.exec(`
@@ -38,6 +65,29 @@ export function migratePublicationLifecycle(database: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS publication_observations_attempt_time_idx
       ON publication_observations(attempt_id, observed_at DESC);
   `);
+  addSqliteColumnIfMissing(database, "publication_attempts", "browser_challenge_id", "TEXT");
+  addSqliteColumnIfMissing(database, "publication_attempts", "browser_challenge_kind", "TEXT");
+  addSqliteColumnIfMissing(database, "publication_attempts", "browser_challenge_message", "TEXT");
+  addSqliteColumnIfMissing(database, "publication_attempts", "browser_challenge_screenshot", "TEXT");
+  addSqliteColumnIfMissing(database, "publication_attempts", "browser_challenge_expires_at", "TEXT");
+  // 调度器状态与业务状态分开保存：业务状态表达发布进度，下面的列只表达
+  // 谁在执行、执行到哪一步、下次何时可以再领取，以及为什么在等待资源。
+  addSqliteColumnIfMissing(database, "publication_attempts", "current_step", "TEXT");
+  addSqliteColumnIfMissing(database, "publication_attempts", "execution_state", "TEXT");
+  addSqliteColumnIfMissing(database, "publication_attempts", "locked_by", "TEXT");
+  addSqliteColumnIfMissing(database, "publication_attempts", "locked_at", "TEXT");
+  addSqliteColumnIfMissing(database, "publication_attempts", "heartbeat_at", "TEXT");
+  addSqliteColumnIfMissing(database, "publication_attempts", "next_attempt_at", "TEXT");
+  // 浏览器执行绑定：首次进入编辑器时由店铺服务返回，这里只做查询与比对。
+  addSqliteColumnIfMissing(database, "publication_attempts", "binding_external_store_id", "TEXT");
+  addSqliteColumnIfMissing(database, "publication_attempts", "binding_platform_store_id", "TEXT");
+  addSqliteColumnIfMissing(database, "publication_attempts", "binding_target_id", "TEXT");
+  addSqliteColumnIfMissing(database, "publication_attempts", "binding_revision_id", "TEXT");
+  addSqliteColumnIfMissing(database, "publication_attempts", "binding_product_code", "TEXT");
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS publication_attempts_claim_idx
+      ON publication_attempts(status, next_attempt_at, created_at);
+  `);
 }
 
 export function confirmPublication(
@@ -64,7 +114,9 @@ export function confirmPublication(
     submissionMode: string; contentHash: string;
   } | undefined;
   if (!draft) throw new PublishingRequestError("not_found", "The draft does not exist.", 404);
-  if (draft.status !== "ready") {
+  const openingManualEditor = (body as { openEditor?: unknown })?.openEditor === true
+    && draft.submissionMode === "manual";
+  if (draft.status !== "ready" && !openingManualEditor) {
     throw new PublishingRequestError("draft_not_ready", "The current draft revision is not ready.", 409);
   }
   const requestHash = hashJson({ draftId, revisionId: draft.revisionId, contentHash: draft.contentHash });
@@ -76,14 +128,14 @@ export function confirmPublication(
     if (existing.requestHash !== requestHash) {
       throw new PublishingRequestError("idempotency_key_reused", "The idempotency key was reused.", 409);
     }
-    return { attemptId: existing.attemptId, idempotent: true };
+    return { attemptId: requeueRetryableAttempt(database, existing.attemptId), idempotent: true };
   }
   const existingRevision = database.prepare(`
     SELECT attempt_id AS attemptId FROM publication_attempts
     WHERE draft_id = ? AND revision_id = ? LIMIT 1
   `).get(draftId, draft.revisionId) as { attemptId: string } | undefined;
   if (existingRevision) {
-    return { attemptId: existingRevision.attemptId, idempotent: true };
+    return { attemptId: requeueRetryableAttempt(database, existingRevision.attemptId), idempotent: true };
   }
   const attemptId = randomUUID();
   database.prepare(`
@@ -98,16 +150,29 @@ export function confirmPublication(
   return { attemptId, idempotent: false };
 }
 
+/**
+ * 一份草稿 revision 只保留一条尝试记录，再次确认同一次发布时复用它。
+ * awaiting_connection 是店铺会话没建立起来就中断，failed / rejected 是提交没有成功过，
+ * 这三种状态都要重新排队：否则界面会显示「已启动」，但浏览器不会重新打开，用户只看到没反应。
+ * 已经开始提交或已有结果的尝试（queued/filling/submitting/result_unknown/published 等）不动。
+ */
+function requeueRetryableAttempt(database: DatabaseSync, attemptId: string): string {
+  database.prepare(`
+    UPDATE publication_attempts SET status = 'queued', platform_reason = NULL,
+      current_step = NULL, execution_state = NULL, next_attempt_at = NULL,
+      locked_by = NULL, locked_at = NULL, heartbeat_at = NULL
+    WHERE attempt_id = ? AND status IN ('awaiting_connection', 'failed', 'rejected')
+  `).run(attemptId);
+  return attemptId;
+}
+
 export function getPublicationAttempt(database: DatabaseSync, attemptId: string) {
   const row = database.prepare(`
-    SELECT attempt_id AS attemptId, draft_id AS draftId, revision_id AS revisionId,
-      store_id AS storeId, submission_mode AS submissionMode, status,
-      platform_product_id AS platformProductId, platform_reason AS platformReason,
-      submitted_at AS submittedAt, last_synced_at AS lastSyncedAt, created_at AS createdAt
-    FROM publication_attempts WHERE attempt_id = ?
+    SELECT ${attemptColumns}
+    FROM publication_attempts a WHERE a.attempt_id = ?
   `).get(attemptId);
   if (!row) throw new PublishingRequestError("not_found", "The publication attempt does not exist.", 404);
-  return row;
+  return withBrowserChallenge(withBrowserBinding(row as Record<string, unknown>));
 }
 
 export function listPublicationAttempts(
@@ -116,21 +181,75 @@ export function listPublicationAttempts(
 ) {
   const clauses: string[] = [];
   const values: Array<string | number> = [];
-  if (filters.storeId) { clauses.push("store_id = ?"); values.push(filters.storeId); }
-  if (filters.status) { clauses.push("status = ?"); values.push(filters.status); }
+  if (filters.storeId) { clauses.push("a.store_id = ?"); values.push(filters.storeId); }
+  if (filters.status) { clauses.push("a.status = ?"); values.push(filters.status); }
   const requestedLimit = filters.limit ?? 100;
   values.push(Number.isFinite(requestedLimit)
     ? Math.min(500, Math.max(1, requestedLimit))
     : 100);
   return database.prepare(`
-    SELECT attempt_id AS attemptId, draft_id AS draftId, revision_id AS revisionId,
-      store_id AS storeId, submission_mode AS submissionMode, status,
-      platform_product_id AS platformProductId, platform_reason AS platformReason,
-      submitted_at AS submittedAt, last_synced_at AS lastSyncedAt, created_at AS createdAt
-    FROM publication_attempts
+    SELECT ${attemptColumns}
+    FROM publication_attempts a
     ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
-    ORDER BY created_at DESC, rowid DESC LIMIT ?
-  `).all(...values);
+    ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?
+  `).all(...values).map((row) =>
+    withBrowserChallenge(withBrowserBinding(row as Record<string, unknown>)));
+}
+
+export async function confirmBrowserAuthorization(
+  database: DatabaseSync,
+  dataDir: string,
+  adapters: PublishingAdapters,
+  attemptId: string,
+  body: unknown,
+  now: Date,
+) {
+  const input = body as { challengeId?: unknown; confirmed?: unknown };
+  if (input.confirmed !== true || typeof input.challengeId !== "string") {
+    throw new PublishingRequestError(
+      "browser_authorization_confirmation_required",
+      "Confirm the current browser authorization challenge explicitly.",
+      400,
+    );
+  }
+  const context = getAttemptContext(database, attemptId);
+  if (context.status !== "awaiting_upload_authorization" ||
+    context.browserChallengeId !== input.challengeId) {
+    throw new PublishingRequestError(
+      "browser_authorization_expired",
+      "The browser authorization challenge is no longer current.",
+      409,
+    );
+  }
+  if (context.browserChallengeExpiresAt &&
+    new Date(context.browserChallengeExpiresAt).getTime() <= now.getTime()) {
+    clearBrowserChallenge(database, attemptId, "queued");
+    throw new PublishingRequestError(
+      "browser_authorization_expired",
+      "The browser authorization challenge expired and will be regenerated.",
+      409,
+    );
+  }
+  const adapter = adapters[context.platform];
+  if (!adapter.confirmAuthorization) {
+    throw new PublishingRequestError(
+      "browser_authorization_unavailable",
+      "The active browser does not support upload authorization.",
+      409,
+    );
+  }
+  const result = await withTargetStoreProfile(database, context.storeId, now, () =>
+    adapter.confirmAuthorization!({
+      storeId: context.storeId,
+      platformStoreId: context.platformStoreId,
+      profileDirectory: targetStoreProfileDirectory(
+        dataDir, context.platform, context.platformStoreId, context.storeId,
+      ),
+      challengeId: input.challengeId as string,
+      maxPages: 2,
+    }));
+  applyBrowserActionResult(database, attemptId, result);
+  return getPublicationAttempt(database, attemptId);
 }
 
 export function recordManualResult(
@@ -172,7 +291,10 @@ export async function syncPublicationAttempt(
   const observation = await withTargetStoreProfile(database, context.storeId, now, () =>
     adapters[context.platform].syncStatus({
       storeId: context.storeId,
-      profileDirectory: join(dataDir, "profiles", context.storeId),
+      platformStoreId: context.platformStoreId,
+      profileDirectory: targetStoreProfileDirectory(
+        dataDir, context.platform, context.platformStoreId, context.storeId,
+      ),
       ...(context.platformProductId ? { platformProductId: context.platformProductId } : {}),
       storeSkus: context.content.skus.filter((sku) => sku.enabled).map((sku) => sku.storeSku),
       title: context.content.title.value,
@@ -221,83 +343,174 @@ export function setSubmissionMode(
   };
 }
 
-export async function processNextPublication(
+/**
+ * 发布执行步骤。一个 worker 周期对每家店铺只推进一步，进度写在
+ * publication_attempts.current_step 上，worker 崩溃后从同一步继续。
+ *
+ * 店铺服务的填表调用目前一次完成「编辑器绑定 → 基础信息 → 属性 → 规格 →
+ * 销售/包裹 → 媒体上传 → SKU 校验」，发布层因此把它作为一步调度；这一步本身是
+ * 持久化的：等待上传授权、上传互斥或 provider 切换后只从这一步重试。
+ */
+export type PublicationStep = "browser_form" | "automatic_submission";
+
+const claimLeaseDefaultMs = 5 * 60_000;
+const heartbeatDefaultMs = 30_000;
+const retryBackoffDefaultMs = 5_000;
+const initialPublicationConcurrency = 2;
+
+function positiveNumberFromEnv(name: string, fallback: number): number {
+  const parsed = Number(process.env[name]);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/**
+ * 首次上线的并发上限固定为 2。调到 4 是双店人工核对通过后的显式运维配置，
+ * 系统不会根据 CPU、队列长度或成功率自动扩容。
+ */
+export function publicationConcurrency(): number {
+  return Math.max(
+    1,
+    Math.floor(positiveNumberFromEnv("PUBLICATION_CONCURRENCY", initialPublicationConcurrency)),
+  );
+}
+
+function claimLeaseMs(): number {
+  return positiveNumberFromEnv("PUBLICATION_CLAIM_LEASE_MS", claimLeaseDefaultMs);
+}
+
+function retryBackoffMs(): number {
+  return positiveNumberFromEnv("PUBLICATION_RETRY_BACKOFF_MS", retryBackoffDefaultMs);
+}
+
+export interface ClaimedPublication {
+  attemptId: string;
+  storeId: string;
+}
+
+/** 调度/资源状态；与业务状态分开，不把排队中的尝试改写成终态。 */
+export type PublicationExecutionState =
+  | "running"
+  | "waiting_for_store_lane"
+  | "waiting_for_upload_dialog"
+  | "waiting_for_provider_switch";
+
+/**
+ * 领取到期的发布尝试：每个店铺最多一项，跳过仍有有效 claim 的店铺，最多
+ * `limit` 家不同店铺。领取是条件更新而不是「先查再无条件写」，所以多个 worker
+ * 同时看到同一个候选时只有一个能真正执行它。
+ */
+export function claimDuePublications(
   database: DatabaseSync,
-  dataDir: string,
-  adapters: PublishingAdapters,
+  owner: string,
   now: Date,
-  selectedAttemptId?: string,
-): Promise<boolean> {
-  const attempt = selectedAttemptId
-    ? database.prepare(`
-        SELECT attempt_id AS attemptId FROM publication_attempts
-        WHERE attempt_id = ? AND status = 'queued'
-      `).get(selectedAttemptId) as { attemptId: string } | undefined
-    : database.prepare(`
-        SELECT attempt_id AS attemptId FROM publication_attempts
-        WHERE status = 'queued' ORDER BY created_at, rowid LIMIT 1
-      `).get() as { attemptId: string } | undefined;
-  if (!attempt) return false;
-  database.prepare(`UPDATE publication_attempts SET status = 'filling' WHERE attempt_id = ? AND status = 'queued'`)
-    .run(attempt.attemptId);
-  const context = getAttemptContext(database, attempt.attemptId);
-  if (context.connectionStatus !== "connected") {
-    database.prepare(`UPDATE publication_attempts SET status = 'awaiting_connection' WHERE attempt_id = ?`)
-      .run(attempt.attemptId);
-    return true;
-  }
-  let submissionMayHaveReachedPlatform = false;
-  try {
-    await withTargetStoreProfile(database, context.storeId, now, async () => {
-      const verified = await adapters[context.platform].fillAndVerify({
-        storeId: context.storeId,
-        profileDirectory: join(dataDir, "profiles", context.storeId),
-        categoryId: context.categoryId,
-        content: context.content,
-        maxPages: 2,
-      });
-      if (!verified.verified) {
-        database.prepare(`UPDATE publication_attempts SET status = 'failed', platform_reason = ? WHERE attempt_id = ?`)
-          .run((verified.mismatches ?? []).join(", "), attempt.attemptId);
-        recordPublishingOperation(database, "publication_form_failed", "publication_attempt", attempt.attemptId, {
-          mismatchCount: verified.mismatches?.length ?? 0,
-        }, now);
-        return;
-      }
-      if (context.submissionMode === "manual") {
-        database.prepare(`UPDATE publication_attempts SET status = 'awaiting_manual_submit' WHERE attempt_id = ?`)
-          .run(attempt.attemptId);
-        recordPublishingOperation(database, "publication_form_verified", "publication_attempt", attempt.attemptId, {
-          endpoint: "manual",
-        }, now);
-        return;
-      }
-      database.prepare(`UPDATE publication_attempts SET status = 'submitting' WHERE attempt_id = ?`)
-        .run(attempt.attemptId);
-      submissionMayHaveReachedPlatform = true;
-      const observation = await adapters[context.platform].submit({
-        storeId: context.storeId,
-        profileDirectory: join(dataDir, "profiles", context.storeId),
-        maxPages: 2,
-      });
-      applyObservation(database, attempt.attemptId, observation, now, true);
-      recordPublishingOperation(database, "browser_submission_recorded", "publication_attempt", attempt.attemptId, {
-        status: observation.state,
-      }, now);
-    });
-  } catch (error) {
-    if (error instanceof PublishingRequestError && error.code === "store_profile_busy") {
-      database.prepare(`UPDATE publication_attempts SET status = 'queued' WHERE attempt_id = ?`)
-        .run(attempt.attemptId);
-      return false;
+  limit = publicationConcurrency(),
+): ClaimedPublication[] {
+  const nowIso = now.toISOString();
+  const staleBefore = new Date(now.getTime() - claimLeaseMs()).toISOString();
+  // 并发上限按整个数据库统计：单个周期之内和多个 worker 进程之间都最多只有
+  // `limit` 家店铺在跑，而不是每个 worker 各自跑满 limit 家。
+  const liveClaims = database.prepare(`
+    SELECT COUNT(*) AS count FROM publication_attempts
+    WHERE locked_by IS NOT NULL AND COALESCE(heartbeat_at, locked_at) > ?
+  `).get(staleBefore) as { count: number } | undefined;
+  const available = Math.max(0, limit - Number(liveClaims?.count ?? 0));
+  if (!available) return [];
+  const candidates = database.prepare(`
+    SELECT a.attempt_id AS attemptId, a.store_id AS storeId
+    FROM publication_attempts a
+    WHERE a.status = 'queued'
+      AND (a.next_attempt_at IS NULL OR a.next_attempt_at <= ?)
+      AND NOT EXISTS (
+        SELECT 1 FROM publication_attempts earlier
+        WHERE earlier.store_id = a.store_id AND earlier.status = 'queued'
+          AND (earlier.created_at < a.created_at
+            OR (earlier.created_at = a.created_at AND earlier.rowid < a.rowid))
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM publication_attempts busy
+        WHERE busy.store_id = a.store_id AND busy.locked_by IS NOT NULL
+          AND COALESCE(busy.heartbeat_at, busy.locked_at) > ?
+      )
+    ORDER BY a.created_at, a.rowid LIMIT ?
+  `).all(nowIso, staleBefore, available) as unknown as ClaimedPublication[];
+  const claim = database.prepare(`
+    UPDATE publication_attempts
+    SET locked_by = ?, locked_at = ?, heartbeat_at = ?, execution_state = 'running'
+    WHERE attempt_id = ? AND status = 'queued'
+      AND (locked_by IS NULL OR COALESCE(heartbeat_at, locked_at) <= ?)
+  `);
+  const claimed: ClaimedPublication[] = [];
+  for (const candidate of candidates) {
+    if (claim.run(owner, nowIso, nowIso, candidate.attemptId, staleBefore).changes === 1) {
+      claimed.push(candidate);
     }
-    database.prepare(`UPDATE publication_attempts SET status = ? WHERE attempt_id = ?`)
-      .run(submissionMayHaveReachedPlatform ? "result_unknown" : "failed", attempt.attemptId);
-    recordPublishingOperation(database, "publication_browser_failed", "publication_attempt", attempt.attemptId, {
-      status: submissionMayHaveReachedPlatform ? "result_unknown" : "failed",
-    }, now);
   }
-  return true;
+  return claimed;
+}
+
+interface ClaimRelease {
+  executionState?: PublicationExecutionState | null;
+  nextAttemptAt?: string | null;
+}
+
+/** 每条结束路径都清空 claim 归属，店铺通道不会因为某次异常永久泄漏。 */
+function releasePublicationClaim(
+  database: DatabaseSync,
+  attemptId: string,
+  owner: string,
+  release: ClaimRelease = {},
+): void {
+  database.prepare(`
+    UPDATE publication_attempts
+    SET locked_by = NULL, locked_at = NULL, heartbeat_at = NULL,
+      execution_state = ?, next_attempt_at = ?
+    WHERE attempt_id = ? AND locked_by = ?
+  `).run(release.executionState ?? null, release.nextAttemptAt ?? null, attemptId, owner);
+}
+
+/** 长浏览器步骤期间持续刷新心跳，健康工作不会被当成陈旧 claim 回收。 */
+function startClaimHeartbeat(
+  database: DatabaseSync,
+  attemptId: string,
+  owner: string,
+  now: Date,
+): () => void {
+  const refresh = (at: Date) => {
+    database.prepare(`
+      UPDATE publication_attempts SET heartbeat_at = ?
+      WHERE attempt_id = ? AND locked_by = ?
+    `).run(at.toISOString(), attemptId, owner);
+  };
+  refresh(now);
+  const interval = setInterval(
+    () => refresh(new Date()),
+    positiveNumberFromEnv("PUBLICATION_HEARTBEAT_MS", heartbeatDefaultMs),
+  );
+  interval.unref?.();
+  return () => clearInterval(interval);
+}
+
+/**
+ * 只回收真正陈旧的 claim，而不是在进程启动时把所有 filling 行重置一遍：
+ * 另一个仍存活的 worker 的进行中工作不能被抢走。提交前的陈旧工作可以安全重排队；
+ * 已经进入提交流程的陈旧工作可能到达过 SHEIN，只能标成结果未知，不能自动重试。
+ */
+export function recoverInterruptedPublications(database: DatabaseSync, now: Date = new Date()): void {
+  const staleBefore = new Date(now.getTime() - claimLeaseMs()).toISOString();
+  const stale = "locked_by IS NOT NULL AND COALESCE(heartbeat_at, locked_at) <= ?";
+  database.prepare(`
+    UPDATE publication_attempts
+    SET status = 'queued', platform_reason = NULL, execution_state = NULL,
+      locked_by = NULL, locked_at = NULL, heartbeat_at = NULL, next_attempt_at = NULL
+    WHERE ${stale} AND status IN ('queued', 'filling')
+      AND (current_step IS NULL OR current_step <> 'automatic_submission')
+  `).run(staleBefore);
+  database.prepare(`
+    UPDATE publication_attempts
+    SET status = 'result_unknown', platform_reason = ?, execution_state = NULL,
+      locked_by = NULL, locked_at = NULL, heartbeat_at = NULL
+    WHERE ${stale} AND status = 'submitting'
+  `).run(staleBefore, "The worker stopped while the platform submission was in flight.");
 }
 
 export async function processPublicationBatch(
@@ -305,38 +518,287 @@ export async function processPublicationBatch(
   dataDir: string,
   adapters: PublishingAdapters,
   now: Date,
+  owner: string = randomUUID(),
 ): Promise<boolean> {
-  const attempts = database.prepare(`
-    SELECT a.attempt_id AS attemptId
-    FROM publication_attempts a
-    WHERE a.status = 'queued'
-      AND NOT EXISTS (
-        SELECT 1 FROM publication_attempts earlier
-        WHERE earlier.store_id = a.store_id AND earlier.status = 'queued'
-          AND (earlier.created_at < a.created_at OR
-            (earlier.created_at = a.created_at AND earlier.rowid < a.rowid))
-      )
-    ORDER BY a.created_at, a.rowid LIMIT 16
-  `).all() as Array<{ attemptId: string }>;
-  if (!attempts.length) return false;
-  const results = await Promise.all(attempts.map(({ attemptId }) =>
-    processNextPublication(database, dataDir, adapters, now, attemptId)));
-  return results.some(Boolean);
+  recoverInterruptedPublications(database, now);
+  const claimed = claimDuePublications(database, owner, now);
+  if (!claimed.length) return false;
+  // 一家店铺失败不能取消另一家店铺的状态持久化，所以按店铺分别收敛。
+  const results = await Promise.allSettled(claimed.map((claim) =>
+    processClaimedPublication(database, dataDir, adapters, claim, owner, now)));
+  let progressed = false;
+  results.forEach((result, index) => {
+    progressed = true;
+    if (result.status === "fulfilled") return;
+    const attemptId = claimed[index]!.attemptId;
+    setAttemptStatus(database, attemptId, "failed", errorMessage(result.reason));
+    recordPublishingOperation(database, "publication_browser_failed", "publication_attempt", attemptId, {
+      status: "failed",
+      reason: errorMessage(result.reason),
+    }, now);
+  });
+  return progressed;
 }
 
-export function recoverInterruptedPublications(database: DatabaseSync): void {
-  database.exec(`
-    UPDATE publication_attempts SET status = 'queued' WHERE status = 'filling';
-    UPDATE publication_attempts SET status = 'result_unknown' WHERE status = 'submitting';
-  `);
+/**
+ * 推进一家店铺的一个步骤。整个函数只有一条收尾路径（finally 里释放 claim），
+ * 所以完成、失败、阻塞和等待资源都不会留下泄漏的店铺通道。
+ */
+async function processClaimedPublication(
+  database: DatabaseSync,
+  dataDir: string,
+  adapters: PublishingAdapters,
+  claim: ClaimedPublication,
+  owner: string,
+  now: Date,
+): Promise<boolean> {
+  const attemptId = claim.attemptId;
+  const context = getAttemptContext(database, attemptId);
+  let release: ClaimRelease = {};
+  const stopHeartbeat = startClaimHeartbeat(database, attemptId, owner, now);
+  try {
+    if (context.connectionStatus !== "connected") {
+      setAttemptStatus(database, attemptId, "awaiting_connection", "Reconnect this store first.");
+      return true;
+    }
+    if (context.currentStep === "automatic_submission") {
+      return await runSubmissionStep(database, dataDir, adapters, context, now, (next) => {
+        release = next;
+      });
+    }
+    return await runFormStep(database, dataDir, adapters, context, now, (next) => {
+      release = next;
+    });
+  } catch (error) {
+    if (error instanceof PublishingRequestError && error.code === "store_profile_busy") {
+      // 店铺档案租约是纵深防御；真正的排序由店铺通道和 claim 负责。
+      setAttemptStatus(database, attemptId, "queued", null);
+      release = defer(now, "waiting_for_store_lane");
+      return true;
+    }
+    // 已经进入提交流程的失败可能是平台已经收单，只能记成结果未知。
+    const failed = currentStatus(database, attemptId) === "submitting" ? "result_unknown" : "failed";
+    setAttemptStatus(database, attemptId, failed, errorMessage(error));
+    recordPublishingOperation(database, "publication_browser_failed", "publication_attempt", attemptId, {
+      status: failed,
+      reason: errorMessage(error),
+    }, now);
+    return true;
+  } finally {
+    stopHeartbeat();
+    releasePublicationClaim(database, attemptId, owner, release);
+  }
 }
 
-function getAttemptContext(database: DatabaseSync, attemptId: string) {
+async function runFormStep(
+  database: DatabaseSync,
+  dataDir: string,
+  adapters: PublishingAdapters,
+  context: AttemptContext,
+  now: Date,
+  onRelease: (release: ClaimRelease) => void,
+): Promise<boolean> {
+  const attemptId = context.attemptId;
+  setCurrentStep(database, attemptId, "browser_form");
+  const verified = await withTargetStoreProfile(database, context.storeId, now, () =>
+    adapters[context.platform].fillAndVerify({
+      attemptId,
+      storeId: context.storeId,
+      platformStoreId: context.platformStoreId,
+      profileDirectory: targetStoreProfileDirectory(
+        dataDir, context.platform, context.platformStoreId, context.storeId,
+      ),
+      categoryId: context.categoryId,
+      content: context.content,
+      maxPages: 2,
+      submissionMode: context.submissionMode === "automatic" ? "automatic" : "manual",
+      revisionId: context.revisionId,
+      ...(publicationProductCode(context.content)
+        ? { productCode: publicationProductCode(context.content)! }
+        : {}),
+    }));
+  if (verified.state === "upload_busy") {
+    onRelease(defer(now, "waiting_for_upload_dialog"));
+    return true;
+  }
+  if (verified.state === "provider_busy") {
+    onRelease(defer(now, "waiting_for_provider_switch"));
+    return true;
+  }
+  if (verified.state === "identity_mismatch") {
+    setAttemptStatus(database, attemptId, "failed", verified.reason ?? "The browser target identity changed.");
+    recordPublishingOperation(database, "publication_identity_mismatch", "publication_attempt", attemptId, {
+      reason: verified.reason ?? "unknown",
+    }, now);
+    return true;
+  }
+  if (verified.state === "authorization_required" && verified.challenge) {
+    saveBrowserChallenge(database, attemptId, verified.challenge);
+    return true;
+  }
+  if (verified.state === "connection_required") {
+    clearBrowserChallenge(database, attemptId, "awaiting_connection", verified.reason);
+    return true;
+  }
+  if (verified.state === "result_unknown") {
+    clearBrowserChallenge(database, attemptId, "result_unknown", verified.reason);
+    return true;
+  }
+  if (!verified.verified) {
+    database.prepare(`UPDATE publication_attempts SET status = 'failed', platform_reason = ? WHERE attempt_id = ?`)
+      .run((verified.mismatches ?? []).join(", "), attemptId);
+    recordPublishingOperation(database, "publication_form_failed", "publication_attempt", attemptId, {
+      mismatchCount: verified.mismatches?.length ?? 0,
+    }, now);
+    return true;
+  }
+  if (verified.binding) {
+    // 浏览器绑定必须与这次认领的修订/货号/店铺一致，否则同一店铺的两个商品可能串填。
+    const mismatch = bindingMismatch(context, verified.binding);
+    if (mismatch) {
+      setAttemptStatus(database, attemptId, "failed", mismatch);
+      recordPublishingOperation(
+        database, "publication_binding_mismatch", "publication_attempt", attemptId, { mismatch }, now,
+      );
+      return true;
+    }
+    saveBrowserBinding(database, attemptId, verified.binding);
+  }
+  if (context.submissionMode === "manual") {
+    setAttemptStatus(database, attemptId, "awaiting_manual_submit");
+    recordPublishingOperation(database, "publication_form_verified", "publication_attempt", attemptId, {
+      endpoint: "manual",
+    }, now);
+    return true;
+  }
+  // 自动终点：本周期只完成填表，提交留到下一个周期，步骤进度已经持久化。
+  setAttemptStatus(database, attemptId, "queued", null);
+  setCurrentStep(database, attemptId, "automatic_submission");
+  return true;
+}
+
+async function runSubmissionStep(
+  database: DatabaseSync,
+  dataDir: string,
+  adapters: PublishingAdapters,
+  context: AttemptContext,
+  now: Date,
+  onRelease: (release: ClaimRelease) => void,
+): Promise<boolean> {
+  const attemptId = context.attemptId;
+  setAttemptStatus(database, attemptId, "submitting", null);
+  const observation = await withTargetStoreProfile(database, context.storeId, now, () =>
+    adapters[context.platform].submit({
+      attemptId,
+      storeId: context.storeId,
+      platformStoreId: context.platformStoreId,
+      profileDirectory: targetStoreProfileDirectory(
+        dataDir, context.platform, context.platformStoreId, context.storeId,
+      ),
+      maxPages: 2,
+    }));
+  if (observation.state === "provider_busy") {
+    setAttemptStatus(database, attemptId, "queued", null);
+    onRelease(defer(now, "waiting_for_provider_switch"));
+    return true;
+  }
+  applyObservation(database, attemptId, observation, now, true);
+  recordPublishingOperation(database, "browser_submission_recorded", "publication_attempt", attemptId, {
+    status: observation.state,
+  }, now);
+  return true;
+}
+
+function defer(now: Date, executionState: PublicationExecutionState): ClaimRelease {
+  return {
+    executionState,
+    nextAttemptAt: new Date(now.getTime() + retryBackoffMs()).toISOString(),
+  };
+}
+
+function setAttemptStatus(
+  database: DatabaseSync,
+  attemptId: string,
+  status: string,
+  reason?: string | null,
+): void {
+  if (reason === undefined) {
+    database.prepare(`UPDATE publication_attempts SET status = ? WHERE attempt_id = ?`)
+      .run(status, attemptId);
+    return;
+  }
+  database.prepare(`UPDATE publication_attempts SET status = ?, platform_reason = ? WHERE attempt_id = ?`)
+    .run(status, reason, attemptId);
+}
+
+function setCurrentStep(database: DatabaseSync, attemptId: string, step: PublicationStep): void {
+  database.prepare(`UPDATE publication_attempts SET current_step = ? WHERE attempt_id = ?`)
+    .run(step, attemptId);
+}
+
+function currentStatus(database: DatabaseSync, attemptId: string): string {
+  const row = database.prepare(`SELECT status FROM publication_attempts WHERE attempt_id = ?`)
+    .get(attemptId) as { status: string } | undefined;
+  return row?.status ?? "unknown";
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error && error.message ? error.message : "The browser step failed.";
+}
+
+function publicationProductCode(content: PublicationContent): string | undefined {
+  const code = (content as { productCode?: { value?: unknown } }).productCode?.value;
+  return typeof code === "string" && code.trim() ? code.trim() : undefined;
+}
+
+/**
+ * 店铺服务回报的浏览器绑定必须和这次认领的身份一致：
+ * 平台店铺 ID 防止复用的登录态落到别的店铺，修订和货号防止同一店铺里两个商品串填。
+ */
+function bindingMismatch(context: AttemptContext, binding: BrowserBinding): string | undefined {
+  const target = binding.targetId ? ` (target ${binding.targetId})` : "";
+  if (binding.platformStoreId && binding.platformStoreId !== context.platformStoreId) {
+    return `The browser binding belongs to platform store ${binding.platformStoreId}${target}.`;
+  }
+  if (binding.revisionId && binding.revisionId !== context.revisionId) {
+    return `The browser binding was established for revision ${binding.revisionId}${target}.`;
+  }
+  const productCode = publicationProductCode(context.content);
+  if (binding.productCode && productCode && binding.productCode !== productCode) {
+    return `The browser binding was established for product ${binding.productCode}${target}.`;
+  }
+  return undefined;
+}
+
+interface AttemptContext {
+  attemptId: string;
+  status: string;
+  storeId: string;
+  submissionMode: string;
+  platformProductId: string | null;
+  submittedAt: string | null;
+  platform: TargetPlatform;
+  platformStoreId: string;
+  connectionStatus: string;
+  categoryId: string;
+  revisionId: string;
+  currentStep: PublicationStep | null;
+  content: PublicationContent;
+  browserChallengeId: string | null;
+  browserChallengeExpiresAt: string | null;
+}
+
+function getAttemptContext(database: DatabaseSync, attemptId: string): AttemptContext {
   const row = database.prepare(`
-    SELECT a.status, a.store_id AS storeId, a.submission_mode AS submissionMode,
+    SELECT a.attempt_id AS attemptId, a.status, a.store_id AS storeId,
+      a.submission_mode AS submissionMode, a.revision_id AS revisionId,
+      a.current_step AS currentStep,
       a.platform_product_id AS platformProductId, a.submitted_at AS submittedAt,
-      s.platform, s.connection_status AS connectionStatus,
-      t.category_id AS categoryId, r.content_json AS contentJson
+      s.platform, s.platform_store_id AS platformStoreId,
+      s.connection_status AS connectionStatus,
+      t.category_id AS categoryId, r.content_json AS contentJson,
+      a.browser_challenge_id AS browserChallengeId,
+      a.browser_challenge_expires_at AS browserChallengeExpiresAt
     FROM publication_attempts a
     JOIN target_stores s ON s.store_id = a.store_id
     JOIN publishing_drafts d ON d.draft_id = a.draft_id
@@ -344,13 +806,138 @@ function getAttemptContext(database: DatabaseSync, attemptId: string) {
     JOIN draft_revisions r ON r.revision_id = a.revision_id
     WHERE a.attempt_id = ?
   `).get(attemptId) as {
-    status: string; storeId: string; submissionMode: string;
+    attemptId: string; status: string; storeId: string; submissionMode: string;
+    revisionId: string; currentStep: string | null;
     platformProductId: string | null; submittedAt: string | null;
-    platform: TargetPlatform; connectionStatus: string;
+    platform: TargetPlatform; platformStoreId: string; connectionStatus: string;
     categoryId: string; contentJson: string;
+    browserChallengeId: string | null; browserChallengeExpiresAt: string | null;
   } | undefined;
   if (!row) throw new PublishingRequestError("not_found", "The publication attempt does not exist.", 404);
-  return { ...row, content: JSON.parse(row.contentJson) as PublicationContent };
+  return {
+    ...row,
+    currentStep: row.currentStep === "automatic_submission" ? "automatic_submission" : null,
+    content: JSON.parse(row.contentJson) as PublicationContent,
+  };
+}
+
+function saveBrowserBinding(database: DatabaseSync, attemptId: string, binding: BrowserBinding): void {
+  database.prepare(`
+    UPDATE publication_attempts
+    SET binding_external_store_id = ?, binding_platform_store_id = ?,
+      binding_target_id = ?, binding_revision_id = ?, binding_product_code = ?
+    WHERE attempt_id = ?
+  `).run(
+    binding.externalStoreId, binding.platformStoreId, binding.targetId,
+    binding.revisionId, binding.productCode, attemptId,
+  );
+}
+
+function withBrowserBinding(row: Record<string, unknown>) {
+  const {
+    bindingExternalStoreId, bindingPlatformStoreId, bindingTargetId,
+    bindingRevisionId, bindingProductCode, ...attempt
+  } = row;
+  // 没有固定到具体目标页面就不算绑定：空 targetId 不能对外宣称已绑定。
+  const bound = typeof bindingTargetId === "string" && bindingTargetId.length > 0
+    && typeof bindingExternalStoreId === "string" && bindingExternalStoreId.length > 0;
+  return {
+    ...attempt,
+    browserBinding: bound ? {
+      externalStoreId: bindingExternalStoreId as string,
+      platformStoreId: bindingPlatformStoreId as string,
+      targetId: bindingTargetId as string,
+      revisionId: bindingRevisionId as string,
+      productCode: bindingProductCode as string,
+    } : null,
+  };
+}
+
+/**
+ * 排在更早的同店尝试后面的尝试对外显示为在等店铺通道；这只影响展示，不改写业务状态。
+ */
+function executionStateExpression(): string {
+  return `CASE WHEN a.status = 'queued' AND EXISTS (
+      SELECT 1 FROM publication_attempts earlier
+      WHERE earlier.store_id = a.store_id
+        AND earlier.status IN ('queued', 'filling')
+        AND earlier.attempt_id <> a.attempt_id
+        AND (earlier.created_at < a.created_at
+          OR (earlier.created_at = a.created_at AND earlier.rowid < a.rowid))
+    ) THEN 'waiting_for_store_lane' ELSE a.execution_state END AS executionState`;
+}
+
+function saveBrowserChallenge(
+  database: DatabaseSync,
+  attemptId: string,
+  challenge: NonNullable<BrowserActionResult['challenge']>,
+) {
+  database.prepare(`
+    UPDATE publication_attempts SET status = 'awaiting_upload_authorization',
+      browser_challenge_id = ?, browser_challenge_kind = ?,
+      browser_challenge_message = ?, browser_challenge_screenshot = ?,
+      browser_challenge_expires_at = ?, platform_reason = NULL
+    WHERE attempt_id = ?
+  `).run(
+    challenge.challengeId, challenge.kind, challenge.message,
+    challenge.screenshotFilePath ?? null, challenge.expiresAt, attemptId,
+  );
+}
+
+function clearBrowserChallenge(
+  database: DatabaseSync,
+  attemptId: string,
+  status: string,
+  reason?: string,
+) {
+  database.prepare(`
+    UPDATE publication_attempts SET status = ?, platform_reason = ?,
+      browser_challenge_id = NULL, browser_challenge_kind = NULL,
+      browser_challenge_message = NULL, browser_challenge_screenshot = NULL,
+      browser_challenge_expires_at = NULL
+    WHERE attempt_id = ?
+  `).run(status, reason ?? null, attemptId);
+}
+
+function applyBrowserActionResult(
+  database: DatabaseSync,
+  attemptId: string,
+  result: BrowserActionResult,
+) {
+  if (result.verified) {
+    clearBrowserChallenge(database, attemptId, "queued");
+  } else if (result.state === "authorization_required" && result.challenge) {
+    saveBrowserChallenge(database, attemptId, result.challenge);
+  } else if (result.state === "connection_required") {
+    clearBrowserChallenge(database, attemptId, "awaiting_connection", result.reason ?? "Reconnect this store first.");
+  } else if (result.state === "result_unknown") {
+    clearBrowserChallenge(database, attemptId, "result_unknown", result.reason ?? "The browser result is unknown.");
+  } else {
+    clearBrowserChallenge(database, attemptId, "failed", (result.mismatches ?? []).join(", "));
+  }
+}
+
+function withBrowserChallenge(row: Record<string, unknown>) {
+  const {
+    browserChallengeId,
+    browserChallengeKind,
+    browserChallengeMessage,
+    browserChallengeScreenshot,
+    browserChallengeExpiresAt,
+    ...attempt
+  } = row;
+  return {
+    ...attempt,
+    browserChallenge: typeof browserChallengeId === "string" ? {
+      challengeId: browserChallengeId,
+      kind: browserChallengeKind,
+      message: browserChallengeMessage,
+      ...(typeof browserChallengeScreenshot === "string"
+        ? { screenshotFilePath: browserChallengeScreenshot }
+        : {}),
+      expiresAt: browserChallengeExpiresAt,
+    } : null,
+  };
 }
 
 interface PublicationContent {

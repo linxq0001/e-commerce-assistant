@@ -1,0 +1,756 @@
+import { launchPersistentContext } from "cloakbrowser";
+import { basename } from "node:path";
+import type { BrowserContext, Page } from "playwright-core";
+import { fingerprintSeed, StoreRequestError, type StorePlatform } from "./stores.js";
+import { isSupportedPublicationCategory, normalizeCategoryCatalog, normalizeSheinRuleSet } from "./shein-rules.js";
+import {
+  SHEIN_CATEGORY_CATALOG_PARSER_VERSION,
+  sheinCategoryCatalogScript,
+} from "./shein-category-catalog.js";
+
+export type BrowserProvider = "cloak" | "ziniao";
+
+export interface StoreBrowserBinding {
+  provider: BrowserProvider;
+  externalStoreId: string;
+  externalStoreName: string;
+  verifiedAt?: string;
+}
+
+export interface BrowserChallenge {
+  challengeId: string;
+  kind: "local_file_upload";
+  message: string;
+  screenshotFilePath?: string;
+  expiresAt: string;
+}
+
+/** 首次进入编辑器时固定下来的浏览器执行绑定。 */
+export interface BrowserIdentityBinding {
+  externalStoreId: string;
+  platformStoreId: string;
+  targetId: string;
+  revisionId: string;
+  productCode: string;
+}
+
+export type BrowserActionResult =
+  | { state: "verified"; verified: true; binding?: BrowserIdentityBinding }
+  | { state: "mismatch"; verified: false; mismatches: string[] }
+  | { state: "identity_mismatch"; verified: false; reason: string }
+  | { state: "connection_required"; verified: false; reason: string }
+  | { state: "authorization_required"; verified: false; challenge: BrowserChallenge }
+  | { state: "upload_busy"; verified: false; reason: string }
+  | { state: "result_unknown"; verified: false; reason: string };
+
+export interface StorePlatformRuleSet {
+  parserVersion: string;
+  categories: Array<{
+    id: string;
+    label: string;
+    path?: Array<{ id?: string; label: string }>;
+  }>;
+  title?: {
+    mode: "legacy" | "structured";
+    language: string;
+    maxLength?: number;
+  };
+  fields: Array<{
+    id: string;
+    label?: string;
+    labelEn?: string;
+    control?: "text" | "textarea" | "select" | "multi-select" | "ratio-list" |
+      "radio" | "checkbox" | "number";
+    required: boolean;
+    requirement?: "required" | "recommended" | "optional";
+    options?: string[];
+    optionLabels?: Record<string, string>;
+    conditions?: Array<{ fieldId: string; equals: string }>;
+    constraints?: {
+      minLength?: number; maxLength?: number;
+      minimum?: number; maximum?: number; step?: number; pattern?: string;
+      ratioTotal?: number; maximumSelections?: number;
+    };
+  }>;
+  variantAxes?: Array<{
+    id: string;
+    label: string;
+    labelEn?: string;
+    role?: "main" | "other";
+    requirement?: "required" | "recommended" | "optional";
+    supportsImages?: boolean;
+    options: Array<{
+      id: string;
+      label: string;
+      labelEn?: string;
+      groupId?: string;
+      groupLabel?: string;
+    }>;
+  }>;
+  variantAxisLimit?: number;
+  media?: { minimumWidth?: number; minimumHeight?: number; maximumCount?: number };
+}
+
+export interface StoreCategoryCatalog {
+  parserVersion: string;
+  /** 类目树被展开次数或节点上限截断时为 true，调用方据此降低自动采用置信度。 */
+  truncated?: boolean;
+  /** 本次读取到的节点数量，用于判断一次读取是否覆盖了完整类目树。 */
+  nodeCount?: number;
+  /** 类目树的读取来源：页面内存数据、DOM 展开或两者合并。 */
+  source?: string;
+  categories: Array<{
+    id: string;
+    label: string;
+    leaf?: boolean;
+    path?: Array<{ id?: string; label: string }>;
+  }>;
+}
+
+export interface PlatformPublicationObservation {
+  state: "platform_processing" | "published" | "rejected" | "result_unknown" | "not_found";
+  platformProductId?: string;
+  reason?: string;
+}
+
+export const sheinSellerLoginUrl = "https://sso.geiwohuo.com/#/login";
+const sheinSellerHomeUrl = "https://www.geiwohuo.com/#/oversea-home";
+
+export interface StoreBrowserSessions {
+  openPersistentContext(options: {
+    profileDirectory: string;
+    fingerprintSeed: number;
+    visible: boolean;
+  }): Promise<BrowserContext>;
+}
+
+export interface ManagedStoreBrowser {
+  connect(input: StoreBrowserInput): Promise<"connected" | "needs_login" | "store_mismatch">;
+  openPublishingPage(input: StoreBrowserInput & { title: string }): Promise<{ verified: boolean; mismatches?: string[] }>;
+  listExternalStores?(): Promise<Array<{ externalStoreId: string; name: string }>>;
+  readRules?(input: StoreBrowserInput & {
+    categoryId: string;
+    /** catalog 只用于采集类目字段方案，不限制在已支持的发布类目范围内。 */
+    scope?: "publication" | "catalog";
+    /** 采集时由调用方提供的类目名称，来自本地类目树。 */
+    categoryLabel?: string;
+  }): Promise<StorePlatformRuleSet>;
+  readCategories?(input: StoreBrowserInput): Promise<StoreCategoryCatalog>;
+  fillAndVerify?(input: StoreBrowserInput & {
+    attemptId: string;
+    categoryId: string;
+    content: unknown;
+    submissionMode: "manual" | "automatic";
+    /** 认领时固定的草稿修订与货号，用于建立并核对浏览器执行绑定。 */
+    revisionId?: string;
+    productCode?: string;
+  }): Promise<BrowserActionResult>;
+  submit?(input: StoreBrowserInput & { attemptId: string }): Promise<PlatformPublicationObservation>;
+  syncStatus?(input: StoreBrowserInput & {
+    platformProductId?: string;
+    storeSkus: string[];
+    title: string;
+    submittedAt?: string;
+  }): Promise<PlatformPublicationObservation>;
+  confirmAuthorization?(input: StoreBrowserInput & {
+    challengeId: string;
+  }): Promise<BrowserActionResult>;
+  closeAll?(): Promise<void>;
+}
+
+/** @deprecated Use ManagedStoreBrowser for new provider implementations. */
+export type StoreAdapter = ManagedStoreBrowser;
+
+export type StoreAdapters = Record<StorePlatform, ManagedStoreBrowser>;
+
+export interface StoreBrowserInput {
+  storeId: string;
+  platformStoreId: string;
+  profileDirectory: string;
+  visible: boolean;
+  externalStoreId?: string;
+  externalStoreName?: string;
+}
+
+interface ActiveSession { context: BrowserContext; profileDirectory: string }
+
+export function createCloakStoreBrowserSessions(): StoreBrowserSessions {
+  return {
+    openPersistentContext: ({ profileDirectory, fingerprintSeed: seed, visible }) => launchPersistentContext({
+      userDataDir: profileDirectory,
+      headless: !visible,
+      args: [`--fingerprint=${seed}`],
+      browserVersion: "145.0.7632.109.2",
+      releaseChannel: "stable",
+      humanize: true,
+    }),
+  };
+}
+
+export function createSheinStoreAdapter(browserSessions: StoreBrowserSessions): StoreAdapter {
+  const activeSessions = new Map<string, ActiveSession>();
+  const verifiedAttempts = new Map<string, { page: Page; content: unknown }>();
+  return {
+    connect: async (input) => {
+      const context = await activeContext(activeSessions, browserSessions, input);
+      const page = context.pages()[0] ?? await context.newPage();
+      await page.goto(sheinSellerLoginUrl, { waitUntil: "domcontentloaded" });
+      await page.bringToFront();
+      return waitForExpectedStore(page, input.platformStoreId);
+    },
+    openPublishingPage: async (input) => {
+      const context = await activeContext(activeSessions, browserSessions, input);
+      const page = context.pages()[0] ?? await context.newPage();
+      await page.goto(sheinSellerHomeUrl, { waitUntil: "domcontentloaded" });
+      if (await expectedStoreStatus(page, input.platformStoreId) !== "connected") {
+        return { verified: false, mismatches: ["The SHEIN store session needs login."] };
+      }
+      await page.getByText("商品", { exact: true }).first().click();
+      await page.getByText("商品发布", { exact: true }).first().click();
+      await page.evaluate(showPublishingNotice, { platformStoreId: input.platformStoreId, title: input.title });
+      await page.bringToFront();
+      return { verified: true };
+    },
+    readRules: async (input) => {
+      const page = await connectedPublishingPage(activeSessions, browserSessions, input);
+      await selectCategory(page, input.categoryId);
+      const rules = normalizeSheinRuleSet(
+        await page.evaluate(extractSheinRules, input.categoryId) as Record<string, unknown>,
+        "shein-women-shoes-cloak-1",
+      );
+      const category = rules.categories.find((item) => item.id === input.categoryId);
+      if ((input.scope ?? "publication") === "publication"
+        && (!category || !isSupportedPublicationCategory(category.id, category.label))) {
+        throw new StoreRequestError(
+          "unsupported_publication_scope",
+          "CloakBrowser automation currently supports SHEIN US women shoes and women apparel only.",
+          409,
+        );
+      }
+      if (!rules.fields.length) {
+        throw new StoreRequestError(
+          "platform_rules_unrecognized",
+          "The current SHEIN women-shoes or women-apparel publishing fields could not be identified reliably.",
+          409,
+        );
+      }
+      return rules;
+    },
+    readCategories: async (input) => {
+      const page = await connectedPublishingPage(activeSessions, browserSessions, input);
+      const catalog = await page.evaluate(sheinCategoryCatalogScript());
+      const normalized = normalizeCategoryCatalog(
+        catalog as Record<string, unknown>,
+        SHEIN_CATEGORY_CATALOG_PARSER_VERSION,
+      );
+      if (!normalized.categories.length) {
+        throw new StoreRequestError(
+          "platform_category_catalog_unrecognized",
+          "The current SHEIN publishing page category tree could not be read.",
+          409,
+        );
+      }
+      return normalized;
+    },
+    fillAndVerify: async (input) => {
+      let page: Page;
+      try {
+        page = await connectedPublishingPage(activeSessions, browserSessions, input);
+      } catch (error) {
+        return {
+          state: "connection_required",
+          verified: false,
+          reason: error instanceof Error ? error.message : "The SHEIN store session needs login.",
+        };
+      }
+      await selectCategory(page, input.categoryId);
+      const filled = await page.evaluate(fillAndVerifySheinForm, publicationPayload(input.categoryId, input.content));
+      const mismatches = Array.isArray(filled.mismatches) ? filled.mismatches : [];
+      const mediaPaths = publicationMediaPaths(input.content);
+      if (!mediaPaths.length) mismatches.push("At least one local product image is required.");
+      else {
+        const attached = new Set(filled.attachedMedia);
+        const missing = mediaPaths.filter((path) => !attached.has(basename(path)));
+        if (missing.length) {
+          const upload = page.locator("input[type=file]").first();
+          if (!await upload.count()) mismatches.push("media-upload");
+          else {
+            await upload.setInputFiles(missing);
+            await page.waitForTimeout(300);
+            const observed = new Set(await page.evaluate(readAttachedMediaNames));
+            if (missing.some((path) => !observed.has(basename(path)))) mismatches.push("media-upload");
+          }
+        }
+      }
+      const colorAssignments = publicationMediaColorAssignments(input.content);
+      if (colorAssignments.length) {
+        mismatches.push(...await page.evaluate(associateSheinMediaColors, colorAssignments));
+      }
+      if (mismatches.length) {
+        return { state: "mismatch", verified: false, mismatches: [...new Set(mismatches)] };
+      }
+      verifiedAttempts.set(input.attemptId, { page, content: input.content });
+      if (input.visible) await page.bringToFront();
+      return { state: "verified", verified: true };
+    },
+    submit: async (input) => {
+      const verified = verifiedAttempts.get(input.attemptId);
+      if (!verified) return {
+        state: "result_unknown",
+        reason: "The SHEIN form has not been verified for this publication attempt.",
+      };
+      const mismatches = await verified.page.evaluate(verifyCriticalSheinFields, criticalPayload(verified.content));
+      if (mismatches.length) return {
+        state: "result_unknown",
+        reason: `SHEIN values changed before submission: ${mismatches.join(", ")}`,
+      };
+      const button = verified.page.getByRole("button", { name: /^(发布|提交|确认发布|publish|submit)$/i }).first();
+      if (!await button.count()) return {
+        state: "result_unknown",
+        reason: "The SHEIN submit button could not be identified.",
+      };
+      verifiedAttempts.delete(input.attemptId);
+      await button.click();
+      await verified.page.waitForTimeout(500);
+      return observeSheinPublication(verified.page.url(), await verified.page.locator("body").innerText().catch(() => ""));
+    },
+    syncStatus: async (input) => {
+      const context = await activeContext(activeSessions, browserSessions, input);
+      const page = context.pages()[0] ?? await context.newPage();
+      return observeSheinPublication(page.url(), await page.locator("body").innerText().catch(() => ""));
+    },
+    closeAll: async () => {
+      await Promise.all([...activeSessions.values()].map(({ context }) => context.close()));
+      activeSessions.clear();
+      verifiedAttempts.clear();
+    },
+  };
+}
+
+async function connectedPublishingPage(
+  activeSessions: Map<string, ActiveSession>,
+  browserSessions: StoreBrowserSessions,
+  input: StoreBrowserInput,
+): Promise<Page> {
+  const context = await activeContext(activeSessions, browserSessions, input);
+  const page = context.pages()[0] ?? await context.newPage();
+  await page.goto(sheinSellerHomeUrl, { waitUntil: "domcontentloaded" });
+  const status = await expectedStoreStatus(page, input.platformStoreId);
+  if (status !== "connected") {
+    throw new StoreRequestError(
+      status === "store_mismatch" ? "store_identity_mismatch" : "store_connection_required",
+      status === "store_mismatch"
+        ? "The open SHEIN session belongs to a different store."
+        : "The SHEIN store session needs login.",
+      409,
+    );
+  }
+  await page.getByText("商品", { exact: true }).first().click();
+  await page.waitForTimeout(300);
+  await page.getByText("商品发布", { exact: true }).first().click();
+  await page.waitForTimeout(800);
+  return page;
+}
+
+async function selectCategory(page: Page, categoryId: string): Promise<void> {
+  const escaped = categoryId.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+  const category = page.locator(`[data-category-id="${escaped}"]`).first();
+  if (await category.count()) {
+    await category.click();
+    await page.waitForTimeout(500);
+  }
+}
+
+function extractSheinRules(categoryId: string) {
+  const visible = (element: Element) => {
+    const html = element as HTMLElement;
+    return Boolean(html.offsetWidth || html.offsetHeight || html.getClientRects().length);
+  };
+  const labelOf = (element: Element) => {
+    const id = element.getAttribute("id");
+    const explicit = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : null;
+    return (explicit?.textContent || element.closest("label")?.textContent ||
+      element.getAttribute("aria-label") || element.getAttribute("placeholder") || "").trim();
+  };
+  const controls = [...document.querySelectorAll("input,textarea,select,[contenteditable=true]")]
+    .filter(visible);
+  const fields = controls.flatMap((element) => {
+    const input = element as HTMLInputElement;
+    const label = labelOf(element);
+    const id = element.getAttribute("data-field-id") || element.getAttribute("name") || input.id;
+    if (!id || !label) return [];
+    const select = element instanceof HTMLSelectElement ? element : undefined;
+    const optionItems = select ? [...select.options].flatMap((option) => {
+      const optionId = option.value || option.textContent?.trim();
+      const optionLabel = option.textContent?.trim();
+      return optionId && optionLabel ? [{ id: optionId, label: optionLabel }] : [];
+    }) : [];
+    const control = element instanceof HTMLTextAreaElement ? "textarea"
+      : select ? "select"
+        : input.type === "number" ? "number"
+          : input.type === "radio" ? "radio"
+            : input.type === "checkbox" ? "checkbox" : "text";
+    const numeric = (value: string | null) => value && Number.isFinite(Number(value))
+      ? Number(value) : undefined;
+    const minimum = numeric(input.getAttribute("min"));
+    const maximum = numeric(input.getAttribute("max"));
+    const step = input.getAttribute("step") === "any" ? undefined : numeric(input.getAttribute("step"));
+    const constraints = {
+      ...(input.minLength >= 0 ? { minLength: input.minLength } : {}),
+      ...(input.maxLength >= 0 ? { maxLength: input.maxLength } : {}),
+      ...(minimum !== undefined ? { minimum } : {}),
+      ...(maximum !== undefined ? { maximum } : {}),
+      ...(step !== undefined ? { step } : {}),
+      ...(input.pattern ? { pattern: input.pattern } : {}),
+    };
+    return [{
+      id, label, control,
+      required: input.required || input.getAttribute("aria-required") === "true" || /\*|必填|required/i.test(label),
+      ...(optionItems.length ? {
+        options: optionItems.map((option) => option.id),
+        optionLabels: Object.fromEntries(optionItems.map((option) => [option.id, option.label])),
+      } : {}),
+      ...(Object.keys(constraints).length ? { constraints } : {}),
+    }];
+  });
+  const categories = [...document.querySelectorAll("[data-category-id]")].flatMap((node) => {
+    const id = node.getAttribute("data-category-id")?.trim();
+    const label = node.textContent?.trim();
+    return id && label ? [{ id, label }] : [];
+  });
+  if (!categories.some((category) => category.id === categoryId)) {
+    const selected = document.querySelector("[data-category-id][aria-selected=true], [data-category-id].selected");
+    const label = selected?.textContent?.trim();
+    if (label) categories.push({ id: categoryId, label });
+  }
+  const axis = (pattern: RegExp, id: string, label: string) => {
+    const control = controls.find((element) => pattern.test(labelOf(element)));
+    if (!(control instanceof HTMLSelectElement)) return undefined;
+    return {
+      id, label,
+      options: [...control.options].flatMap((option) =>
+        option.value && option.textContent?.trim()
+          ? [{ id: option.value, label: option.textContent.trim() }]
+          : []),
+    };
+  };
+  const variantAxes = [axis(/颜色|color/i, "color", "Color"), axis(/尺码|size/i, "size", "Size")]
+    .filter((item): item is NonNullable<typeof item> => Boolean(item));
+  const pageText = document.body?.innerText || "";
+  const dimensions = /(\d{3,5})\s*[x×*]\s*(\d{3,5})\s*(?:px|像素)?/i.exec(pageText);
+  const maximumCount = /(?:最多|不超过|max(?:imum)?)\s*(\d{1,2})\s*(?:张|幅|个|images?)/i.exec(pageText)?.[1];
+  return {
+    categories,
+    fields,
+    variantAxes,
+    media: {
+      ...(dimensions ? { minimumWidth: Number(dimensions[1]), minimumHeight: Number(dimensions[2]) } : {}),
+      ...(maximumCount ? { maximumCount: Number(maximumCount) } : {}),
+    },
+  };
+}
+
+interface SheinPublicationPayload {
+  categoryId: string;
+  title: string;
+  description: string;
+  productCode: string;
+  dynamicFields: Record<string, unknown>;
+  defaults: Record<string, unknown>;
+  variantAxes: Array<Record<string, unknown>>;
+  skus: Array<Record<string, unknown>>;
+}
+
+function publicationPayload(categoryId: string, content: unknown): SheinPublicationPayload {
+  const publication = browserRecord(content);
+  return {
+    categoryId,
+    title: browserString(browserRecord(publication.title).value) ?? "",
+    description: browserString(browserRecord(publication.description).value) ?? "",
+    productCode: browserString(browserRecord(publication.productCode).value) ?? "",
+    dynamicFields: browserRecord(publication.dynamicFields),
+    defaults: browserRecord(publication.defaults),
+    variantAxes: Array.isArray(publication.variantAxes)
+      ? publication.variantAxes.filter((item): item is Record<string, unknown> =>
+        Boolean(item) && typeof item === "object")
+      : [],
+    skus: Array.isArray(publication.skus)
+      ? publication.skus.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+      : [],
+  };
+}
+
+function fillAndVerifySheinForm(payload: SheinPublicationPayload) {
+  const normalize = (value: unknown) => String(value ?? "").trim().toLowerCase().replace(/\s+/g, "");
+  const visible = (element: Element) => {
+    const html = element as HTMLElement;
+    return Boolean(html.offsetWidth || html.offsetHeight || html.getClientRects().length);
+  };
+  const labelOf = (element: Element) => {
+    const id = element.getAttribute("id");
+    const explicit = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : null;
+    return (explicit?.textContent || element.closest("label")?.textContent ||
+      element.getAttribute("aria-label") || element.getAttribute("placeholder") || "").trim();
+  };
+  const controls = [...document.querySelectorAll("input,textarea,select,[contenteditable=true]")]
+    .filter(visible) as Array<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | HTMLElement>;
+  const find = (keys: string[], rootControls = controls) => rootControls.find((element) => keys.some((key) =>
+    [element.id, element.getAttribute("name"), element.getAttribute("data-field-id"), labelOf(element)]
+      .some((candidate) => normalize(candidate).includes(normalize(key)))));
+  const readValue = (element: typeof controls[number]) => element.isContentEditable
+    ? element.textContent : (element as HTMLInputElement).value;
+  const setValue = (element: typeof controls[number] | undefined, value: unknown) => {
+    if (!element) return false;
+    let expected = String(value ?? "");
+    if (element instanceof HTMLSelectElement) {
+      const option = [...element.options].find((candidate) =>
+        normalize(candidate.value) === normalize(value) || normalize(candidate.textContent) === normalize(value));
+      if (!option) return false;
+      element.value = option.value;
+      expected = option.value;
+    } else if (element.isContentEditable) element.textContent = expected;
+    else (element as HTMLInputElement).value = expected;
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+    element.dispatchEvent(new Event("change", { bubbles: true }));
+    return normalize(readValue(element)) === normalize(expected);
+  };
+  const mismatches: string[] = [];
+  if (!payload.title || !setValue(find(["商品标题", "标题", "producttitle", "title"]), payload.title)) mismatches.push("title");
+  if (!payload.description || !setValue(find(["商品描述", "描述", "description"]), payload.description)) mismatches.push("description");
+  if (payload.productCode && !setValue(find(["货号", "productcode"]), payload.productCode)) mismatches.push("productCode");
+  for (const [id, rawField] of Object.entries(payload.dynamicFields)) {
+    const field = rawField && typeof rawField === "object" ? rawField as Record<string, unknown> : {};
+    const value = "value" in field ? field.value : rawField;
+    if (value !== "" && value != null && !setValue(find([id]), value === "no-brand" ? "无品牌" : value)) {
+      mismatches.push(`field:${id}`);
+    }
+  }
+  for (const [id, value] of Object.entries(payload.defaults)) {
+    if (value !== "" && value != null && !setValue(find([id]), value)) mismatches.push(`default:${id}`);
+  }
+  const enabledSkus = payload.skus.filter((sku) => sku.enabled === true);
+  for (const axis of payload.variantAxes) {
+    const axisCode = String(axis.axisCode ?? "unknown");
+    const platformAttributeId = typeof axis.platformAttributeId === "string" ? axis.platformAttributeId : "";
+    const values = Array.isArray(axis.values) ? axis.values.filter((item): item is Record<string, unknown> =>
+      Boolean(item) && typeof item === "object") : [];
+    if (!platformAttributeId || !values.length) {
+      mismatches.push(`variant-axis:${axisCode}`);
+      continue;
+    }
+    const selectedValues = new Set(enabledSkus.flatMap((sku) => Array.isArray(sku.selections)
+      ? sku.selections.flatMap((selection) => {
+        const item = selection && typeof selection === "object" ? selection as Record<string, unknown> : {};
+        return item.axisCode === axisCode && typeof item.valueId === "string" ? [item.valueId] : [];
+      })
+      : []));
+    for (const value of values.filter((item) => selectedValues.has(String(item.valueId ?? "")))) {
+      const valueId = String(value.valueId ?? "unknown");
+      const platformValueId = typeof value.platformValueId === "string" ? value.platformValueId : "";
+      if (!platformValueId) {
+        mismatches.push(`variant-value:${axisCode}:${valueId}`);
+        continue;
+      }
+      const escaped = CSS.escape(platformValueId);
+      const option = document.querySelector(
+        `[data-value-id="${escaped}"],[data-option-id="${escaped}"],input[value="${escaped}"]`,
+      ) as HTMLInputElement | null;
+      if (!option) {
+        mismatches.push(`variant-option:${axisCode}:${valueId}`);
+        continue;
+      }
+      const selected = option.checked || option.getAttribute("aria-checked") === "true" ||
+        option.getAttribute("aria-selected") === "true" || option.classList.contains("selected");
+      if (!selected) option.click();
+    }
+  }
+  const rows = [...document.querySelectorAll("[data-store-sku],tbody tr")].filter(visible);
+  enabledSkus.forEach((sku, index) => {
+    const storeSku = String(sku.storeSku ?? "");
+    const row = rows.find((candidate) => candidate.getAttribute("data-store-sku") === storeSku) ?? rows[index];
+    if (!row) { mismatches.push(`sku:${storeSku}`); return; }
+    const rowControls = [...row.querySelectorAll("input,select")] as typeof controls;
+    const price = sku.price && typeof sku.price === "object"
+      ? (sku.price as Record<string, unknown>).amount : undefined;
+    if (!setValue(find(["sku", "商家编码"], rowControls), storeSku)) mismatches.push(`sku:${storeSku}`);
+    if (!setValue(find(["price", "价格"], rowControls), price)) mismatches.push(`price:${storeSku}`);
+    if (!setValue(find(["inventory", "stock", "库存"], rowControls), sku.inventory)) mismatches.push(`inventory:${storeSku}`);
+  });
+  const attachedMedia = [...document.querySelectorAll("[data-filename],[data-file-name],img[alt],img[title]")]
+    .flatMap((element) => [element.getAttribute("data-filename"), element.getAttribute("data-file-name"),
+      element.getAttribute("alt"), element.getAttribute("title")])
+    .flatMap((value) => value ? [String(value).split(/[\\/]/).pop() ?? value] : []);
+  return { verified: mismatches.length === 0, mismatches, attachedMedia };
+}
+
+function criticalPayload(content: unknown) {
+  const publication = publicationPayload("", content);
+  return {
+    title: publication.title,
+    dynamicFields: publication.dynamicFields,
+    skus: publication.skus,
+  };
+}
+
+function verifyCriticalSheinFields(payload: ReturnType<typeof criticalPayload>) {
+  const normalize = (value: unknown) => String(value ?? "").trim().toLowerCase().replace(/\s+/g, "");
+  const labelOf = (element: Element) => (element.getAttribute("data-field-id") || element.getAttribute("name") ||
+    element.getAttribute("aria-label") || element.getAttribute("placeholder") || "").trim();
+  const controls = [...document.querySelectorAll("input,textarea,select,[contenteditable=true]")] as Array<HTMLElement>;
+  const find = (keys: string[], root = controls) => root.find((element) => keys.some((key) =>
+    [element.id, labelOf(element)].some((candidate) => normalize(candidate).includes(normalize(key)))));
+  const valueOf = (element: HTMLElement | undefined) => element?.isContentEditable
+    ? element.textContent : (element as HTMLInputElement | undefined)?.value;
+  const mismatches: string[] = [];
+  if (normalize(valueOf(find(["商品标题", "标题", "producttitle", "title"]))) !== normalize(payload.title)) {
+    mismatches.push("title");
+  }
+  for (const [id, rawField] of Object.entries(payload.dynamicFields)) {
+    const field = rawField && typeof rawField === "object" ? rawField as Record<string, unknown> : {};
+    const expected = "value" in field ? field.value : rawField;
+    if (expected !== "" && expected != null &&
+      normalize(valueOf(find([id]))) !== normalize(expected === "no-brand" ? "无品牌" : expected)) {
+      mismatches.push(`field:${id}`);
+    }
+  }
+  const rows = [...document.querySelectorAll("[data-store-sku],tbody tr")] as HTMLElement[];
+  payload.skus.filter((sku) => sku.enabled === true).forEach((sku, index) => {
+    const storeSku = String(sku.storeSku ?? "");
+    const row = rows.find((candidate) => candidate.getAttribute("data-store-sku") === storeSku) ?? rows[index];
+    if (!row) { mismatches.push(`sku:${storeSku}`); return; }
+    const rowControls = [...row.querySelectorAll("input,select")] as HTMLElement[];
+    const price = sku.price && typeof sku.price === "object"
+      ? (sku.price as Record<string, unknown>).amount : undefined;
+    if (normalize(valueOf(find(["price", "价格"], rowControls))) !== normalize(price)) mismatches.push(`price:${storeSku}`);
+    if (normalize(valueOf(find(["inventory", "stock", "库存"], rowControls))) !== normalize(sku.inventory)) {
+      mismatches.push(`inventory:${storeSku}`);
+    }
+  });
+  return mismatches;
+}
+
+function publicationMediaPaths(content: unknown): string[] {
+  const media = browserRecord(content).media;
+  if (!Array.isArray(media)) return [];
+  return [...new Set(media.flatMap((item) => {
+    const path = browserString(browserRecord(item).assetRef);
+    return path ? [path] : [];
+  }))];
+}
+
+function publicationMediaColorAssignments(
+  content: unknown,
+): Array<{ fileName: string; colorValueId: string }> {
+  const media = browserRecord(content).media;
+  if (!Array.isArray(media)) return [];
+  return media.flatMap((item) => {
+    const assetRef = browserString(browserRecord(item).assetRef);
+    const colorValueId = browserString(browserRecord(item).colorValueId);
+    return assetRef && colorValueId ? [{ fileName: basename(assetRef), colorValueId }] : [];
+  });
+}
+
+function readAttachedMediaNames(): string[] {
+  return [...document.querySelectorAll("[data-filename],[data-file-name],img[alt],img[title]")]
+    .flatMap((element) => [element.getAttribute("data-filename"), element.getAttribute("data-file-name"),
+      element.getAttribute("alt"), element.getAttribute("title")])
+    .flatMap((value) => value ? [String(value).split(/[\\/]/).pop() ?? value] : []);
+}
+
+function associateSheinMediaColors(
+  assignments: Array<{ fileName: string; colorValueId: string }>,
+): string[] {
+  const mismatches: string[] = [];
+  for (const assignment of assignments) {
+    const media = [...document.querySelectorAll("[data-filename],[data-file-name],img[alt],img[title]")]
+      .find((element) => [element.getAttribute("data-filename"), element.getAttribute("data-file-name"),
+        element.getAttribute("alt"), element.getAttribute("title")]
+        .some((value) => value?.includes(assignment.fileName)));
+    const card = media?.closest("[data-media-item],li,article,div");
+    if (!card) { mismatches.push(`media:${assignment.fileName}`); continue; }
+    const escaped = CSS.escape(assignment.colorValueId);
+    const option = card.querySelector(
+      `[data-value-id="${escaped}"],[data-option-id="${escaped}"],input[value="${escaped}"]`,
+    ) as HTMLInputElement | null;
+    if (!option) { mismatches.push(`media-color:${assignment.fileName}`); continue; }
+    const selected = option.checked || option.getAttribute("aria-checked") === "true" ||
+      option.getAttribute("aria-selected") === "true";
+    if (!selected) option.click();
+  }
+  return mismatches;
+}
+
+function observeSheinPublication(_url: string, bodyText: string): PlatformPublicationObservation {
+  const platformProductId = /(?:SPU|商品ID|product\s*id)\s*[:：#]?\s*([A-Za-z0-9_-]{5,})/i.exec(bodyText)?.[1];
+  if (/审核拒绝|已拒绝|rejected/i.test(bodyText)) return { state: "rejected", ...(platformProductId ? { platformProductId } : {}) };
+  if (/发布成功|已上架|销售中|published/i.test(bodyText)) return { state: "published", ...(platformProductId ? { platformProductId } : {}) };
+  if (/审核中|处理中|待审核|processing/i.test(bodyText)) return { state: "platform_processing", ...(platformProductId ? { platformProductId } : {}) };
+  return bodyText ? { state: "result_unknown", ...(platformProductId ? { platformProductId } : {}) } : { state: "not_found" };
+}
+
+function browserRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function browserString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+async function activeContext(
+  activeSessions: Map<string, ActiveSession>, browserSessions: StoreBrowserSessions, input: StoreBrowserInput,
+): Promise<BrowserContext> {
+  const existing = activeSessions.get(input.storeId);
+  if (existing) {
+    if (existing.profileDirectory !== input.profileDirectory) {
+      throw new Error("A store cannot switch browser profiles while its browser is open.");
+    }
+    return existing.context;
+  }
+  const context = await browserSessions.openPersistentContext({
+    profileDirectory: input.profileDirectory,
+    fingerprintSeed: fingerprintSeed(input.platformStoreId),
+    visible: input.visible,
+  });
+  activeSessions.set(input.storeId, { context, profileDirectory: input.profileDirectory });
+  return context;
+}
+
+async function waitForExpectedStore(page: Page, platformStoreId: string): Promise<"connected" | "needs_login" | "store_mismatch"> {
+  const waitMs = Number(process.env.STORE_LOGIN_WAIT_MS ?? 120_000);
+  const deadline = Date.now() + Math.max(0, waitMs);
+  let status = await expectedStoreStatus(page, platformStoreId);
+  while (status !== "connected" && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    status = await expectedStoreStatus(page, platformStoreId);
+  }
+  return status;
+}
+
+async function expectedStoreStatus(page: Page, platformStoreId: string): Promise<"connected" | "needs_login" | "store_mismatch"> {
+  const hostname = new URL(page.url()).hostname;
+  if (hostname === "sso.geiwohuo.com") return "needs_login";
+  const bodyText = await page.locator("body").innerText().catch(() => "");
+  if (bodyText.includes(platformStoreId)) return "connected";
+  return hostname === "www.geiwohuo.com" || hostname.endsWith(".sheincorp.cn") ? "store_mismatch" : "needs_login";
+}
+
+function showPublishingNotice(input: { platformStoreId: string; title: string }): void {
+  const browserDocument = (globalThis as unknown as { document: {
+    getElementById(id: string): { remove(): void } | null;
+    createElement(tag: string): { id: string; textContent: string | null; style: Record<string, string> };
+    body: { append(element: unknown): void };
+  } }).document;
+  const id = "commerce-assistant-publishing-notice";
+  const existing = browserDocument.getElementById(id);
+  existing?.remove();
+  const notice = browserDocument.createElement("div");
+  notice.id = id;
+  notice.textContent = `店铺 ${input.platformStoreId}：请发布商品「${input.title}」`;
+  Object.assign(notice.style, {
+    position: "fixed", zIndex: "2147483647", top: "16px", left: "50%", transform: "translateX(-50%)",
+    padding: "12px 20px", borderRadius: "999px", background: "#351b35", color: "white", fontSize: "14px",
+  });
+  browserDocument.body.append(notice);
+}

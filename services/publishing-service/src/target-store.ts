@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { rmSync } from "node:fs";
@@ -8,7 +8,9 @@ import type {
   TargetPlatform,
 } from "./publishing-browser.js";
 import { addSqliteColumnIfMissing } from "@commerce/service-runtime";
+import { refreshDraftStatuses } from "./publishing-drafts.js";
 import { hashJson } from "./json-hash.js";
+import type { StoreServiceClient } from "./store-service-client.js";
 
 export class PublishingRequestError extends Error {
   constructor(
@@ -26,6 +28,7 @@ export function migrateTargetStores(database: DatabaseSync): void {
       store_id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       platform TEXT NOT NULL CHECK (platform IN ('aliexpress-global', 'shein-us-marketplace')),
+      platform_store_id TEXT,
       connection_status TEXT NOT NULL DEFAULT 'not_connected',
       submission_mode TEXT NOT NULL DEFAULT 'manual',
       defaults_json TEXT NOT NULL DEFAULT '{}',
@@ -52,6 +55,12 @@ export function migrateTargetStores(database: DatabaseSync): void {
   addSqliteColumnIfMissing(database, "target_stores", "lease_owner", "TEXT");
   addSqliteColumnIfMissing(database, "target_stores", "lease_expires_at", "TEXT");
   addSqliteColumnIfMissing(database, "target_stores", "defaults_json", "TEXT NOT NULL DEFAULT '{}'");
+  addSqliteColumnIfMissing(database, "target_stores", "platform_store_id", "TEXT");
+  database.exec(`
+    UPDATE target_stores SET platform_store_id = store_id WHERE platform_store_id IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS target_stores_platform_identity_unique
+      ON target_stores(platform, platform_store_id);
+  `);
 }
 
 export function createTargetStore(
@@ -59,15 +68,31 @@ export function createTargetStore(
   body: unknown,
   idempotencyKey: string,
   now: Date,
+  storeId = randomUUID(),
 ) {
-  const input = body as { name?: unknown; platform?: unknown };
+  const input = body as { name?: unknown; platform?: unknown; platformStoreId?: unknown };
   if (typeof input?.name !== "string" || !input.name.trim()) {
     throw new PublishingRequestError("invalid_request", "Store name is required.", 400);
   }
   if (input.platform !== "aliexpress-global" && input.platform !== "shein-us-marketplace") {
     throw new PublishingRequestError("invalid_target_platform", "Choose a supported target platform.", 422);
   }
-  const requestHash = hashJson({ name: input.name.trim(), platform: input.platform });
+  if (input.platform === "shein-us-marketplace" &&
+    (typeof input.platformStoreId !== "string" || !input.platformStoreId.trim())) {
+    throw new PublishingRequestError(
+      "platform_store_id_required",
+      "SHEIN store ID is required.",
+      400,
+    );
+  }
+  const platformStoreId = typeof input.platformStoreId === "string" && input.platformStoreId.trim()
+    ? input.platformStoreId.trim()
+    : null;
+  const requestHash = hashJson({
+    name: input.name.trim(),
+    platform: input.platform,
+    platformStoreId,
+  });
   const existing = database.prepare(`
     SELECT request_hash AS requestHash, store_id AS storeId
     FROM target_store_idempotency WHERE idempotency_key = ?
@@ -78,12 +103,22 @@ export function createTargetStore(
     }
     return { storeId: existing.storeId, idempotent: true };
   }
-  const storeId = randomUUID();
   database.exec("BEGIN IMMEDIATE;");
   try {
+    if (platformStoreId && database.prepare(`
+      SELECT 1 FROM target_stores WHERE platform = ? AND platform_store_id = ?
+    `).get(input.platform, platformStoreId)) {
+      throw new PublishingRequestError(
+        "platform_store_id_exists",
+        "This platform store ID has already been added.",
+        409,
+      );
+    }
     database.prepare(`
-      INSERT INTO target_stores (store_id, name, platform, created_at) VALUES (?, ?, ?, ?)
-    `).run(storeId, input.name.trim(), input.platform, now.toISOString());
+      INSERT INTO target_stores (
+        store_id, name, platform, platform_store_id, created_at
+      ) VALUES (?, ?, ?, ?, ?)
+    `).run(storeId, input.name.trim(), input.platform, platformStoreId ?? storeId, now.toISOString());
     database.prepare(`
       INSERT INTO target_store_idempotency (idempotency_key, request_hash, store_id)
       VALUES (?, ?, ?)
@@ -98,7 +133,8 @@ export function createTargetStore(
 
 export function listTargetStores(database: DatabaseSync) {
   return (database.prepare(`
-    SELECT store_id AS storeId, name, platform, connection_status AS connectionStatus,
+    SELECT store_id AS storeId, name, platform, platform_store_id AS platformStoreId,
+      connection_status AS connectionStatus,
       submission_mode AS submissionMode, defaults_json AS defaultsJson,
       created_at AS createdAt
     FROM target_stores ORDER BY created_at DESC, rowid DESC
@@ -113,18 +149,28 @@ export function setTargetStoreDefaults(
   body: unknown,
 ) {
   const input = body as Record<string, unknown>;
-  const required = [
+  const keys = [
     "shipFrom", "warehouse", "currency", "logisticsTemplate", "serviceTemplate",
   ] as const;
-  if (!input || typeof input !== "object" ||
-    required.some((key) => typeof input[key] !== "string" || !input[key])) {
+  // 只保存调用方明确给出的项：不同平台/类目用到的发布配置不同，
+  // 例如 SHEIN 半托管只用到币种和仓库，物流模板和服务模板留空即可。
+  const provided = keys.filter((key) => input?.[key] !== undefined);
+  if (!input || typeof input !== "object" || !provided.length ||
+    provided.some((key) => typeof input[key] !== "string")) {
     throw new PublishingRequestError(
       "invalid_store_defaults",
-      "Provide ship-from, warehouse, currency, logistics and service template defaults.",
+      "Provide at least one publishing default as a string.",
       400,
     );
   }
-  const defaults = Object.fromEntries(required.map((key) => [key, input[key]]));
+  const existing = database.prepare(
+    "SELECT defaults_json AS defaultsJson FROM target_stores WHERE store_id = ?",
+  ).get(storeId) as { defaultsJson: string } | undefined;
+  const current = existing ? JSON.parse(existing.defaultsJson) as Record<string, unknown> : {};
+  const defaults = {
+    ...current,
+    ...Object.fromEntries(provided.map((key) => [key, String(input[key]).trim()])),
+  };
   const result = database.prepare(`
     UPDATE target_stores SET defaults_json = ? WHERE store_id = ?
   `).run(JSON.stringify(defaults), storeId);
@@ -143,18 +189,32 @@ export function deleteTargetStore(
   dataDir: string,
   storeId: string,
 ): void {
-  if (!database.prepare("SELECT 1 FROM target_stores WHERE store_id = ?").get(storeId)) {
-    throw new PublishingRequestError("not_found", "The target store does not exist.", 404);
-  }
-  if (database.prepare("SELECT 1 FROM placement_tasks WHERE store_id = ? LIMIT 1").get(storeId)) {
-    throw new PublishingRequestError(
-      "store_has_publishing_history",
-      "A store with publishing history cannot be deleted.",
-      409,
-    );
-  }
+  const store = ensureTargetStoreCanBeDeleted(database, storeId);
   database.exec("BEGIN IMMEDIATE;");
   try {
+    // 店铺被删除后这些发布领域数据已经没有归属，按依赖顺序一并清理，
+    // 否则预发布记录会留下悬空引用，店铺也就永远删不掉。
+    database.prepare(`
+      DELETE FROM ai_suggestions WHERE draft_id IN (
+        SELECT d.draft_id FROM publishing_drafts d
+        JOIN placement_tasks t ON t.task_id = d.task_id
+        WHERE t.store_id = ?
+      )
+    `).run(storeId);
+    database.prepare(`
+      DELETE FROM draft_revisions WHERE draft_id IN (
+        SELECT d.draft_id FROM publishing_drafts d
+        JOIN placement_tasks t ON t.task_id = d.task_id
+        WHERE t.store_id = ?
+      )
+    `).run(storeId);
+    database.prepare("DELETE FROM store_media WHERE store_id = ?").run(storeId);
+    database.prepare(`
+      DELETE FROM publishing_drafts WHERE task_id IN (
+        SELECT task_id FROM placement_tasks WHERE store_id = ?
+      )
+    `).run(storeId);
+    database.prepare("DELETE FROM placement_tasks WHERE store_id = ?").run(storeId);
     database.prepare("DELETE FROM store_category_mappings WHERE store_id = ?").run(storeId);
     database.prepare("DELETE FROM platform_rule_versions WHERE store_id = ?").run(storeId);
     database.prepare("DELETE FROM target_store_idempotency WHERE store_id = ?").run(storeId);
@@ -164,7 +224,25 @@ export function deleteTargetStore(
     database.exec("ROLLBACK;");
     throw error;
   }
-  rmSync(join(dataDir, "profiles", storeId), { recursive: true, force: true });
+  rmSync(
+    targetStoreProfileDirectory(dataDir, store.platform, store.platformStoreId, storeId),
+    { recursive: true, force: true },
+  );
+}
+
+export function ensureTargetStoreCanBeDeleted(database: DatabaseSync, storeId: string) {
+  const store = getStore(database, storeId);
+  const submitted = database.prepare(`
+    SELECT COUNT(*) AS count FROM publication_attempts WHERE store_id = ?
+  `).get(storeId) as { count: number };
+  if (Number(submitted.count) > 0) {
+    throw new PublishingRequestError(
+      "store_has_publishing_history",
+      `This store already has ${Number(submitted.count)} publication attempt(s); delete them before removing the store.`,
+      409,
+    );
+  }
+  return store;
 }
 
 export async function connectTargetStore(
@@ -173,29 +251,61 @@ export async function connectTargetStore(
   adapters: PublishingAdapters,
   storeId: string,
   now = new Date(),
+  storeService?: StoreServiceClient,
 ) {
   const store = getStore(database, storeId);
   const status = await withTargetStoreProfile(database, storeId, now, () =>
     adapters[store.platform].connect({
       storeId,
-      profileDirectory: join(dataDir, "profiles", storeId),
+      platformStoreId: store.platformStoreId,
+      profileDirectory: targetStoreProfileDirectory(
+        dataDir, store.platform, store.platformStoreId, storeId,
+      ),
       visible: true,
       maxPages: 2,
     }));
+  if (status === "store_mismatch") {
+    database.prepare(`
+      UPDATE target_stores SET connection_status = 'needs_login' WHERE store_id = ?
+    `).run(storeId);
+    await mirrorStoreConnection(storeService, storeId, "needs_login");
+    throw new PublishingRequestError(
+      "store_identity_mismatch",
+      "The logged-in SHEIN store does not match the configured store ID.",
+      409,
+    );
+  }
   database.prepare(`
     UPDATE target_stores SET connection_status = ? WHERE store_id = ?
   `).run(status, storeId);
+  await mirrorStoreConnection(storeService, storeId, status === "connected" ? "connected" : "needs_login");
   if (status === "connected") {
     database.prepare(`
       UPDATE placement_tasks SET status = 'awaiting_category'
       WHERE store_id = ? AND status = 'awaiting_connection'
     `).run(storeId);
     database.prepare(`
-      UPDATE publication_attempts SET status = 'queued'
+      UPDATE publication_attempts SET status = 'queued', execution_state = NULL,
+        next_attempt_at = NULL, locked_by = NULL, locked_at = NULL, heartbeat_at = NULL
       WHERE store_id = ? AND status = 'awaiting_connection'
     `).run(storeId);
   }
   return { storeId, status };
+}
+
+// 店铺管理页读的是店铺服务，而发布流程读的是本服务的 target_stores。登录只发生在这里，
+// 所以把结果回写给店铺服务，避免同一个店铺在两个页面显示不同状态。
+async function mirrorStoreConnection(
+  storeService: StoreServiceClient | undefined,
+  storeId: string,
+  status: "connected" | "needs_login",
+): Promise<void> {
+  if (!storeService) return;
+  try {
+    await storeService.setConnectionStatus(storeId, status);
+  } catch {
+    // 回写失败不影响本次登录结果；登录状态仍以发布服务为准，下次连接会再次尝试回写。
+  }
 }
 
 export async function readTargetStoreRules(
@@ -205,6 +315,7 @@ export async function readTargetStoreRules(
   storeId: string,
   categoryId: unknown,
   now: Date,
+  options: { scope?: "publication" | "catalog"; categoryLabel?: string } = {},
 ) {
   if (typeof categoryId !== "string" || !categoryId) {
     throw new PublishingRequestError("invalid_request", "Category ID is required.", 400);
@@ -216,8 +327,13 @@ export async function readTargetStoreRules(
   const rules = await withTargetStoreProfile(database, storeId, now, () =>
     adapters[store.platform].readRules({
       storeId,
+      platformStoreId: store.platformStoreId,
       categoryId,
-      profileDirectory: join(dataDir, "profiles", storeId),
+      profileDirectory: targetStoreProfileDirectory(
+        dataDir, store.platform, store.platformStoreId, storeId,
+      ),
+      ...(options.scope ? { scope: options.scope } : {}),
+      ...(options.categoryLabel ? { categoryLabel: options.categoryLabel } : {}),
       maxPages: 2,
     }));
   validateRules(rules, categoryId);
@@ -238,15 +354,13 @@ export async function readTargetStoreRules(
       contentHash, JSON.stringify(rules), now.toISOString(),
     );
     database.prepare(`
-      UPDATE publishing_drafts SET status = 'needs_input'
-      WHERE draft_id IN (
-        SELECT d.draft_id FROM publishing_drafts d
-        JOIN placement_tasks t ON t.task_id = d.task_id
-        WHERE t.store_id = ? AND t.category_id = ?
-          AND t.rule_version_id <> ?
-      )
-    `).run(storeId, categoryId, ruleVersionId);
+      UPDATE placement_tasks SET rule_version_id = ?
+      WHERE store_id = ? AND category_id = ? AND rule_version_id <> ?
+    `).run(ruleVersionId, storeId, categoryId, ruleVersionId);
   }
+  // 每次读到规则都按最新规则重判草稿状态：规则内容没变时草稿也可能已经可以发布，
+  // 一律保留旧的 needs_input 会让确认发布一直失败。
+  refreshDraftStatuses(database, storeId, categoryId);
   return { ruleVersionId, storeId, categoryId, contentHash, ...rules };
 }
 
@@ -314,13 +428,34 @@ export async function withTargetStoreProfile<T>(
 
 function getStore(database: DatabaseSync, storeId: string): {
   platform: TargetPlatform;
+  platformStoreId: string;
   status: string;
 } {
   const row = database.prepare(`
-    SELECT platform, connection_status AS status FROM target_stores WHERE store_id = ?
-  `).get(storeId) as { platform: TargetPlatform; status: string } | undefined;
+    SELECT platform, platform_store_id AS platformStoreId,
+      connection_status AS status FROM target_stores WHERE store_id = ?
+  `).get(storeId) as {
+    platform: TargetPlatform;
+    platformStoreId: string;
+    status: string;
+  } | undefined;
   if (!row) throw new PublishingRequestError("not_found", "The target store does not exist.", 404);
   return row;
+}
+
+export function targetStoreProfileDirectory(
+  dataDir: string,
+  platform: TargetPlatform,
+  platformStoreId: string,
+  storeId: string,
+): string {
+  if (platform !== "shein-us-marketplace") {
+    return join(dataDir, "profiles", storeId);
+  }
+  const safeId = /^[A-Za-z0-9_-]+$/.test(platformStoreId)
+    ? platformStoreId
+    : createHash("sha256").update(platformStoreId).digest("hex").slice(0, 16);
+  return join(dataDir, "profiles", `shein-${safeId}`);
 }
 
 function validateRules(rules: PlatformRuleSet, categoryId: string): void {
@@ -335,6 +470,20 @@ function validateRules(rules: PlatformRuleSet, categoryId: string): void {
   for (const field of rules.fields) {
     if (!field.id || ids.has(field.id)) {
       throw new PublishingRequestError("platform_rules_unrecognized", "Platform field IDs are invalid.", 422);
+    }
+    if (rules.parserVersion.startsWith("shein-women-shoes-") && (!field.label || !field.control)) {
+      throw new PublishingRequestError(
+        "platform_rules_unrecognized",
+        "SHEIN field labels and controls are required.",
+        422,
+      );
+    }
+    if (field.options && new Set(field.options).size !== field.options.length) {
+      throw new PublishingRequestError(
+        "platform_rules_unrecognized",
+        "Platform field options are invalid.",
+        422,
+      );
     }
     ids.add(field.id);
   }

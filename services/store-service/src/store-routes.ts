@@ -1,0 +1,375 @@
+import { sendJson, sendProblem, type LocalServiceExtension } from "@commerce/service-runtime";
+import type { BrowserProvider, StoreAdapter, StoreAdapters } from "./store-browser.js";
+import { createStoreLaneQueue } from "./store-lanes.js";
+import {
+  createStore, deleteStore, getActiveBrowserProvider, getBrowserSettings,
+  getStore, getStoreBrowserBinding, listStores, migrateStores,
+  setActiveBrowserProvider, setStoreBrowserBinding, setStoreConnectionStatus,
+  storeProfileDirectory, StoreRequestError,
+} from "./stores.js";
+
+interface Dependencies {
+  dataDir: string;
+  adapters: StoreAdapters;
+  providerAdapters: Partial<Record<BrowserProvider, StoreAdapters>>;
+  now: () => Date;
+}
+
+export function createStoreServiceExtension(dependencies: Dependencies): LocalServiceExtension {
+  const lanes = createStoreLaneQueue();
+  const availableProviders = (): BrowserProvider[] => [
+    ...(dependencies.providerAdapters.cloak ? ["cloak" as const] : []),
+    ...(dependencies.providerAdapters.ziniao ? ["ziniao" as const] : []),
+  ];
+  return {
+    migrateDatabase: migrateStores,
+    extendOpenApi: (document) => {
+      const paths = document.paths as Record<string, unknown>;
+      paths["/v1/stores"] = { get: { operationId: "listStores", responses: { "200": { description: "Stores" } } }, post: { operationId: "createStore", responses: { "201": { description: "Created" } } } };
+      paths["/v1/stores/{storeId}/connect"] = { post: { operationId: "connectStore", responses: { "200": { description: "Connected" } } } };
+      paths["/v1/stores/{storeId}/connection-status"] = { put: { operationId: "recordStoreConnectionStatus", responses: { "200": { description: "Connection status recorded" } } } };
+      paths["/v1/browser-settings"] = {
+        get: { operationId: "getBrowserSettings", responses: { "200": { description: "Browser settings" } } },
+        put: { operationId: "setBrowserSettings", responses: { "200": { description: "Browser settings updated" } } },
+      };
+      paths["/v1/browser-providers/ziniao/stores"] = { get: { operationId: "listZiniaoStores", responses: { "200": { description: "Bindable Ziniao stores" } } } };
+      paths["/v1/stores/{storeId}/browser-bindings/ziniao"] = { put: { operationId: "bindZiniaoStore", responses: { "200": { description: "Ziniao binding saved" } } } };
+      paths["/v1/stores/{storeId}/rules"] = { post: { operationId: "readStoreRules", responses: { "200": { description: "Platform rules" } } } };
+      paths["/v1/stores/{storeId}/category-catalog"] = { post: { operationId: "readStoreCategoryCatalog", responses: { "200": { description: "Platform category catalog" } } } };
+      paths["/v1/stores/{storeId}/publication-form"] = { post: { operationId: "fillStorePublicationForm", responses: { "200": { description: "Form result" } } } };
+      paths["/v1/stores/{storeId}/publication-submit"] = { post: { operationId: "submitStorePublication", responses: { "200": { description: "Submission result" } } } };
+      paths["/v1/stores/{storeId}/publication-status"] = { post: { operationId: "syncStorePublicationStatus", responses: { "200": { description: "Publication status" } } } };
+      paths["/v1/stores/{storeId}/browser-authorizations/{challengeId}/confirm"] = { post: { operationId: "confirmStoreBrowserAuthorization", responses: { "200": { description: "Browser authorization result" } } } };
+    },
+    handleRequest: async (request, response, database) => {
+      const url = new URL(request.url ?? "/", "http://store-service.local");
+      try {
+        if (request.method === "GET" && url.pathname === "/v1/stores") {
+          sendJson(response, 200, { items: await listStores(database) });
+          return true;
+        }
+        if (request.method === "GET" && url.pathname === "/v1/browser-settings") {
+          sendJson(response, 200, await getBrowserSettings(database, availableProviders()));
+          return true;
+        }
+        if (request.method === "PUT" && url.pathname === "/v1/browser-settings") {
+          const body = await readJson(request) as { activeProvider?: unknown };
+          // 探测目标 provider 的可用性属于机器级动作，先做，避免占用准入屏障。
+          if (body.activeProvider === "ziniao") {
+            const adapter = dependencies.providerAdapters.ziniao?.["shein-us-marketplace"];
+            if (!adapter?.listExternalStores) {
+              throw new StoreRequestError(
+                "browser_provider_unavailable", "Ziniao CLI or Bridge is unavailable.", 409,
+              );
+            }
+            await adapter.listExternalStores();
+          }
+          // 先抬起准入屏障：屏障之后到达的浏览器动作立即得到 provider-busy，
+          // 而不是排进旧 provider 的通道；已接纳的动作（含排队中的）会被等到结束。
+          lanes.beginProviderSwitch();
+          try {
+            await lanes.waitForAdmitted();
+            const previousProvider = await getActiveBrowserProvider(database);
+            const settings = await setActiveBrowserProvider(
+              database, body.activeProvider, availableProviders(), dependencies.now(),
+            );
+            if (previousProvider !== settings.activeProvider) {
+              await dependencies.providerAdapters[previousProvider]?.["shein-us-marketplace"]?.closeAll?.();
+            }
+            sendJson(response, 200, settings);
+          } finally {
+            lanes.endProviderSwitch();
+          }
+          return true;
+        }
+        if (request.method === "GET" && url.pathname === "/v1/browser-providers/ziniao/stores") {
+          const adapter = dependencies.providerAdapters.ziniao?.["shein-us-marketplace"];
+          if (!adapter?.listExternalStores) {
+            throw new StoreRequestError("browser_provider_unavailable", "Ziniao is unavailable.", 409);
+          }
+          sendJson(response, 200, { items: await adapter.listExternalStores() });
+          return true;
+        }
+        if (request.method === "POST" && url.pathname === "/v1/stores") {
+          const key = request.headers["idempotency-key"];
+          if (typeof key !== "string" || !key) throw new StoreRequestError("idempotency_key_required", "Provide Idempotency-Key.", 400);
+          const result = await createStore(database, await readJson(request), key, dependencies.now());
+          sendJson(response, result.idempotent ? 200 : 201, result);
+          return true;
+        }
+        const connect = /^\/v1\/stores\/([^/]+)\/connect$/.exec(url.pathname);
+        if (request.method === "POST" && connect) {
+          const store = await getStore(database, decodeURIComponent(connect[1]!));
+          const provider = await getActiveBrowserProvider(database);
+          const adapter = providerAdapter(dependencies, provider, store.platform);
+          const binding = provider === "ziniao"
+            ? await requireBinding(database, store.storeId, provider)
+            : undefined;
+          const status = await lanes.run(store.storeId, () => adapter.connect({
+            storeId: store.storeId,
+            platformStoreId: store.platformStoreId,
+            profileDirectory: storeProfileDirectory(dependencies.dataDir, store.platform, store.platformStoreId),
+            visible: true,
+            ...(binding ? {
+              externalStoreId: binding.externalStoreId,
+              externalStoreName: binding.externalStoreName,
+            } : {}),
+          }));
+          await setStoreConnectionStatus(database, store.storeId, status === "store_mismatch" ? "needs_login" : status);
+          if (status === "store_mismatch") {
+            // 打开的是别的店铺属于身份问题，不是登录问题：不能提示用户重新登录后重试。
+            sendProblem(response, problem(
+              "store_identity_mismatch",
+              "The logged-in SHEIN store does not match this store.",
+              409,
+              false,
+            ));
+          } else if (status !== "connected") {
+            sendProblem(response, problem("store_connection_needs_login", "Complete login in the visible browser.", 409, true));
+          } else sendJson(response, 200, { storeId: store.storeId, status });
+          return true;
+        }
+        // 发布服务会自己驱动一次店铺登录，并把结果回写到这里，避免两个服务对同一店铺给出不同状态。
+        const connectionStatus = /^\/v1\/stores\/([^/]+)\/connection-status$/.exec(url.pathname);
+        if (request.method === "PUT" && connectionStatus) {
+          const storeId = decodeURIComponent(connectionStatus[1]!);
+          const body = await readJson(request) as { status?: unknown };
+          if (body?.status !== "connected" && body?.status !== "needs_login") {
+            throw new StoreRequestError(
+              "invalid_connection_status",
+              "Provide a supported connection status.",
+              422,
+            );
+          }
+          sendJson(response, 200, await setStoreConnectionStatus(database, storeId, body.status));
+          return true;
+        }
+        const binding = /^\/v1\/stores\/([^/]+)\/browser-bindings\/ziniao$/.exec(url.pathname);
+        if (request.method === "PUT" && binding) {
+          const storeId = decodeURIComponent(binding[1]!);
+          const body = await readJson(request) as { externalStoreId?: unknown };
+          if (typeof body.externalStoreId !== "string" || !body.externalStoreId.trim()) {
+            throw new StoreRequestError("invalid_request", "Choose a Ziniao store.", 400);
+          }
+          const adapter = dependencies.providerAdapters.ziniao?.["shein-us-marketplace"];
+          if (!adapter?.listExternalStores) {
+            throw new StoreRequestError("browser_provider_unavailable", "Ziniao is unavailable.", 409);
+          }
+          const external = (await adapter.listExternalStores()).find(
+            (item) => item.externalStoreId === body.externalStoreId,
+          );
+          if (!external) {
+            throw new StoreRequestError("browser_store_not_found", "The Ziniao store does not exist.", 404);
+          }
+          sendJson(response, 200, await setStoreBrowserBinding(
+            database, storeId, "ziniao", external.externalStoreId, external.name, dependencies.now(),
+          ));
+          return true;
+        }
+        const publishing = /^\/v1\/stores\/([^/]+)\/publishing-page$/.exec(url.pathname);
+        if (request.method === "POST" && publishing) {
+          const store = await getStore(database, decodeURIComponent(publishing[1]!));
+          const body = await readJson(request) as { title?: unknown };
+          if (typeof body.title !== "string" || !body.title.trim()) throw new StoreRequestError("invalid_request", "A product title is required.", 400);
+          const title = body.title.trim();
+          const provider = await getActiveBrowserProvider(database);
+          const adapter = providerAdapter(dependencies, provider, store.platform);
+          const browserBinding = provider === "ziniao"
+            ? await requireBinding(database, store.storeId, provider)
+            : undefined;
+          const result = await lanes.run(store.storeId, () => adapter.openPublishingPage({
+            storeId: store.storeId,
+            platformStoreId: store.platformStoreId,
+            profileDirectory: storeProfileDirectory(dependencies.dataDir, store.platform, store.platformStoreId),
+            visible: true,
+            title,
+            ...(browserBinding ? {
+              externalStoreId: browserBinding.externalStoreId,
+              externalStoreName: browserBinding.externalStoreName,
+            } : {}),
+          }));
+          sendJson(response, result.verified ? 200 : 409, result);
+          return true;
+        }
+        const rules = /^\/v1\/stores\/([^/]+)\/rules$/.exec(url.pathname);
+        if (request.method === "POST" && rules) {
+          const store = await getStore(database, decodeURIComponent(rules[1]!));
+          const body = await readJson(request) as {
+            categoryId?: unknown; scope?: unknown; categoryLabel?: unknown;
+          };
+          if (typeof body.categoryId !== "string" || !body.categoryId) {
+            throw new StoreRequestError("invalid_request", "Category ID is required.", 400);
+          }
+          if (body.scope !== undefined && body.scope !== "publication" && body.scope !== "catalog") {
+            throw new StoreRequestError("invalid_request", "Scope must be publication or catalog.", 400);
+          }
+          if (body.categoryLabel !== undefined && typeof body.categoryLabel !== "string") {
+            throw new StoreRequestError("invalid_request", "Category label must be a string.", 400);
+          }
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
+          if (!adapter.readRules) throw unsupportedBrowserAction();
+          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.readRules!({
+            ...input, categoryId: body.categoryId as string,
+            ...(body.scope ? { scope: body.scope as "publication" | "catalog" } : {}),
+            ...(body.categoryLabel ? { categoryLabel: body.categoryLabel as string } : {}),
+          })));
+          return true;
+        }
+        const categoryCatalog = /^\/v1\/stores\/([^/]+)\/category-catalog$/.exec(url.pathname);
+        if (request.method === "POST" && categoryCatalog) {
+          const store = await getStore(database, decodeURIComponent(categoryCatalog[1]!));
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
+          if (!adapter.readCategories) throw unsupportedBrowserAction();
+          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.readCategories!(input)));
+          return true;
+        }
+        const form = /^\/v1\/stores\/([^/]+)\/publication-form$/.exec(url.pathname);
+        if (request.method === "POST" && form) {
+          const store = await getStore(database, decodeURIComponent(form[1]!));
+          const body = await readJson(request) as {
+            attemptId?: unknown; categoryId?: unknown; content?: unknown; submissionMode?: unknown;
+            revisionId?: unknown; productCode?: unknown;
+          };
+          if (typeof body.attemptId !== "string" || typeof body.categoryId !== "string" ||
+            (body.submissionMode !== "manual" && body.submissionMode !== "automatic")) {
+            throw new StoreRequestError("invalid_request", "Publication attempt, category and mode are required.", 400);
+          }
+          const { adapter, input } = await resolveBrowserAction(
+            dependencies, database, store, body.submissionMode === "manual",
+          );
+          if (!adapter.fillAndVerify) throw unsupportedBrowserAction();
+          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.fillAndVerify!({
+            ...input,
+            attemptId: body.attemptId as string,
+            categoryId: body.categoryId as string,
+            content: body.content,
+            submissionMode: body.submissionMode as "manual" | "automatic",
+            ...(typeof body.revisionId === "string" ? { revisionId: body.revisionId } : {}),
+            ...(typeof body.productCode === "string" ? { productCode: body.productCode } : {}),
+          })));
+          return true;
+        }
+        const submission = /^\/v1\/stores\/([^/]+)\/publication-submit$/.exec(url.pathname);
+        if (request.method === "POST" && submission) {
+          const store = await getStore(database, decodeURIComponent(submission[1]!));
+          const body = await readJson(request) as { attemptId?: unknown };
+          if (typeof body.attemptId !== "string") {
+            throw new StoreRequestError("invalid_request", "Publication attempt ID is required.", 400);
+          }
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
+          if (!adapter.submit) throw unsupportedBrowserAction();
+          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.submit!({
+            ...input, attemptId: body.attemptId as string,
+          })));
+          return true;
+        }
+        const status = /^\/v1\/stores\/([^/]+)\/publication-status$/.exec(url.pathname);
+        if (request.method === "POST" && status) {
+          const store = await getStore(database, decodeURIComponent(status[1]!));
+          const body = await readJson(request) as {
+            platformProductId?: unknown; storeSkus?: unknown; title?: unknown; submittedAt?: unknown;
+          };
+          if (!Array.isArray(body.storeSkus) || typeof body.title !== "string") {
+            throw new StoreRequestError("invalid_request", "Store SKUs and title are required.", 400);
+          }
+          const storeSkus = body.storeSkus.filter((sku): sku is string => typeof sku === "string");
+          const title = body.title;
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
+          if (!adapter.syncStatus) throw unsupportedBrowserAction();
+          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.syncStatus!({
+            ...input,
+            ...(typeof body.platformProductId === "string" ? { platformProductId: body.platformProductId } : {}),
+            storeSkus,
+            title,
+            ...(typeof body.submittedAt === "string" ? { submittedAt: body.submittedAt } : {}),
+          })));
+          return true;
+        }
+        const authorization = /^\/v1\/stores\/([^/]+)\/browser-authorizations\/([^/]+)\/confirm$/.exec(url.pathname);
+        if (request.method === "POST" && authorization) {
+          const store = await getStore(database, decodeURIComponent(authorization[1]!));
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
+          if (!adapter.confirmAuthorization) throw unsupportedBrowserAction();
+          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.confirmAuthorization!({
+            ...input, challengeId: decodeURIComponent(authorization[2]!),
+          })));
+          return true;
+        }
+        const deletion = /^\/v1\/stores\/([^/]+)$/.exec(url.pathname);
+        if (request.method === "DELETE" && deletion) {
+          const storeId = decodeURIComponent(deletion[1]!);
+          await deleteStore(database, dependencies.dataDir, storeId);
+          sendJson(response, 200, { deleted: true, storeId });
+          return true;
+        }
+        return false;
+      } catch (error) {
+        if (!(error instanceof StoreRequestError)) throw error;
+        sendProblem(response, problem(error.code, error.message, error.status, error.status === 409));
+        return true;
+      }
+    },
+  };
+}
+
+function providerAdapter(
+  dependencies: Dependencies,
+  provider: BrowserProvider,
+  platform: keyof StoreAdapters,
+): StoreAdapter {
+  const adapter = dependencies.providerAdapters[provider]?.[platform];
+  if (!adapter) {
+    throw new StoreRequestError("browser_provider_unavailable", "The active browser provider is unavailable.", 409);
+  }
+  return adapter;
+}
+
+async function requireBinding(database: Parameters<typeof getStoreBrowserBinding>[0], storeId: string, provider: "ziniao") {
+  const binding = await getStoreBrowserBinding(database, storeId, provider);
+  if (!binding) throw new StoreRequestError("browser_binding_required", "Bind this store to Ziniao first.", 409);
+  return binding;
+}
+
+async function resolveBrowserAction(
+  dependencies: Dependencies,
+  database: Parameters<typeof getStore>[0],
+  store: Awaited<ReturnType<typeof getStore>>,
+  visible: boolean,
+) {
+  const provider = await getActiveBrowserProvider(database);
+  const adapter = providerAdapter(dependencies, provider, store.platform);
+  const binding = provider === "ziniao" ? await requireBinding(database, store.storeId, provider) : undefined;
+  return {
+    adapter,
+    input: {
+      storeId: store.storeId,
+      platformStoreId: store.platformStoreId,
+      profileDirectory: storeProfileDirectory(dependencies.dataDir, store.platform, store.platformStoreId),
+      visible,
+      ...(binding ? {
+        externalStoreId: binding.externalStoreId,
+        externalStoreName: binding.externalStoreName,
+      } : {}),
+    },
+  };
+}
+
+function unsupportedBrowserAction() {
+  return new StoreRequestError(
+    "browser_action_unavailable",
+    "The active browser provider does not support this publishing action.",
+    409,
+  );
+}
+
+async function readJson(request: AsyncIterable<Buffer | string>): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  const body = Buffer.concat(chunks).toString("utf8").trim();
+  try { return body ? JSON.parse(body) : {}; }
+  catch { throw new StoreRequestError("invalid_request", "Provide valid JSON.", 400); }
+}
+
+function problem(code: string, detail: string, status: number, retryable: boolean) {
+  return { type: `urn:commerce-assistant:problem:${code}`, title: "Store request failed", status, code, detail, retryable };
+}

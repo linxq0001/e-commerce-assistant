@@ -1,0 +1,1209 @@
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import {
+  createZiniaoCommandRunner,
+  createZiniaoStoreAdapter,
+  readAttributeTemplatesScript,
+  readCategoryCatalogScript,
+  readRulesScript,
+  type ZiniaoCommandRunner,
+} from "../src/ziniao-browser.js";
+import { StoreRequestError } from "../src/stores.js";
+
+const temporaryDirectories: string[] = [];
+
+const connectInput = {
+  storeId: "store-1",
+  platformStoreId: "GS10001",
+  profileDirectory: "/unused",
+  visible: true,
+  externalStoreId: "zn-1",
+  externalStoreName: "紫鸟女鞋一店",
+};
+
+afterEach(async () => {
+  await Promise.all(temporaryDirectories.splice(0).map((directory) =>
+    rm(directory, { recursive: true, force: true })));
+});
+
+async function stubCli(script: string[]): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), "ziniao-cli-stub-"));
+  temporaryDirectories.push(directory);
+  const path = join(directory, "ziniao-cli");
+  await writeFile(path, ["#!/bin/sh", ...script, ""].join("\n"));
+  await chmod(path, 0o755);
+  return path;
+}
+
+describe("Ziniao store browser adapter", () => {
+  test("reads the rendered category tree without inventing categories", () => {
+    const script = readCategoryCatalogScript();
+
+    expect(script).toContain("[data-category-id]");
+    expect(script).toContain("leaf:");
+    expect(script).toContain("ok: categories.length > 0");
+    // 先取页面内存里的完整类目树，再退回逐级展开 DOM。
+    expect(script).toContain("__reactFiber$");
+    expect(script).toContain("flattenTree");
+    expect(script).toContain("truncated:");
+    expect(() => new Function(script)).not.toThrow();
+  });
+
+  test("normalizes the live SHEIN category catalog through the adapter", async () => {
+    const run = vi.fn()
+      .mockRejectedValueOnce(new Error("No running store window"))
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce(pageResult({ url: "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list" }))
+      .mockResolvedValueOnce(pageResult({
+        ok: true,
+        categories: [
+          {
+            id: "1881", label: "女士平底单鞋", leaf: true,
+            path: [{ label: "鞋子" }, { label: "女士鞋子" }, { id: "1881", label: "女士平底单鞋" }],
+          },
+          { id: "1882", label: "女士乐福鞋", leaf: true },
+        ],
+      }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.readCategories!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+      externalStoreName: "紫鸟女鞋一店",
+    })).resolves.toEqual({
+      parserVersion: "shein-category-catalog-3",
+      categories: [
+        {
+          id: "1881", label: "女士平底单鞋", leaf: true,
+          path: [{ label: "鞋子" }, { label: "女士鞋子" }, { id: "1881", label: "女士平底单鞋" }],
+        },
+        { id: "1882", label: "女士乐福鞋", leaf: true },
+      ],
+    });
+  });
+
+  test("reads the category catalog from a window the user already opened", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce({ ok: true, data: { reused: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce(pageResult({ url: "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list" }))
+      .mockResolvedValueOnce(pageResult({
+        ok: true,
+        categories: [{ id: "1881", label: "女士乐福鞋", leaf: true }],
+      }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.readCategories!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+    })).resolves.toEqual({
+      parserVersion: "shein-category-catalog-3",
+      categories: [{ id: "1881", label: "女士乐福鞋", leaf: true }],
+    });
+  });
+
+  test("fails the category catalog read when the publishing page exposes no tree", async () => {
+    const run = vi.fn()
+      .mockRejectedValueOnce(new Error("No running store window"))
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce(pageResult({ ok: false, categories: [] }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.readCategories!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+    })).rejects.toMatchObject({ code: "platform_category_catalog_unrecognized" });
+  });
+
+  test("renders every enumerated SHEIN product attribute as single-select", () => {
+    const script = readRulesScript("12695");
+
+    expect(script).toContain("panel_child_item_");
+    expect(script).toContain("确认，下一步");
+    expect(script).toContain("/spmp/commoditiesInfo");
+    expect(script).toContain("const control = options.length ||");
+    expect(script).not.toContain("soui-select-multiple");
+    expect(script).not.toContain("ratio-list");
+    expect(script).not.toContain("ratioTotal");
+  });
+
+  test("reports the CLI error reason and a recovery hint when the CLI fails", async () => {
+    const runner = createZiniaoCommandRunner({
+      command: await stubCli([
+        `echo '{"ok": false, "error": {"type": "auth", "message": "API Key 绑定确认失败：绑定后未获取到服务端 Key"}}' >&2`,
+        "exit 3",
+      ]),
+    });
+
+    await expect(runner.run(["store", "list"])).rejects.toThrow(
+      /type=auth[\s\S]*退出码=3[\s\S]*API Key 绑定确认失败：绑定后未获取到服务端 Key[\s\S]*ziniao-cli zclaw login/,
+    );
+  });
+
+  test("names the IP whitelist as the recovery step when the platform rejects the address", async () => {
+    const runner = createZiniaoCommandRunner({
+      command: await stubCli([
+        `echo '{"ok": false, "error": {"type": "gateway", "message": "gateway error [40004]: 业务处理失败 (sub: 400 - 应用禁止当前ip[120.34.152.131]访问)"}}' >&2`,
+        "exit 1",
+      ]),
+    });
+
+    await expect(runner.run(["store", "list"])).rejects.toThrow(
+      /120\.34\.152\.131[\s\S]*open\.ziniao\.com/,
+    );
+  });
+
+  test("keeps the raw output when the CLI does not print structured JSON", async () => {
+    const runner = createZiniaoCommandRunner({
+      command: await stubCli(["echo 'segmentation fault' >&2", "exit 139"]),
+    });
+
+    await expect(runner.run(["store", "list"])).rejects.toThrow(
+      /退出码=139[\s\S]*segmentation fault[\s\S]*doctor/,
+    );
+  });
+
+  test("shows what the CLI printed when stdout is not structured JSON", async () => {
+    const runner = createZiniaoCommandRunner({
+      command: await stubCli(["echo '✓ 店铺已打开'"]),
+    });
+
+    await expect(runner.run(["store", "open"])).rejects.toThrow(
+      /ziniao-cli store open[\s\S]*店铺已打开/,
+    );
+  });
+
+  test("accepts a command that succeeds without printing structured JSON", async () => {
+    const runner = createZiniaoCommandRunner({
+      command: await stubCli(["echo '✓ 店铺已关闭' >&2", "exit 0"]),
+    });
+
+    await expect(runner.run(["store", "close", "--id", "zn-1"])).resolves.toBeUndefined();
+  });
+
+  test("normalizes live SHEIN women-shoes controls into stable rule metadata", async () => {
+    const run = vi.fn()
+      .mockRejectedValueOnce(new Error("No running store window"))
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        ok: true,
+        title: { mode: "legacy", language: "en", maxLength: 150 },
+        categories: [{
+          id: "women-shoes",
+          label: "鞋子>女士鞋子>女士平底单鞋",
+          path: [{ label: "鞋子" }, { label: "女士鞋子" }, { id: "women-shoes", label: "女士平底单鞋" }],
+        }],
+        fields: [{
+          id: "material",
+          label: "鞋面材质",
+          labelEn: "Upper Material",
+          control: "select",
+          required: true,
+          requirement: "required",
+          options: ["pu", "leather"],
+          optionLabels: { pu: "PU", leather: "真皮" },
+        }, {
+          id: "occasion",
+          label: "场合",
+          labelEn: "Occasion",
+          control: "select",
+          required: false,
+          requirement: "recommended",
+        }],
+        // 发布页只有选定主规格值后才渲染“其他规格”行，DOM 扫描只能读到主规格。
+        variantAxes: [],
+        variantAxisLimit: 3,
+        media: { minimumWidth: 1000, minimumHeight: 1000, maximumCount: 9 },
+      }))
+      // 规格轴以平台属性模板接口为准，一次就能拿到颜色和尺寸。
+      .mockResolvedValueOnce(pageResult({
+        ok: true,
+        fields: [],
+        variantAxes: [{
+          id: "27", label: "颜色", labelEn: "Color", role: "main",
+          requirement: "recommended", supportsImages: true,
+          options: [{ id: "112", label: "黑色", labelEn: "Black" }],
+        }, {
+          id: "87", label: "尺寸", labelEn: "Size", role: "other",
+          requirement: "recommended", supportsImages: false,
+          options: [{
+            id: "5718105", label: "210", labelEn: "210",
+            groupId: "323", groupLabel: "国际码",
+          }],
+        }],
+      }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.readRules!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+      externalStoreName: "紫鸟女鞋一店",
+      categoryId: "women-shoes",
+    })).resolves.toEqual({
+      parserVersion: "shein-women-shoes-ziniao-6",
+      title: { mode: "legacy", language: "en", maxLength: 150 },
+      categories: [{
+        id: "women-shoes",
+        label: "鞋子>女士鞋子>女士平底单鞋",
+        path: [{ label: "鞋子" }, { label: "女士鞋子" }, { id: "women-shoes", label: "女士平底单鞋" }],
+      }],
+      fields: [{
+        id: "material",
+        label: "鞋面材质",
+        labelEn: "Upper Material",
+        control: "select",
+        required: true,
+        requirement: "required",
+        options: ["pu", "leather"],
+        optionLabels: { pu: "PU", leather: "真皮" },
+      }, {
+        id: "occasion",
+        label: "场合",
+        labelEn: "Occasion",
+        control: "select",
+        required: false,
+        requirement: "recommended",
+      }],
+      variantAxes: [{
+        id: "27", label: "颜色", labelEn: "Color", role: "main",
+        requirement: "recommended", supportsImages: true,
+        options: [{ id: "112", label: "黑色", labelEn: "Black" }],
+      }, {
+        id: "87", label: "尺寸", labelEn: "Size", role: "other",
+        requirement: "recommended", supportsImages: false,
+        options: [{
+          id: "5718105", label: "210", labelEn: "210",
+          groupId: "323", groupLabel: "国际码",
+        }],
+      }],
+      variantAxisLimit: 3,
+      media: { minimumWidth: 1000, minimumHeight: 1000, maximumCount: 9 },
+    });
+    expect(run.mock.calls[3]?.[0]).toEqual([
+      "page", "visit", "--store-id", "zn-1",
+      "--url", "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list?externalSystem=spmp",
+      "--wait-until", "domcontentloaded", "--timeout", "30000",
+    ]);
+  });
+
+  test("reads rules from an already open matching SHEIN publication page without taking ownership", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?mode=add",
+        bodyText: "卖家中心 GS10001 已选分类 鞋子>女士鞋子>女士乐福鞋 修改分类",
+      }))
+      .mockResolvedValueOnce(pageResult({
+        ok: true,
+        title: { mode: "legacy", language: "en", maxLength: 150 },
+        categories: [{ id: "12695", label: "鞋子>女士鞋子>女士乐福鞋" }],
+        fields: [{
+          id: "material",
+          label: "鞋面材质",
+          control: "select",
+          required: true,
+          requirement: "required",
+        }],
+        variantAxes: [],
+      }))
+      .mockResolvedValueOnce(pageResult({
+        ok: true,
+        fields: [],
+        variantAxes: [{ id: "27", label: "颜色", labelEn: "Color", role: "main", options: [] }],
+      }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.readRules!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+      externalStoreName: "紫鸟女鞋一店",
+      categoryId: "12695",
+    })).resolves.toMatchObject({
+      categories: [{ id: "12695", label: "鞋子>女士鞋子>女士乐福鞋" }],
+      fields: [{ id: "material", label: "鞋面材质", required: true }],
+      parserVersion: "shein-women-shoes-ziniao-6",
+      variantAxes: [{ id: "27", label: "颜色", role: "main" }],
+    });
+
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(run.mock.calls.some((call) => call[0]?.[0] === "store")).toBe(false);
+    expect(String(run.mock.calls[1]?.[0]?.[5])).toContain("const navigateToPublishing = false");
+    expect(String(run.mock.calls[2]?.[0]?.[5])).toContain("query_attribute_templates");
+  });
+
+  test("rejects rule output outside the supported SHEIN women-shoes scope", async () => {
+    const run = vi.fn()
+      .mockRejectedValueOnce(new Error("No running store window"))
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        ok: true,
+        categories: [{ id: "mens-shirts", label: "男士衬衫" }],
+        fields: [{ id: "title", label: "标题", control: "text", required: true }],
+      }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.readRules!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+      categoryId: "mens-shirts",
+    })).rejects.toMatchObject({ code: "unsupported_publication_scope" });
+  });
+
+  test("generates a parseable category selection script that can ask for a page refresh", () => {
+    const script = readRulesScript("12695", true);
+    expect(() => new Function(script)).not.toThrow();
+    expect(script).toContain("retryAfterRefresh");
+    expect(readRulesScript("12695", false)).toContain("const navigateToPublishing = false");
+  });
+
+  test("maps the SHEIN attribute template API into fields and variant axes", async () => {
+    const script = readAttributeTemplatesScript("8734", "鞋子>女士鞋子>女士时尚靴子>女士中筒靴");
+    expect(() => new Function(`return ${script};`)).not.toThrow();
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ code: "0", info: { data: [{ attribute_infos: [
+        {
+          attribute_id: 112, attribute_name: "鞋面材质", attribute_name_en: "Upper Material",
+          attribute_status: 3, attribute_type: 4, attribute_mode: 3, attribute_doc: "如实填写",
+          attribute_value_info_list: [
+            { attribute_value_id: 1, attribute_value: "PU", attribute_value_en: "PU" },
+            { attribute_value_id: 2, attribute_value: "真皮", attribute_value_en: "Leather" },
+          ],
+        },
+        {
+          attribute_id: 1002319, attribute_name: "系列", attribute_status: 2,
+          attribute_type: 4, attribute_mode: 0, attribute_value_info_list: [],
+        },
+        {
+          attribute_id: 159, attribute_name: "鞋内长 (cm)", attribute_status: 2,
+          attribute_type: 2, attribute_mode: 0, attribute_value_info_list: [],
+        },
+        {
+          attribute_id: 87, attribute_name: "尺寸", attribute_name_en: "Size",
+          attribute_status: 2, attribute_type: 1, attribute_mode: 2,
+          attribute_value_info_list: [
+            {
+              attribute_value_id: 1343, attribute_value: "EUR28",
+              attribute_value_group_list: [{ id: 327, name: "欧洲码单码" }],
+            },
+          ],
+        },
+        {
+          attribute_id: 27, attribute_name: "颜色", attribute_name_en: "Color",
+          attribute_status: 2, attribute_type: 1, attribute_mode: 2,
+          attribute_value_info_list: [{ attribute_value_id: 78, attribute_value: "杏色", attribute_value_en: "Apricot" }],
+        },
+      ] }] } }),
+    }));
+    const runScript = new Function("fetch", `return (${script});`) as (fake: unknown) => Promise<string>;
+
+    const payload = JSON.parse(await runScript(fetchMock));
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(payload.categories).toEqual([{
+      id: "8734",
+      label: "鞋子>女士鞋子>女士时尚靴子>女士中筒靴",
+      path: [{ id: "8734", label: "鞋子>女士鞋子>女士时尚靴子>女士中筒靴" }],
+    }]);
+    expect(payload.fields).toEqual([
+      {
+        id: "112", label: "鞋面材质", labelEn: "Upper Material", control: "select",
+        required: true, requirement: "required",
+        options: ["1", "2"], optionLabels: { 1: "PU", 2: "真皮 / Leather" },
+      },
+      { id: "1002319", label: "系列", control: "text", required: false, requirement: "optional" },
+      { id: "159", label: "鞋内长 (cm)", control: "number", required: false, requirement: "optional" },
+    ]);
+    // 颜色是主销售属性，尺寸排在其后。
+    expect(payload.variantAxes).toEqual([
+      {
+        id: "27", label: "颜色", labelEn: "Color", requirement: "optional", role: "main",
+        supportsImages: true,
+        options: [{ id: "78", label: "杏色", labelEn: "Apricot" }],
+      },
+      {
+        id: "87", label: "尺寸", labelEn: "Size", requirement: "optional", role: "other",
+        supportsImages: false,
+        options: [{ id: "1343", label: "EUR28", groupId: "327", groupLabel: "欧洲码单码" }],
+      },
+    ]);
+  });
+
+  test("reads a catalog field scheme from the template API without touching the category picker", async () => {
+    const run = vi.fn(async (args: string[]) => {
+      void args;
+      return pageResult({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?mode=add",
+        bodyText: "GS10001",
+      });
+    });
+    run.mockResolvedValueOnce(pageResult({
+      url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?mode=add",
+      bodyText: "GS10001",
+    }));
+    run.mockResolvedValueOnce(pageResult({
+      ok: true,
+      title: { mode: "structured", language: "en" },
+      categories: [{ id: "8734", label: "鞋子>女士鞋子>女士时尚靴子>女士中筒靴" }],
+      fields: [{ id: "112", label: "鞋面材质", control: "select", required: true, requirement: "required" }],
+      variantAxes: [],
+    }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.readRules!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+      categoryId: "8734",
+      categoryLabel: "鞋子>女士鞋子>女士时尚靴子>女士中筒靴",
+      scope: "catalog",
+    })).resolves.toMatchObject({
+      parserVersion: "shein-attribute-template-1",
+      fields: [{ id: "112", label: "鞋面材质", required: true }],
+    });
+    expect(run.mock.calls.every((call) => call[0]?.[1] !== "visit")).toBe(true);
+    expect(String(run.mock.calls.at(-1)?.[0]?.[5])).toContain("query_attribute_templates");
+  });
+
+  test("keeps an out-of-scope category readable when collecting category fields", async () => {
+    const run = vi.fn()
+      .mockRejectedValueOnce(new Error("No running store window"))
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        ok: true,
+        categories: [{ id: "mens-shirts", label: "男士衬衫" }],
+        fields: [{ id: "title", label: "标题", control: "text", required: true }],
+      }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.readRules!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+      categoryId: "mens-shirts",
+      scope: "catalog",
+    })).resolves.toMatchObject({
+      categories: [{ id: "mens-shirts", label: "男士衬衫" }],
+      fields: [{ id: "title", label: "标题", control: "text", required: true }],
+    });
+  });
+
+  test("refreshes the publishing page once when the category panel did not render children", async () => {
+    const run = vi.fn()
+      .mockRejectedValueOnce(new Error("No running store window"))
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({ ok: false, retryAfterRefresh: true, categories: [], fields: [] }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        ok: true,
+        categories: [{ id: "12695", label: "鞋子>女士鞋子>女士乐福鞋" }],
+        fields: [{ id: "material", label: "鞋面材质", control: "select", required: true }],
+      }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.readRules!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+      externalStoreName: "紫鸟女鞋一店",
+      categoryId: "12695",
+    })).resolves.toMatchObject({
+      categories: [{ id: "12695", label: "鞋子>女士鞋子>女士乐福鞋" }],
+      fields: [{ id: "material", label: "鞋面材质", required: true }],
+    });
+    const visits = run.mock.calls.filter((call) => call[0]?.[0] === "page" && call[0]?.[1] === "visit");
+    expect(visits).toHaveLength(2);
+    const rulesCalls = run.mock.calls.filter((call) =>
+      String(call[0]?.[5]).includes("const navigateToPublishing"));
+    expect(String(rulesCalls.at(-1)?.[0]?.[5])).toContain("const navigateToPublishing = true");
+  });
+
+  test("lists bindable stores from the official CLI response", async () => {
+    const runner: ZiniaoCommandRunner = {
+      run: vi.fn(async () => ({ ok: true, data: [
+        { store_id: "zn-1", store_name: "紫鸟女鞋一店" },
+        { id: "zn-2", name: "紫鸟女鞋二店" },
+      ] })),
+    };
+    const adapter = createZiniaoStoreAdapter(runner, { loginWaitMs: 0 });
+
+    await expect(adapter.listExternalStores!()).resolves.toEqual([
+      { externalStoreId: "zn-1", name: "紫鸟女鞋一店" },
+      { externalStoreId: "zn-2", name: "紫鸟女鞋二店" },
+    ]);
+    expect(runner.run).toHaveBeenCalledWith(["store", "list"]);
+  });
+
+  test("opens login visibly and releases the window after the expected SHEIN store is connected", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce({ ok: true, data: { result: JSON.stringify({
+        url: "https://www.geiwohuo.com/#/oversea-home",
+        bodyText: "GS10001",
+      }) } })
+      .mockResolvedValueOnce({ ok: true, data: { closed: true } });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.connect({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: true,
+      externalStoreId: "zn-1",
+      externalStoreName: "紫鸟女鞋一店",
+    })).resolves.toBe("connected");
+
+    expect(run.mock.calls[0]?.[0]).toEqual([
+      "store", "open", "--id", "zn-1", "--expected-name", "紫鸟女鞋一店",
+      "--url", "https://sso.geiwohuo.com/#/login",
+    ]);
+    expect(run.mock.calls[2]?.[0]).toEqual(["store", "close", "--id", "zn-1"]);
+  });
+
+  test("re-navigates the store when the page fails to load for the store proxy", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({
+        url: "chrome-error://chromewebdata/",
+        bodyText: "This site can’t be reached ERR_SOCKS_CONNECTION_FAILED",
+      }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home",
+        bodyText: "卖家中心 GS10001",
+      }))
+      .mockResolvedValueOnce({ ok: true, data: { closed: true } });
+    const adapter = createZiniaoStoreAdapter({ run }, {
+      loginWaitMs: 1_000, pollIntervalMs: 0, navigationRetryIntervalMs: 0,
+    });
+
+    await expect(adapter.connect(connectInput)).resolves.toBe("connected");
+
+    expect(run.mock.calls[2]?.[0]).toEqual([
+      "page", "visit", "--store-id", "zn-1",
+      "--url", "https://sso.geiwohuo.com/#/login", "--wait-until", "domcontentloaded",
+    ]);
+    expect(run.mock.calls[4]?.[0]).toEqual(["store", "close", "--id", "zn-1"]);
+  });
+
+  test("reports an unavailable store proxy when the page keeps failing", async () => {
+    const failing = pageResult({
+      url: "chrome-error://chromewebdata/",
+      bodyText: "This site can’t be reached ERR_SOCKS_CONNECTION_FAILED",
+    });
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValue(failing);
+    const adapter = createZiniaoStoreAdapter({ run }, {
+      loginWaitMs: 1_000, pollIntervalMs: 0, navigationRetryIntervalMs: 0,
+      navigationRetryAttempts: 3,
+    });
+
+    await expect(adapter.connect(connectInput)).rejects.toThrow(/代理暂时不可用[\s\S]*3 次/);
+  });
+
+  test("borrows a Ziniao window the user already opened and keeps it open", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      .mockResolvedValue({ ok: true, data: { result: JSON.stringify(true) } });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.openPublishingPage({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+      externalStoreName: "紫鸟女鞋一店",
+      title: "Women boots",
+    })).resolves.toEqual({
+      verified: true,
+    });
+    expect(run.mock.calls.some((call) => call[0]?.[0] === "store" && call[0]?.[1] === "close"))
+      .toBe(false);
+    await adapter.closeAll!();
+    expect(run.mock.calls.some((call) => call[0]?.[0] === "store" && call[0]?.[1] === "close"))
+      .toBe(false);
+  });
+
+  test("returns an upload challenge and retries only that upload after confirmation", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      // 店铺窗口停在首页时，填表前会先按来源确认不是编辑器页，再显式访问发布页。
+      .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({ ok: true, hasAttributeForm: true }))
+      .mockResolvedValueOnce(pageResult({ needsSwitch: false }))
+      .mockResolvedValueOnce(pageResult({ found: false }))
+      .mockResolvedValueOnce(pageResult({ verified: true, mismatches: [] }))
+      .mockResolvedValueOnce(pageResult({ found: false }))
+      .mockResolvedValueOnce({ ok: true, data: {
+        confirmationRequired: true,
+        confirmationToken: "secret-token",
+        confirmationMessage: "确认上传 /data/shoe.jpg",
+        screenshotFilePath: "/tmp/upload-confirmation.png",
+      } })
+      .mockResolvedValueOnce({ ok: true, data: {
+        confirmationRequired: false, attached: true, stage: "input_consumed",
+      } });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const input = {
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+      externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-1",
+      categoryId: "women-shoes",
+      submissionMode: "automatic" as const,
+      content: {
+        title: { value: "Women boots" },
+        description: { value: "Pointed toe boots" },
+        dynamicFields: { brand: { value: "no-brand" } },
+        defaults: { warehouse: "US" },
+        skus: [{ enabled: true, storeSku: "BOOT-1", inventory: 100, price: { amount: "29.99" } }],
+        media: [{ assetRef: "/data/shoe.jpg" }],
+      },
+    };
+
+    const result = await adapter.fillAndVerify!(input);
+    expect(result).toMatchObject({
+      verified: false,
+      state: "authorization_required",
+      challenge: {
+        kind: "local_file_upload",
+        message: "确认上传 /data/shoe.jpg",
+        screenshotFilePath: "/tmp/upload-confirmation.png",
+      },
+    });
+    if (result.state !== "authorization_required") throw new Error("Expected authorization challenge");
+    const challengeId = result.challenge.challengeId;
+    await expect(adapter.confirmAuthorization!({
+      ...input,
+      challengeId,
+    })).resolves.toMatchObject({ state: "verified", verified: true });
+    expect(run.mock.calls.find((call) => (call[0] || []).includes("--confirmation-token"))?.[0]).toEqual([
+      "page", "upload", "--store-id", "zn-1", "--purpose", "image",
+      "--hint", "商品图片", "--file", "/data/shoe.jpg",
+      "--confirmation-token", "secret-token",
+    ]);
+  });
+
+  test("uploads each selected same-color image in the saved draft order", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      // 店铺窗口停在首页时，填表前会先按来源确认不是编辑器页，再显式访问发布页。
+      .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({ ok: true, hasAttributeForm: true }))
+      .mockResolvedValueOnce(pageResult({ needsSwitch: false }))
+      .mockResolvedValueOnce(pageResult({ found: false }))
+      .mockResolvedValueOnce(pageResult({ verified: true, mismatches: [], attachedMedia: [] }))
+      .mockResolvedValueOnce(pageResult({ found: false }))
+      .mockResolvedValueOnce({ ok: true, data: { confirmationRequired: false, attached: true, stage: "input_consumed" } })
+      .mockResolvedValueOnce({ ok: true, data: { confirmationRequired: false, attached: true, stage: "input_consumed" } });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.fillAndVerify!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+      externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-skc-media",
+      categoryId: "women-shoes",
+      submissionMode: "manual",
+      content: {
+        title: { value: "Women loafers" },
+        variantAxes: [{
+          axisCode: "color",
+          sourceName: "颜色",
+          values: [
+            { valueId: "black", sourceLabel: "黑色" },
+            { valueId: "brown", sourceLabel: "棕色" },
+          ],
+        }],
+        media: [
+          { assetRef: "/data/black-main.jpg", sourceRole: "main", colorValueId: "black" },
+          { assetRef: "/data/black-sku.jpg", sourceRole: "sku", colorValueId: "black" },
+          { assetRef: "/data/brown-sku.jpg", sourceRole: "sku", colorValueId: "brown" },
+        ],
+      },
+    })).resolves.toMatchObject({ state: "verified", verified: true });
+
+    const uploads = run.mock.calls
+      .map((call) => call[0])
+      .filter((args) => args?.[0] === "page" && args[1] === "upload");
+    expect(uploads).toEqual([
+      [
+        "page", "upload", "--store-id", "zn-1", "--purpose", "image",
+        "--hint", "黑色 主规格图 细节图",
+        "--file", "/data/black-main.jpg", "--file", "/data/black-sku.jpg",
+      ],
+      [
+        "page", "upload", "--store-id", "zn-1", "--purpose", "image",
+        "--hint", "棕色 主规格图 细节图", "--file", "/data/brown-sku.jpg",
+      ],
+    ]);
+  });
+
+  test("waits for the store number instead of calling a loading page another store", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      // 窗口刚打开，卖家后台还没把店铺号渲染出来。
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "",
+      }))
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      // 店铺窗口停在首页时，填表前会先按来源确认不是编辑器页，再显式访问发布页。
+      .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({ ok: true, hasAttributeForm: true }))
+      .mockResolvedValueOnce(pageResult({ needsSwitch: false }))
+      .mockResolvedValueOnce(pageResult({ found: false }))
+      .mockResolvedValueOnce(pageResult({ verified: true, mismatches: [] }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0, pollIntervalMs: 0 });
+
+    await expect(adapter.fillAndVerify!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: true,
+      externalStoreId: "zn-1",
+      attemptId: "attempt-1",
+      categoryId: "women-shoes",
+      submissionMode: "manual",
+      content: { title: { value: "Women boots" } },
+    })).resolves.not.toMatchObject({ state: "connection_required" });
+    // 窗口停在卖家中心首页时只点「商品发布」会得到空白主体，必须显式访问发布页。
+    expect(run.mock.calls.some((call) => call[0]?.[0] === "page" && call[0]?.[1] === "visit"
+      && String(call[0]?.[5]).includes("commodities-category"))).toBe(true);
+  });
+
+  test("keeps an already open editor page without navigating again", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?id=1",
+        bodyText: "GS10001 已选分类 女士单鞋",
+      }))
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?id=1",
+        bodyText: "GS10001 已选分类 女士单鞋",
+      }))
+      .mockResolvedValueOnce(pageResult({ ok: true, hasAttributeForm: true }))
+      .mockResolvedValueOnce(pageResult({ needsSwitch: false }))
+      .mockResolvedValueOnce(pageResult({ found: false }))
+      .mockResolvedValueOnce(pageResult({ verified: true, mismatches: [] }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0, pollIntervalMs: 0 });
+
+    await adapter.fillAndVerify!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: true,
+      externalStoreId: "zn-1",
+      attemptId: "attempt-1",
+      categoryId: "women-shoes",
+      submissionMode: "manual",
+      content: { title: { value: "Women boots" } },
+    });
+
+    expect(run.mock.calls.some((call) => call[0]?.[1] === "visit")).toBe(false);
+  });
+
+  test("still reports another store when a different store number is visible", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS20002",
+      }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0, identityWaitMs: 0 });
+
+    await expect(adapter.fillAndVerify!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: true,
+      externalStoreId: "zn-1",
+      attemptId: "attempt-1",
+      categoryId: "women-shoes",
+      submissionMode: "manual",
+      content: { title: { value: "Women boots" } },
+    })).resolves.toEqual({
+      state: "connection_required",
+      verified: false,
+      reason: "The open SHEIN session belongs to a different store.",
+    });
+  });
+
+  test("returns field-level differences when SHEIN does not retain filled values", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      // 店铺窗口停在首页时，填表前会先按来源确认不是编辑器页，再显式访问发布页。
+      .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({ ok: true, hasAttributeForm: true }))
+      .mockResolvedValueOnce(pageResult({ needsSwitch: false }))
+      .mockResolvedValueOnce(pageResult({ found: false }))
+      .mockResolvedValueOnce(pageResult({
+        verified: false,
+        mismatches: ["title", "field:material", "price:BOOT-1"],
+      }))
+      .mockResolvedValueOnce(pageResult({ found: false }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.fillAndVerify!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: true,
+      externalStoreId: "zn-1",
+      attemptId: "attempt-1",
+      categoryId: "women-shoes",
+      submissionMode: "manual",
+      content: { title: { value: "Women boots" } },
+    })).resolves.toEqual({
+      state: "mismatch",
+      verified: false,
+      mismatches: ["title", "field:material", "price:BOOT-1"],
+    });
+  });
+
+  test("reports the failing step instead of field differences when the editor never opens", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({ ok: false, reason: "category-not-selected" }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.fillAndVerify!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: true,
+      externalStoreId: "zn-1",
+      attemptId: "attempt-1",
+      categoryId: "women-shoes",
+      submissionMode: "manual",
+      content: { title: { value: "Women boots" } },
+    })).resolves.toEqual({
+      state: "mismatch",
+      verified: false,
+      mismatches: ["category-editor:category-not-selected"],
+    });
+  });
+
+  test("fills the SHEIN product code with the uploaded product code", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({ ok: true, hasAttributeForm: true }))
+      .mockResolvedValueOnce(pageResult({ verified: true, mismatches: [] }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await adapter.fillAndVerify!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: true,
+      externalStoreId: "zn-1",
+      attemptId: "attempt-1",
+      categoryId: "women-shoes",
+      submissionMode: "manual",
+      content: {
+        title: { value: "Women boots" },
+        productCode: { value: "1044263996932", source: "collected_product" },
+      },
+    });
+
+    const fillCall = run.mock.calls.find((call) =>
+      call[0]?.[0] === "page" && call[0]?.[1] === "exec" && String(call[0]?.[5]).includes("productCode"));
+    expect(String(fillCall?.[0]?.[5])).toContain("1044263996932");
+    expect(String(fillCall?.[0]?.[5])).toContain("货号");
+  });
+
+  test("releases an app-owned visible session before continuing headlessly", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001" }))
+      .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({ ok: true, hasAttributeForm: true }))
+      .mockResolvedValueOnce(pageResult({ needsSwitch: false }))
+      .mockResolvedValueOnce(pageResult({ found: false }))
+      .mockResolvedValueOnce(pageResult({ verified: true, mismatches: [] }))
+      .mockResolvedValueOnce(pageResult({ found: false }))
+      .mockResolvedValueOnce({ ok: true, data: { attached: true } })
+      .mockResolvedValueOnce({ ok: true, data: { closed: true } })
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001" }))
+      .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/products", bodyText: "BOOT-1 已上架" }));
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const common = {
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+    };
+    await adapter.fillAndVerify!({
+      ...common, visible: true, attemptId: "attempt-1", categoryId: "women-shoes",
+      submissionMode: "manual", content: {
+        title: { value: "Women boots" }, description: { value: "Pointed toe boots" },
+        skus: [{ enabled: true, storeSku: "BOOT-1", inventory: 100, price: { amount: "29.99" } }],
+        media: [{ assetRef: "/data/shoe.jpg" }],
+      },
+    });
+    await adapter.syncStatus!({ ...common, visible: false, storeSkus: ["BOOT-1"], title: "Women boots" });
+    expect(run.mock.calls.find((call) => call[0]?.[1] === "close")?.[0]).toEqual(["store", "close", "--id", "zn-1"]);
+    expect(run.mock.calls.map((call) => (call[0] || []).join(" ")).some((line) => line.includes("--headless"))).toBe(true);
+  });
+
+  test("fixes each store's target page and never lets one store's target reach another", async () => {
+    const { run, calls } = targetAwareRunner({
+      "zn-1": { targetId: "target-A", platformStoreId: "GS10001" },
+      "zn-2": { targetId: "target-B", platformStoreId: "GS10002" },
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const readCatalog = (externalStoreId: string, platformStoreId: string) => adapter.readCategories!({
+      storeId: `store-${externalStoreId}`,
+      platformStoreId,
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId,
+      externalStoreName: externalStoreId,
+    });
+
+    await Promise.all([readCatalog("zn-1", "GS10001"), readCatalog("zn-2", "GS10002")]);
+
+    const pageCalls = calls.filter((args) => args[0] === "page");
+    const targetOf = (args: string[]) => args[args.indexOf("--target-id") + 1];
+    const storeOf = (args: string[]) => args[args.indexOf("--store-id") + 1];
+    // 发现目标之后，同一店铺的页面命令必须固定带上自己的 target-id。
+    expect(pageCalls.some((args) => storeOf(args) === "zn-1" && targetOf(args) === "target-A")).toBe(true);
+    expect(pageCalls.some((args) => storeOf(args) === "zn-2" && targetOf(args) === "target-B")).toBe(true);
+    expect(pageCalls.some((args) => storeOf(args) === "zn-1" && targetOf(args) === "target-B")).toBe(false);
+    expect(pageCalls.some((args) => storeOf(args) === "zn-2" && targetOf(args) === "target-A")).toBe(false);
+  });
+
+  test("returns the browser binding with the verified form result", async () => {
+    const { run } = targetAwareRunner({
+      "zn-1": { targetId: "target-A", platformStoreId: "GS10001" },
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    const result = await adapter.fillAndVerify!({
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-1", categoryId: "women-shoes", submissionMode: "manual",
+      revisionId: "revision-9", productCode: "1063103311845",
+      content: {
+        title: { value: "Women boots" },
+        media: [{ assetRef: "/data/shoe.jpg" }],
+        skus: [{ enabled: true, storeSku: "BOOT-1", inventory: 100, price: { amount: "29.99" } }],
+      },
+    });
+
+    expect(result).toMatchObject({
+      state: "verified",
+      verified: true,
+      binding: {
+        externalStoreId: "zn-1",
+        platformStoreId: "GS10001",
+        targetId: "target-A",
+        revisionId: "revision-9",
+        productCode: "1063103311845",
+      },
+    });
+  });
+
+  test("recovers a headless store once when a trusted click is not interactable", async () => {
+    const { run, calls } = targetAwareRunner(
+      { "zn-1": { targetId: "target-A", platformStoreId: "GS10001" } },
+      { clickFailures: 3 },
+    );
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0, pollIntervalMs: 0 });
+
+    const result = await adapter.fillAndVerify!({
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-click", categoryId: "women-shoes", submissionMode: "manual",
+      content: {
+        title: { value: "Women boots" },
+        dynamicFields: { material: { value: "112" } },
+        media: [{ assetRef: "/data/shoe.jpg" }],
+      },
+    });
+
+    // 三次点击失败后只重开这一家应用持有的店铺，并改成可见窗口再点一次。
+    expect(calls.filter((args) => args[1] === "close")).toEqual([["store", "close", "--id", "zn-1"]]);
+    expect(calls.some((args) =>
+      args[0] === "store" && args[1] === "open" && !args.includes("--headless"))).toBe(true);
+    expect(calls.filter((args) => args[0] === "page" && args[1] === "click")).toHaveLength(4);
+    expect(result).toMatchObject({ verified: true });
+  });
+
+  test("stops a store when the fixed target page is reused for another revision", async () => {
+    const { run } = targetAwareRunner({
+      "zn-1": { targetId: "target-A", platformStoreId: "GS10001" },
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const fill = (revisionId: string) => adapter.fillAndVerify!({
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: `attempt-${revisionId}`, categoryId: "women-shoes", submissionMode: "manual",
+      revisionId,
+      content: {
+        title: { value: "Women boots" },
+        media: [{ assetRef: "/data/shoe.jpg" }],
+        skus: [{ enabled: true, storeSku: "BOOT-1", inventory: 100, price: { amount: "29.99" } }],
+      },
+    });
+
+    await expect(fill("revision-1")).resolves.toMatchObject({ state: "verified" });
+    // 同一个固定目标页面只服务一个修订：换成另一个修订必须停下来，而不是覆盖填写。
+    await expect(fill("revision-2")).resolves.toEqual({
+      state: "identity_mismatch",
+      verified: false,
+      reason: "The fixed browser target target-A is bound to revision revision-1.",
+    });
+  });
+});
+
+/**
+ * 一个按脚本内容回答的紫鸟 runner：每个店铺的页面读取都会回报自己的 targetId，
+ * 用来验证目标绑定会一路带下去，并且不会串到另一家店铺。
+ */
+function targetAwareRunner(
+  stores: Record<string, { targetId: string; platformStoreId: string }>,
+  options: { clickFailures?: number } = {},
+) {
+  const calls: string[][] = [];
+  let remainingClickFailures = options.clickFailures ?? 0;
+  const run = vi.fn(async (args: string[]) => {
+    calls.push(args);
+    if (args[0] === "store") {
+      return { ok: true, data: { reused: false } };
+    }
+    const storeId = args[args.indexOf("--store-id") + 1];
+    const store = storeId ? stores[storeId] : undefined;
+    const targetId = store?.targetId;
+    if (args[1] === "click") {
+      if (remainingClickFailures > 0) {
+        remainingClickFailures -= 1;
+        throw new StoreRequestError("ziniao_cli_failed", "page click failed: ELEMENT_NOT_INTERACTABLE", 409);
+      }
+      return { ok: true, data: { clicked: true } };
+    }
+    if (args[1] === "upload") {
+      return { ok: true, data: { confirmationRequired: false, attached: true } };
+    }
+    if (args[1] === "input") return { ok: true, data: { typed: true } };
+    if (args[1] === "visit") return pageEnvelope({ navigated: true }, targetId);
+    const script = String(args[args.indexOf("--script") + 1] ?? "");
+    // 编辑器脚本里也带 location.href，所以要在页面状态之前判断。
+    if (script.includes("hasAttributeForm")) return pageEnvelope({ ok: true, hasAttributeForm: true }, targetId);
+    if (script.includes("location.href")) {
+      return pageEnvelope({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?id=1",
+        bodyText: `${store?.platformStoreId ?? storeId} 已选分类 女士单鞋`,
+      }, targetId);
+    }
+    if (script.includes("flattenTree")) {
+      return pageEnvelope({ ok: true, categories: [{ id: "1881", label: "女士乐福鞋", leaf: true }] }, targetId);
+    }
+    if (script.includes("needsSwitch")) return pageEnvelope({ needsSwitch: false }, targetId);
+    if (script.includes("soui-select")) return pageEnvelope({ found: true }, targetId);
+    if (script.includes("mismatches")) {
+      return pageEnvelope({ verified: true, mismatches: [], attachedMedia: ["shoe.jpg"] }, targetId);
+    }
+    return pageEnvelope({ found: false }, targetId);
+  });
+  return { run, calls };
+}
+
+function pageEnvelope(value: unknown, targetId?: string) {
+  return {
+    ok: true,
+    data: { result: JSON.stringify(value), ...(targetId ? { targetId } : {}) },
+  };
+}
+
+function pageResult(value: unknown) {
+  return { ok: true, data: { result: JSON.stringify(value) } };
+}
