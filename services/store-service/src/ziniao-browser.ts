@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { promisify } from "node:util";
 import type {
+  BrowserActionResult,
   PlatformPublicationObservation,
   StoreAdapter,
   StoreBrowserInput,
@@ -20,6 +21,16 @@ import {
   sheinPublishingHash,
   sheinSellerOrigins,
 } from "./shein-category-catalog.js";
+import type { BrowserExecutionIdentity } from "@commerce/publishing-contracts";
+import {
+  bindingKeyOf,
+  browserTargetIdentityScript,
+  createBoundPageRunner,
+  findStringProperty,
+  readJsonResult,
+  stringValue,
+  targetIdentityError,
+} from "./ziniao-bound-page-runner.js";
 
 /** 读取完整 SHEIN 类目树所用的页面脚本；紫鸟和 CloakBrowser 共用同一份。 */
 export const readCategoryCatalogScript = sheinCategoryCatalogScript;
@@ -140,6 +151,7 @@ export function createZiniaoStoreAdapter(
     identityWaitMs?: number;
     navigationRetryAttempts?: number;
     navigationRetryIntervalMs?: number;
+    now?: () => Date;
     /** 机器级上传协调器；同一进程的多个店铺共用同一把上传互斥锁。 */
     uploads?: UploadCoordinator;
   } = {},
@@ -150,7 +162,8 @@ export function createZiniaoStoreAdapter(
   // borrowed 表示店铺窗口是用户在应用外自己打开的：可以借用页面动作，
   // 但不改变它的显示模式，也不在结束时关闭。
   const ownedSessions = new Map<string, ZiniaoSessionMode>();
-  const uploads = options.uploads ?? createUploadCoordinator();
+  const now = options.now ?? (() => new Date());
+  const uploads = options.uploads ?? createUploadCoordinator({ now });
   // 固定的浏览器目标页面只服务一个发布修订：同一店铺里两个商品复用同一个页面会串填，
   // 所以在进入编辑器时就按 targetId 记住修订号，之后不一致必须停下来。
   const boundTargetRevisions = new Map<string, string>();
@@ -172,6 +185,208 @@ export function createZiniaoStoreAdapter(
   const navigationRetryIntervalMs = options.navigationRetryIntervalMs ?? 5_000;
   const openSession = (input: StoreBrowserInput, url: string) =>
     openManagedSession(runner, ownedSessions, input, url, identityWaitMs, pollIntervalMs);
+
+  type PreparedInput = StoreBrowserInput & {
+    attemptId: string;
+    categoryId: string;
+    revisionId?: string;
+    productCode?: string;
+    step?: string;
+  };
+  const prepareEditor = async (input: PreparedInput): Promise<
+    | { ok: true; externalStoreId: string }
+    | { ok: false; result: BrowserActionResult }
+  > => {
+    const externalStoreId = requireExternalStoreId(input);
+    runner.setRecoveryIdentity(externalStoreId, {
+      platformStoreId: input.platformStoreId,
+      revisionId: input.revisionId ?? "",
+      productCode: input.productCode ?? "",
+      requireEditorIdentity: input.step !== undefined && input.step !== "editor_binding",
+    });
+    const session = await openSession(input, sheinSellerHomeUrl);
+    if (!session.ok) return session;
+    const pageState = await readPublishingPageState(
+      runner, session.externalStoreId, input.platformStoreId,
+    );
+    if (!pageState.onEditor && !pageState.onCategory) {
+      await runner.run([
+        "page", "visit", "--store-id", session.externalStoreId,
+        "--url", sheinPublishingUrl, "--wait-until", "domcontentloaded", "--timeout", "30000",
+      ]);
+      await rediscoverStoreTarget(runner, session.externalStoreId, input.platformStoreId);
+    }
+    const entered = pageState.onEditor
+      ? { ok: true, hasAttributeForm: true }
+      : readJsonResult(await runner.run([
+        "page", "exec", "--store-id", session.externalStoreId,
+        "--script", enterCategoryEditorScript(input.categoryId),
+      ])) as { ok?: boolean; reason?: string; hasAttributeForm?: boolean } | undefined;
+    if (!entered?.ok || !entered.hasAttributeForm) {
+      return { ok: false, result: {
+        state: "mismatch",
+        verified: false,
+        mismatches: [`category-editor:${entered?.reason ?? "attribute-form-missing"}`],
+      } };
+    }
+    const targetId = runner.targetOf(session.externalStoreId);
+    if (!targetId) {
+      return { ok: false, result: {
+        state: "identity_mismatch",
+        verified: false,
+        reason: `Ziniao did not return a browser target for external store ${session.externalStoreId}.`,
+      } };
+    }
+    const targetKey = bindingKeyOf(runner, session.externalStoreId);
+    const boundRevision = targetKey ? boundTargetRevisions.get(targetKey) : undefined;
+    if (boundRevision && input.revisionId && boundRevision !== input.revisionId) {
+      return { ok: false, result: {
+        state: "identity_mismatch",
+        verified: false,
+        reason: `The fixed browser target ${targetId} is bound to revision ${boundRevision}.`,
+        expectedIdentity: {
+          storeId: input.storeId,
+          externalStoreId: session.externalStoreId,
+          platformStoreId: input.platformStoreId,
+          targetId,
+          revisionId: input.revisionId,
+          productCode: input.productCode ?? "",
+        },
+        observedIdentity: {
+          externalStoreId: session.externalStoreId,
+          platformStoreId: input.platformStoreId,
+          targetId,
+          revisionId: boundRevision,
+        },
+      } };
+    }
+    if (input.step && input.step !== "editor_binding") {
+      const observed = readJsonResult(await runner.run([
+        "page", "exec", "--store-id", session.externalStoreId,
+        "--script", readEditorIdentityScript(),
+      ]));
+      const observedRevision = stringValue(observed?.revisionId);
+      const observedProductCode = stringValue(observed?.productCode);
+      if (!observedRevision || observedRevision !== input.revisionId ||
+        (input.productCode && observedProductCode !== input.productCode)) {
+        return { ok: false, result: {
+          state: "identity_mismatch",
+          verified: false,
+          reason: "The publication editor no longer carries the expected revision and product identity.",
+          expectedIdentity: {
+            storeId: input.storeId,
+            externalStoreId: session.externalStoreId,
+            platformStoreId: input.platformStoreId,
+            targetId,
+            revisionId: input.revisionId ?? "",
+            productCode: input.productCode ?? "",
+          },
+          observedIdentity: {
+            externalStoreId: session.externalStoreId,
+            platformStoreId: input.platformStoreId,
+            targetId,
+            ...(observedRevision ? { revisionId: observedRevision } : {}),
+            ...(observedProductCode ? { productCode: observedProductCode } : {}),
+          },
+        } };
+      }
+    }
+    return { ok: true, externalStoreId: session.externalStoreId };
+  };
+
+  const bindingFor = (input: PreparedInput, externalStoreId: string) => ({
+    externalStoreId,
+    platformStoreId: input.platformStoreId,
+    targetId: runner.targetOf(externalStoreId) ?? "",
+    revisionId: input.revisionId ?? "",
+    productCode: input.productCode ?? "",
+  });
+
+  const uploadMedia = async (
+    input: PreparedInput & { content: unknown },
+    externalStoreId: string,
+  ): Promise<BrowserActionResult | undefined> => {
+    const mediaPaths = publicationMediaPaths(input.content);
+    if (!mediaPaths.length) {
+      return { state: "mismatch", verified: false, mismatches: ["At least one local product image is required."] };
+    }
+    const mediaState = readJsonResult(await runner.run([
+      "page", "exec", "--store-id", externalStoreId,
+      "--script", readAttachedMediaScript(),
+    ]));
+    const observedMedia = new Set(Array.isArray(mediaState?.attachedMedia)
+      ? mediaState.attachedMedia.filter((item): item is string => typeof item === "string")
+      : []);
+    const skcGroups = publicationSkcMediaGroups(input.content);
+    const groupedPaths = new Set(skcGroups.flatMap((group) => group.paths));
+    const ungroupedPaths = mediaPaths.filter((path) => !groupedPaths.has(path));
+    const targets = [
+      ...skcGroups.map((group) => ({
+        key: `${input.attemptId}:skc:${group.colorValueId}`,
+        hint: `${group.label} 主规格图 细节图`,
+        paths: group.paths,
+      })),
+      ...(ungroupedPaths.length ? [{
+        key: `${input.attemptId}:product-media`, hint: "商品图片", paths: ungroupedPaths,
+      }] : []),
+    ];
+    for (const target of targets) {
+      if (completedUploadTargets.has(target.key)) continue;
+      const missing = target.paths.filter((path) => !observedMedia.has(basename(path)));
+      if (!missing.length) {
+        completedUploadTargets.add(target.key);
+        continue;
+      }
+      const uploadArgs = [
+        "page", "upload", "--store-id", externalStoreId,
+        "--purpose", "image", "--hint", target.hint,
+        ...missing.flatMap((path) => ["--file", path]),
+      ];
+      const outcome = await uploads.run({
+        storeId: externalStoreId,
+        action: () => runner.run(uploadArgs),
+      });
+      if (outcome.status === "busy") {
+        return { state: "upload_busy", verified: false, reason: outcome.detail };
+      }
+      const upload = outcome.value;
+      if (readBoolean(upload, "confirmationRequired")) {
+        const confirmationToken = findStringProperty(upload, "confirmationToken");
+        const message = findStringProperty(upload, "confirmationMessage");
+        if (!confirmationToken || !message) {
+          return { state: "mismatch", verified: false, mismatches: ["Ziniao returned an invalid upload authorization challenge."] };
+        }
+        const challengeId = randomUUID();
+        const expiresAt = new Date(now().getTime() + 10 * 60_000).toISOString();
+        uploads.openAuthorizationGate({ storeId: externalStoreId, challengeId, expiresAt });
+        pendingChallenges.set(challengeId, {
+          externalStoreId,
+          attemptId: input.attemptId,
+          uploadTargetKey: target.key,
+          uploadArgs,
+          confirmationToken,
+          expiresAt,
+        });
+        const screenshotFilePath = findStringProperty(upload, "screenshotFilePath");
+        return {
+          state: "authorization_required",
+          verified: false,
+          challenge: {
+            challengeId,
+            kind: "local_file_upload",
+            message,
+            ...(screenshotFilePath ? { screenshotFilePath } : {}),
+            expiresAt,
+          },
+        };
+      }
+      if (!readBoolean(upload, "attached")) {
+        return { state: "mismatch", verified: false, mismatches: ["Ziniao could not verify the product image upload."] };
+      }
+      completedUploadTargets.add(target.key);
+    }
+    return undefined;
+  };
 
   return {
     listExternalStores: async () => normalizeExternalStores(await runner.run(["store", "list"])),
@@ -269,6 +484,7 @@ export function createZiniaoStoreAdapter(
           "--url", sheinPublishingUrl,
           "--wait-until", "domcontentloaded", "--timeout", "30000",
         ]);
+        await rediscoverStoreTarget(runner, sessionExternalStoreId, input.platformStoreId);
       }
       const runRulesScript = (navigateToPublishing: boolean) => runner.run([
         "page", "exec", "--store-id", sessionExternalStoreId,
@@ -283,6 +499,7 @@ export function createZiniaoStoreAdapter(
           "--url", sheinPublishingUrl,
           "--wait-until", "domcontentloaded", "--timeout", "30000",
         ]);
+        await rediscoverStoreTarget(runner, sessionExternalStoreId, input.platformStoreId);
         parsed = readJsonResult(await runRulesScript(true));
       }
       if (!parsed || parsed.ok !== true || !Array.isArray(parsed.fields) || !Array.isArray(parsed.categories)) {
@@ -344,6 +561,7 @@ export function createZiniaoStoreAdapter(
         "--url", sheinPublishingUrl,
         "--wait-until", "domcontentloaded", "--timeout", "30000",
       ]);
+      await rediscoverStoreTarget(runner, sessionExternalStoreId, input.platformStoreId);
       const catalogResponse = await runner.run([
         "page", "exec", "--store-id", sessionExternalStoreId,
         "--script", readCategoryCatalogScript(),
@@ -357,6 +575,134 @@ export function createZiniaoStoreAdapter(
         );
       }
       return normalizeCategoryCatalog(parsed, SHEIN_CATEGORY_CATALOG_PARSER_VERSION);
+    },
+    runPublicationStep: async (input) => {
+      const prepared = await prepareEditor(input);
+      if (!prepared.ok) return prepared.result;
+      const externalStoreId = prepared.externalStoreId;
+      const binding = bindingFor(input, externalStoreId);
+      const identity: BrowserExecutionIdentity = {
+        storeId: input.storeId,
+        attemptId: input.attemptId,
+        step: input.step,
+        externalStoreId,
+        platformStoreId: input.platformStoreId,
+        targetId: binding.targetId,
+        revisionId: input.revisionId,
+        productCode: input.productCode,
+      };
+      const verified = (extra: Record<string, unknown> = {}): BrowserActionResult => ({
+        state: "verified",
+        verified: true,
+        binding,
+        identity,
+        ...extra,
+      });
+      const fromScript = (value: unknown): BrowserActionResult => {
+        const parsed = record(value);
+        const mismatches = Array.isArray(parsed.mismatches)
+          ? parsed.mismatches.filter((item): item is string => typeof item === "string")
+          : [];
+        return parsed.verified === true
+          ? verified()
+          : { state: "mismatch", verified: false, mismatches, identity };
+      };
+      const capabilityGaps = incompleteDurableStepEvidence(input.step, input.content);
+      if (input.step !== "media_upload" && capabilityGaps.length) {
+        return { state: "mismatch", verified: false, mismatches: capabilityGaps, identity };
+      }
+
+      if (input.step === "editor_binding") {
+        const observed = readJsonResult(await runner.run([
+          "page", "exec", "--store-id", externalStoreId,
+          "--script", readEditorIdentityScript(),
+        ]));
+        const observedProductCode = stringValue(observed?.productCode);
+        if (observedProductCode && input.productCode && observedProductCode !== input.productCode) {
+          return {
+            state: "identity_mismatch",
+            verified: false,
+            reason: `The publication editor contains product ${observedProductCode}.`,
+            expectedIdentity: { ...binding },
+            observedIdentity: { ...binding, productCode: observedProductCode },
+          };
+        }
+        await runner.run([
+          "page", "exec", "--store-id", externalStoreId,
+          "--script", markEditorIdentityScript(input.revisionId, input.productCode),
+        ]);
+        const targetKey = bindingKeyOf(runner, externalStoreId);
+        if (targetKey) boundTargetRevisions.set(targetKey, input.revisionId);
+        return verified();
+      }
+      if (input.step === "basic_information") {
+        await switchToLegacyTitle(runner, externalStoreId);
+        if (!await activateStepTab(runner, externalStoreId, "基础信息")) {
+          return { state: "mismatch", verified: false, mismatches: ["step-tab:basic-information"], identity };
+        }
+        return fromScript(readJsonResult(await runner.run([
+          "page", "exec", "--store-id", externalStoreId,
+          "--script", fillPublicationSectionScript(input.categoryId, input.content, input.step),
+        ])));
+      }
+      if (input.step === "attributes") {
+        if (!await activateStepTab(runner, externalStoreId, "属性信息")) {
+          return { state: "mismatch", verified: false, mismatches: ["step-tab:attributes"], identity };
+        }
+        const mismatches = await fillAttributeFields(
+          runner,
+          externalStoreId,
+          attributeFieldValues(input.content),
+          () => recoverVisibleSession(runner, ownedSessions, input, identityWaitMs, pollIntervalMs),
+        );
+        return mismatches.length
+          ? { state: "mismatch", verified: false, mismatches, identity }
+          : verified();
+      }
+      if (input.step === "variants") {
+        if (!await activateStepTab(runner, externalStoreId, "规格信息")) {
+          return { state: "mismatch", verified: false, mismatches: ["step-tab:variants"], identity };
+        }
+        return fromScript(readJsonResult(await runner.run([
+          "page", "exec", "--store-id", externalStoreId,
+          "--script", fillPublicationSectionScript(input.categoryId, input.content, input.step),
+        ])));
+      }
+      if (input.step === "sales_package_data") {
+        if (!await activateStepTab(runner, externalStoreId, "供应及销售信息")) {
+          return { state: "mismatch", verified: false, mismatches: ["step-tab:sales-package-data"], identity };
+        }
+        return fromScript(readJsonResult(await runner.run([
+          "page", "exec", "--store-id", externalStoreId,
+          "--script", fillPublicationSectionScript(input.categoryId, input.content, input.step),
+        ])));
+      }
+      if (input.step === "media_upload") {
+        if (!await activateStepTab(runner, externalStoreId, "媒体信息")) {
+          return { state: "mismatch", verified: false, mismatches: ["step-tab:media-upload"], identity };
+        }
+        const uploadResult = await uploadMedia(input, externalStoreId);
+        if (uploadResult) return { ...uploadResult, identity };
+        return capabilityGaps.length
+          ? { state: "mismatch", verified: false, mismatches: capabilityGaps, identity }
+          : verified();
+      }
+      if (input.step === "sku_verification") {
+        if (!await activateStepTab(runner, externalStoreId, "供应及销售信息")) {
+          return { state: "mismatch", verified: false, mismatches: ["step-tab:sku-verification"], identity };
+        }
+        return fromScript(readJsonResult(await runner.run([
+          "page", "exec", "--store-id", externalStoreId,
+          "--script", verifySkuRowsScript(input.content),
+        ])));
+      }
+      const review = readJsonResult(await runner.run([
+        "page", "exec", "--store-id", externalStoreId,
+        "--script", prepareSubmitScript(),
+      ]));
+      return review?.ready === true
+        ? verified()
+        : { state: "mismatch", verified: false, mismatches: ["manual-review:submit-control-missing"], identity };
     },
     fillAndVerify: async (input) => {
       const session = await openSession(input, sheinSellerHomeUrl);
@@ -373,6 +719,7 @@ export function createZiniaoStoreAdapter(
           "page", "visit", "--store-id", session.externalStoreId,
           "--url", sheinPublishingUrl, "--wait-until", "domcontentloaded", "--timeout", "30000",
         ]);
+        await rediscoverStoreTarget(runner, session.externalStoreId, input.platformStoreId);
       }
       const entered = readJsonResult(await runner.run([
         "page", "exec", "--store-id", session.externalStoreId,
@@ -471,9 +818,13 @@ export function createZiniaoStoreAdapter(
           if (!confirmationToken || !message) {
             return { state: "mismatch", verified: false, mismatches: ["Ziniao returned an invalid upload authorization challenge."] };
           }
-          uploads.openAuthorizationGate(session.externalStoreId);
           const challengeId = randomUUID();
-          const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+          const expiresAt = new Date(now().getTime() + 10 * 60_000).toISOString();
+          uploads.openAuthorizationGate({
+            storeId: session.externalStoreId,
+            challengeId,
+            expiresAt,
+          });
           pendingChallenges.set(challengeId, {
             externalStoreId: session.externalStoreId,
             attemptId: input.attemptId,
@@ -521,11 +872,12 @@ export function createZiniaoStoreAdapter(
       const challenge = pendingChallenges.get(input.challengeId);
       if (!challenge || challenge.externalStoreId !== requireExternalStoreId(input)) {
         pendingChallenges.delete(input.challengeId);
+        uploads.closeAuthorizationGate(input.challengeId);
         return { state: "mismatch", verified: false, mismatches: ["The Ziniao upload authorization expired."] };
       }
-      if (new Date(challenge.expiresAt).getTime() <= Date.now()) {
+      if (new Date(challenge.expiresAt).getTime() <= now().getTime()) {
         pendingChallenges.delete(input.challengeId);
-        uploads.closeAuthorizationGate();
+        uploads.closeAuthorizationGate(input.challengeId);
         return { state: "mismatch", verified: false, mismatches: ["The Ziniao upload authorization expired."] };
       }
       // 授权确认是受影响店铺的一次新动作：即使授权闸门开着也可以进入上传互斥区，
@@ -542,7 +894,7 @@ export function createZiniaoStoreAdapter(
         return { state: "upload_busy", verified: false, reason: outcome.detail };
       }
       pendingChallenges.delete(input.challengeId);
-      uploads.closeAuthorizationGate();
+      uploads.closeAuthorizationGate(input.challengeId);
       if (!readBoolean(outcome.value, "attached")) {
         return { state: "mismatch", verified: false, mismatches: ["Ziniao could not verify the authorized upload."] };
       }
@@ -550,14 +902,63 @@ export function createZiniaoStoreAdapter(
       return { state: "verified", verified: true };
     },
     submit: async (input) => {
+      const externalStoreId = requireExternalStoreId(input);
+      runner.setRecoveryIdentity(externalStoreId, {
+        platformStoreId: input.platformStoreId,
+        revisionId: input.revisionId ?? "",
+        productCode: input.productCode ?? "",
+        requireEditorIdentity: true,
+      });
       const session = await openSession(input, sheinSellerHomeUrl);
-      if (!session.ok) return { state: "result_unknown", reason: session.result.reason };
+      if (!session.ok) {
+        throw new StoreRequestError("store_connection_required", session.result.reason, 409);
+      }
+      const targetId = runner.targetOf(session.externalStoreId);
+      const observed = readJsonResult(await runner.run([
+        "page", "exec", "--store-id", session.externalStoreId,
+        "--script", readEditorIdentityScript(),
+      ]));
+      const observedRevisionId = stringValue(observed?.revisionId) ?? "";
+      const observedProductCode = stringValue(observed?.productCode) ?? "";
+      if (!targetId || (input.revisionId && observedRevisionId !== input.revisionId) ||
+        (input.productCode && observedProductCode !== input.productCode)) {
+        throw targetIdentityError(
+          "The automatic submission target does not match the expected publication identity.",
+          {
+            storeId: input.storeId,
+            attemptId: input.attemptId,
+            step: "automatic_submission",
+            externalStoreId: session.externalStoreId,
+            platformStoreId: input.platformStoreId,
+            ...(targetId ? { targetId } : {}),
+            revisionId: input.revisionId ?? "",
+            productCode: input.productCode ?? "",
+          },
+          {
+            externalStoreId: session.externalStoreId,
+            platformStoreId: input.platformStoreId,
+            ...(targetId ? { targetId } : {}),
+            revisionId: observedRevisionId,
+            productCode: observedProductCode,
+          },
+        );
+      }
+      const identity: BrowserExecutionIdentity = {
+        storeId: input.storeId,
+        attemptId: input.attemptId,
+        step: "automatic_submission",
+        externalStoreId: session.externalStoreId,
+        platformStoreId: input.platformStoreId,
+        targetId,
+        revisionId: input.revisionId ?? "",
+        productCode: input.productCode ?? "",
+      };
       const prepared = readJsonResult(await runner.run([
         "page", "exec", "--store-id", session.externalStoreId,
         "--script", prepareSubmitScript(),
       ]));
       if (prepared?.ready !== true) {
-        return { state: "result_unknown", reason: "The SHEIN submit button could not be identified." };
+        return { state: "result_unknown", reason: "The SHEIN submit button could not be identified.", identity };
       }
       const clickSubmit = () => runner.run([
         "page", "click", "--store-id", session.externalStoreId,
@@ -578,16 +979,37 @@ export function createZiniaoStoreAdapter(
         "--script", "JSON.stringify({url:location.href,bodyText:document.body?.innerText||''})",
       ]));
       return observation.state === "not_found"
-        ? { state: "result_unknown", reason: "SHEIN did not expose a verifiable submission result." }
-        : observation;
+        ? { state: "result_unknown", reason: "SHEIN did not expose a verifiable submission result.", identity }
+        : { ...observation, identity };
     },
     syncStatus: async (input) => {
+      const externalStoreId = requireExternalStoreId(input);
+      runner.setRecoveryIdentity(externalStoreId, {
+        platformStoreId: input.platformStoreId,
+        revisionId: input.revisionId ?? "",
+        productCode: input.productCode ?? "",
+        requireEditorIdentity: false,
+      });
       const session = await openSession(input, sheinSellerHomeUrl);
       if (!session.ok) return { state: "not_found" };
-      return observePublication(await runner.run([
+      const observation = observePublication(await runner.run([
         "page", "exec", "--store-id", session.externalStoreId,
         "--script", syncStatusScript(input.platformProductId, input.storeSkus, input.title),
       ]));
+      const targetId = runner.targetOf(session.externalStoreId);
+      return {
+        ...observation,
+        ...(input.attemptId ? { identity: {
+          storeId: input.storeId,
+          attemptId: input.attemptId,
+          step: "status_sync" as const,
+          externalStoreId: session.externalStoreId,
+          platformStoreId: input.platformStoreId,
+          ...(targetId ? { targetId } : {}),
+          revisionId: input.revisionId ?? "",
+          productCode: input.productCode ?? "",
+        } } : {}),
+      };
     },
     closeAll: async () => {
       await Promise.all([...ownedSessions.entries()]
@@ -747,7 +1169,7 @@ async function readExpectedStoreStatus(
 ): Promise<ExpectedStoreStatus> {
   const response = await runner.run([
     "page", "exec", "--store-id", externalStoreId,
-    "--script", "JSON.stringify({url:location.href,bodyText:document.body?.innerText||''})",
+    "--script", browserTargetIdentityScript(),
   ]);
   const rawResult = findStringProperty(response, "result");
   let page: { url?: string; bodyText?: string } = {};
@@ -813,7 +1235,29 @@ async function openRulesSession(
     "--url", sheinPublishingUrl,
     "--wait-until", "domcontentloaded", "--timeout", "30000",
   ]);
+  await rediscoverStoreTarget(runner, session.externalStoreId, input.platformStoreId);
   return session.externalStoreId;
+}
+
+async function rediscoverStoreTarget(
+  runner: ZiniaoCommandRunner,
+  externalStoreId: string,
+  platformStoreId: string,
+): Promise<void> {
+  const status = await readExpectedStoreStatus(runner, externalStoreId, platformStoreId);
+  if (status === "connected") return;
+  if (status === "store_mismatch") {
+    throw targetIdentityError(
+      `The rediscovered browser target does not belong to platform store ${platformStoreId}.`,
+      { externalStoreId, platformStoreId },
+      { externalStoreId },
+    );
+  }
+  throw new StoreRequestError(
+    "store_connection_required",
+    "The SHEIN store session could not be revalidated after navigation.",
+    409,
+  );
 }
 
 /**
@@ -856,7 +1300,7 @@ async function isMatchingPublicationPage(
   try {
     const response = await runner.run([
       "page", "exec", "--store-id", externalStoreId,
-      "--script", "JSON.stringify({url:location.href,bodyText:document.body?.innerText||''})",
+      "--script", browserTargetIdentityScript(),
     ]);
     const rawResult = findStringProperty(response, "result");
     const page = rawResult ? JSON.parse(rawResult) as { url?: unknown; bodyText?: unknown } : {};
@@ -880,7 +1324,7 @@ function publishingPageScript(platformStoreId: string, title: string): string {
  * 读规则和填表都要先站在这张编辑页上，所以两处共用同一条实测可用的路径。
  * 单次 page exec 有约 30 秒上限，所有等待都收敛到脚本预算内。
  */
-function publishingPagePrelude(categoryId: string): string {
+function publishingPagePrelude(): string {
   return `
     const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
     const visible = (element) => !!element && !!(element.offsetWidth || element.offsetHeight || element.getClientRects().length);
@@ -1027,7 +1471,7 @@ function publishingPagePrelude(categoryId: string): string {
 export function enterCategoryEditorScript(categoryId: string): string {
   return `(async () => {
     const categoryId = ${JSON.stringify(categoryId)};
-    ${publishingPagePrelude(categoryId)}
+    ${publishingPagePrelude()}
     // 卖家中心登录态还在、但 sellerhub 的 SSO 会话过期时，直接访问发布页会停在登录页。
     // 这时候等分类面板没有意义，直接把"需要重新登录"报回给调用方。
     if (/账号登录|扫码登录|忘记密码/.test(document.body?.innerText || '')) {
@@ -1047,7 +1491,7 @@ export function readRulesScript(categoryId: string, navigateToPublishing = true)
   return `(async () => {
     const categoryId = ${JSON.stringify(categoryId)};
     const navigateToPublishing = ${JSON.stringify(navigateToPublishing)};
-    ${publishingPagePrelude(categoryId)}
+    ${publishingPagePrelude()}
 
     if (navigateToPublishing || !(selectionMatches() && attributeForm())) {
       const entered = await enterEditor();
@@ -1663,7 +2107,27 @@ function confirmLegacyTitleSwitchScript(): string {
   })()`;
 }
 
-export function fillAndVerifyScript(categoryId: string, content: unknown): string {
+function readEditorIdentityScript(): string {
+  return `(() => JSON.stringify({
+    revisionId: document.documentElement.dataset.commerceAssistantRevisionId || '',
+    productCode: document.querySelector('input[name="supplier_code"]')?.value ||
+      document.documentElement.dataset.commerceAssistantProductCode || ''
+  }))()`;
+}
+
+function markEditorIdentityScript(revisionId: string, productCode: string): string {
+  return `(() => {
+    document.documentElement.dataset.commerceAssistantRevisionId = ${JSON.stringify(revisionId)};
+    document.documentElement.dataset.commerceAssistantProductCode = ${JSON.stringify(productCode)};
+    return JSON.stringify({ marked: true });
+  })()`;
+}
+
+export function fillAndVerifyScript(
+  categoryId: string,
+  content: unknown,
+  section?: "basic_information" | "variants" | "sales_package_data",
+): string {
   const publication = record(content);
   const payload = {
     categoryId,
@@ -1674,6 +2138,7 @@ export function fillAndVerifyScript(categoryId: string, content: unknown): strin
     defaults: publication.defaults ?? {},
     variantAxes: publication.variantAxes ?? [],
     skus: publication.skus ?? [],
+    ...(section ? { section } : {}),
   };
   return `(async () => {
     const payload = ${JSON.stringify(payload)};
@@ -1724,19 +2189,23 @@ export function fillAndVerifyScript(categoryId: string, content: unknown): strin
     const legacyTitleInput = document.querySelector('.main_name input[placeholder*="150"], .main_name input[maxlength="150"]');
     const descriptionInput = document.querySelector('textarea[placeholder*="5000"]');
     const productCodeInput = document.querySelector('input[name="supplier_code"]');
-    if (!payload.title || !setValue(legacyTitleInput, payload.title, 'title')) mismatches.push('title');
-    if (!payload.description || !setValue(descriptionInput, payload.description, 'description')) mismatches.push('description');
-    if (payload.productCode && !setValue(productCodeInput, payload.productCode, 'productCode')) mismatches.push('productCode');
+    if (!payload.section || payload.section === 'basic_information') {
+      if (!payload.title || !setValue(legacyTitleInput, payload.title, 'title')) mismatches.push('title');
+      if (!payload.description || !setValue(descriptionInput, payload.description, 'description')) mismatches.push('description');
+      if (payload.productCode && !setValue(productCodeInput, payload.productCode, 'productCode')) mismatches.push('productCode');
+    }
     // 动态属性由 fillAttributeFields 逐个打开平台下拉选中，这里不再按字段 ID 猜控件。
-    for (const [id, value] of Object.entries(payload.defaults || {})) {
-      if (value === '' || value == null) continue;
-      const control = find(defaultControlKeys(id));
-      // 页面上没有对应控件说明该类目不使用这项发布配置（例如半托管不出现物流模板），
-      // 交给商家在人工终点补齐即可，不当作填表失败。
-      if (control && !setValue(control, value, 'default:' + id)) mismatches.push('default:' + id);
+    if (!payload.section || payload.section === 'sales_package_data') {
+      for (const [id, value] of Object.entries(payload.defaults || {})) {
+        if (value === '' || value == null) continue;
+        const control = find(defaultControlKeys(id));
+        // 页面上没有对应控件说明该类目不使用这项发布配置（例如半托管不出现物流模板），
+        // 交给商家在人工终点补齐即可，不当作填表失败。
+        if (control && !setValue(control, value, 'default:' + id)) mismatches.push('default:' + id);
+      }
     }
     const enabledSkus = Array.isArray(payload.skus) ? payload.skus.filter((sku) => sku?.enabled) : [];
-    for (const axis of payload.variantAxes || []) {
+    for (const axis of (!payload.section || payload.section === 'variants' ? payload.variantAxes || [] : [])) {
       if (!axis.platformAttributeId || !Array.isArray(axis.values) || !axis.values.length) {
         mismatches.push('variant-axis:' + (axis.axisCode || 'unknown'));
         continue;
@@ -1760,10 +2229,11 @@ export function fillAndVerifyScript(categoryId: string, content: unknown): strin
       }
     }
     const rows = [...document.querySelectorAll('[data-store-sku],tbody tr')].filter(visible);
-    if (enabledSkus.length > 1 && rows.length < enabledSkus.length) mismatches.push('sku-matrix');
-    enabledSkus.forEach((sku, index) => {
+    if ((!payload.section || payload.section === 'sales_package_data') &&
+      enabledSkus.length > 1 && rows.length < enabledSkus.length) mismatches.push('sku-matrix');
+    if (!payload.section || payload.section === 'sales_package_data') enabledSkus.forEach((sku, index) => {
       const row = rows.find((candidate) => candidate.getAttribute('data-store-sku') === sku.storeSku) || rows[index];
-      if (!row) return;
+      if (!row) { mismatches.push('sku:' + sku.storeSku); return; }
       const rowControls = [...row.querySelectorAll('input,select')];
       const setInRow = (keys, value, mismatch) => {
         const control = rowControls.find((element) => keys.some((key) => normalize(element.name || element.id || element.placeholder || '').includes(normalize(key))));
@@ -1782,6 +2252,69 @@ export function fillAndVerifyScript(categoryId: string, content: unknown): strin
       .flatMap((element) => [element.getAttribute('data-filename'), element.getAttribute('data-file-name'), element.getAttribute('alt'), element.getAttribute('title')])
       .filter(Boolean).map((value) => String(value).split(/[\\/]/).pop());
     return JSON.stringify({ verified: mismatches.length === 0, mismatches: [...new Set(mismatches)], attachedMedia });
+  })()`;
+}
+
+function fillPublicationSectionScript(
+  categoryId: string,
+  content: unknown,
+  section: "basic_information" | "variants" | "sales_package_data",
+): string {
+  const publication = record(content);
+  const scoped = {
+    ...(section === "basic_information" ? {
+      title: publication.title,
+      description: publication.description,
+      productCode: publication.productCode,
+    } : {}),
+    ...(section === "variants" ? {
+      variantAxes: publication.variantAxes,
+      skus: publication.skus,
+    } : {}),
+    ...(section === "sales_package_data" ? {
+      defaults: publication.defaults,
+      skus: publication.skus,
+    } : {}),
+  };
+  return fillAndVerifyScript(categoryId, scoped, section);
+}
+
+function verifySkuRowsScript(content: unknown): string {
+  const publication = record(content);
+  const skus = Array.isArray(publication.skus)
+    ? publication.skus.filter((sku) => record(sku).enabled === true).map((sku) => ({
+      storeSku: stringValue(record(sku).storeSku) ?? "",
+      inventory: record(sku).inventory,
+      price: record(record(sku).price).amount,
+    }))
+    : [];
+  return `(() => {
+    const expected = ${JSON.stringify(skus)};
+    const normalize = (value) => String(value ?? '').trim().toLowerCase().replace(/\s+/g, '');
+    const visible = (element) => !!(element.offsetWidth || element.offsetHeight || element.getClientRects().length);
+    const rows = [...document.querySelectorAll('[data-store-sku],tbody tr')].filter(visible);
+    const mismatches = [];
+    if (rows.length < expected.length) mismatches.push('sku-matrix');
+    expected.forEach((sku, index) => {
+      const row = rows.find((candidate) => candidate.getAttribute('data-store-sku') === sku.storeSku) || rows[index];
+      if (!row) { mismatches.push('sku:' + sku.storeSku); return; }
+      const inputs = [...row.querySelectorAll('input,select')];
+      const find = (pattern) => inputs.find((input) => pattern.test([input.name, input.id, input.placeholder].filter(Boolean).join(' ')));
+      const value = (input) => input?.value ?? '';
+      if (!inputs.some((input) => normalize(value(input)) === normalize(sku.storeSku))) mismatches.push('sku:' + sku.storeSku);
+      if (normalize(value(find(/price|价格/i))) !== normalize(sku.price)) mismatches.push('price:' + sku.storeSku);
+      if (normalize(value(find(/inventory|stock|库存/i))) !== normalize(sku.inventory)) mismatches.push('inventory:' + sku.storeSku);
+    });
+    return JSON.stringify({ verified: mismatches.length === 0, mismatches: [...new Set(mismatches)] });
+  })()`;
+}
+
+function readAttachedMediaScript(): string {
+  return `(() => {
+    const attachedMedia = [...document.querySelectorAll('[data-filename],[data-file-name],img[alt],img[title]')]
+      .flatMap((element) => [element.getAttribute('data-filename'), element.getAttribute('data-file-name'), element.getAttribute('alt'), element.getAttribute('title')])
+      .filter(Boolean).map((value) => String(value).split(/[\\/]/).pop());
+    return JSON.stringify({ attachedMedia });
   })()`;
 }
 
@@ -1817,6 +2350,21 @@ function publicationMediaPaths(content: unknown): string[] {
     const path = stringValue(record(item).assetRef);
     return path ? [path] : [];
   }))];
+}
+
+function incompleteDurableStepEvidence(step: string, content: unknown): string[] {
+  const publication = record(content);
+  if (step === "variants" && Array.isArray(publication.variantAxes) && publication.variantAxes.length) {
+    return ["variants:trusted-selection-and-readback-required"];
+  }
+  if (step === "sales_package_data" && Array.isArray(publication.skus) &&
+    publication.skus.some((sku) => record(sku).enabled === true)) {
+    return ["sales-package:trusted-inventory-and-package-verification-required"];
+  }
+  if (step === "media_upload" && publicationMediaPaths(content).length) {
+    return ["media:slot-order-and-crop-verification-required"];
+  }
+  return [];
 }
 
 function publicationSkcMediaGroups(content: unknown): Array<{
@@ -1874,79 +2422,11 @@ function observePublication(value: unknown): PlatformPublicationObservation {
     : { state: "not_found" };
 }
 
-function readJsonResult(value: unknown): Record<string, unknown> | undefined {
-  const raw = findStringProperty(value, "result");
-  if (!raw) return undefined;
-  try { return record(JSON.parse(raw)); }
-  catch { return undefined; }
-}
-
 function requireExternalStoreId(input: StoreBrowserInput): string {
   if (!input.externalStoreId) {
     throw new StoreRequestError("browser_binding_required", "Bind this store to Ziniao first.", 409);
   }
   return input.externalStoreId;
-}
-
-function findStringProperty(value: unknown, key: string): string | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const candidate = value as Record<string, unknown>;
-  if (typeof candidate[key] === "string") return candidate[key];
-  for (const nested of Object.values(candidate)) {
-    const found = findStringProperty(nested, key);
-    if (found !== undefined) return found;
-  }
-  return undefined;
-}
-
-interface BoundPageRunner extends ZiniaoCommandRunner {
-  /** 当前为该外部店铺固定的浏览器目标页面；未绑定时返回 undefined。 */
-  targetOf(externalStoreId: string): string | undefined;
-}
-
-/** 目标页面的绑定键；还没有固定到具体页面时返回 undefined。 */
-function bindingKeyOf(runner: BoundPageRunner, externalStoreId: string): string | undefined {
-  const targetId = runner.targetOf(externalStoreId);
-  return targetId ? `${externalStoreId}:${targetId}` : undefined;
-}
-
-/**
- * 紫鸟页面命令的统一构造入口。目标页面在店铺窗口刚打开（或重新打开）时还不知道，
- * 这一条有界的发现调用不带 target-id；从它的结构化响应里取到 targetId 之后，
- * 该店铺的后续所有页面命令都固定带着 store-id 与 target-id，
- * 不会退化到“当前标签页”或“第一个标签页”。
- */
-function createBoundPageRunner(commands: ZiniaoCommandRunner): BoundPageRunner {
-  const targets = new Map<string, string>();
-  const storeIdOf = (args: string[]): string | undefined => {
-    for (const flag of ["--store-id", "--id"]) {
-      const index = args.indexOf(flag);
-      const value = index >= 0 ? args[index + 1] : undefined;
-      if (value && !value.startsWith("--")) return value;
-    }
-    return undefined;
-  };
-  return {
-    targetOf: (externalStoreId) => targets.get(externalStoreId),
-    async run(args) {
-      const externalStoreId = storeIdOf(args);
-      const isPageCommand = args[0] === "page";
-      if (externalStoreId && isPageCommand) {
-        // 导航、重新打开或切换显示模式之后旧目标不再可信，先作废再重新获取。
-        if (args[1] === "visit") targets.delete(externalStoreId);
-      }
-      if (externalStoreId && args[0] === "store") {
-        if (args[1] === "open" || args[1] === "close") targets.delete(externalStoreId);
-      }
-      const targetId = isPageCommand && externalStoreId ? targets.get(externalStoreId) : undefined;
-      const response = await commands.run(targetId ? [...args, "--target-id", targetId] : args);
-      if (isPageCommand && externalStoreId) {
-        const discovered = findStringProperty(response, "targetId");
-        if (discovered) targets.set(externalStoreId, discovered);
-      }
-      return response;
-    },
-  };
 }
 
 /** 复用过的无头窗口最可能让可信点击落在不可交互元素上。 */
@@ -1989,8 +2469,4 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }

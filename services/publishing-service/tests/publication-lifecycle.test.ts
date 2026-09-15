@@ -109,6 +109,27 @@ describe("publication lifecycle", () => {
       state: "result_unknown" as const,
       reason: "SHEIN did not expose a verifiable submission result.",
     }));
+    const automaticSteps: string[] = [];
+    adapter.runPublicationStep = vi.fn(async (input) => {
+      automaticSteps.push(input.step);
+      return input.step === "automatic_submission"
+        ? {
+          state: "result_unknown" as const,
+          verified: false as const,
+          reason: "SHEIN did not expose a verifiable submission result.",
+          identity: {
+            storeId: input.storeId,
+            attemptId: input.attemptId,
+            step: input.step,
+            externalStoreId: input.storeId,
+            platformStoreId: input.platformStoreId,
+            targetId: "target-A",
+            revisionId: input.revisionId,
+            productCode: input.productCode,
+          },
+        }
+        : { state: "verified" as const, verified: true as const };
+    });
     const automaticDraftId = await createReadyDraft(
       harness.baseUrl,
       storeId,
@@ -125,13 +146,13 @@ describe("publication lifecycle", () => {
       },
     );
     const automaticAttemptId = (await automaticConfirmed.json() as { attemptId: string }).attemptId;
-    await harness.worker.runOnce();
-    await harness.worker.runOnce();
+    for (let cycle = 0; cycle < 8; cycle += 1) await harness.worker.runOnce();
     expect(await (await request(
       harness.baseUrl,
       `/v1/publication-attempts/${automaticAttemptId}`,
     )).json()).toMatchObject({ status: "result_unknown" });
-    expect(adapter.submit).toHaveBeenCalledOnce();
+    expect(automaticSteps.at(-1)).toBe("automatic_submission");
+    expect(adapter.submit).not.toHaveBeenCalled();
   });
 
   test("does not enable the automatic endpoint before a successful manual loop", async () => {
@@ -647,6 +668,206 @@ describe("publication lifecycle", () => {
     expect(recorded.status).toBe("failed");
     expect(recorded.platformReason).toContain("a-different-revision");
     expect(recorded.browserBinding).toBeNull();
+  });
+
+  test("persists one durable publication step per worker cycle and stops at manual review", async () => {
+    const adapter = recordingAdapter();
+    const steps: string[] = [];
+    Object.assign(adapter, {
+      runPublicationStep: vi.fn(async (input: {
+        step: string; storeId: string; platformStoreId: string;
+        attemptId: string; revisionId: string; productCode?: string;
+      }) => {
+        steps.push(input.step);
+        return {
+          state: "verified" as const,
+          verified: true as const,
+          identity: {
+            storeId: input.storeId,
+            attemptId: input.attemptId,
+            step: input.step,
+            externalStoreId: input.storeId,
+            platformStoreId: input.platformStoreId,
+            targetId: "target-A",
+            revisionId: input.revisionId,
+            productCode: input.productCode ?? "",
+          },
+          ...(input.step === "editor_binding" ? {
+            binding: {
+              externalStoreId: input.storeId,
+              platformStoreId: input.platformStoreId,
+              targetId: "target-A",
+              revisionId: input.revisionId,
+              productCode: input.productCode ?? "",
+            },
+          } : {}),
+        };
+      }),
+    });
+    const harness = await startHarness(adapter);
+    const { draftId } = await readyDraft(harness.baseUrl, "durable-steps");
+    const attemptId = await confirmDraft(harness.baseUrl, draftId, "durable-steps");
+    const expected = [
+      "editor_binding",
+      "basic_information",
+      "attributes",
+      "variants",
+      "sales_package_data",
+      "media_upload",
+      "sku_verification",
+      "manual_review",
+    ];
+
+    for (let index = 0; index < expected.length; index += 1) {
+      await harness.worker.runOnce();
+      expect(steps).toEqual(expected.slice(0, index + 1));
+    }
+
+    const recorded = await request(harness.baseUrl, `/v1/publication-attempts/${attemptId}`)
+      .then(async (response) => await response.json() as {
+        status: string;
+        currentStep: string;
+        steps: Array<{ step: string; status: string }>;
+      });
+    expect(recorded).toMatchObject({
+      status: "awaiting_manual_submit",
+      currentStep: "manual_review",
+    });
+    expect(recorded.steps).toEqual(expected.map((step) => ({ step, status: "completed" })));
+    expect(adapter.fillAndVerify).not.toHaveBeenCalled();
+    expect(adapter.submit).not.toHaveBeenCalled();
+  });
+
+  test("does not reuse completed step evidence after upstream content creates a new revision", async () => {
+    const adapter = recordingAdapter();
+    Object.assign(adapter, {
+      runPublicationStep: vi.fn(async () => ({ state: "verified" as const, verified: true as const })),
+    });
+    const harness = await startHarness(adapter);
+    const { draftId } = await readyDraft(harness.baseUrl, "revision-evidence");
+    const firstAttemptId = await confirmDraft(harness.baseUrl, draftId, "revision-evidence-1");
+    await harness.worker.runOnce();
+    expect(await attempt(harness.baseUrl, firstAttemptId)).toMatchObject({ currentStep: "basic_information" });
+
+    const draft = await request(harness.baseUrl, `/v1/drafts/${draftId}`)
+      .then(async (response) => await response.json() as {
+        revision: { content: Record<string, unknown> };
+      });
+    const revised = await request(harness.baseUrl, `/v1/drafts/${draftId}/revisions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ...draft.revision.content,
+        title: { value: "Changed upstream title", source: "manual" },
+      }),
+    });
+    expect(revised.status).toBe(201);
+    const secondAttemptId = await confirmDraft(harness.baseUrl, draftId, "revision-evidence-2");
+
+    expect(secondAttemptId).not.toBe(firstAttemptId);
+    const second = await request(harness.baseUrl, `/v1/publication-attempts/${secondAttemptId}`)
+      .then(async (response) => await response.json() as { currentStep: string | null; steps: unknown[] });
+    expect(second).toMatchObject({ currentStep: null, steps: [] });
+  });
+
+  test("retries only the durable step that is waiting for an upload resource", async () => {
+    let clock = new Date("2026-09-14T10:00:00.000Z");
+    const adapter = recordingAdapter();
+    const steps: string[] = [];
+    let mediaAttempts = 0;
+    Object.assign(adapter, {
+      runPublicationStep: vi.fn(async (input: { step: string }) => {
+        steps.push(input.step);
+        if (input.step === "media_upload" && mediaAttempts++ === 0) {
+          return { state: "upload_busy" as const, verified: false as const, reason: "upload busy" };
+        }
+        return { state: "verified" as const, verified: true as const };
+      }),
+    });
+    const harness = await startHarness(adapter, { now: () => clock });
+    const { draftId } = await readyDraft(harness.baseUrl, "step-retry");
+    const attemptId = await confirmDraft(harness.baseUrl, draftId, "step-retry");
+
+    for (let cycle = 0; cycle < 6; cycle += 1) await harness.worker.runOnce();
+    expect(steps).toEqual([
+      "editor_binding", "basic_information", "attributes", "variants",
+      "sales_package_data", "media_upload",
+    ]);
+    expect(await attempt(harness.baseUrl, attemptId)).toMatchObject({
+      status: "queued",
+      currentStep: "media_upload",
+      executionState: "waiting_for_upload_dialog",
+    });
+
+    clock = new Date(clock.getTime() + 6_000);
+    await harness.worker.runOnce();
+    expect(steps).toEqual([
+      "editor_binding", "basic_information", "attributes", "variants",
+      "sales_package_data", "media_upload", "media_upload",
+    ]);
+    expect(await attempt(harness.baseUrl, attemptId)).toMatchObject({
+      status: "queued",
+      currentStep: "sku_verification",
+    });
+  });
+
+  test("serializes expected and observed browser identities in redacted failure operations", async () => {
+    const adapter = recordingAdapter();
+    Object.assign(adapter, {
+      runPublicationStep: vi.fn(async (input: {
+        storeId: string; attemptId: string; step: "editor_binding";
+        platformStoreId: string; revisionId: string;
+      }) => ({
+        state: "identity_mismatch" as const,
+        verified: false as const,
+        reason: "The browser target belongs to another store.",
+        identity: {
+          storeId: input.storeId,
+          attemptId: input.attemptId,
+          step: input.step,
+          externalStoreId: "zn-1",
+          platformStoreId: input.platformStoreId,
+          targetId: "target-A",
+          revisionId: input.revisionId,
+          productCode: "PRODUCT-1",
+        },
+        expectedIdentity: { platformStoreId: input.platformStoreId, targetId: "target-A" },
+        observedIdentity: {
+          platformStoreId: "GS99999",
+          targetId: "target-B",
+          confirmationToken: "must-not-leak",
+        },
+      })),
+    });
+    const harness = await startHarness(adapter);
+    const { draftId } = await readyDraft(harness.baseUrl, "identity-log");
+    const attemptId = await confirmDraft(harness.baseUrl, draftId, "identity-log");
+
+    await harness.worker.runOnce();
+    const response = await request(
+      harness.baseUrl,
+      "/v1/operations?action=publication_browser_failed&result=failed",
+    );
+    const body = await response.json() as { items: Array<{ targetId: string; details: Record<string, unknown> }> };
+    expect(body.items[0]).toMatchObject({
+      targetId: attemptId,
+      details: {
+        step: "editor_binding",
+        identity: {
+          storeId: expect.any(String),
+          attemptId,
+          step: "editor_binding",
+          externalStoreId: "zn-1",
+          platformStoreId: expect.any(String),
+          targetId: "target-A",
+          revisionId: expect.any(String),
+          productCode: "",
+        },
+        expectedIdentity: { targetId: "target-A" },
+        observedIdentity: { targetId: "target-B", confirmationToken: "[REDACTED]" },
+      },
+    });
+    expect(JSON.stringify(body)).not.toContain("must-not-leak");
   });
 });
 

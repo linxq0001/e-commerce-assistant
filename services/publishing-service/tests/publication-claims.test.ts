@@ -11,6 +11,7 @@ import {
   claimDuePublications,
   getPublicationAttempt,
   migratePublicationLifecycle,
+  publicationConcurrency,
   recoverInterruptedPublications,
 } from "../src/publication-lifecycle.js";
 
@@ -24,6 +25,17 @@ afterEach(async () => {
 });
 
 describe("publication claim scheduling", () => {
+  test("keeps concurrency at two until the dual-store checklist is signed off", () => {
+    const previous = process.env.PUBLICATION_CONCURRENCY;
+    process.env.PUBLICATION_CONCURRENCY = "4";
+    try {
+      expect(publicationConcurrency()).toBe(2);
+    } finally {
+      if (previous === undefined) delete process.env.PUBLICATION_CONCURRENCY;
+      else process.env.PUBLICATION_CONCURRENCY = previous;
+    }
+  });
+
   test("claims at most two distinct stores per cycle", async () => {
     const database = await openDatabase();
     for (const store of ["store-a", "store-b", "store-c"]) seedStore(database, store);
@@ -86,6 +98,31 @@ describe("publication claim scheduling", () => {
     const second = claimDuePublications(database, "worker-2", at("00:00:10"), 2);
     expect(first.map((item) => item.attemptId)).toEqual(["a"]);
     expect(second).toEqual([]);
+  });
+
+  test("counts live claim capacity by distinct store", async () => {
+    const database = await openDatabase();
+    seedStore(database, "store-a");
+    seedDraft(database, { storeId: "store-a", key: "a2" });
+    seedAttempt(database, {
+      attemptId: "a1", storeId: "store-a", key: "store-a",
+      createdAt: "2026-09-14T00:00:01.000Z",
+      lockedBy: "worker-1", lockedAt: "2026-09-14T00:00:05.000Z",
+      heartbeatAt: "2026-09-14T00:00:05.000Z",
+    });
+    seedAttempt(database, {
+      attemptId: "a2", storeId: "store-a", key: "a2",
+      createdAt: "2026-09-14T00:00:02.000Z",
+      lockedBy: "worker-1", lockedAt: "2026-09-14T00:00:05.000Z",
+      heartbeatAt: "2026-09-14T00:00:05.000Z",
+    });
+    seedStore(database, "store-b");
+    seedAttempt(database, {
+      attemptId: "b", storeId: "store-b", createdAt: "2026-09-14T00:00:03.000Z",
+    });
+
+    expect(claimDuePublications(database, "worker-2", at("00:00:10"), 2))
+      .toEqual([{ attemptId: "b", storeId: "store-b" }]);
   });
 
   test("makes a later same-store attempt eligible once the earlier claim is released", async () => {
@@ -153,7 +190,7 @@ describe("publication claim scheduling", () => {
       .toEqual([{ attemptId: "stale", storeId: "store-b" }]);
   });
 
-  test("turns a stale in-flight submission into result unknown instead of retrying it", async () => {
+  test("recovers only a stale in-flight submission and preserves its diagnostic reason", async () => {
     const database = await openDatabase();
     seedStore(database, "store-a");
     seedAttempt(database, {
@@ -162,12 +199,47 @@ describe("publication claim scheduling", () => {
       lockedBy: "dead-worker", lockedAt: "2026-09-14T00:00:02.000Z",
       heartbeatAt: "2026-09-14T00:00:02.000Z",
     });
+    seedStore(database, "store-b");
+    seedAttempt(database, {
+      attemptId: "fresh-submitting", storeId: "store-b", createdAt: "2026-09-14T00:00:02.000Z",
+      status: "submitting", currentStep: "automatic_submission",
+      lockedBy: "live-worker", lockedAt: "2026-09-14T00:09:00.000Z",
+      heartbeatAt: "2026-09-14T00:09:30.000Z",
+    });
 
     recoverInterruptedPublications(database, at("00:10:00"));
     expect(getPublicationAttempt(database, "submitting")).toMatchObject({
-      status: "result_unknown", lockedBy: null,
+      status: "result_unknown",
+      lockedBy: null,
+      platformReason: "The worker stopped while the platform submission was in flight.",
+    });
+    expect(getPublicationAttempt(database, "fresh-submitting")).toMatchObject({
+      status: "submitting",
+      lockedBy: "live-worker",
+      platformReason: null,
     });
     expect(claimDuePublications(database, "worker-2", at("00:10:00"))).toEqual([]);
+  });
+
+  test("requeues a stale automatic-submission claim when submission never started", async () => {
+    const database = await openDatabase();
+    seedStore(database, "store-a");
+    seedAttempt(database, {
+      attemptId: "claimed-submit", storeId: "store-a", createdAt: "2026-09-14T00:00:01.000Z",
+      status: "queued", currentStep: "automatic_submission",
+      lockedBy: "dead-worker", lockedAt: "2026-09-14T00:00:02.000Z",
+      heartbeatAt: "2026-09-14T00:00:02.000Z",
+    });
+
+    recoverInterruptedPublications(database, at("00:10:00"));
+    expect(getPublicationAttempt(database, "claimed-submit")).toMatchObject({
+      status: "queued",
+      currentStep: "automatic_submission",
+      lockedBy: null,
+      platformReason: null,
+    });
+    expect(claimDuePublications(database, "worker-2", at("00:10:00")))
+      .toEqual([{ attemptId: "claimed-submit", storeId: "store-a" }]);
   });
 });
 

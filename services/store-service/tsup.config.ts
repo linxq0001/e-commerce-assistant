@@ -1,0 +1,13 @@
+import { defineConfig } from "tsup";
+
+export default defineConfig({
+  entry: ["src/main.ts", "src/migrate.ts", "src/migrate-from-publishing.ts"],
+  format: ["esm"],
+  platform: "node",
+  target: "node24",
+  bundle: true,
+  noExternal: ["@commerce/service-runtime"],
+  removeNodeProtocol: false,
+  clean: true,
+  sourcemap: true,
+});

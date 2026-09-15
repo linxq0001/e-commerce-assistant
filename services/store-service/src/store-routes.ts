@@ -1,5 +1,11 @@
+import { isPublicationStep, type BrowserExecutionIdentity } from "@commerce/publishing-contracts";
 import { sendJson, sendProblem, type LocalServiceExtension } from "@commerce/service-runtime";
-import type { BrowserProvider, StoreAdapter, StoreAdapters } from "./store-browser.js";
+import type {
+  BrowserActionResult,
+  BrowserProvider,
+  StoreAdapter,
+  StoreAdapters,
+} from "./store-browser.js";
 import { createStoreLaneQueue } from "./store-lanes.js";
 import {
   createStore, deleteStore, getActiveBrowserProvider, getBrowserSettings,
@@ -37,6 +43,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): LocalSe
       paths["/v1/stores/{storeId}/rules"] = { post: { operationId: "readStoreRules", responses: { "200": { description: "Platform rules" } } } };
       paths["/v1/stores/{storeId}/category-catalog"] = { post: { operationId: "readStoreCategoryCatalog", responses: { "200": { description: "Platform category catalog" } } } };
       paths["/v1/stores/{storeId}/publication-form"] = { post: { operationId: "fillStorePublicationForm", responses: { "200": { description: "Form result" } } } };
+      paths["/v1/stores/{storeId}/publication-steps/{step}"] = { post: { operationId: "runStorePublicationStep", responses: { "200": { description: "Publication step result" } } } };
       paths["/v1/stores/{storeId}/publication-submit"] = { post: { operationId: "submitStorePublication", responses: { "200": { description: "Submission result" } } } };
       paths["/v1/stores/{storeId}/publication-status"] = { post: { operationId: "syncStorePublicationStatus", responses: { "200": { description: "Publication status" } } } };
       paths["/v1/stores/{storeId}/browser-authorizations/{challengeId}/confirm"] = { post: { operationId: "confirmStoreBrowserAuthorization", responses: { "200": { description: "Browser authorization result" } } } };
@@ -223,6 +230,124 @@ export function createStoreServiceExtension(dependencies: Dependencies): LocalSe
           sendJson(response, 200, await lanes.run(store.storeId, () => adapter.readCategories!(input)));
           return true;
         }
+        const publicationStep = /^\/v1\/stores\/([^/]+)\/publication-steps\/([^/]+)$/.exec(url.pathname);
+        if (request.method === "POST" && publicationStep) {
+          const store = await getStore(database, decodeURIComponent(publicationStep[1]!));
+          const step = decodeURIComponent(publicationStep[2]!);
+          if (!isPublicationStep(step)) {
+            throw new StoreRequestError("invalid_publication_step", "Choose a supported browser publication step.", 400);
+          }
+          const body = await readJson(request) as {
+            attemptId?: unknown; categoryId?: unknown; content?: unknown; submissionMode?: unknown;
+            revisionId?: unknown; productCode?: unknown;
+          };
+          if (typeof body.attemptId !== "string" || typeof body.categoryId !== "string" ||
+            typeof body.revisionId !== "string" || typeof body.productCode !== "string" ||
+            (body.submissionMode !== "manual" && body.submissionMode !== "automatic")) {
+            throw new StoreRequestError(
+              "invalid_request",
+              "Publication attempt, revision, product, category and mode are required.",
+              400,
+            );
+          }
+          const { adapter, input } = await resolveBrowserAction(
+            dependencies, database, store, step === "manual_review",
+          );
+          const identity: BrowserExecutionIdentity = {
+            storeId: store.storeId,
+            attemptId: body.attemptId as string,
+            step,
+            externalStoreId: input.externalStoreId ?? store.storeId,
+            platformStoreId: store.platformStoreId,
+            revisionId: body.revisionId as string,
+            productCode: body.productCode as string,
+          };
+          let result: BrowserActionResult;
+          try {
+            if (step === "automatic_submission") {
+              if (!adapter.submit) throw unsupportedBrowserAction();
+              const observation = await lanes.run(store.storeId, () => adapter.submit!({
+                ...input,
+                attemptId: body.attemptId as string,
+                revisionId: body.revisionId as string,
+                productCode: body.productCode as string,
+              }));
+              result = observation.state === "result_unknown" || observation.state === "not_found"
+                ? { state: "result_unknown", verified: false, reason: observation.reason ?? "The submission result is unknown." }
+                : {
+                  state: observation.state,
+                  verified: true,
+                  ...(observation.platformProductId ? { platformProductId: observation.platformProductId } : {}),
+                  ...(observation.reason ? { reason: observation.reason } : {}),
+                  ...(observation.identity ? { identity: observation.identity } : {}),
+                };
+            } else if (step === "status_sync") {
+              if (!adapter.syncStatus) throw unsupportedBrowserAction();
+              const content = body.content as {
+                title?: { value?: unknown };
+                skus?: Array<{ enabled?: unknown; storeSku?: unknown }>;
+              };
+              const title = typeof content?.title?.value === "string" ? content.title.value : "";
+              const storeSkus = Array.isArray(content?.skus)
+                ? content.skus.flatMap((sku) => sku.enabled === true && typeof sku.storeSku === "string"
+                  ? [sku.storeSku]
+                  : [])
+                : [];
+              const observation = await lanes.run(store.storeId, () => adapter.syncStatus!({
+                ...input,
+                attemptId: body.attemptId as string,
+                revisionId: body.revisionId as string,
+                productCode: body.productCode as string,
+                ...(typeof (body as { platformProductId?: unknown }).platformProductId === "string"
+                  ? { platformProductId: (body as { platformProductId: string }).platformProductId }
+                  : {}),
+                storeSkus,
+                title,
+                ...(typeof (body as { submittedAt?: unknown }).submittedAt === "string"
+                  ? { submittedAt: (body as { submittedAt: string }).submittedAt }
+                  : {}),
+              }));
+              result = observation.state === "result_unknown"
+                ? { state: "result_unknown", verified: false, reason: observation.reason ?? "The status result is unknown." }
+                : {
+                  state: observation.state,
+                  verified: true,
+                  ...(observation.platformProductId ? { platformProductId: observation.platformProductId } : {}),
+                  ...(observation.reason ? { reason: observation.reason } : {}),
+                  ...(observation.identity ? { identity: observation.identity } : {}),
+                };
+            } else {
+              if (!adapter.runPublicationStep) throw unsupportedBrowserAction();
+              result = await lanes.run(store.storeId, () => adapter.runPublicationStep!({
+                ...input,
+                attemptId: body.attemptId as string,
+                step,
+                categoryId: body.categoryId as string,
+                content: body.content,
+                submissionMode: body.submissionMode as "manual" | "automatic",
+                revisionId: body.revisionId as string,
+                productCode: body.productCode as string,
+              }));
+            }
+          } catch (error) {
+            if (!(error instanceof StoreRequestError)) throw error;
+            const expectedTargetId = (error.details.expectedIdentity as { targetId?: unknown } | undefined)?.targetId;
+            const observedTargetId = (error.details.observedIdentity as { targetId?: unknown } | undefined)?.targetId;
+            const knownTargetId = typeof expectedTargetId === "string" && expectedTargetId
+              ? expectedTargetId
+              : typeof observedTargetId === "string" && observedTargetId ? observedTargetId : undefined;
+            sendProblem(response, problem(
+              error.code,
+              error.message,
+              error.status,
+              error.status === 409 && error.code !== "store_identity_mismatch",
+              { identity: { ...identity, ...(knownTargetId ? { targetId: knownTargetId } : {}) }, ...error.details },
+            ));
+            return true;
+          }
+          sendJson(response, 200, withExecutionIdentity(result, identity));
+          return true;
+        }
         const form = /^\/v1\/stores\/([^/]+)\/publication-form$/.exec(url.pathname);
         if (request.method === "POST" && form) {
           const store = await getStore(database, decodeURIComponent(form[1]!));
@@ -305,9 +430,52 @@ export function createStoreServiceExtension(dependencies: Dependencies): LocalSe
         return false;
       } catch (error) {
         if (!(error instanceof StoreRequestError)) throw error;
-        sendProblem(response, problem(error.code, error.message, error.status, error.status === 409));
+        sendProblem(response, problem(
+          error.code,
+          error.message,
+          error.status,
+          error.status === 409 && error.code !== "store_identity_mismatch",
+          error.details,
+        ));
         return true;
       }
+    },
+  };
+}
+
+function withExecutionIdentity(
+  result: BrowserActionResult,
+  expected: BrowserExecutionIdentity,
+): BrowserActionResult {
+  const observed = result.identity;
+  const targetId = ("binding" in result ? result.binding?.targetId : undefined)
+    ?? observed?.targetId
+    ?? ("expectedIdentity" in result ? result.expectedIdentity?.targetId : undefined)
+    ?? ("observedIdentity" in result ? result.observedIdentity?.targetId : undefined);
+  if (observed) {
+    const differs = observed.storeId !== expected.storeId ||
+      observed.attemptId !== expected.attemptId ||
+      observed.step !== expected.step ||
+      observed.externalStoreId !== expected.externalStoreId ||
+      observed.platformStoreId !== expected.platformStoreId ||
+      observed.revisionId !== expected.revisionId ||
+      observed.productCode !== expected.productCode;
+    if (differs) {
+      return {
+        state: "identity_mismatch",
+        verified: false,
+        reason: "The browser adapter returned a different publication execution identity.",
+        identity: { ...expected, ...(targetId ? { targetId } : {}) },
+        expectedIdentity: { ...expected, ...(targetId ? { targetId } : {}) },
+        observedIdentity: observed,
+      };
+    }
+  }
+  return {
+    ...result,
+    identity: {
+      ...expected,
+      ...(targetId ? { targetId } : {}),
     },
   };
 }
@@ -370,6 +538,20 @@ async function readJson(request: AsyncIterable<Buffer | string>): Promise<unknow
   catch { throw new StoreRequestError("invalid_request", "Provide valid JSON.", 400); }
 }
 
-function problem(code: string, detail: string, status: number, retryable: boolean) {
-  return { type: `urn:commerce-assistant:problem:${code}`, title: "Store request failed", status, code, detail, retryable };
+function problem(
+  code: string,
+  detail: string,
+  status: number,
+  retryable: boolean,
+  details: Record<string, unknown> = {},
+) {
+  return {
+    type: `urn:commerce-assistant:problem:${code}`,
+    title: "Store request failed",
+    status,
+    code,
+    detail,
+    retryable,
+    ...details,
+  };
 }

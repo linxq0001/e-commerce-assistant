@@ -15,6 +15,12 @@
     "@commerce/service-runtime": "*",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
-    "fflate": "0.8.3"
+    "fflate": "0.8.3",
+    "@commerce/publishing-contracts": "*",
+    "cloakbrowser": "0.5.8",
+    "playwright-core": "1.62.1"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1"
   }
 }

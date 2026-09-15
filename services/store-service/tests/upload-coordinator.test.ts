@@ -29,7 +29,11 @@ describe("upload coordinator", () => {
     });
     expect(challenge).toMatchObject({ status: "completed" });
 
-    uploads.openAuthorizationGate("store-a");
+    uploads.openAuthorizationGate({
+      storeId: "store-a",
+      challengeId: "challenge-a",
+      expiresAt: "2099-09-14T00:00:00.000Z",
+    });
     const otherUpload = await uploads.run({ storeId: "store-b", action: async () => "attached-b" });
     expect(otherUpload).toMatchObject({ status: "busy", code: "upload_authorization_pending" });
     // 非上传动作不占用上传协调器，因此不受闸门影响。
@@ -41,7 +45,24 @@ describe("upload coordinator", () => {
       action: async () => ({ attached: true }),
     });
     expect(confirmed).toMatchObject({ status: "completed" });
-    uploads.closeAuthorizationGate();
+    uploads.closeAuthorizationGate("challenge-a");
+    await expect(uploads.run({ storeId: "store-b", action: async () => "attached-b" }))
+      .resolves.toEqual({ status: "completed", value: "attached-b" });
+  });
+
+  test("expires an abandoned authorization gate before the next upload", async () => {
+    let now = new Date("2026-09-14T00:00:00.000Z");
+    const uploads = createUploadCoordinator({ now: () => now });
+    uploads.openAuthorizationGate({
+      storeId: "store-a",
+      challengeId: "challenge-a",
+      expiresAt: "2026-09-14T00:10:00.000Z",
+    });
+
+    await expect(uploads.run({ storeId: "store-b", action: async () => "attached-b" }))
+      .resolves.toMatchObject({ status: "busy", code: "upload_authorization_pending" });
+
+    now = new Date("2026-09-14T00:10:01.000Z");
     await expect(uploads.run({ storeId: "store-b", action: async () => "attached-b" }))
       .resolves.toEqual({ status: "completed", value: "attached-b" });
   });

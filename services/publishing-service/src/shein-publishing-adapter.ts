@@ -136,6 +136,57 @@ export function createStoreServicePublishingAdapter(
         ReturnType<NonNullable<PublishingPlatformAdapter["readCategoryCatalog"]>>
       >;
     },
+    runPublicationStep: async (input) => {
+      const response = await request(
+        `/v1/stores/${encodeURIComponent(input.storeId)}/publication-steps/${encodeURIComponent(input.step)}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            attemptId: input.attemptId,
+            categoryId: input.categoryId,
+            content: input.content,
+            submissionMode: input.submissionMode,
+            revisionId: input.revisionId,
+            productCode: input.productCode,
+            ...(input.platformProductId ? { platformProductId: input.platformProductId } : {}),
+            ...(input.submittedAt ? { submittedAt: input.submittedAt } : {}),
+          }),
+        },
+      );
+      if (response.ok) {
+        return await response.json() as Awaited<
+          ReturnType<NonNullable<PublishingPlatformAdapter["runPublicationStep"]>>
+        >;
+      }
+      const busy = await providerBusy(response);
+      if (busy) return { ...busy, verified: false };
+      const problem = await response.json().catch(() => ({})) as {
+        code?: unknown; detail?: unknown;
+        identity?: unknown; expectedIdentity?: unknown; observedIdentity?: unknown;
+      };
+      const reason = typeof problem.detail === "string" && problem.detail.trim()
+        ? problem.detail.trim()
+        : "The store service rejected the publication step.";
+      if (problem.code === "store_identity_mismatch") {
+        return {
+          state: "identity_mismatch",
+          verified: false,
+          reason,
+          ...(problem.identity && typeof problem.identity === "object" ? { identity: problem.identity as never } : {}),
+          ...(problem.expectedIdentity && typeof problem.expectedIdentity === "object"
+            ? { expectedIdentity: problem.expectedIdentity as never }
+            : {}),
+          ...(problem.observedIdentity && typeof problem.observedIdentity === "object"
+            ? { observedIdentity: problem.observedIdentity as never }
+            : {}),
+        };
+      }
+      if (problem.code === "store_connection_required") {
+        return { state: "connection_required", verified: false, reason };
+      }
+      return { state: "mismatch", verified: false, mismatches: [reason] };
+    },
     fillAndVerify: async (input) => {
       const response = await request(`/v1/stores/${encodeURIComponent(input.storeId)}/publication-form`, {
         method: "POST",

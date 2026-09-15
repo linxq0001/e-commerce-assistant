@@ -1,3 +1,5 @@
+import type { BrowserExecutionIdentity, PublicationStep } from "@commerce/publishing-contracts";
+
 export type TargetPlatform = "aliexpress-global" | "shein-us-marketplace";
 
 export interface PlatformCategoryCatalog {
@@ -84,11 +86,16 @@ export interface BrowserBinding {
 export interface BrowserActionResult {
   verified: boolean;
   state?: "verified" | "mismatch" | "identity_mismatch" | "connection_required" |
-    "authorization_required" | "result_unknown" | "upload_busy" | "provider_busy";
+    "authorization_required" | "result_unknown" | "upload_busy" | "provider_busy" |
+    "platform_processing" | "published" | "rejected" | "not_found";
   mismatches?: string[];
   reason?: string;
   challenge?: BrowserChallenge;
   binding?: BrowserBinding;
+  identity?: BrowserExecutionIdentity;
+  expectedIdentity?: Partial<BrowserExecutionIdentity>;
+  observedIdentity?: Partial<BrowserExecutionIdentity>;
+  platformProductId?: string;
 }
 
 export interface PublishingPlatformAdapter {
@@ -131,12 +138,31 @@ export interface PublishingPlatformAdapter {
     maxPages: 2;
     submissionMode?: "manual" | "automatic";
   }): Promise<BrowserActionResult>;
+  runPublicationStep?(input: {
+    attemptId: string;
+    step: PublicationStep;
+    storeId: string;
+    platformStoreId: string;
+    profileDirectory: string;
+    categoryId: string;
+    content: unknown;
+    revisionId: string;
+    productCode: string;
+    maxPages: 2;
+    submissionMode: "manual" | "automatic";
+    platformProductId?: string;
+    storeSkus?: string[];
+    title?: string;
+    submittedAt?: string;
+  }): Promise<BrowserActionResult>;
   submit(input: {
     attemptId?: string;
     storeId: string;
     platformStoreId: string;
     profileDirectory: string;
     maxPages: 2;
+    revisionId?: string;
+    productCode?: string;
   }): Promise<PlatformPublicationObservation>;
   confirmAuthorization?(input: {
     storeId: string;

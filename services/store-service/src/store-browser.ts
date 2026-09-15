@@ -7,6 +7,7 @@ import {
   SHEIN_CATEGORY_CATALOG_PARSER_VERSION,
   sheinCategoryCatalogScript,
 } from "./shein-category-catalog.js";
+import type { BrowserExecutionIdentity, PublicationStep } from "@commerce/publishing-contracts";
 
 export type BrowserProvider = "cloak" | "ziniao";
 
@@ -34,14 +35,27 @@ export interface BrowserIdentityBinding {
   productCode: string;
 }
 
-export type BrowserActionResult =
+export type BrowserActionResult = (
   | { state: "verified"; verified: true; binding?: BrowserIdentityBinding }
   | { state: "mismatch"; verified: false; mismatches: string[] }
-  | { state: "identity_mismatch"; verified: false; reason: string }
+  | {
+    state: "identity_mismatch";
+    verified: false;
+    reason: string;
+    expectedIdentity?: Partial<BrowserExecutionIdentity>;
+    observedIdentity?: Partial<BrowserExecutionIdentity>;
+  }
   | { state: "connection_required"; verified: false; reason: string }
   | { state: "authorization_required"; verified: false; challenge: BrowserChallenge }
   | { state: "upload_busy"; verified: false; reason: string }
-  | { state: "result_unknown"; verified: false; reason: string };
+  | { state: "result_unknown"; verified: false; reason: string }
+  | {
+    state: "platform_processing" | "published" | "rejected" | "not_found";
+    verified: true;
+    platformProductId?: string;
+    reason?: string;
+  }
+) & { identity?: BrowserExecutionIdentity };
 
 export interface StorePlatformRuleSet {
   parserVersion: string;
@@ -111,6 +125,7 @@ export interface PlatformPublicationObservation {
   state: "platform_processing" | "published" | "rejected" | "result_unknown" | "not_found";
   platformProductId?: string;
   reason?: string;
+  identity?: BrowserExecutionIdentity;
 }
 
 export const sheinSellerLoginUrl = "https://sso.geiwohuo.com/#/login";
@@ -145,8 +160,28 @@ export interface ManagedStoreBrowser {
     revisionId?: string;
     productCode?: string;
   }): Promise<BrowserActionResult>;
-  submit?(input: StoreBrowserInput & { attemptId: string }): Promise<PlatformPublicationObservation>;
+  runPublicationStep?(input: StoreBrowserInput & {
+    attemptId: string;
+    step: PublicationStep;
+    categoryId: string;
+    content: unknown;
+    submissionMode: "manual" | "automatic";
+    revisionId: string;
+    productCode: string;
+    platformProductId?: string;
+    storeSkus?: string[];
+    title?: string;
+    submittedAt?: string;
+  }): Promise<BrowserActionResult>;
+  submit?(input: StoreBrowserInput & {
+    attemptId: string;
+    revisionId?: string;
+    productCode?: string;
+  }): Promise<PlatformPublicationObservation>;
   syncStatus?(input: StoreBrowserInput & {
+    attemptId?: string;
+    revisionId?: string;
+    productCode?: string;
     platformProductId?: string;
     storeSkus: string[];
     title: string;
@@ -251,6 +286,88 @@ export function createSheinStoreAdapter(browserSessions: StoreBrowserSessions): 
         );
       }
       return normalized;
+    },
+    runPublicationStep: async (input) => {
+      let page: Page;
+      try {
+        page = await connectedPublishingPage(activeSessions, browserSessions, input);
+      } catch (error) {
+        return {
+          state: "connection_required",
+          verified: false,
+          reason: error instanceof Error ? error.message : "The SHEIN store session needs login.",
+        };
+      }
+      await selectCategory(page, input.categoryId);
+      const externalStoreId = input.externalStoreId ?? input.storeId;
+      const targetId = `cloak:${input.storeId}`;
+      const binding = {
+        externalStoreId,
+        platformStoreId: input.platformStoreId,
+        targetId,
+        revisionId: input.revisionId,
+        productCode: input.productCode,
+      };
+      const verified = (): BrowserActionResult => ({
+        state: "verified",
+        verified: true,
+        binding,
+        identity: {
+          storeId: input.storeId,
+          attemptId: input.attemptId,
+          step: input.step,
+          externalStoreId,
+          platformStoreId: input.platformStoreId,
+          targetId,
+          revisionId: input.revisionId,
+          productCode: input.productCode,
+        },
+      });
+      if (input.step === "automatic_submission" || input.step === "status_sync") {
+        return { state: "result_unknown", verified: false, reason: "Use the dedicated terminal-step handler." };
+      }
+      if (input.step === "editor_binding") return verified();
+      if (input.step === "media_upload") {
+        const mediaPaths = publicationMediaPaths(input.content);
+        if (!mediaPaths.length) {
+          return { state: "mismatch", verified: false, mismatches: ["At least one local product image is required."] };
+        }
+        const attached = new Set(await page.evaluate(readAttachedMediaNames));
+        const missing = mediaPaths.filter((path) => !attached.has(basename(path)));
+        if (missing.length) {
+          const upload = page.locator("input[type=file]").first();
+          if (!await upload.count()) return { state: "mismatch", verified: false, mismatches: ["media-upload"] };
+          await upload.setInputFiles(missing);
+          await page.waitForTimeout(300);
+          const observed = new Set(await page.evaluate(readAttachedMediaNames));
+          if (missing.some((path) => !observed.has(basename(path)))) {
+            return { state: "mismatch", verified: false, mismatches: ["media-upload"] };
+          }
+        }
+        return verified();
+      }
+      if (input.step === "sku_verification") {
+        const mismatches = await page.evaluate(
+          verifySkuFields,
+          publicationPayload(input.categoryId, input.content).skus,
+        );
+        return mismatches.length
+          ? { state: "mismatch", verified: false, mismatches }
+          : verified();
+      }
+      if (input.step === "manual_review") {
+        const mismatches = await page.evaluate(verifyCriticalSheinFields, criticalPayload(input.content));
+        return mismatches.length
+          ? { state: "mismatch", verified: false, mismatches }
+          : verified();
+      }
+      const filled = await page.evaluate(
+        fillAndVerifySheinForm,
+        publicationPayload(input.categoryId, input.content, input.step),
+      );
+      return filled.verified
+        ? verified()
+        : { state: "mismatch", verified: false, mismatches: filled.mismatches };
     },
     fillAndVerify: async (input) => {
       let page: Page;
@@ -459,9 +576,14 @@ interface SheinPublicationPayload {
   defaults: Record<string, unknown>;
   variantAxes: Array<Record<string, unknown>>;
   skus: Array<Record<string, unknown>>;
+  section?: "basic_information" | "attributes" | "variants" | "sales_package_data";
 }
 
-function publicationPayload(categoryId: string, content: unknown): SheinPublicationPayload {
+function publicationPayload(
+  categoryId: string,
+  content: unknown,
+  section?: SheinPublicationPayload["section"],
+): SheinPublicationPayload {
   const publication = browserRecord(content);
   return {
     categoryId,
@@ -477,6 +599,7 @@ function publicationPayload(categoryId: string, content: unknown): SheinPublicat
     skus: Array.isArray(publication.skus)
       ? publication.skus.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
       : [],
+    ...(section ? { section } : {}),
   };
 }
 
@@ -515,21 +638,27 @@ function fillAndVerifySheinForm(payload: SheinPublicationPayload) {
     return normalize(readValue(element)) === normalize(expected);
   };
   const mismatches: string[] = [];
-  if (!payload.title || !setValue(find(["商品标题", "标题", "producttitle", "title"]), payload.title)) mismatches.push("title");
-  if (!payload.description || !setValue(find(["商品描述", "描述", "description"]), payload.description)) mismatches.push("description");
-  if (payload.productCode && !setValue(find(["货号", "productcode"]), payload.productCode)) mismatches.push("productCode");
-  for (const [id, rawField] of Object.entries(payload.dynamicFields)) {
-    const field = rawField && typeof rawField === "object" ? rawField as Record<string, unknown> : {};
-    const value = "value" in field ? field.value : rawField;
-    if (value !== "" && value != null && !setValue(find([id]), value === "no-brand" ? "无品牌" : value)) {
-      mismatches.push(`field:${id}`);
+  if (!payload.section || payload.section === "basic_information") {
+    if (!payload.title || !setValue(find(["商品标题", "标题", "producttitle", "title"]), payload.title)) mismatches.push("title");
+    if (!payload.description || !setValue(find(["商品描述", "描述", "description"]), payload.description)) mismatches.push("description");
+    if (payload.productCode && !setValue(find(["货号", "productcode"]), payload.productCode)) mismatches.push("productCode");
+  }
+  if (!payload.section || payload.section === "attributes") {
+    for (const [id, rawField] of Object.entries(payload.dynamicFields)) {
+      const field = rawField && typeof rawField === "object" ? rawField as Record<string, unknown> : {};
+      const value = "value" in field ? field.value : rawField;
+      if (value !== "" && value != null && !setValue(find([id]), value === "no-brand" ? "无品牌" : value)) {
+        mismatches.push(`field:${id}`);
+      }
     }
   }
-  for (const [id, value] of Object.entries(payload.defaults)) {
-    if (value !== "" && value != null && !setValue(find([id]), value)) mismatches.push(`default:${id}`);
+  if (!payload.section || payload.section === "sales_package_data") {
+    for (const [id, value] of Object.entries(payload.defaults)) {
+      if (value !== "" && value != null && !setValue(find([id]), value)) mismatches.push(`default:${id}`);
+    }
   }
   const enabledSkus = payload.skus.filter((sku) => sku.enabled === true);
-  for (const axis of payload.variantAxes) {
+  for (const axis of (!payload.section || payload.section === "variants" ? payload.variantAxes : [])) {
     const axisCode = String(axis.axisCode ?? "unknown");
     const platformAttributeId = typeof axis.platformAttributeId === "string" ? axis.platformAttributeId : "";
     const values = Array.isArray(axis.values) ? axis.values.filter((item): item is Record<string, unknown> =>
@@ -565,7 +694,7 @@ function fillAndVerifySheinForm(payload: SheinPublicationPayload) {
     }
   }
   const rows = [...document.querySelectorAll("[data-store-sku],tbody tr")].filter(visible);
-  enabledSkus.forEach((sku, index) => {
+  if (!payload.section || payload.section === "sales_package_data") enabledSkus.forEach((sku, index) => {
     const storeSku = String(sku.storeSku ?? "");
     const row = rows.find((candidate) => candidate.getAttribute("data-store-sku") === storeSku) ?? rows[index];
     if (!row) { mismatches.push(`sku:${storeSku}`); return; }
@@ -581,6 +710,41 @@ function fillAndVerifySheinForm(payload: SheinPublicationPayload) {
       element.getAttribute("alt"), element.getAttribute("title")])
     .flatMap((value) => value ? [String(value).split(/[\\/]/).pop() ?? value] : []);
   return { verified: mismatches.length === 0, mismatches, attachedMedia };
+}
+
+function verifySkuFields(skus: Array<Record<string, unknown>>) {
+  const normalize = (value: unknown) => String(value ?? "").trim().toLowerCase().replace(/\s+/g, "");
+  const controlsFor = (row: Element) => [...row.querySelectorAll("input,select")] as HTMLElement[];
+  const valueOf = (element: HTMLElement | undefined) => element?.isContentEditable
+    ? element.textContent : (element as HTMLInputElement | undefined)?.value;
+  const find = (controls: HTMLElement[], pattern: RegExp) => controls.find((element) => pattern.test([
+    element.id,
+    element.getAttribute("name"),
+    element.getAttribute("aria-label"),
+    element.getAttribute("placeholder"),
+  ].filter(Boolean).join(" ")));
+  const rows = [...document.querySelectorAll("[data-store-sku],tbody tr")];
+  const enabled = skus.filter((sku) => sku.enabled === true);
+  const mismatches: string[] = [];
+  if (rows.length < enabled.length) mismatches.push("sku-matrix");
+  enabled.forEach((sku, index) => {
+    const storeSku = String(sku.storeSku ?? "");
+    const row = rows.find((candidate) => candidate.getAttribute("data-store-sku") === storeSku) ?? rows[index];
+    if (!row) { mismatches.push(`sku:${storeSku}`); return; }
+    const controls = controlsFor(row);
+    const price = sku.price && typeof sku.price === "object"
+      ? (sku.price as Record<string, unknown>).amount : undefined;
+    if (!controls.some((control) => normalize(valueOf(control)) === normalize(storeSku))) {
+      mismatches.push(`sku:${storeSku}`);
+    }
+    if (normalize(valueOf(find(controls, /price|价格/i))) !== normalize(price)) {
+      mismatches.push(`price:${storeSku}`);
+    }
+    if (normalize(valueOf(find(controls, /inventory|stock|库存/i))) !== normalize(sku.inventory)) {
+      mismatches.push(`inventory:${storeSku}`);
+    }
+  });
+  return mismatches;
 }
 
 function criticalPayload(content: unknown) {

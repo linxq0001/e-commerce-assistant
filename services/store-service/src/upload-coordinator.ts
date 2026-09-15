@@ -9,6 +9,16 @@ export interface UploadRunInput<T> {
   action: () => Promise<T>;
 }
 
+export interface UploadAuthorizationGate {
+  storeId: string;
+  challengeId: string;
+  expiresAt: string;
+}
+
+export interface UploadCoordinatorOptions {
+  now?: () => Date;
+}
+
 export interface UploadCoordinator {
   /**
    * 进入机器级上传互斥区并执行一次实际上传调用。
@@ -16,8 +26,8 @@ export interface UploadCoordinator {
    */
   run<T>(input: UploadRunInput<T>): Promise<UploadRunResult<T>>;
   /** 打开授权闸门：在商家确认前，其他上传调用必须立即得到等待结果。 */
-  openAuthorizationGate(storeId: string): void;
-  closeAuthorizationGate(): void;
+  openAuthorizationGate(gate: UploadAuthorizationGate): void;
+  closeAuthorizationGate(challengeId: string): void;
 }
 
 /**
@@ -25,11 +35,16 @@ export interface UploadCoordinator {
  * 但同一时刻只允许一次真正的上传调用。授权闸门与互斥锁是两个概念：
  * 闸门只是让后续上传调用立刻得到可重试的等待结果，不占用互斥锁或店铺通道。
  */
-export function createUploadCoordinator(): UploadCoordinator {
+export function createUploadCoordinator(options: UploadCoordinatorOptions = {}): UploadCoordinator {
+  const now = options.now ?? (() => new Date());
   let holder: string | undefined;
-  let gate: { storeId: string } | undefined;
+  let gate: UploadAuthorizationGate | undefined;
+  const clearExpiredGate = () => {
+    if (gate && Date.parse(gate.expiresAt) <= now().getTime()) gate = undefined;
+  };
   return {
     async run<T>(input: UploadRunInput<T>): Promise<UploadRunResult<T>> {
+      clearExpiredGate();
       if (input.confirmAuthorization) {
         if (holder) return busy(holder, "upload_busy");
         holder = input.storeId;
@@ -50,11 +65,12 @@ export function createUploadCoordinator(): UploadCoordinator {
         holder = undefined;
       }
     },
-    openAuthorizationGate(storeId) {
-      gate = { storeId };
+    openAuthorizationGate(nextGate) {
+      clearExpiredGate();
+      gate = nextGate;
     },
-    closeAuthorizationGate() {
-      gate = undefined;
+    closeAuthorizationGate(challengeId) {
+      if (gate?.challengeId === challengeId) gate = undefined;
     },
   };
 }

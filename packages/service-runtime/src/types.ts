@@ -3,11 +3,13 @@ import type { DatabaseSync } from "node:sqlite";
 
 export interface LocalServiceOptions {
   dataDir: string;
+  databaseUrl?: string;
   token: string;
 }
 
 export interface LocalWorkerOptions {
   dataDir: string;
+  databaseUrl?: string;
 }
 
 export interface LocalServiceDefinition {

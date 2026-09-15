@@ -5,6 +5,8 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { close, listen } from "../../../tests/support/http-service.js";
 import type { StoreAdapter } from "../src/store-browser.js";
 import { createStoreService } from "../src/service.js";
+import { createZiniaoStoreAdapter } from "../src/ziniao-browser.js";
+import { StoreRequestError } from "../src/stores.js";
 
 const resources: Array<{ close(): Promise<void> }> = [];
 
@@ -259,6 +261,420 @@ describe("store service", () => {
     });
     expect(unknown.status).toBe(404);
   });
+
+  test("returns the complete browser execution identity from a publication step", async () => {
+    const cloak = adapter();
+    const runPublicationStep = vi.fn(async (input: Record<string, unknown>) => ({
+      state: "verified" as const,
+      verified: true as const,
+      binding: {
+        externalStoreId: String(input.externalStoreId),
+        platformStoreId: String(input.platformStoreId),
+        targetId: "target-A",
+        revisionId: String(input.revisionId),
+        productCode: String(input.productCode),
+      },
+    }));
+    Object.assign(cloak, { runPublicationStep });
+    const baseUrl = await startService(cloak);
+    const created = await request(baseUrl, "/v1/stores", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "step-store" },
+      body: JSON.stringify({
+        name: "女鞋步骤店", platform: "shein-us-marketplace", platformStoreId: "GS10007",
+      }),
+    });
+    const { storeId } = await created.json() as { storeId: string };
+
+    const response = await request(baseUrl, `/v1/stores/${storeId}/publication-steps/editor_binding`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        attemptId: "attempt-1",
+        revisionId: "revision-1",
+        productCode: "PRODUCT-1",
+        categoryId: "2859",
+        content: {},
+        submissionMode: "manual",
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      state: "verified",
+      identity: {
+        storeId,
+        attemptId: "attempt-1",
+        step: "editor_binding",
+        externalStoreId: storeId,
+        platformStoreId: "GS10007",
+        targetId: "target-A",
+        revisionId: "revision-1",
+        productCode: "PRODUCT-1",
+      },
+    });
+    expect(runPublicationStep).toHaveBeenCalledWith(expect.objectContaining({
+      storeId,
+      attemptId: "attempt-1",
+      step: "editor_binding",
+      revisionId: "revision-1",
+      productCode: "PRODUCT-1",
+    }));
+  });
+
+  test("rejects a verified publication step with a different execution identity", async () => {
+    const cloak = adapter();
+    Object.assign(cloak, {
+      runPublicationStep: vi.fn(async () => ({
+        state: "verified" as const,
+        verified: true as const,
+        identity: {
+          storeId: "other-store",
+          attemptId: "attempt-1",
+          step: "editor_binding" as const,
+          externalStoreId: "other-external-store",
+          platformStoreId: "GS10008",
+          targetId: "target-B",
+          revisionId: "other-revision",
+          productCode: "PRODUCT-1",
+        },
+      })),
+    });
+    const baseUrl = await startService(cloak);
+    const created = await request(baseUrl, "/v1/stores", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "identity-result" },
+      body: JSON.stringify({
+        name: "身份结果店", platform: "shein-us-marketplace", platformStoreId: "GS10008",
+      }),
+    });
+    const { storeId } = await created.json() as { storeId: string };
+
+    const response = await request(baseUrl, `/v1/stores/${storeId}/publication-steps/editor_binding`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        attemptId: "attempt-1",
+        revisionId: "revision-1",
+        productCode: "PRODUCT-1",
+        categoryId: "2859",
+        content: {},
+        submissionMode: "manual",
+      }),
+    });
+
+    expect(await response.json()).toMatchObject({
+      state: "identity_mismatch",
+      verified: false,
+      identity: {
+        storeId,
+        externalStoreId: storeId,
+        targetId: "target-B",
+        revisionId: "revision-1",
+      },
+      expectedIdentity: {
+        storeId,
+        externalStoreId: storeId,
+        targetId: "target-B",
+        revisionId: "revision-1",
+      },
+      observedIdentity: {
+        storeId: "other-store",
+        externalStoreId: "other-external-store",
+        targetId: "target-B",
+        revisionId: "other-revision",
+      },
+    });
+  });
+
+  test("expires an upload challenge through HTTP so another store can upload", async () => {
+    let now = new Date("2026-09-14T10:00:00.000Z");
+    const editorIdentities = new Map<string, { revisionId: string; productCode: string }>();
+    let uploadCount = 0;
+    const commandCalls: string[][] = [];
+    const run = vi.fn(async (args: string[]) => {
+      commandCalls.push(args);
+      if (args[0] === "store" && args[1] === "list") {
+        return { ok: true, data: [
+          { id: "zn-1", name: "紫鸟一店" },
+          { id: "zn-2", name: "紫鸟二店" },
+        ] };
+      }
+      if (args[0] === "store") return { ok: true, data: { reused: false } };
+      const externalStoreId = args[args.indexOf("--store-id") + 1] ?? "";
+      const targetId = externalStoreId === "zn-1" ? "target-A" : "target-B";
+      if (args[1] === "upload") {
+        uploadCount += 1;
+        return uploadCount === 1
+          ? { ok: true, data: {
+            confirmationRequired: true,
+            confirmationToken: "secret-old-token",
+            confirmationMessage: "确认店铺一上传",
+          } }
+          : { ok: true, data: { confirmationRequired: false, attached: true } };
+      }
+      const script = String(args[args.indexOf("--script") + 1] ?? "");
+      if (script.includes("bodyText: document.body")) {
+        const platformStoreId = externalStoreId === "zn-1" ? "GS10011" : "GS10012";
+        return pageResponse({
+          url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?id=1",
+          bodyText: `${platformStoreId} 已选分类 女士单鞋`,
+          ...(editorIdentities.get(externalStoreId) ?? { revisionId: "", productCode: "" }),
+        }, targetId);
+      }
+      if (script.includes("dataset.commerceAssistantRevisionId =")) {
+        const revision = /commerceAssistantRevisionId = "([^"]*)"/.exec(script)?.[1] ?? "";
+        const productCode = /commerceAssistantProductCode = "([^"]*)"/.exec(script)?.[1] ?? "";
+        editorIdentities.set(externalStoreId, { revisionId: revision, productCode });
+        return pageResponse({ marked: true }, targetId);
+      }
+      if (script.includes("commerceAssistantRevisionId")) {
+        return pageResponse(editorIdentities.get(externalStoreId) ?? {
+          revisionId: "", productCode: "",
+        }, targetId);
+      }
+      if (script.includes("hasAttributeForm")) {
+        return pageResponse({ ok: true, hasAttributeForm: true }, targetId);
+      }
+      if (script.includes("location.href")) {
+        const platformStoreId = externalStoreId === "zn-1" ? "GS10011" : "GS10012";
+        return pageResponse({
+          url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?id=1",
+          bodyText: `${platformStoreId} 已选分类 女士单鞋`,
+        }, targetId);
+      }
+      if (script.includes("data-commerce-assistant-tab")) {
+        return pageResponse({ found: true, active: true }, targetId);
+      }
+      if (script.includes("attachedMedia")) return pageResponse({ attachedMedia: [] }, targetId);
+      return pageResponse({}, targetId);
+    });
+    const ziniao = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0, now: () => now });
+    const baseUrl = await startService(adapter(), ziniao);
+    const stores: string[] = [];
+    for (const [index, platformStoreId] of ["GS10011", "GS10012"].entries()) {
+      const created = await request(baseUrl, "/v1/stores", {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": `expiry-${index}` },
+        body: JSON.stringify({ name: `店铺-${index}`, platform: "shein-us-marketplace", platformStoreId }),
+      });
+      const { storeId } = await created.json() as { storeId: string };
+      stores.push(storeId);
+      await request(baseUrl, `/v1/stores/${storeId}/browser-bindings/ziniao`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ externalStoreId: `zn-${index + 1}` }),
+      });
+    }
+    await request(baseUrl, "/v1/browser-settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ activeProvider: "ziniao" }),
+    });
+    const stepBody = (index: number) => ({
+      attemptId: `attempt-${index}`,
+      revisionId: `revision-${index}`,
+      productCode: `PRODUCT-${index}`,
+      categoryId: "2859",
+      content: { media: [{ assetRef: `/data/product-${index}.jpg` }] },
+      submissionMode: "manual",
+    });
+    for (const index of [0, 1]) {
+      const bound = await request(
+        baseUrl,
+        `/v1/stores/${stores[index]}/publication-steps/editor_binding`,
+        {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify(stepBody(index)),
+        },
+      );
+      expect(bound.status).toBe(200);
+    }
+    const firstUpload = await request(
+      baseUrl,
+      `/v1/stores/${stores[0]}/publication-steps/media_upload`,
+      {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(stepBody(0)),
+      },
+    );
+    const challenge = await firstUpload.json() as {
+      state: string; challenge: { challengeId: string; expiresAt: string };
+    };
+    expect(challenge.state).toBe("authorization_required");
+
+    now = new Date("2026-09-14T10:10:01.000Z");
+    const secondUpload = await request(
+      baseUrl,
+      `/v1/stores/${stores[1]}/publication-steps/media_upload`,
+      {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(stepBody(1)),
+      },
+    );
+    expect(await secondUpload.json()).toMatchObject({
+      state: "mismatch",
+      mismatches: ["media:slot-order-and-crop-verification-required"],
+    });
+    expect(uploadCount).toBe(2);
+
+    const expired = await request(
+      baseUrl,
+      `/v1/stores/${stores[0]}/browser-authorizations/${challenge.challenge.challengeId}/confirm`,
+      { method: "POST" },
+    );
+    expect(await expired.json()).toMatchObject({ state: "mismatch" });
+    expect(commandCalls.some((args) => args.includes("secret-old-token"))).toBe(false);
+  });
+
+  test("keeps known execution identity in a public browser error", async () => {
+    const cloak = adapter();
+    Object.assign(cloak, {
+      runPublicationStep: vi.fn(async () => {
+        throw new StoreRequestError(
+          "store_identity_mismatch",
+          "The fixed target changed.",
+          409,
+          {
+            expectedIdentity: { targetId: "target-A" },
+            observedIdentity: { targetId: "target-B" },
+          },
+        );
+      }),
+    });
+    const baseUrl = await startService(cloak);
+    const created = await request(baseUrl, "/v1/stores", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "identity-error" },
+      body: JSON.stringify({
+        name: "身份错误店", platform: "shein-us-marketplace", platformStoreId: "GS10013",
+      }),
+    });
+    const { storeId } = await created.json() as { storeId: string };
+    const response = await request(baseUrl, `/v1/stores/${storeId}/publication-steps/editor_binding`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        attemptId: "attempt-error",
+        revisionId: "revision-error",
+        productCode: "PRODUCT-ERROR",
+        categoryId: "2859",
+        content: {},
+        submissionMode: "manual",
+      }),
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      code: "store_identity_mismatch",
+      retryable: false,
+      identity: {
+        storeId,
+        attemptId: "attempt-error",
+        step: "editor_binding",
+        externalStoreId: storeId,
+        platformStoreId: "GS10013",
+        revisionId: "revision-error",
+        productCode: "PRODUCT-ERROR",
+      },
+      expectedIdentity: { targetId: "target-A" },
+      observedIdentity: { targetId: "target-B" },
+    });
+  });
+
+  test("executes submission and status sync through the publication-step contract", async () => {
+    const submit = vi.fn(async (input: {
+      storeId: string; attemptId: string; externalStoreId?: string;
+      platformStoreId: string; revisionId?: string; productCode?: string;
+    }) => ({
+      state: "platform_processing" as const,
+      platformProductId: "platform-product-1",
+      identity: {
+        storeId: input.storeId,
+        attemptId: input.attemptId,
+        step: "automatic_submission" as const,
+        externalStoreId: input.externalStoreId ?? input.storeId,
+        platformStoreId: input.platformStoreId,
+        targetId: "target-A",
+        revisionId: input.revisionId ?? "",
+        productCode: input.productCode ?? "",
+      },
+    }));
+    const syncStatus = vi.fn(async (input: {
+      storeId: string; attemptId?: string; externalStoreId?: string;
+      platformStoreId: string; revisionId?: string; productCode?: string;
+    }) => ({
+      state: "published" as const,
+      platformProductId: "platform-product-1",
+      identity: {
+        storeId: input.storeId,
+        attemptId: input.attemptId ?? "",
+        step: "status_sync" as const,
+        externalStoreId: input.externalStoreId ?? input.storeId,
+        platformStoreId: input.platformStoreId,
+        targetId: "target-B",
+        revisionId: input.revisionId ?? "",
+        productCode: input.productCode ?? "",
+      },
+    }));
+    const cloak = { ...adapter(), submit, syncStatus };
+    const baseUrl = await startService(cloak);
+    const created = await request(baseUrl, "/v1/stores", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "terminal-steps" },
+      body: JSON.stringify({
+        name: "终点步骤店", platform: "shein-us-marketplace", platformStoreId: "GS10014",
+      }),
+    });
+    const { storeId } = await created.json() as { storeId: string };
+    const body = {
+      attemptId: "attempt-1",
+      revisionId: "revision-1",
+      productCode: "PRODUCT-1",
+      categoryId: "2859",
+      content: {
+        title: { value: "Women boots" },
+        skus: [{ enabled: true, storeSku: "BOOT-1" }],
+      },
+      submissionMode: "automatic",
+      platformProductId: "platform-product-1",
+      submittedAt: "2026-09-14T10:00:00.000Z",
+    };
+
+    const submitted = await request(
+      baseUrl,
+      `/v1/stores/${storeId}/publication-steps/automatic_submission`,
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) },
+    );
+    expect(await submitted.json()).toMatchObject({
+      state: "platform_processing",
+      platformProductId: "platform-product-1",
+      identity: {
+        storeId,
+        attemptId: "attempt-1",
+        step: "automatic_submission",
+        targetId: "target-A",
+        revisionId: "revision-1",
+        productCode: "PRODUCT-1",
+      },
+    });
+
+    const synced = await request(
+      baseUrl,
+      `/v1/stores/${storeId}/publication-steps/status_sync`,
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) },
+    );
+    expect(await synced.json()).toMatchObject({
+      state: "published",
+      identity: { storeId, attemptId: "attempt-1", step: "status_sync", targetId: "target-B" },
+    });
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+      attemptId: "attempt-1", revisionId: "revision-1", productCode: "PRODUCT-1",
+    }));
+    expect(syncStatus).toHaveBeenCalledWith(expect.objectContaining({
+      attemptId: "attempt-1", storeSkus: ["BOOT-1"], title: "Women boots",
+    }));
+  });
 });
 
 function adapter(options: { externalStores?: Array<{ externalStoreId: string; name: string }> } = {}): StoreAdapter {
@@ -297,4 +713,8 @@ function request(baseUrl: string, path: string, init?: RequestInit) {
     ...init,
     headers: { authorization: "Bearer store-secret", ...init?.headers },
   });
+}
+
+function pageResponse(value: unknown, targetId: string) {
+  return { ok: true, data: { result: JSON.stringify(value), targetId } };
 }

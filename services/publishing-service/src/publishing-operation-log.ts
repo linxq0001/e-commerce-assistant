@@ -5,8 +5,6 @@ import {
   redactSensitiveFields,
 } from "@commerce/service-runtime";
 
-type OperationDetail = string | number | boolean | null;
-
 export function migratePublishingOperationLog(database: DatabaseSync): void {
   database.exec(`
     CREATE TABLE IF NOT EXISTS publishing_operations (
@@ -31,7 +29,7 @@ export function recordPublishingOperation(
   action: string,
   targetType: string,
   targetId: string,
-  details: Record<string, OperationDetail>,
+  details: Record<string, unknown>,
   occurredAt = new Date(),
   result: "succeeded" | "failed" = action.includes("failed") ? "failed" : "succeeded",
 ): void {

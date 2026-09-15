@@ -29,8 +29,7 @@ export function createLocalService(
     throw new Error("A non-empty service token is required.");
   }
 
-  const database = openServiceDatabase(definition, options);
-  extension?.migrateDatabase?.(database);
+  const database = openServiceDatabase(definition, options, extension?.migrateDatabase);
 
   const server = createServer(async (request, response) => {
     if (!hasValidToken(request.headers.authorization, options.token)) {

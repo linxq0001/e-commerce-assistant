@@ -60,6 +60,9 @@ describe("Ziniao store browser adapter", () => {
       }))
       .mockResolvedValueOnce(pageResult({ url: "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list" }))
       .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce(pageResult({
         ok: true,
         categories: [
           {
@@ -101,6 +104,9 @@ describe("Ziniao store browser adapter", () => {
       }))
       .mockResolvedValueOnce(pageResult({ url: "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list" }))
       .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce(pageResult({
         ok: true,
         categories: [{ id: "1881", label: "女士乐福鞋", leaf: true }],
       }));
@@ -124,6 +130,10 @@ describe("Ziniao store browser adapter", () => {
       .mockResolvedValueOnce({ ok: true, data: { reused: false } })
       .mockResolvedValueOnce(pageResult({
         url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce({ ok: true, data: { navigated: true, targetId: "target-1" } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list", bodyText: "GS10001",
       }))
       .mockResolvedValueOnce(pageResult({ ok: false, categories: [] }));
     const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
@@ -211,6 +221,9 @@ describe("Ziniao store browser adapter", () => {
         url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
       }))
       .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list", bodyText: "GS10001",
+      }))
       .mockResolvedValueOnce(pageResult({
         ok: true,
         title: { mode: "legacy", language: "en", maxLength: 150 },
@@ -312,6 +325,7 @@ describe("Ziniao store browser adapter", () => {
       "page", "visit", "--store-id", "zn-1",
       "--url", "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list?externalSystem=spmp",
       "--wait-until", "domcontentloaded", "--timeout", "30000",
+      "--target-id", "target-1",
     ]);
   });
 
@@ -370,6 +384,9 @@ describe("Ziniao store browser adapter", () => {
         url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
       }))
       .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list", bodyText: "GS10001",
+      }))
       .mockResolvedValueOnce(pageResult({
         ok: true,
         categories: [{ id: "mens-shirts", label: "男士衬衫" }],
@@ -515,6 +532,9 @@ describe("Ziniao store browser adapter", () => {
       }))
       .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
       .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list", bodyText: "GS10001",
+      }))
+      .mockResolvedValueOnce(pageResult({
         ok: true,
         categories: [{ id: "mens-shirts", label: "男士衬衫" }],
         fields: [{ id: "title", label: "标题", control: "text", required: true }],
@@ -543,8 +563,14 @@ describe("Ziniao store browser adapter", () => {
         url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001",
       }))
       .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list", bodyText: "GS10001",
+      }))
       .mockResolvedValueOnce(pageResult({ ok: false, retryAfterRefresh: true, categories: [], fields: [] }))
       .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmc/commodities-category/followsales-pro/list", bodyText: "GS10001",
+      }))
       .mockResolvedValueOnce(pageResult({
         ok: true,
         categories: [{ id: "12695", label: "鞋子>女士鞋子>女士乐福鞋" }],
@@ -593,7 +619,7 @@ describe("Ziniao store browser adapter", () => {
       .mockResolvedValueOnce({ ok: true, data: { result: JSON.stringify({
         url: "https://www.geiwohuo.com/#/oversea-home",
         bodyText: "GS10001",
-      }) } })
+      }), targetId: "target-1" } })
       .mockResolvedValueOnce({ ok: true, data: { closed: true } });
     const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
 
@@ -635,6 +661,7 @@ describe("Ziniao store browser adapter", () => {
     expect(run.mock.calls[2]?.[0]).toEqual([
       "page", "visit", "--store-id", "zn-1",
       "--url", "https://sso.geiwohuo.com/#/login", "--wait-until", "domcontentloaded",
+      "--target-id", "target-1",
     ]);
     expect(run.mock.calls[4]?.[0]).toEqual(["store", "close", "--id", "zn-1"]);
   });
@@ -691,6 +718,9 @@ describe("Ziniao store browser adapter", () => {
       // 店铺窗口停在首页时，填表前会先按来源确认不是编辑器页，再显式访问发布页。
       .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
       .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?id=1", bodyText: "GS10001 已选分类",
+      }))
       .mockResolvedValueOnce(pageResult({ ok: true, hasAttributeForm: true }))
       .mockResolvedValueOnce(pageResult({ needsSwitch: false }))
       .mockResolvedValueOnce(pageResult({ found: false }))
@@ -746,6 +776,7 @@ describe("Ziniao store browser adapter", () => {
       "page", "upload", "--store-id", "zn-1", "--purpose", "image",
       "--hint", "商品图片", "--file", "/data/shoe.jpg",
       "--confirmation-token", "secret-token",
+      "--target-id", "target-1",
     ]);
   });
 
@@ -758,6 +789,9 @@ describe("Ziniao store browser adapter", () => {
       // 店铺窗口停在首页时，填表前会先按来源确认不是编辑器页，再显式访问发布页。
       .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
       .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?id=1", bodyText: "GS10001 已选分类",
+      }))
       .mockResolvedValueOnce(pageResult({ ok: true, hasAttributeForm: true }))
       .mockResolvedValueOnce(pageResult({ needsSwitch: false }))
       .mockResolvedValueOnce(pageResult({ found: false }))
@@ -803,10 +837,12 @@ describe("Ziniao store browser adapter", () => {
         "page", "upload", "--store-id", "zn-1", "--purpose", "image",
         "--hint", "黑色 主规格图 细节图",
         "--file", "/data/black-main.jpg", "--file", "/data/black-sku.jpg",
+        "--target-id", "target-1",
       ],
       [
         "page", "upload", "--store-id", "zn-1", "--purpose", "image",
         "--hint", "棕色 主规格图 细节图", "--file", "/data/brown-sku.jpg",
+        "--target-id", "target-1",
       ],
     ]);
   });
@@ -824,6 +860,9 @@ describe("Ziniao store browser adapter", () => {
       // 店铺窗口停在首页时，填表前会先按来源确认不是编辑器页，再显式访问发布页。
       .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
       .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?id=1", bodyText: "GS10001 已选分类",
+      }))
       .mockResolvedValueOnce(pageResult({ ok: true, hasAttributeForm: true }))
       .mockResolvedValueOnce(pageResult({ needsSwitch: false }))
       .mockResolvedValueOnce(pageResult({ found: false }))
@@ -912,6 +951,9 @@ describe("Ziniao store browser adapter", () => {
       // 店铺窗口停在首页时，填表前会先按来源确认不是编辑器页，再显式访问发布页。
       .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
       .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?id=1", bodyText: "GS10001 已选分类",
+      }))
       .mockResolvedValueOnce(pageResult({ ok: true, hasAttributeForm: true }))
       .mockResolvedValueOnce(pageResult({ needsSwitch: false }))
       .mockResolvedValueOnce(pageResult({ found: false }))
@@ -947,6 +989,9 @@ describe("Ziniao store browser adapter", () => {
       }))
       .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
       .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?id=1", bodyText: "GS10001 已选分类",
+      }))
       .mockResolvedValueOnce(pageResult({ ok: false, reason: "category-not-selected" }));
     const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
 
@@ -975,6 +1020,9 @@ describe("Ziniao store browser adapter", () => {
       }))
       .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
       .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?id=1", bodyText: "GS10001 已选分类",
+      }))
       .mockResolvedValueOnce(pageResult({ ok: true, hasAttributeForm: true }))
       .mockResolvedValueOnce(pageResult({ verified: true, mismatches: [] }));
     const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
@@ -995,7 +1043,7 @@ describe("Ziniao store browser adapter", () => {
     });
 
     const fillCall = run.mock.calls.find((call) =>
-      call[0]?.[0] === "page" && call[0]?.[1] === "exec" && String(call[0]?.[5]).includes("productCode"));
+      call[0]?.[0] === "page" && call[0]?.[1] === "exec" && String(call[0]?.[5]).includes("货号"));
     expect(String(fillCall?.[0]?.[5])).toContain("1044263996932");
     expect(String(fillCall?.[0]?.[5])).toContain("货号");
   });
@@ -1006,6 +1054,9 @@ describe("Ziniao store browser adapter", () => {
       .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home", bodyText: "GS10001" }))
       .mockResolvedValueOnce(pageResult({ url: "https://www.geiwohuo.com/#/oversea-home" }))
       .mockResolvedValueOnce({ ok: true, data: { navigated: true } })
+      .mockResolvedValueOnce(pageResult({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?id=1", bodyText: "GS10001 已选分类",
+      }))
       .mockResolvedValueOnce(pageResult({ ok: true, hasAttributeForm: true }))
       .mockResolvedValueOnce(pageResult({ needsSwitch: false }))
       .mockResolvedValueOnce(pageResult({ found: false }))
@@ -1059,6 +1110,116 @@ describe("Ziniao store browser adapter", () => {
     expect(pageCalls.some((args) => storeOf(args) === "zn-2" && targetOf(args) === "target-B")).toBe(true);
     expect(pageCalls.some((args) => storeOf(args) === "zn-1" && targetOf(args) === "target-B")).toBe(false);
     expect(pageCalls.some((args) => storeOf(args) === "zn-2" && targetOf(args) === "target-A")).toBe(false);
+  });
+
+  test("stops the store when target discovery does not return a target ID", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { reused: false } })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { result: JSON.stringify({
+          url: "https://www.geiwohuo.com/#/oversea-home",
+          bodyText: "GS10001",
+        }) },
+      });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await expect(adapter.openPublishingPage!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: true,
+      externalStoreId: "zn-1",
+      externalStoreName: "紫鸟女鞋一店",
+      title: "Women boots",
+    })).rejects.toMatchObject({ code: "store_identity_mismatch" });
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  test("navigates the bound target before invalidating it", async () => {
+    const { run, calls } = targetAwareRunner({
+      "zn-1": { targetId: "target-A", platformStoreId: "GS10001" },
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+
+    await adapter.readCategories!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+      externalStoreName: "紫鸟女鞋一店",
+    });
+
+    const visit = calls.find((args) => args[0] === "page" && args[1] === "visit");
+    expect(visit).toEqual(expect.arrayContaining(["--store-id", "zn-1", "--target-id", "target-A"]));
+  });
+
+  test("runs one named publication section and returns its bound execution identity", async () => {
+    const { run, calls } = targetAwareRunner({
+      "zn-1": { targetId: "target-A", platformStoreId: "GS10001" },
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const common = {
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+      externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-1",
+      categoryId: "women-shoes",
+      submissionMode: "manual" as const,
+      revisionId: "revision-1",
+      productCode: "PRODUCT-1",
+      content: {
+        title: { value: "Women boots" },
+        description: { value: "Pointed toe boots" },
+        productCode: { value: "PRODUCT-1" },
+      },
+    };
+
+    await expect(adapter.runPublicationStep!({ ...common, step: "editor_binding" }))
+      .resolves.toMatchObject({ state: "verified", identity: {
+        storeId: "store-1",
+        attemptId: "attempt-1",
+        step: "editor_binding",
+        externalStoreId: "zn-1",
+        platformStoreId: "GS10001",
+        targetId: "target-A",
+        revisionId: "revision-1",
+        productCode: "PRODUCT-1",
+      } });
+    await expect(adapter.runPublicationStep!({ ...common, step: "basic_information" }))
+      .resolves.toMatchObject({ state: "verified", identity: { step: "basic_information" } });
+
+    expect(calls.filter((args) => args[0] === "page" && args[1] === "exec" &&
+      String(args[args.indexOf("--script") + 1]).includes("hasAttributeForm"))).toHaveLength(0);
+    const secondStepCalls = calls.slice(calls.findLastIndex((args) => args[0] === "store" && args[1] === "open"));
+    expect(secondStepCalls.some((args) => args[0] === "page" && args[1] === "upload")).toBe(false);
+    expect(secondStepCalls.every((args) => args[0] !== "page" || args.includes("--target-id") || (
+      args[1] === "exec" && String(args[args.indexOf("--script") + 1]).includes("bodyText: document.body")
+    ))).toBe(true);
+  });
+
+  test("reports expected and observed identities when a target is reused for another revision", async () => {
+    const { run } = targetAwareRunner({
+      "zn-1": { targetId: "target-A", platformStoreId: "GS10001" },
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const step = (revisionId: string) => adapter.runPublicationStep!({
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: `attempt-${revisionId}`, step: "editor_binding", categoryId: "women-shoes",
+      submissionMode: "manual", revisionId, productCode: "PRODUCT-1", content: {},
+    });
+
+    await expect(step("revision-1")).resolves.toMatchObject({ state: "verified" });
+    await expect(step("revision-2")).resolves.toMatchObject({
+      state: "identity_mismatch",
+      expectedIdentity: { targetId: "target-A", revisionId: "revision-2" },
+      observedIdentity: { targetId: "target-A", revisionId: "revision-1" },
+    });
   });
 
   test("returns the browser binding with the verified form result", async () => {
@@ -1143,6 +1304,130 @@ describe("Ziniao store browser adapter", () => {
       reason: "The fixed browser target target-A is bound to revision revision-1.",
     });
   });
+
+  test("rediscovers one matching target and replays a target-not-found command once", async () => {
+    const { run, calls } = targetAwareRunner(
+      { "zn-1": { targetId: "target-A", platformStoreId: "GS10001" } },
+      { targetNotFoundAfterEditorBinding: true, replacementTargetId: "target-B" },
+    );
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const common = {
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-1", categoryId: "women-shoes", submissionMode: "manual" as const,
+      revisionId: "revision-1", productCode: "PRODUCT-1", content: {
+        title: { value: "Women boots" }, productCode: { value: "PRODUCT-1" },
+      },
+    };
+
+    await expect(adapter.runPublicationStep!({ ...common, step: "editor_binding" }))
+      .resolves.toMatchObject({ state: "verified", identity: { targetId: "target-A" } });
+    await expect(adapter.runPublicationStep!({ ...common, step: "basic_information" }))
+      .resolves.toMatchObject({ state: "verified", identity: { targetId: "target-B" } });
+
+    const targetlessDiscoveries = calls.filter((args) =>
+      args[0] === "page" && args[1] === "exec" &&
+      String(args[args.indexOf("--script") + 1]).includes("bodyText: document.body") &&
+      !args.includes("--target-id"));
+    expect(targetlessDiscoveries).toHaveLength(3);
+    const replayedIdentityReads = calls.filter((args) => {
+      const script = String(args[args.indexOf("--script") + 1] ?? "");
+      return args.includes("--target-id") && args.includes("target-B") &&
+        script.includes("commerceAssistantRevisionId") &&
+        !script.includes("bodyText: document.body") &&
+        !script.includes("dataset.commerceAssistantRevisionId =");
+    });
+    expect(replayedIdentityReads).toHaveLength(1);
+    expect(calls.some((args) => args[0] === "page" && ["list", "tabs"].includes(args[1] ?? ""))).toBe(false);
+  });
+
+  test("does not replay a target-not-found command when the replacement identity differs", async () => {
+    const { run, calls } = targetAwareRunner(
+      { "zn-1": { targetId: "target-A", platformStoreId: "GS10001" } },
+      {
+        targetNotFoundAfterEditorBinding: true,
+        replacementTargetId: "target-B",
+        recoveredRevisionId: "other-revision",
+      },
+    );
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const common = {
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-1", categoryId: "women-shoes", submissionMode: "manual" as const,
+      revisionId: "revision-1", productCode: "PRODUCT-1", content: {
+        title: { value: "Women boots" }, productCode: { value: "PRODUCT-1" },
+      },
+    };
+
+    await expect(adapter.runPublicationStep!({ ...common, step: "editor_binding" }))
+      .resolves.toMatchObject({ state: "verified" });
+    await expect(adapter.runPublicationStep!({ ...common, step: "basic_information" }))
+      .rejects.toMatchObject({
+        code: "store_identity_mismatch",
+        details: {
+          expectedIdentity: { targetId: "target-B", revisionId: "revision-1", productCode: "PRODUCT-1" },
+          observedIdentity: { targetId: "target-B", revisionId: "other-revision", productCode: "PRODUCT-1" },
+        },
+      });
+    expect(calls.filter((args) => args.includes("--target-id") && args.includes("target-B"))).toHaveLength(0);
+  });
+
+  test("rejects automatic submission when the fixed editor identity changed", async () => {
+    const { run, calls } = targetAwareRunner({
+      "zn-1": { targetId: "target-A", platformStoreId: "GS10001" },
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    await adapter.runPublicationStep!({
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-1", step: "editor_binding", categoryId: "women-shoes",
+      submissionMode: "automatic", revisionId: "revision-1", productCode: "PRODUCT-1", content: {},
+    });
+
+    await expect(adapter.submit!({
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-1", revisionId: "revision-2", productCode: "PRODUCT-1",
+    })).rejects.toMatchObject({
+      code: "store_identity_mismatch",
+      details: {
+        expectedIdentity: { step: "automatic_submission", targetId: "target-A", revisionId: "revision-2" },
+        observedIdentity: { targetId: "target-A", revisionId: "revision-1" },
+      },
+    });
+    expect(calls.some((args) => args[0] === "page" && args[1] === "click")).toBe(false);
+  });
+
+  test("does not complete durable steps whose real-page evidence is not implemented", async () => {
+    const { run } = targetAwareRunner({
+      "zn-1": { targetId: "target-A", platformStoreId: "GS10001" },
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const common = {
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-1", categoryId: "women-shoes", submissionMode: "automatic" as const,
+      revisionId: "revision-1", productCode: "PRODUCT-1",
+    };
+    await adapter.runPublicationStep!({ ...common, step: "editor_binding", content: {} });
+
+    await expect(adapter.runPublicationStep!({
+      ...common, step: "variants", content: { variantAxes: [{ axisCode: "color" }] },
+    })).resolves.toMatchObject({
+      state: "mismatch", mismatches: ["variants:trusted-selection-and-readback-required"],
+    });
+    await expect(adapter.runPublicationStep!({
+      ...common, step: "sales_package_data", content: { skus: [{ enabled: true, storeSku: "BOOT-1" }] },
+    })).resolves.toMatchObject({
+      state: "mismatch", mismatches: ["sales-package:trusted-inventory-and-package-verification-required"],
+    });
+    await expect(adapter.runPublicationStep!({
+      ...common, step: "media_upload", content: { media: [{ assetRef: "/data/shoe.jpg" }] },
+    })).resolves.toMatchObject({
+      state: "mismatch", mismatches: ["media:slot-order-and-crop-verification-required"],
+    });
+  });
 });
 
 /**
@@ -1151,10 +1436,17 @@ describe("Ziniao store browser adapter", () => {
  */
 function targetAwareRunner(
   stores: Record<string, { targetId: string; platformStoreId: string }>,
-  options: { clickFailures?: number } = {},
+  options: {
+    clickFailures?: number;
+    targetNotFoundAfterEditorBinding?: boolean;
+    replacementTargetId?: string;
+    recoveredRevisionId?: string;
+  } = {},
 ) {
   const calls: string[][] = [];
+  const editorIdentities = new Map<string, { revisionId: string; productCode: string }>();
   let remainingClickFailures = options.clickFailures ?? 0;
+  let targetNotFoundRaised = false;
   const run = vi.fn(async (args: string[]) => {
     calls.push(args);
     if (args[0] === "store") {
@@ -1162,7 +1454,9 @@ function targetAwareRunner(
     }
     const storeId = args[args.indexOf("--store-id") + 1];
     const store = storeId ? stores[storeId] : undefined;
-    const targetId = store?.targetId;
+    const targetId = targetNotFoundRaised
+      ? options.replacementTargetId ?? store?.targetId
+      : store?.targetId;
     if (args[1] === "click") {
       if (remainingClickFailures > 0) {
         remainingClickFailures -= 1;
@@ -1176,6 +1470,35 @@ function targetAwareRunner(
     if (args[1] === "input") return { ok: true, data: { typed: true } };
     if (args[1] === "visit") return pageEnvelope({ navigated: true }, targetId);
     const script = String(args[args.indexOf("--script") + 1] ?? "");
+    if (options.targetNotFoundAfterEditorBinding && !targetNotFoundRaised &&
+      editorIdentities.has(storeId ?? "") && script.includes("commerceAssistantRevisionId") &&
+      !script.includes("bodyText: document.body")) {
+      targetNotFoundRaised = true;
+      throw new StoreRequestError("ziniao_cli_failed", "TARGET_NOT_FOUND", 409);
+    }
+    if (script.includes("bodyText: document.body")) {
+      const editorIdentity = editorIdentities.get(storeId ?? "") ?? { revisionId: "", productCode: "" };
+      return pageEnvelope({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo?id=1",
+        bodyText: `${store?.platformStoreId ?? storeId} 已选分类 女士单鞋`,
+        ...editorIdentity,
+        ...(targetNotFoundRaised && options.recoveredRevisionId
+          ? { revisionId: options.recoveredRevisionId }
+          : {}),
+      }, targetId);
+    }
+    if (script.includes("dataset.commerceAssistantRevisionId =")) {
+      const revisionLiteral = /commerceAssistantRevisionId = ("(?:[^"\\]|\\.)*")/.exec(script)?.[1];
+      const productLiteral = /commerceAssistantProductCode = ("(?:[^"\\]|\\.)*")/.exec(script)?.[1];
+      editorIdentities.set(storeId ?? "", {
+        revisionId: revisionLiteral ? JSON.parse(revisionLiteral) as string : "",
+        productCode: productLiteral ? JSON.parse(productLiteral) as string : "",
+      });
+      return pageEnvelope({ marked: true }, targetId);
+    }
+    if (script.includes("commerceAssistantRevisionId")) {
+      return pageEnvelope(editorIdentities.get(storeId ?? "") ?? { revisionId: "", productCode: "" }, targetId);
+    }
     // 编辑器脚本里也带 location.href，所以要在页面状态之前判断。
     if (script.includes("hasAttributeForm")) return pageEnvelope({ ok: true, hasAttributeForm: true }, targetId);
     if (script.includes("location.href")) {
@@ -1188,6 +1511,7 @@ function targetAwareRunner(
       return pageEnvelope({ ok: true, categories: [{ id: "1881", label: "女士乐福鞋", leaf: true }] }, targetId);
     }
     if (script.includes("needsSwitch")) return pageEnvelope({ needsSwitch: false }, targetId);
+    if (script.includes("data-commerce-assistant-tab")) return pageEnvelope({ found: true, active: true }, targetId);
     if (script.includes("soui-select")) return pageEnvelope({ found: true }, targetId);
     if (script.includes("mismatches")) {
       return pageEnvelope({ verified: true, mismatches: [], attachedMedia: ["shoe.jpg"] }, targetId);
@@ -1205,5 +1529,5 @@ function pageEnvelope(value: unknown, targetId?: string) {
 }
 
 function pageResult(value: unknown) {
-  return { ok: true, data: { result: JSON.stringify(value) } };
+  return { ok: true, data: { result: JSON.stringify(value), targetId: "target-1" } };
 }
