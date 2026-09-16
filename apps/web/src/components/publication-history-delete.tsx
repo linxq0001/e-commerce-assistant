@@ -53,7 +53,7 @@ export function PublicationHistoryDelete({
 
   if (!deletable) {
     return (
-      <div className="lg:text-right">
+      <div className="lg:col-start-4 lg:text-right">
         <button
           type="button"
           disabled
@@ -70,23 +70,23 @@ export function PublicationHistoryDelete({
   }
 
   return (
-    <div className="lg:text-right">
+    <div className={confirming ? "lg:col-span-full" : "lg:col-start-4 lg:text-right"}>
       {confirming ? (
-        <div className="w-80 max-w-full rounded-2xl border border-[#cbaeb5] bg-[#fffaf7] p-4 text-left shadow-sm lg:ml-auto">
+        <div className="rounded-2xl border border-[#cbaeb5] bg-[#fffaf7] p-4 text-left">
           <h3 className="text-sm font-semibold">删除前请确认这条记录</h3>
-          <dl className="mt-3 space-y-1 text-xs text-[#835c71]">
+          <dl className="mt-3 grid gap-x-6 gap-y-1 text-xs text-[#835c71] sm:grid-cols-2 lg:grid-cols-4">
             {publicationHistoryRemovalFields({ platformLabel, storeName, productCode, platformProductId })
               .map((field) => (
-                <div key={field.label} className="flex gap-2">
-                  <dt className="shrink-0">{field.label}</dt>
+                <div key={field.label} className="flex gap-2 sm:block">
+                  <dt className="shrink-0 sm:text-[11px]">{field.label}</dt>
                   <dd className="min-w-0 break-all text-[#351b35]">{field.value}</dd>
                 </div>
               ))}
           </dl>
           {publicationHistoryRemovalRisks.map((risk) => (
-            <p key={risk} className="mt-3 text-xs leading-5 text-[#7b283a]">{risk}</p>
+            <p key={risk} className="mt-2 text-xs leading-5 text-[#7b283a]">{risk}</p>
           ))}
-          <div className="mt-3 flex flex-wrap gap-2">
+          <div className="mt-3 flex flex-wrap items-center gap-2">
             <button
               type="button"
               disabled={pending}
@@ -121,6 +121,7 @@ export function PublicationHistoryDelete({
             >
               取消
             </button>
+            <span className="text-xs text-[#835c71]">原发布尝试与平台商品 ID 会保留在审计里。</span>
           </div>
           {error ? <p role="alert" className="mt-2 text-xs leading-5 text-[#7b283a]">{error}</p> : null}
         </div>

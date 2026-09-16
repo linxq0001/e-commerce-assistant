@@ -8,6 +8,7 @@ import {
   platformLabel,
   publicationEligibilityLabel,
   publicationEligibilityLabels,
+  publicationResultTone,
   statusLabel,
 } from "@/components/publishing-ui-labels";
 
@@ -150,28 +151,54 @@ export default async function PublishingHistoryPage({
                 <span className="font-mono text-xs text-[#835c71]">共 {data.total} 条</span>
               </div>
               {data.records.length ? (
-                <ul className="mt-4 divide-y divide-[#e2cfd0]">
+                <>
+                  <div className={historyGridClass + " hidden pb-2 text-xs text-[#835c71] lg:grid"}>
+                    <span>结果</span>
+                    <span>商品</span>
+                    <span>提交 / 同步</span>
+                    <span className="text-right">操作</span>
+                  </div>
+                <ul className="divide-y divide-[#e2cfd0]">
                   {data.records.map((record) => (
                     <li
                       key={record.historyId}
                       id={`history-${record.historyId}`}
-                      className="grid scroll-mt-6 gap-3 py-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-start"
+                      className={`${historyGridClass} scroll-mt-6 py-5 lg:items-baseline`}
                     >
+                      <span className={`inline-flex w-fit rounded-full px-2.5 py-1 text-xs font-semibold ${publicationResultTone(record.result)}`}>
+                        {statusLabel(record.result)}
+                      </span>
                       <div className="min-w-0">
-                        <p className="truncate font-medium">{record.productCode || "无货号"} · {record.title ?? "无标题"}</p>
-                        <p className="mt-1 truncate text-xs text-[#835c71]">
-                          {platformLabel(record.platform)} · {record.storeName}
+                        <p className="truncate font-mono text-sm font-semibold text-[#351b35]">
+                          {record.productCode || "无货号"}
                         </p>
-                        <p className="mt-1 text-xs text-[#835c71]">
-                          结果 {statusLabel(record.result)}
-                          {record.platformProductId ? ` · 平台商品 ID ${record.platformProductId}` : ""}
+                        <p className="mt-1 truncate text-sm text-[#5d3a5a]" title={record.title ?? undefined}>
+                          {record.title ?? "无标题"}
                         </p>
-                        <p className="mt-1 text-xs text-[#835c71]">
-                          提交 {record.submittedAt ? formatDate(record.submittedAt) : "尚未提交"}
-                          {" · "}
-                          最近同步 {record.lastSyncedAt ? formatDate(record.lastSyncedAt) : "尚未同步"}
+                        <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#835c71]">
+                          <span>{platformLabel(record.platform)}</span>
+                          <span>{record.storeName}</span>
+                          {record.platformProductId ? (
+                            <span>
+                              平台商品 ID <span className="font-mono text-[#351b35]">{record.platformProductId}</span>
+                            </span>
+                          ) : null}
                         </p>
                       </div>
+                      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-[#835c71] lg:block lg:space-y-1">
+                        <div className="lg:flex lg:gap-2">
+                          <dt className="lg:w-8">提交</dt>
+                          <dd className="font-mono text-[#351b35]">
+                            {record.submittedAt ? formatDate(record.submittedAt) : "—"}
+                          </dd>
+                        </div>
+                        <div className="lg:flex lg:gap-2">
+                          <dt className="lg:w-8">同步</dt>
+                          <dd className="font-mono text-[#351b35]">
+                            {record.lastSyncedAt ? formatDate(record.lastSyncedAt) : "—"}
+                          </dd>
+                        </div>
+                      </dl>
                       <PublicationHistoryDelete
                         historyId={record.historyId}
                         productCode={record.productCode}
@@ -184,6 +211,7 @@ export default async function PublishingHistoryPage({
                     </li>
                   ))}
                 </ul>
+                </>
               ) : (
                 <p className="mt-4 text-sm text-[#835c71]">没有符合条件的发布记录。</p>
               )}
@@ -203,6 +231,9 @@ export default async function PublishingHistoryPage({
     </main>
   );
 }
+
+/** 列刻度：结果 / 商品 / 时间 / 操作。大屏靠固定的列宽对齐，扫读时一眼落下。 */
+const historyGridClass = "grid gap-x-6 gap-y-3 lg:grid-cols-[7rem_minmax(0,1fr)_8rem_10rem]";
 
 function PageLink({
   params,

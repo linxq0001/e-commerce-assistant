@@ -82,6 +82,14 @@ describe("publishing history page", () => {
     expect(html).toContain("下一页");
     // 第一页没有上一页，只给出一个禁用的占位而不是链接。
     expect(html).toContain('aria-disabled="true"');
+    // 列表要有列刻度，扫读时才落得下眼。
+    expect(html).toContain("提交 / 同步");
+    expect(html).toContain(">结果<");
+    expect(html).toContain(">商品<");
+    expect(html).toContain(">操作<");
+    // 结果用色块区分，而不是和正文同一种灰。
+    expect(html).toContain("bg-[#c24b61] text-white");
+    expect(html).toContain("bg-[#efd6d5] text-[#7b283a]");
   });
 
   test("disables deletion for records without a final result and explains why", async () => {
@@ -90,7 +98,10 @@ describe("publishing history page", () => {
       stores: [],
     records: [
       record({ historyId: "published-1", result: "published", platformProductId: "SKC-1" }),
-      record({ historyId: "unknown-1", result: "result_unknown", platformProductId: null, deletable: false }),
+      record({
+        historyId: "unknown-1", result: "result_unknown", platformProductId: null,
+        deletable: false, submittedAt: null, lastSyncedAt: null,
+      }),
       ],
       page: 1,
       pageSize: 20,
@@ -104,6 +115,10 @@ describe("publishing history page", () => {
     expect(html).toContain("删除历史");
     expect(html).toContain("不可删除");
     expect(html).toContain("先同步平台状态或先在调度台结束任务");
+    // 没有提交和同步时间时不再重复“尚未提交 · 尚未同步”，只留一个占位。
+    expect(html).toContain("—");
+    expect(html).not.toContain("尚未提交");
+    expect(html).not.toContain("尚未同步");
   });
 });
 

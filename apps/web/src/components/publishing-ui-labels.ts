@@ -70,6 +70,18 @@ export function publicationEligibilityLabel(code: string) {
   return publicationEligibilityLabels[code] ?? `${code}（未知状态）`;
 }
 
+/**
+ * 发布结果的色块语气：已发布最强，失败/拒绝用告警色，未定和已结束用中性色。
+ * 记录列表靠它提供扫读落点，未知结果退回中性色。
+ */
+export function publicationResultTone(result: string) {
+  if (result === "published") return "bg-[#c24b61] text-white";
+  if (result === "rejected" || result === "failed") return "bg-[#fbe0d5] text-[#7b283a]";
+  if (result === "result_unknown") return "bg-[#f7e8cd] text-[#6b4a12]";
+  if (result === "platform_processing") return "bg-[#efd6d5] text-[#7b283a]";
+  return "bg-[#ece4e4] text-[#5d3a5a]";
+}
+
 const publicationTaskEventLabels: Record<string, string> = {
   publication_confirmed: "确认发布",
   publication_step_completed: "完成一个发布步骤",
