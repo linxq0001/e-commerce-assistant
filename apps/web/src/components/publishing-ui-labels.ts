@@ -5,8 +5,97 @@ export function statusLabel(status: string) {
     platform_processing: "平台处理中", result_unknown: "结果未知", rejected: "审核拒绝",
     published: "已发布", queued: "等待处理", filling: "正在填表",
     awaiting_connection: "等待店铺连接", awaiting_category: "等待选择类目", drafting: "草稿编辑中",
+    cancelled: "已结束", failed: "发布失败",
+    awaiting_upload_authorization: "等待上传授权",
   };
   return labels[status] ?? status.replaceAll("_", " ");
+}
+
+/**
+ * 调度台的任务状态：业务状态、调度等待状态和控制状态合成运营人员看到的一句话。
+ * 未知值保留原值并标注“未知状态”，不静默隐藏。
+ */
+export function publicationTaskStatusLabel(task: {
+  status: string;
+  controlState: string;
+  executionState?: string | null;
+}) {
+  if (task.controlState === "cancelled" || task.status === "cancelled") return "已结束";
+  if (task.controlState === "pause_requested") return "正在安全暂停";
+  if (task.controlState === "paused") return "已暂停";
+  if (task.controlState === "cancel_requested") return "正在结束";
+  if (task.executionState === "waiting_for_store_lane") return "排队等待店铺通道";
+  if (task.executionState === "waiting_for_upload_dialog") return "等待上传授权";
+  if (task.executionState === "waiting_for_provider_switch") return "等待浏览器切换";
+  if (task.status === "queued") return "排队中";
+  const known = statusLabel(task.status);
+  return known === task.status.replaceAll("_", " ") ? `${known}（未知状态）` : known;
+}
+
+export const publicationTaskGroupLabels: Record<string, string> = {
+  running: "正在进行",
+  queued: "排队中",
+  paused: "已暂停",
+};
+
+/** 发布步骤的中文名。界面是唯一定义这些文案的地方，服务端只返回稳定步骤标识。 */
+export const publicationStepLabels: Record<string, string> = {
+  editor_binding: "浏览器绑定",
+  basic_information: "填写基础信息",
+  attributes: "填写属性",
+  variants: "填写规格",
+  sales_package_data: "填写包装数据",
+  media_upload: "上传图片",
+  sku_verification: "校验 SKU",
+  manual_review: "人工复核",
+  automatic_submission: "自动提交",
+  status_sync: "状态同步",
+  browser_form: "填写发布表单",
+};
+
+export function publicationStepLabel(step?: string | null) {
+  if (!step) return "尚未开始";
+  return publicationStepLabels[step] ?? `${step}（未知步骤）`;
+}
+
+/** 服务端只返回稳定错误码；面向运营人员的说明集中在这里。 */
+export const publicationEligibilityLabels: Record<string, string> = {
+  publication_available: "可发起发布",
+  publication_already_active: "发布中",
+  history_published: "已发布，不可重复发布",
+  publication_result_unknown: "先同步状态",
+};
+
+export function publicationEligibilityLabel(code: string) {
+  return publicationEligibilityLabels[code] ?? `${code}（未知状态）`;
+}
+
+const publicationTaskEventLabels: Record<string, string> = {
+  publication_confirmed: "确认发布",
+  publication_step_completed: "完成一个发布步骤",
+  publication_step_deferred: "这一步在等待资源，稍后重试",
+  publication_step_authorization_required: "需要确认上传授权",
+  publication_browser_failed: "浏览器步骤失败",
+  publication_form_verified: "填表已核对",
+  publication_form_failed: "填表核对未通过",
+  publication_identity_mismatch: "浏览器页面属于其他店铺或商品",
+  publication_binding_mismatch: "浏览器绑定与这次发布不一致",
+  browser_submission_recorded: "记录平台提交结果",
+  publication_pause_requested: "收到暂停请求，等当前步骤结束",
+  publication_paused: "已暂停",
+  publication_resumed: "已继续",
+  publication_cancel_requested: "收到结束请求，等当前步骤结束",
+  publication_cancelled: "已结束",
+  publication_cancel_rejected: "平台已有结果，结束请求未生效",
+  publication_status_synced: "同步平台状态",
+  publication_history_removed: "从发布历史移除",
+  manual_result_recorded: "记录人工提交结果",
+  browser_upload_authorized: "确认上传授权",
+  publication_identity_mismatch_removed: "浏览器身份不一致已处理",
+};
+
+export function publicationTaskEventLabel(action: string) {
+  return publicationTaskEventLabels[action] ?? action;
 }
 
 // 发布服务和店铺服务只返回稳定的错误码与英文说明，面向运营人员的文案在这一层本地化。

@@ -11,7 +11,14 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import { productMediaDir } from "@commerce/service-runtime";
+import { isPostgresDatabase } from "@commerce/service-runtime/service-database";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
+import { migratePublishingAi } from "./publishing-ai.js";
+import { migratePublishingOperationLog } from "./publishing-operation-log.js";
+import { migratePublishingWorkflow } from "./publishing-migrations.js";
+import { backfillPublicationProductCodes, migratePublicationLifecycle } from "./publication-lifecycle.js";
+import { migrateTargetStores } from "./target-store.js";
 
 interface BackupManifest {
   schemaVersion: "1.0.0";
@@ -21,18 +28,21 @@ interface BackupManifest {
 }
 
 const businessTables = [
-  "imported_products",
-  "import_idempotency",
   "target_stores",
   "target_store_idempotency",
   "platform_rule_versions",
   "store_category_mappings",
   "claim_idempotency",
+  "platform_products",
+  "platform_product_revisions",
+  "platform_product_idempotency",
+  "platform_draft_publication_idempotency",
   "placement_tasks",
   "publishing_drafts",
   "store_media",
   "draft_revisions",
   "publication_attempts",
+  "publication_step_evidence",
   "publication_observations",
   "ai_suggestions",
   "publishing_operations",
@@ -55,17 +65,33 @@ export async function createPublishingBackup(
 ): Promise<Uint8Array> {
   const temporaryDirectory = mkdtempSync(join(tmpdir(), "publishing-backup-"));
   const databasePath = join(temporaryDirectory, "database.sqlite");
+  // 备份里带的是店铺上传图片，按媒体根目录读取。
+  const mediaDir = productMediaDir(dataDir, "publishing");
   try {
-    await backup(database, databasePath);
+    if (isPostgresDatabase(database)) {
+      const snapshot = new DatabaseSync(databasePath);
+      try {
+        migrateTargetStores(snapshot);
+        migratePublishingWorkflow(snapshot);
+        migratePublicationLifecycle(snapshot);
+        migratePublishingAi(snapshot);
+        migratePublishingOperationLog(snapshot);
+        for (const table of businessTables) copyTable(database, snapshot, table);
+      } finally {
+        snapshot.close();
+      }
+    } else {
+      await backup(database, databasePath);
+    }
     const files: Record<string, Uint8Array> = {
       "database.sqlite": readFileSync(databasePath),
       "config/non-sensitive.json": strToU8(JSON.stringify({
         service: "publishing-service",
-        snapshotSchemaVersion: "1.0.0",
+        collectedProductSource: "collection-service",
       })),
     };
     for (const path of referencedAssetPaths(database)) {
-      files[path] = readFileSync(join(dataDir, path));
+      files[path] = readFileSync(join(mediaDir, path));
     }
     const manifest: BackupManifest = {
       schemaVersion: "1.0.0",
@@ -89,7 +115,7 @@ export function restorePublishingBackup(
   archive: Uint8Array,
 ): void {
   const existing = Number(database.prepare(`
-    SELECT (SELECT COUNT(*) FROM imported_products) +
+    SELECT (SELECT COUNT(*) FROM placement_tasks) +
       (SELECT COUNT(*) FROM target_stores) AS count
   `).get()!["count"]);
   if (existing > 0) {
@@ -102,6 +128,7 @@ export function restorePublishingBackup(
   const files = validateArchive(archive);
   const temporaryDirectory = mkdtempSync(join(tmpdir(), "publishing-restore-"));
   const sourcePath = join(temporaryDirectory, "database.sqlite");
+  const mediaDir = productMediaDir(dataDir, "publishing");
   const writtenAssets: string[] = [];
   let source: DatabaseSync | undefined;
   try {
@@ -117,7 +144,7 @@ export function restorePublishingBackup(
     for (const path of referencedAssetPaths(source)) {
       const body = files[path];
       if (!body) throw invalidBackup(`Backup is missing ${path}.`);
-      const finalPath = join(dataDir, path);
+      const finalPath = join(mediaDir, path);
       if (existsSync(finalPath)) {
         const existingBody = readFileSync(finalPath);
         if (existingBody.byteLength !== body.byteLength || sha256(existingBody) !== sha256(body)) {
@@ -125,7 +152,7 @@ export function restorePublishingBackup(
         }
       } else {
         mkdirSync(dirname(finalPath), { recursive: true });
-        const temporaryPath = join(dataDir, "staging", randomUUID());
+        const temporaryPath = join(mediaDir, "staging", randomUUID());
         mkdirSync(dirname(temporaryPath), { recursive: true });
         writeFileSync(temporaryPath, body);
         renameSync(temporaryPath, finalPath);
@@ -145,6 +172,8 @@ export function restorePublishingBackup(
           SET status = 'result_unknown'
           WHERE status = 'submitting';
       `);
+      // 旧备份可能没有货号列，恢复后立刻补齐，发布历史和资格判断才不会失去身份。
+      backfillPublicationProductCodes(database);
       database.exec("COMMIT;");
     } catch (error) {
       database.exec("ROLLBACK;");
@@ -161,23 +190,17 @@ export function restorePublishingBackup(
 }
 
 function referencedAssetPaths(database: DatabaseSync): string[] {
-  const rows = database.prepare(`
-    SELECT storage_directory AS storageDirectory, assets_json AS assetsJson
-    FROM imported_products ORDER BY imported_product_id
-  `).all() as Array<{ storageDirectory: string; assetsJson: string }>;
-  const importedAssets = rows.flatMap(({ storageDirectory, assetsJson }) =>
-    (JSON.parse(assetsJson) as Array<{ assetRef: string }>).map(({ assetRef }) => {
-      const path = `imports/${storageDirectory}/${assetRef}`;
-      assertAssetPath(path);
-      return path;
-    }));
   const storeAssets = (database.prepare(`
     SELECT storage_path AS storagePath FROM store_media ORDER BY storage_path
-  `).all() as Array<{ storagePath: string }>).map(({ storagePath }) => {
+  `).all() as Array<{ storagePath: string }>)
+    // Collected images are owned by collection-service and referenced by an
+    // absolute local path. Only publishing-owned uploads belong in this ZIP.
+    .filter(({ storagePath }) => storagePath.startsWith("store-media/"))
+    .map(({ storagePath }) => {
     assertAssetPath(storagePath);
     return storagePath;
   });
-  return [...new Set([...importedAssets, ...storeAssets])];
+  return [...new Set(storeAssets)];
 }
 
 function validateArchive(archive: Uint8Array): Record<string, Uint8Array> {
@@ -233,7 +256,7 @@ function copyTable(source: DatabaseSync, destination: DatabaseSync, table: strin
 }
 
 function assertAssetPath(path: string): void {
-  if (!/^(?:imports|store-media)\/[a-zA-Z0-9-]+\/[a-zA-Z0-9._/-]+$/.test(path) ||
+  if (!/^(?:store-media)\/[a-zA-Z0-9-]+\/[a-zA-Z0-9._/-]+$/.test(path) ||
     path.includes("..")) {
     throw invalidBackup(`Unsafe asset path: ${path}`);
   }

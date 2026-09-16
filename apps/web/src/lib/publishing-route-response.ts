@@ -1,9 +1,28 @@
+/**
+ * 把发布服务的响应原样透给浏览器：状态改写和错误码都由服务端决定，
+ * Web 只负责转发，不自行解释发布结果。
+ */
+export async function publishingProxy(response: Response): Promise<Response> {
+  const body = await response.text();
+  return new Response(body, {
+    status: response.status,
+    headers: { "content-type": response.headers.get("content-type") ?? "application/json" },
+  });
+}
+
+export function publishingServiceUnavailable(): Response {
+  return Response.json({ code: "publishing_service_unavailable", detail: "发布服务暂不可用，请稍后重试。" }, {
+    status: 502,
+  });
+}
+
 export async function publishingActionRedirect(
   requestUrl: string,
   response: Response,
   success: string,
+  destination = "/publishing",
 ): Promise<Response> {
-  const url = new URL("/publishing", requestUrl);
+  const url = new URL(destination, requestUrl);
   if (response.ok) {
     url.searchParams.set("success", success);
   } else {

@@ -70,6 +70,76 @@ describe("publishing service HTTP API", () => {
         "/v1/claims": expect.objectContaining({
           post: expect.objectContaining({ operationId: "claimCollectedProducts" }),
         }),
+        "/v1/platform-drafts/{draftId}/preflight": expect.objectContaining({
+          post: expect.objectContaining({
+            operationId: "preflightPlatformDraft",
+            requestBody: expect.objectContaining({ required: true }),
+          }),
+        }),
+        "/v1/platform-drafts/{draftId}/publish": expect.objectContaining({
+          post: expect.objectContaining({
+            operationId: "publishPlatformDraft",
+            parameters: expect.arrayContaining([expect.objectContaining({ name: "Idempotency-Key", required: true })]),
+          }),
+        }),
+        "/v1/publication-tasks": expect.objectContaining({
+          get: expect.objectContaining({
+            operationId: "listPublicationTasks",
+            parameters: expect.arrayContaining([expect.objectContaining({ name: "limit", in: "query" })]),
+          }),
+        }),
+        "/v1/publication-tasks/{attemptId}": expect.objectContaining({
+          get: expect.objectContaining({
+            operationId: "getPublicationTask",
+            parameters: expect.arrayContaining([expect.objectContaining({ name: "attemptId", in: "path" })]),
+          }),
+        }),
+        "/v1/publication-tasks/{attemptId}/pause": expect.objectContaining({
+          post: expect.objectContaining({
+            operationId: "pausePublicationTask",
+            responses: expect.objectContaining({ "409": expect.any(Object) }),
+          }),
+        }),
+        "/v1/publication-tasks/{attemptId}/resume": expect.objectContaining({
+          post: expect.objectContaining({
+            operationId: "resumePublicationTask",
+            responses: expect.objectContaining({ "409": expect.any(Object) }),
+          }),
+        }),
+        "/v1/publication-tasks/{attemptId}/cancel": expect.objectContaining({
+          post: expect.objectContaining({
+            operationId: "cancelPublicationTask",
+            responses: expect.objectContaining({ "409": expect.any(Object) }),
+          }),
+        }),
+        "/v1/publication-history": expect.objectContaining({
+          get: expect.objectContaining({
+            operationId: "listPublicationHistory",
+            parameters: expect.arrayContaining([
+              expect.objectContaining({ name: "platform", in: "query" }),
+              expect.objectContaining({ name: "storeId", in: "query" }),
+              expect.objectContaining({ name: "productCode", in: "query" }),
+              expect.objectContaining({ name: "result", in: "query" }),
+              expect.objectContaining({ name: "page", in: "query" }),
+              expect.objectContaining({ name: "pageSize", in: "query" }),
+            ]),
+          }),
+        }),
+        "/v1/publication-history/eligibility": expect.objectContaining({
+          get: expect.objectContaining({
+            operationId: "getStorePublicationEligibility",
+            parameters: expect.arrayContaining([
+              expect.objectContaining({ name: "productCode", in: "query", required: true }),
+              expect.objectContaining({ name: "storeId", in: "query", required: true }),
+            ]),
+          }),
+        }),
+        "/v1/publication-history/{historyId}": expect.objectContaining({
+          delete: expect.objectContaining({
+            operationId: "removePublicationHistory",
+            responses: expect.objectContaining({ "409": expect.any(Object) }),
+          }),
+        }),
       },
     });
   });

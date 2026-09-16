@@ -11,6 +11,7 @@ import { hashJson } from "./json-hash.js";
 import {
   addSqliteColumnIfMissing,
 } from "@commerce/service-runtime";
+import { settlePendingPublicationControls, settlePublicationControl } from "./publication-control.js";
 import { isPostgresDatabase } from "@commerce/service-runtime/service-database";
 import {
   isPublicationStep,
@@ -78,8 +79,6 @@ export function migratePublicationLifecycle(database: DatabaseSync): void {
     ) STRICT;
     CREATE INDEX IF NOT EXISTS publication_attempts_store_status_idx
       ON publication_attempts(store_id, status, created_at DESC);
-    CREATE UNIQUE INDEX IF NOT EXISTS publication_attempts_draft_revision_unique
-      ON publication_attempts(draft_id, revision_id);
     CREATE INDEX IF NOT EXISTS publication_observations_attempt_time_idx
       ON publication_observations(attempt_id, observed_at DESC);
   `);
@@ -92,6 +91,24 @@ export function migratePublicationLifecycle(database: DatabaseSync): void {
   // 谁在执行、执行到哪一步、下次何时可以再领取，以及为什么在等待资源。
   addSqliteColumnIfMissing(database, "publication_attempts", "current_step", "TEXT");
   addSqliteColumnIfMissing(database, "publication_attempts", "execution_state", "TEXT");
+  // 控制状态（暂停/继续/结束）与业务状态并存：业务状态描述发布进度，
+  // 控制状态描述运营人员是否要求停止继续执行，两者不互相覆盖。
+  addSqliteColumnIfMissing(database, "publication_attempts", "control_state", "TEXT");
+  // 货号是运营人员的重复发布判断维度；在绑定时固化，避免每次查询解析修订内容。
+  addSqliteColumnIfMissing(database, "publication_attempts", "product_code", "TEXT");
+  // 发布历史的软删除标记：保留尝试、步骤证据和审计，只解除本地重复发布限制。
+  addSqliteColumnIfMissing(database, "publication_attempts", "history_removed_at", "TEXT");
+  database.exec(`
+    DROP INDEX IF EXISTS publication_attempts_draft_revision_unique;
+    -- 同一草稿修订默认只保留一条有效尝试；已结束或已从历史移除的尝试不再占用这个身份，
+    -- 这样“删除历史后重新发布”才能创建全新尝试，而不是复用旧记录。
+    CREATE UNIQUE INDEX IF NOT EXISTS publication_attempts_live_revision_unique
+      ON publication_attempts(draft_id, revision_id)
+      WHERE history_removed_at IS NULL AND status <> 'cancelled';
+    CREATE INDEX IF NOT EXISTS publication_attempts_product_code_idx
+      ON publication_attempts(store_id, product_code, history_removed_at);
+  `);
+  backfillPublicationProductCodes(database);
   addSqliteColumnIfMissing(database, "publication_attempts", "locked_by", "TEXT");
   addSqliteColumnIfMissing(database, "publication_attempts", "locked_at", "TEXT");
   addSqliteColumnIfMissing(database, "publication_attempts", "heartbeat_at", "TEXT");
@@ -119,7 +136,7 @@ export function confirmPublication(
     throw new PublishingRequestError("publication_confirmation_required", "Confirm this revision explicitly.", 400);
   }
   const draft = database.prepare(`
-    SELECT d.status, d.current_revision_id AS revisionId,
+    SELECT d.status, d.current_revision_id AS revisionId, r.content_json AS contentJson,
       t.store_id AS storeId, s.submission_mode AS submissionMode,
       r.content_hash AS contentHash
     FROM publishing_drafts d
@@ -129,7 +146,7 @@ export function confirmPublication(
     WHERE d.draft_id = ?
   `).get(draftId) as {
     status: string; revisionId: string; storeId: string;
-    submissionMode: string; contentHash: string;
+    submissionMode: string; contentHash: string; contentJson: string;
   } | undefined;
   if (!draft) throw new PublishingRequestError("not_found", "The draft does not exist.", 404);
   const openingManualEditor = (body as { openEditor?: unknown })?.openEditor === true
@@ -148,24 +165,72 @@ export function confirmPublication(
     }
     return { attemptId: requeueRetryableAttempt(database, existing.attemptId), idempotent: true };
   }
-  const existingRevision = database.prepare(`
-    SELECT attempt_id AS attemptId FROM publication_attempts
-    WHERE draft_id = ? AND revision_id = ? LIMIT 1
-  `).get(draftId, draft.revisionId) as { attemptId: string } | undefined;
+  const existingRevision = findLiveRevisionAttempt(database, draftId, draft.revisionId);
   if (existingRevision) {
     return { attemptId: requeueRetryableAttempt(database, existingRevision.attemptId), idempotent: true };
   }
   const attemptId = randomUUID();
-  database.prepare(`
+  const inserted = database.prepare(`
     INSERT INTO publication_attempts (
       attempt_id, draft_id, revision_id, store_id, idempotency_key,
-      request_hash, submission_mode, status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)
+      request_hash, submission_mode, status, product_code, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+    ON CONFLICT DO NOTHING
   `).run(
     attemptId, draftId, draft.revisionId, draft.storeId, idempotencyKey,
-    requestHash, draft.submissionMode, now.toISOString(),
+    requestHash, draft.submissionMode,
+    normalizeProductCode(productCodeFromContent(draft.contentJson)), now.toISOString(),
   );
-  return { attemptId, idempotent: false };
+  if (inserted.changes === 1) return { attemptId, idempotent: false };
+  // 并发确认时唯一索引只放一条进来；另一个请求收敛到赢家，不会产生第二条有效尝试。
+  const winner = findLiveRevisionAttempt(database, draftId, draft.revisionId);
+  if (!winner) {
+    throw new PublishingRequestError(
+      "publication_already_active",
+      "This draft revision already has a publication attempt.",
+      409,
+    );
+  }
+  return { attemptId: winner.attemptId, idempotent: true };
+}
+
+export function normalizeProductCode(value: string | null | undefined): string {
+  // 货号身份只去掉首尾空白：不做大小写折叠，也不做包含匹配或模糊合并。
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function productCodeFromContent(contentJson: string): string {
+  try {
+    const content = JSON.parse(contentJson) as { productCode?: { value?: unknown } };
+    return typeof content.productCode?.value === "string" ? content.productCode.value : "";
+  } catch {
+    return "";
+  }
+}
+
+function findLiveRevisionAttempt(
+  database: DatabaseSync,
+  draftId: string,
+  revisionId: string,
+): { attemptId: string } | undefined {
+  return database.prepare(`
+    SELECT attempt_id AS attemptId FROM publication_attempts
+    WHERE draft_id = ? AND revision_id = ?
+      AND history_removed_at IS NULL AND status <> 'cancelled'
+    LIMIT 1
+  `).get(draftId, revisionId) as { attemptId: string } | undefined;
+}
+
+/** 历史列上线前的尝试也要能按货号查询，否则旧记录会在发布历史里失去身份。 */
+export function backfillPublicationProductCodes(database: DatabaseSync): void {
+  const rows = database.prepare(`
+    SELECT a.attempt_id AS attemptId, r.content_json AS contentJson
+    FROM publication_attempts a
+    JOIN draft_revisions r ON r.revision_id = a.revision_id
+    WHERE a.product_code IS NULL
+  `).all() as unknown as Array<{ attemptId: string; contentJson: string }>;
+  const update = database.prepare("UPDATE publication_attempts SET product_code = ? WHERE attempt_id = ?");
+  for (const row of rows) update.run(normalizeProductCode(productCodeFromContent(row.contentJson)), row.attemptId);
 }
 
 /**
@@ -410,7 +475,8 @@ export function setSubmissionMode(
  * 浏览器步骤逐项持久化；等待上传授权、上传互斥或 provider 切换时保留当前步骤，
  * 下一周期从同一步恢复，不重复已经完成的步骤。
  */
-const preSubmissionSteps = [
+/** 平台提交之前的浏览器步骤顺序；调度台的“下一步”和历史步骤进度都按它计算。 */
+export const preSubmissionSteps = [
   "editor_binding",
   "basic_information",
   "attributes",
@@ -491,6 +557,7 @@ export function claimDuePublications(
       SELECT a.attempt_id AS attemptId, a.store_id AS storeId
       FROM publication_attempts a
       WHERE a.status = 'queued'
+        AND COALESCE(a.control_state, 'active') = 'active'
         AND (a.next_attempt_at IS NULL OR a.next_attempt_at <= ?)
         AND NOT EXISTS (
           SELECT 1 FROM publication_attempts earlier
@@ -509,6 +576,7 @@ export function claimDuePublications(
       UPDATE publication_attempts
       SET locked_by = ?, locked_at = ?, heartbeat_at = ?, execution_state = 'running'
       WHERE attempt_id = ? AND status = 'queued'
+        AND COALESCE(control_state, 'active') = 'active'
         AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
         AND (locked_by IS NULL OR COALESCE(heartbeat_at, locked_at) <= ?)
         AND NOT EXISTS (
@@ -593,6 +661,12 @@ function startClaimHeartbeat(
 export function recoverInterruptedPublications(database: DatabaseSync, now: Date = new Date()): void {
   const staleBefore = new Date(now.getTime() - claimLeaseMs()).toISOString();
   const stale = "locked_by IS NOT NULL AND COALESCE(heartbeat_at, locked_at) <= ?";
+  // 进程崩溃时仍挂在任务上的暂停/结束请求不能在陈旧 claim 清掉后失去收尾机会。
+  database.prepare(`
+    UPDATE publication_attempts
+    SET locked_by = NULL, locked_at = NULL, heartbeat_at = NULL
+    WHERE ${stale} AND COALESCE(control_state, 'active') IN ('pause_requested', 'cancel_requested')
+  `).run(staleBefore);
   database.prepare(`
     UPDATE publication_attempts
     SET status = 'queued', platform_reason = NULL, execution_state = NULL,
@@ -605,6 +679,7 @@ export function recoverInterruptedPublications(database: DatabaseSync, now: Date
       locked_by = NULL, locked_at = NULL, heartbeat_at = NULL
     WHERE ${stale} AND status = 'submitting'
   `).run("The worker stopped while the platform submission was in flight.", staleBefore);
+  settlePendingPublicationControls(database, now);
 }
 
 export async function processPublicationBatch(
@@ -687,6 +762,8 @@ async function processClaimedPublication(
   } finally {
     stopHeartbeat();
     releasePublicationClaim(database, attemptId, owner, release);
+    // claim 释放后才算安全停点：这里把挂起的暂停/结束请求落成稳定状态。
+    settlePublicationControl(database, attemptId, now);
   }
 }
 
@@ -784,9 +861,9 @@ async function runDurableBrowserStep(
     setAttemptStatus(database, attemptId, "awaiting_manual_submit", null);
     return true;
   }
-  const next = nextPublicationStep(context, step);
+  const next = nextPublicationStep(context.submissionMode, step);
   setAttemptStatus(database, attemptId, "queued", null);
-  setCurrentStep(database, attemptId, next);
+  if (next) setCurrentStep(database, attemptId, next);
   return true;
 }
 
@@ -799,10 +876,21 @@ function browserStepFor(
   return "editor_binding";
 }
 
-function nextPublicationStep(context: AttemptContext, step: PublicationStep): PublicationStep {
+/**
+ * 这一步之后该做什么。调度台用它展示“下一步”，worker 用它推进任务，
+ * 所以两边共用同一份顺序而不是各写一遍。
+ */
+export function nextPublicationStep(
+  submissionMode: string,
+  step: PublicationStep,
+): PublicationStep | null {
   const index = preSubmissionSteps.indexOf(step as typeof preSubmissionSteps[number]);
   if (index >= 0 && index < preSubmissionSteps.length - 1) return preSubmissionSteps[index + 1]!;
-  return context.submissionMode === "automatic" ? "automatic_submission" : "manual_review";
+  if (index === preSubmissionSteps.length - 1) {
+    return submissionMode === "automatic" ? "automatic_submission" : "manual_review";
+  }
+  if (step === "automatic_submission") return "status_sync";
+  return null;
 }
 
 function completePublicationStep(
@@ -1231,7 +1319,7 @@ function withBrowserBinding(row: Record<string, unknown>) {
 /**
  * 排在更早的同店尝试后面的尝试对外显示为在等店铺通道；这只影响展示，不改写业务状态。
  */
-function executionStateExpression(): string {
+export function executionStateExpression(): string {
   return `CASE WHEN a.status = 'queued' AND EXISTS (
       SELECT 1 FROM publication_attempts earlier
       WHERE earlier.store_id = a.store_id

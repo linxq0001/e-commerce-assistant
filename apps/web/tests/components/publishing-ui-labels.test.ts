@@ -4,7 +4,49 @@ import {
   publicationFailureDetail,
   publicationFailureLabel,
   publicationExecutionStateLabel,
+  publicationEligibilityLabel,
+  publicationStepLabel,
+  publicationTaskEventLabel,
+  publicationTaskStatusLabel,
 } from "../../src/components/publishing-ui-labels.js";
+
+describe("publication task console labels", () => {
+  test("prefers the control state over the business status", () => {
+    expect(publicationTaskStatusLabel({ status: "queued", controlState: "paused" })).toBe("已暂停");
+    expect(publicationTaskStatusLabel({ status: "queued", controlState: "pause_requested" })).toBe("正在安全暂停");
+    expect(publicationTaskStatusLabel({ status: "filling", controlState: "cancel_requested" })).toBe("正在结束");
+    expect(publicationTaskStatusLabel({ status: "cancelled", controlState: "cancelled" })).toBe("已结束");
+  });
+
+  test("explains scheduling waits and keeps unknown statuses visible", () => {
+    expect(publicationTaskStatusLabel({
+      status: "queued", controlState: "active", executionState: "waiting_for_store_lane",
+    })).toBe("排队等待店铺通道");
+    expect(publicationTaskStatusLabel({ status: "queued", controlState: "active" })).toBe("排队中");
+    expect(publicationTaskStatusLabel({ status: "awaiting_manual_submit", controlState: "active" }))
+      .toBe("等待人工提交");
+    expect(publicationTaskStatusLabel({ status: "some_future_state", controlState: "active" }))
+      .toBe("some future state（未知状态）");
+  });
+
+  test("names every publication step and marks unknown steps", () => {
+    expect(publicationStepLabel("editor_binding")).toBe("浏览器绑定");
+    expect(publicationStepLabel("sku_verification")).toBe("校验 SKU");
+    expect(publicationStepLabel("media_upload")).toBe("上传图片");
+    expect(publicationStepLabel("status_sync")).toBe("状态同步");
+    expect(publicationStepLabel("future_step")).toBe("future_step（未知步骤）");
+    expect(publicationStepLabel(null)).toBe("尚未开始");
+  });
+
+  test("translates eligibility and task events, keeping unknown values visible", () => {
+    expect(publicationEligibilityLabel("history_published")).toBe("已发布，不可重复发布");
+    expect(publicationEligibilityLabel("publication_result_unknown")).toBe("先同步状态");
+    expect(publicationEligibilityLabel("future_code")).toBe("future_code（未知状态）");
+    expect(publicationTaskEventLabel("publication_step_completed")).toBe("完成一个发布步骤");
+    expect(publicationTaskEventLabel("publication_paused")).toBe("已暂停");
+    expect(publicationTaskEventLabel("future_action")).toBe("future_action");
+  });
+});
 
 describe("publication failure labels", () => {
   test("replaces known service error codes with the operator-facing message", () => {

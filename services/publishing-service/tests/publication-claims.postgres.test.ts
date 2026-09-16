@@ -66,6 +66,33 @@ describe.skipIf(!connectionString)("PostgreSQL publication claim contract", () =
     `).get() as { count: number };
     expect(Number(live.count)).toBeLessThanOrEqual(2);
   }, 30_000);
+
+  test("one draft revision keeps a single live attempt even after a removal or a cancellation", () => {
+    seedStore(database!, "store-e");
+    seedAttempt(database!, "store-e");
+    const insertAttempt = (attemptId: string, key: string) => database!.prepare(`
+      INSERT INTO publication_attempts (
+        attempt_id, draft_id, revision_id, store_id, idempotency_key,
+        request_hash, submission_mode, status, created_at
+      ) VALUES (?, 'draft-store-e', 'revision-store-e', 'store-e', ?, 'hash', 'manual', 'queued', ?)
+    `).run(attemptId, key, "2026-09-14T00:00:02.000Z");
+
+    // 同一个草稿修订默认只有一条有效尝试，并发确认不能造出第二条。
+    expect(() => insertAttempt("attempt-store-e-2", "key-store-e-2")).toThrow();
+
+    database!.prepare("UPDATE publication_attempts SET history_removed_at = ? WHERE attempt_id = 'attempt-store-e'")
+      .run("2026-09-14T00:01:00.000Z");
+    expect(() => insertAttempt("attempt-store-e-2", "key-store-e-2")).not.toThrow();
+
+    // 结束（取消）同样解除身份占用，但两条记录都留在库里可审计。
+    database!.prepare("UPDATE publication_attempts SET status = 'cancelled' WHERE attempt_id = 'attempt-store-e-2'")
+      .run();
+    expect(() => insertAttempt("attempt-store-e-3", "key-store-e-3")).not.toThrow();
+    expect(database!.prepare(`
+      SELECT COUNT(*) AS count FROM publication_attempts
+      WHERE draft_id = 'draft-store-e' AND revision_id = 'revision-store-e'
+    `).get()).toMatchObject({ count: 3 });
+  });
 });
 
 function seedStore(database: DatabaseSync, storeId: string): void {
