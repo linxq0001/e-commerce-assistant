@@ -28,6 +28,10 @@ export function extendPublishingOpenApi(document: Record<string, unknown>): void
     route("POST", "/v1/category-collections/cancel", "cancelCategoryFieldCollection"),
     route("POST", "/v1/platform-drafts/{draftId}/preflight", "preflightPlatformDraft"),
     route("POST", "/v1/platform-drafts/{draftId}/publish", "publishPlatformDraft"),
+    route("POST", "/v1/platform-drafts/batch-preflight", "preflightPlatformDraftBatch"),
+    route("POST", "/v1/platform-drafts/batch-publish", "publishPlatformDraftBatch"),
+    route("POST", "/v1/platform-drafts/{draftId}/copy/confirm", "confirmPlatformDraftCopy"),
+    route("POST", "/v1/platform-drafts/{draftId}/copy/regenerate", "regeneratePlatformDraftCopy"),
     route("GET", "/v1/placement-tasks", "listPlacementTasks"),
     route("POST", "/v1/placement-tasks/{taskId}/category", "confirmPlacementTaskCategory"),
     route("GET", "/v1/drafts", "listPublishingDrafts"),
@@ -238,6 +242,164 @@ export function extendPublishingOpenApi(document: Record<string, unknown>): void
       },
     },
   };
+  // 批量发布与自动文案的契约：限制、修订绑定、幂等头和逐组合结果都要写清楚。
+  const batchDrafts = {
+    type: "array",
+    minItems: 1,
+    maxItems: 100,
+    items: {
+      type: "object",
+      required: ["draftId", "revisionId"],
+      properties: {
+        draftId: { type: "string", minLength: 1 },
+        revisionId: { type: "string", minLength: 1 },
+      },
+    },
+  };
+  const batchBody = {
+    type: "object",
+    required: ["platform", "drafts", "storeIds"],
+    properties: {
+      platform: { type: "string", minLength: 1 },
+      drafts: batchDrafts,
+      storeIds,
+    },
+  };
+  const batchCombination = {
+    type: "object",
+    required: ["draftId", "revisionId", "storeId", "ok", "issues"],
+    properties: {
+      draftId: { type: "string" },
+      revisionId: { type: "string" },
+      storeId: { type: "string" },
+      ok: { type: "boolean" },
+      code: { type: "string" },
+      detail: { type: "string" },
+      issues: { type: "array", items: { type: "string" } },
+      fieldLabels: { type: "object", additionalProperties: { type: "string" } },
+      attemptId: { type: "string" },
+    },
+  };
+  const batchLimits = {
+    maxDrafts: 100,
+    maxStores: 20,
+    maxCombinations: 1_000,
+  };
+  const batchPreflightPath = paths["/v1/platform-drafts/batch-preflight"] as { post: Record<string, unknown> };
+  batchPreflightPath.post = {
+    ...batchPreflightPath.post,
+    requestBody: jsonRequest(batchBody),
+    responses: {
+      "200": jsonResponse("One preflight result per draft and store combination.", {
+        type: "object",
+        required: ["platform", "combinationCount", "items"],
+        properties: {
+          platform: { type: "string" },
+          combinationCount: { type: "integer" },
+          items: { type: "array", items: batchCombination },
+        },
+      }),
+      "400": {
+        description:
+          "Invalid batch. Stable codes: invalid_request, batch_limit_exceeded, " +
+          "duplicate_selection, draft_platform_mismatch, store_platform_mismatch.",
+      },
+      "404": { description: "A publishing draft or target store does not exist." },
+    },
+  };
+  const batchPublishPath = paths["/v1/platform-drafts/batch-publish"] as { post: Record<string, unknown> };
+  batchPublishPath.post = {
+    ...batchPublishPath.post,
+    parameters: [{
+      name: "Idempotency-Key", in: "header", required: true,
+      schema: { type: "string", minLength: 1 },
+    }],
+    requestBody: jsonRequest({
+      ...batchBody,
+      required: [...batchBody.required, "confirmed"],
+      properties: { ...batchBody.properties, confirmed: { const: true } },
+    }),
+    responses: {
+      "202": jsonResponse("Per-combination results; blocked combinations do not stop the rest.", {
+        type: "object",
+        required: ["batchId", "platform", "summary", "items"],
+        properties: {
+          batchId: { type: "string" },
+          platform: { type: "string" },
+          idempotent: { type: "boolean" },
+          summary: {
+            type: "object",
+            required: ["started", "blocked", "total"],
+            properties: {
+              started: { type: "integer" },
+              blocked: { type: "integer" },
+              total: { type: "integer" },
+            },
+          },
+          items: { type: "array", items: batchCombination },
+        },
+      }),
+      "200": jsonResponse("The same request replayed with its stored results.", {
+        type: "object",
+        required: ["batchId", "items"],
+        properties: {
+          batchId: { type: "string" },
+          idempotent: { const: true },
+          items: { type: "array", items: batchCombination },
+        },
+      }),
+      "409": {
+        description: "The idempotency key was reused with different content. Code: idempotency_key_reused.",
+      },
+    },
+  };
+  for (const [path, description] of [
+    ["/v1/platform-drafts/{draftId}/copy/confirm", "Confirm the generated copy and freeze it into a new revision."],
+    ["/v1/platform-drafts/{draftId}/copy/regenerate", "Queue a new copy generation against the current revision."],
+  ] as const) {
+    const pathItem = paths[path] as { post: Record<string, unknown> };
+    pathItem.post = {
+      ...pathItem.post,
+      parameters: [pathParameter("draftId")],
+      responses: {
+        "200": jsonResponse(description, platformDraftCopySchema()),
+        "202": jsonResponse(description, platformDraftCopySchema()),
+        "409": {
+          description: "Nothing is pending confirmation. Stable code: draft_copy_not_pending.",
+        },
+      },
+    };
+  }
+  // 批量上限与文案模型都要在文档里可见，调用方不必读实现才知道边界。
+  const batchMarker = paths["/v1/platform-drafts/batch-publish"] as Record<string, unknown>;
+  batchMarker["x-batch-limits"] = batchLimits;
+}
+
+function platformDraftCopySchema() {
+  return {
+    type: "object",
+    properties: {
+      draftId: { type: "string" },
+      platform: { type: "string" },
+      validationIssues: { type: "array", items: { type: "string" } },
+      copyGeneration: {
+        type: "object",
+        required: ["status"],
+        properties: {
+          status: {
+            type: "string",
+            enum: ["queued", "running", "pending_confirmation", "confirmed", "failed", "stale"],
+          },
+          provider: { type: "string" },
+          model: { type: "string" },
+          promptVersion: { type: "string" },
+          generatedAt: { type: "string", format: "date-time" },
+          baseRevisionId: { type: "string" },
+          reason: { type: "string" },
+        },
+      },
+    },
+  };
 }
 
 interface RouteDescriptor {
@@ -343,18 +505,24 @@ function historyRecordSchema() {
   return {
     type: "object",
     required: [
-      "historyId", "productCode", "title", "platform", "storeId", "storeName",
-      "result", "platformProductId", "submittedAt", "lastSyncedAt", "createdAt", "deletable",
+      "historyId", "sourceProductId", "imageResourceRef", "productCode", "title", "platform",
+      "storeId", "storeName", "result", "failureReason", "platformProductId", "startedAt",
+      "finishedAt", "submittedAt", "lastSyncedAt", "createdAt", "deletable",
     ],
     properties: {
       historyId: { type: "string" },
+      sourceProductId: { type: "string" },
+      imageResourceRef: { type: ["string", "null"] },
       productCode: { type: "string" },
       title: { type: ["string", "null"] },
       platform: { type: "string" },
       storeId: { type: "string" },
       storeName: { type: "string" },
       result: { type: "string" },
+      failureReason: { type: ["string", "null"] },
       platformProductId: { type: ["string", "null"] },
+      startedAt: { type: "string", format: "date-time" },
+      finishedAt: { type: ["string", "null"], format: "date-time" },
       submittedAt: { type: ["string", "null"] },
       lastSyncedAt: { type: ["string", "null"] },
       createdAt: { type: "string", format: "date-time" },

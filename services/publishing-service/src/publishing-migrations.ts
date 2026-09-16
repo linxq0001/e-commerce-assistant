@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { addSqliteColumnIfMissing } from "@commerce/service-runtime";
 
 export function migratePublishingWorkflow(database: DatabaseSync): void {
   migrateLegacyPlacementTasks(database);
@@ -58,6 +59,27 @@ export function migratePublishingWorkflow(database: DatabaseSync): void {
       ON publishing_drafts(status, created_at DESC);
     CREATE INDEX IF NOT EXISTS draft_revisions_draft_version_idx
       ON draft_revisions(draft_id, version DESC);
+    CREATE TABLE IF NOT EXISTS platform_category_catalogs (
+      catalog_version_id TEXT PRIMARY KEY,
+      platform TEXT NOT NULL,
+      source_store_id TEXT NOT NULL,
+      parser_version TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      categories_json TEXT NOT NULL,
+      fetched_at TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS platform_category_catalogs_platform_idx
+      ON platform_category_catalogs(platform, fetched_at DESC);
+    CREATE TABLE IF NOT EXISTS platform_category_catalog_entries (
+      platform TEXT NOT NULL,
+      category_id TEXT NOT NULL,
+      label TEXT NOT NULL,
+      path_json TEXT NOT NULL,
+      leaf INTEGER NOT NULL,
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      PRIMARY KEY (platform, category_id)
+    ) STRICT;
   `);
   migratePlatformProducts(database);
   migrateStoreMedia(database);
@@ -88,9 +110,30 @@ function migratePlatformProducts(database: DatabaseSync): void {
       request_hash TEXT NOT NULL,
       response_json TEXT NOT NULL
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS platform_draft_publication_idempotency (
+      idempotency_key TEXT PRIMARY KEY,
+      request_hash TEXT NOT NULL,
+      response_json TEXT NOT NULL,
+      completed INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS platform_draft_batch_publications (
+      idempotency_key TEXT PRIMARY KEY,
+      batch_id TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      response_json TEXT NOT NULL,
+      completed INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) STRICT;
     CREATE INDEX IF NOT EXISTS platform_products_platform_created_idx
       ON platform_products(platform, created_at DESC);
   `);
+  const publicationIdempotencyColumns = database.prepare(
+    "PRAGMA table_info(platform_draft_publication_idempotency)",
+  ).all() as Array<{ name: string }>;
+  if (!publicationIdempotencyColumns.some(({ name }) => name === "completed")) {
+    database.exec("ALTER TABLE platform_draft_publication_idempotency ADD COLUMN completed INTEGER NOT NULL DEFAULT 0;");
+  }
   const columns = database.prepare("PRAGMA table_info(placement_tasks)").all() as Array<{ name: string }>;
   if (!columns.some(({ name }) => name === "platform_product_id")) {
     database.exec("ALTER TABLE placement_tasks ADD COLUMN platform_product_id TEXT;");
@@ -98,6 +141,7 @@ function migratePlatformProducts(database: DatabaseSync): void {
   if (!columns.some(({ name }) => name === "platform_product_revision_id")) {
     database.exec("ALTER TABLE placement_tasks ADD COLUMN platform_product_revision_id TEXT;");
   }
+  addSqliteColumnIfMissing(database, "platform_products", "copy_generation_json", "TEXT");
   database.exec(`
     CREATE INDEX IF NOT EXISTS placement_tasks_platform_product_store_idx
       ON placement_tasks(platform_product_id, store_id);

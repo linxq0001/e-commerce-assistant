@@ -32,6 +32,9 @@ import {
 } from "./platform-category-resolution.js";
 import { processCategoryCollectionJob } from "./platform-rule-prefetch.js";
 import type { PlatformDraftAiBoundary } from "./platform-draft-ai.js";
+import { processDraftCopyJobs } from "./draft-copy-job.js";
+import { createDraftCopyAi, type DraftCopyAiBoundary } from "./draft-copy-ai.js";
+import { readDraftCopyAiConfig } from "./draft-copy-ai-config.js";
 
 export interface PublishingWorkerOptions extends LocalWorkerOptions {
   adapters?: PublishingAdapters;
@@ -39,6 +42,7 @@ export interface PublishingWorkerOptions extends LocalWorkerOptions {
   now?: () => Date;
   pollIntervalMs?: number;
   categoryAi?: PlatformDraftAiBoundary;
+  draftCopyAi?: DraftCopyAiBoundary;
 }
 
 export interface PublishingWorker extends LocalWorker {
@@ -60,6 +64,11 @@ export function createPublishingWorker(
   recoverInterruptedPublications(database);
   const adapters = options.adapters ?? unavailablePublishingAdapters();
   const now = options.now ?? (() => new Date());
+  // 没注入替身时按环境变量建边界；没有配置就保持未定义，作业会记录可见的失败原因。
+  const draftCopyAi = options.draftCopyAi ?? createDraftCopyAi();
+  const draftCopyConfig = readDraftCopyAiConfig();
+  const draftCopyMaxAttempts = draftCopyConfig?.maxAttempts;
+  const draftCopyConcurrency = draftCopyConfig?.concurrency ?? 2;
   // 每个 worker 进程一个稳定的 claim owner，便于区分存活工作与被遗弃的工作。
   const claimOwner = `worker-${randomUUID()}`;
   let closed = false;
@@ -73,11 +82,17 @@ export function createPublishingWorker(
     try {
       const cycleNow = now();
       if (await processPublicationBatch(database, options.dataDir, adapters, cycleNow, claimOwner)) return true;
+      if (await processDraftCopyJobs(
+        database, draftCopyAi, options.collectionService, cycleNow,
+        draftCopyConcurrency, draftCopyMaxAttempts,
+      )) return true;
       if (await processCategoryResolution(
         database, options.dataDir, adapters, options.collectionService, cycleNow, options.categoryAi,
       )) return true;
-      if (await processMediaColorVisionBackfill(database, options.collectionService, cycleNow)) return true;
-      if (await processMediaColorBackfill(database, options.collectionService, cycleNow)) return true;
+      if (await processMediaColorVisionBackfill(
+        database, options.collectionService, options.dataDir, cycleNow,
+      )) return true;
+      if (await processMediaColorBackfill(database, options.collectionService, options.dataDir, cycleNow)) return true;
       // 采集作业只由 Settings 页显式排队，启动时不会自动生成。
       return await processCategoryCollectionJob(database, options.dataDir, adapters, cycleNow);
     } finally { running = false; }

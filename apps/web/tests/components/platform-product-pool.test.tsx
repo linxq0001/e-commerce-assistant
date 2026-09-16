@@ -1,10 +1,23 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, test } from "vitest";
+import { vi } from "vitest";
+
+// 文案状态组件用 next/navigation 的 router.refresh 刷新草稿列表。
+vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => undefined }) }));
 import {
   PlatformProductClaimForm,
+  PlatformProductPublishDialog,
   PlatformProductPool,
 } from "../../src/components/platform-product-pool.js";
-import { PlatformProductSpecSelector } from "../../src/components/platform-product-spec-selector.js";
+import {
+  PlatformProductSpecSelector,
+  buildAxisValueSelection,
+  enabledSkuIdsFromAxisSelection,
+  invertAxisValueSelection,
+  removeSkcImage,
+  reorderSkcImage,
+  type SkcImageGroup,
+} from "../../src/components/platform-product-spec-selector.js";
 
 describe("platform product pool", () => {
   const product = {
@@ -19,8 +32,8 @@ describe("platform product pool", () => {
       description: { value: "A delicate necklace." },
       media: [{ sourceAssetRef: "main/01.jpg" }],
       skus: [
-        { sourceSkuId: "sku-white", name: "White", enabled: true },
-        { sourceSkuId: "sku-gold", name: "Gold", enabled: false },
+        { sourceSkuId: "sku-white", name: "White", enabled: true, inventory: 150, price: null },
+        { sourceSkuId: "sku-gold", name: "Gold", enabled: false, inventory: 150, price: null },
       ],
     },
     sourceProduct: {
@@ -28,6 +41,7 @@ describe("platform product pool", () => {
       source: {
         platform: "1688",
         productId: "1688-1",
+        canonicalUrl: "https://detail.1688.com/offer/1688-1.html",
         sourceCategory: { name: "项链", path: ["饰品", "项链"] },
       },
       purchasePrice: { money: { amount: "19.8", currency: "CNY" } },
@@ -55,9 +69,57 @@ describe("platform product pool", () => {
     storeId: "store-1",
     name: "SHEIN 美国店",
     platform: "shein-us-marketplace",
+    connectionStatus: "connected",
   }];
 
-  test("shows claimed products as full-width paginated rows", () => {
+  test("removes and reorders selected SKC images without allowing an empty color group", () => {
+    const groups: SkcImageGroup[] = [{
+      skcId: "black",
+      label: "黑色",
+      images: [
+        { sourceResourceId: "black-sku", src: "/black-sku.jpg" },
+        { sourceResourceId: "black-detail", src: "/black-detail.jpg" },
+        { sourceResourceId: "black-side", src: "/black-side.jpg" },
+      ],
+    }];
+
+    const reordered = reorderSkcImage(groups, "black", 2, 0);
+    expect(reordered[0]?.images.map((image) => image.sourceResourceId)).toEqual([
+      "black-side", "black-sku", "black-detail",
+    ]);
+
+    const oneLeft = removeSkcImage(removeSkcImage(reordered, "black", "black-sku"), "black", "black-detail");
+    expect(oneLeft[0]?.images.map((image) => image.sourceResourceId)).toEqual(["black-side"]);
+    expect(removeSkcImage(oneLeft, "black", "black-side")).toBe(oneLeft);
+  });
+
+  test("inverts one specification axis without clearing another axis", () => {
+    const variants = {
+      axes: [
+        { code: "color", values: [{ valueId: "black", label: "黑色" }, { valueId: "brown", label: "棕色" }] },
+        { code: "size", values: [{ valueId: "36", label: "36" }, { valueId: "37", label: "37" }] },
+      ],
+      skus: [
+        ["black", "36"], ["black", "37"], ["brown", "36"], ["brown", "37"],
+      ].map(([color, size]) => ({
+        sourceSkuId: `sku-${color}-${size}`,
+        selections: [
+          { axisCode: "color", valueId: color! },
+          { axisCode: "size", valueId: size! },
+        ],
+      })),
+    };
+    const availableSkuIds = new Set(variants.skus.map((sku) => sku.sourceSkuId));
+    const selected = buildAxisValueSelection(variants, availableSkuIds);
+
+    const inverted = invertAxisValueSelection(selected, variants, "color");
+
+    expect([...(inverted.size ?? [])]).toEqual(["36", "37"]);
+    expect(inverted.color?.size).toBe(0);
+    expect(enabledSkuIdsFromAxisSelection(variants, inverted, availableSkuIds).size).toBe(0);
+  });
+
+  test("shows claimed products as paginated garden rows", () => {
     const html = renderToStaticMarkup(<PlatformProductPool
       products={Array.from({ length: 21 }, (_, index) => ({
         ...product,
@@ -68,17 +130,60 @@ describe("platform product pool", () => {
       selectedPlatform="shein-us-marketplace"
     />);
 
-    expect(html).toContain("已领取商品");
-    expect(html).toContain('<table aria-label="已领取商品列表"');
+    expect(html).toContain("发布草稿");
+    expect(html).toContain('<table aria-label="发布草稿列表"');
     expect(html).toContain("Pearl Bow Necklace");
-    expect(html).toContain("珍珠蝴蝶结项链");
-    expect(html).toContain("已领取");
-    expect(html).toContain(">编辑</a>");
-    expect(html).toContain("/collection/products/source-product-1?platformProductId=platform-product-1&amp;platform=shein-us-marketplace");
+    expect(html).not.toContain("来源标题：");
+    expect(html).not.toContain("珍珠蝴蝶结项链");
+    expect(html).not.toContain(">编辑</a>");
+    expect(html).toContain('href="https://detail.1688.com/offer/1688-1.html"');
+    expect(html).toContain("来源货号</span> <span class=\"tabular-nums\">1688-1");
+    expect(html).toContain('aria-label="删除发布草稿 Pearl Bow Necklace"');
+    expect(html).not.toContain('/platform-product-1/delete" method="post"');
+    expect(html).toContain('href="/publishing/drafts/platform-product-1"');
+    expect(html).toContain(">完善草稿</a>");
     expect(html).toContain("/api/collection/shared-products/source-product-1/assets?ref=main%2F01.jpg");
+    expect(html).toContain('aria-label="草稿状态筛选"');
+    expect(html).toContain("全部草稿");
     expect(html).toContain("第 1 / 2 页，共 21 件");
     expect(html).not.toContain("source-product-21");
     expect(html).toContain('<option value="20" selected="">20 条 / 页</option>');
+  });
+
+  test("shows the automatic category resolution with confidence and alternatives", () => {
+    const html = renderToStaticMarkup(<PlatformProductSpecSelector
+      platformProduct={{
+        ...product,
+        content: {
+          ...product.content,
+          categoryId: "1881",
+          categoryResolution: {
+            confidence: "high",
+            source: "rules",
+            selectedCategoryId: "1881",
+            evidence: ["standard-category:women-shoes.loafers", "source-category:乐福鞋"],
+            candidates: [
+              {
+                categoryId: "1881",
+                label: "女士乐福鞋",
+                path: ["鞋子", "女士鞋子", "女士乐福鞋"],
+                reason: "标准类目:乐福鞋 / 来源类目:乐福鞋",
+              },
+              { categoryId: "1882", label: "女士平底单鞋", path: ["女士平底单鞋"], reason: "标题:单鞋" },
+            ],
+          },
+        },
+      }}
+      variants={product.sourceProduct.variants}
+      returnPath="/collection/products/source-product-1?platformProductId=platform-product-1"
+    />);
+
+    expect(html).toContain("类目自动识别");
+    expect(html).toContain("高置信度");
+    expect(html).toContain("鞋子 &gt; 女士鞋子 &gt; 女士乐福鞋");
+    expect(html).toContain("依据：standard-category:women-shoes.loafers；source-category:乐福鞋");
+    expect(html).toContain("女士平底单鞋");
+    expect(html).toContain("重新识别");
   });
 
   test("uses grouped source specification options for claimed products", () => {
@@ -88,14 +193,192 @@ describe("platform product pool", () => {
       returnPath="/collection/products/source-product-1?platformProductId=platform-product-1"
     />);
 
-    expect(html).toContain("可采购规格");
-    expect(html).toContain("保留需要采购的颜色和尺码");
+    expect(html).toContain("规格信息");
+    expect(html).toContain("保留需要发布的颜色和尺码");
+    expect(html).toContain('aria-label="反选 颜色"');
     expect(html).toContain("米白");
     expect(html).toContain("金色");
     expect(html).toContain('aria-pressed="true"');
     expect(html).toContain('name="skuSourceId" value="sku-white"');
     expect(html).toContain('name="enabledSkuId" value="sku-white"');
-    expect(html).toContain("保存可采购规格");
+    expect(html).toContain("保存发布草稿");
+  });
+
+  test("edits shared fields and keeps one unified price and inventory", () => {
+    const html = renderToStaticMarkup(<PlatformProductSpecSelector
+      platformProduct={{
+        ...product,
+        content: {
+          ...product.content,
+          categoryId: "women-shoes",
+          dynamicFields: { brand: { value: "no-brand", source: "manual" } },
+          defaults: {
+            shipFrom: "US", warehouse: "warehouse-1", currency: "USD",
+            logisticsTemplate: "logistics-1", serviceTemplate: "service-1",
+          },
+          skus: [{ sourceSkuId: "sku-white", name: "White", enabled: true, inventory: 120, price: { amount: "19.99", confirmed: true } }],
+        },
+      }}
+      variants={product.sourceProduct.variants}
+      returnPath="/collection/products/source-product-1?platformProductId=platform-product-1"
+    />);
+
+    for (const name of ["categoryId", "shipFrom", "warehouse", "currency", "logisticsTemplate", "serviceTemplate", "unifiedInventory", "unifiedPrice", "dynamicFieldsJson"]) {
+      expect(html).toContain(`name="${name}"`);
+    }
+    expect(html).toContain("售价与库存");
+    expect(html).toMatch(/name="unifiedPrice"[^>]*value="19\.99"/);
+    expect(html).toMatch(/type="number"[^>]*name="unifiedInventory"[^>]*value="120"/);
+    expect(html).toContain("这一组售价和库存应用到每一行参与发布的规格");
+    expect(html).toContain('name="skuSourceId" value="sku-white"');
+    expect(html).not.toContain("统一售价与发布库存");
+    expect(html).toContain("读取 SHEIN 类目字段");
+    expect(html).not.toContain("参考店铺");
+    expect(html).not.toContain("平台动态字段（JSON）");
+    expect(html).toContain("保存发布草稿");
+  });
+
+  test("uses the garden panel, display headings and metadata typography", () => {
+    const html = renderToStaticMarkup(<PlatformProductPool products={[product]} stores={stores} selectedPlatform="shein-us-marketplace" />);
+    expect(html).toContain('data-slot="card"');
+    expect(html).toContain('<h3 class="garden-heading');
+    expect(html).toContain('<h3 class="garden-heading text-sm font-medium leading-5">');
+    expect(html).toMatch(/<img[^>]*class="size-14 /);
+    expect(html).not.toContain("py-6 text-sm");
+    expect(html).toContain('<thead class="garden-caption');
+    expect(html).toContain('<span class="text-[var(--garden-border-strong)]">来源货号</span>');
+    expect(html).toContain("var(--garden-panel-shadow)");
+    expect(html).toContain("bg-[var(--garden-rose)]");
+    expect(html).not.toMatch(/#[0-9a-f]{6}/i);
+  });
+
+  test("displays publishing-draft fields without preselecting stores", () => {
+    const html = renderToStaticMarkup(<PlatformProductPool products={[{
+      ...product,
+      createdAt: "2026-09-05T01:59:52.000Z",
+      validationIssues: ["description:required", "skus:incomplete"],
+      content: {
+        ...product.content,
+        categoryId: "women-shoes",
+        defaults: { currency: "USD" },
+        skus: [
+          { sourceSkuId: "sku-white", enabled: true, price: { amount: "99", confirmed: true }, inventory: 0 },
+          { sourceSkuId: "sku-gold", enabled: true, price: { amount: "109", confirmed: true }, inventory: 12 },
+          { sourceSkuId: "sku-disabled", enabled: false, price: { amount: "999", confirmed: true }, inventory: 999 },
+        ],
+      },
+    }]} stores={stores} selectedPlatform="shein-us-marketplace" />);
+    for (const label of ["商品", "草稿状态", "平台类目", "售价 / 库存", "操作"]) {
+      expect(html).toContain(`>${label}</th>`);
+    }
+    expect(html).not.toContain(">分组</th>");
+    expect(html).not.toContain(">所属人员</th>");
+    expect(html).not.toContain(">预发布店铺</th>");
+    expect(html).not.toContain("备注");
+    expect(html.match(/<th\s/g)).toHaveLength(6);
+    expect(html.match(/<td\s/g)).toHaveLength(6);
+    expect(html).toContain("待完善");
+    expect(html).toContain(">描述</li>");
+    expect(html).toContain(">售价/库存</li>");
+    expect(html).toContain("USD 99.00–109.00");
+    expect(html).toContain(">12 件</p>");
+    expect(html).toContain("CNY 19.80");
+    expect(html).toContain("09-05 09:59");
+    expect(html).not.toContain("999");
+    expect(html).not.toContain("2026-09-08");
+    expect(html).toContain(">发布</button>");
+  });
+
+  test("selects target stores directly from the publishing draft", () => {
+    const html = renderToStaticMarkup(<PlatformProductPublishDialog
+      platformDraftId="platform-product-1"
+      revisionId="revision-1"
+      title="Pearl Bow Necklace"
+      stores={stores}
+      onClose={() => undefined}
+    />);
+
+    expect(html).toContain("选择发布店铺");
+    expect(html).toContain("SHEIN 美国店");
+    expect(html).toContain('type="checkbox"');
+    expect(html).toContain('value="store-1"');
+    expect(html).toContain("进入发布页面");
+    expect(html).not.toContain("检查并继续");
+    expect(html).not.toContain("预检");
+    expect(html).not.toContain("尚未生成店铺草稿");
+    expect(html).not.toContain("预发布店铺");
+  });
+
+  test("points at the store page when the store is not connected yet", () => {
+    const html = renderToStaticMarkup(<PlatformProductPublishDialog
+      platformDraftId="platform-product-1"
+      revisionId="revision-1"
+      title="Pearl Bow Necklace"
+      stores={[{ storeId: "store-1", name: "女鞋-002", platform: "shein-us-marketplace", connectionStatus: "needs_login" }]}
+      onClose={() => undefined}
+    />);
+
+    expect(html).toContain("店铺未连接");
+    expect(html).toContain('href="/stores"');
+    expect(html).not.toContain("尚未生成店铺草稿");
+  });
+
+  test("shows connected stores as available publication targets", () => {
+    const html = renderToStaticMarkup(<PlatformProductPublishDialog
+      platformDraftId="platform-product-1"
+      revisionId="revision-1"
+      title="Pearl Bow Necklace"
+      stores={[{ storeId: "store-1", name: "SHEIN 美国店", platform: "shein-us-marketplace", connectionStatus: "connected" }]}
+      onClose={() => undefined}
+    />);
+
+    expect(html).toContain("可选择");
+    expect(html).not.toContain("尚未生成店铺草稿");
+    expect(html).not.toContain("店铺未连接");
+  });
+
+  test("shows the claim-created inventory without inventing an unconfirmed selling price", () => {
+    const html = renderToStaticMarkup(<PlatformProductPool
+      products={[{ ...product, validationIssues: ["category:required", "skus:incomplete"] }]}
+      stores={stores}
+      selectedPlatform="shein-us-marketplace"
+    />);
+    expect(html).not.toContain("USD");
+    expect(html).not.toContain("2026-09-08");
+    expect(html).toContain("待完善");
+    expect(html).toContain(">类目</li>");
+    expect(html).toContain(">售价/库存</li>");
+    expect(html).toContain("CNY 19.80");
+    expect(html).toContain("待设置");
+    expect(html).toContain(">150 件</p>");
+    expect(html).not.toContain("选择店铺");
+  });
+
+  test("shows a confirmed unified price even before the store currency is configured", () => {
+    const html = renderToStaticMarkup(<PlatformProductPool
+      products={[{
+        ...product,
+        content: {
+          ...product.content,
+          defaults: { shipFrom: "", warehouse: "", currency: "", logisticsTemplate: "", serviceTemplate: "" },
+          skus: [{ sourceSkuId: "sku-white", name: "White", enabled: true, inventory: 0, price: { amount: "99", confirmed: true } }],
+        },
+      }]}
+      stores={stores}
+      selectedPlatform="shein-us-marketplace"
+    />);
+
+    expect(html).toContain("99.00");
+    expect(html).not.toContain("待设置");
+    expect(html).toContain(">0 件</p>");
+  });
+
+  test("keeps the garden empty state actionable without inventing rows", () => {
+    const html = renderToStaticMarkup(<PlatformProductPool products={[]} stores={stores} selectedPlatform="shein-us-marketplace" />);
+    expect(html).toContain("bg-[var(--garden-plum)]");
+    expect(html).toContain("还没有发布草稿");
+    expect(html).toContain("在下方领取采集商品");
+    expect(html).not.toContain("<table");
   });
 
   test("offers only unclaimed products as visible claim choices", () => {
@@ -113,6 +396,7 @@ describe("platform product pool", () => {
     expect(html).toContain("领取新商品");
     expect(html).toContain("金色耳环");
     expect(html).toContain('name="sourceProductId" value="source-product-2"');
-    expect(html).toContain("选择 0 件");
+    expect(html).toContain("已选择 <span class=\"tabular-nums text-[var(--garden-plum)]\">0</span> 件");
+    expect(html).toContain("确认领取");
   });
 });

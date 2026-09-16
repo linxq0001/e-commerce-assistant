@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { expect, vi } from "vitest";
 import { close, listen } from "../../../../tests/support/http-service.js";
 import type { PublishingPlatformAdapter } from "../../src/publishing-browser.js";
+import type { DraftCopyAiBoundary } from "../../src/draft-copy-ai.js";
 import { createPublishingService } from "../../src/service.js";
 import { createPublishingWorker } from "../../src/worker-runtime.js";
 import { startCollectionFixture } from "../collection-fixture.js";
@@ -37,7 +38,10 @@ function recordingAdapter(): PublishingPlatformAdapter {
   };
 }
 
-async function startHarness(adapter: PublishingPlatformAdapter, options: { now?: () => Date } = {}) {
+async function startHarness(
+  adapter: PublishingPlatformAdapter,
+  options: { now?: () => Date; draftCopyAi?: DraftCopyAiBoundary } = {},
+) {
   const dataDir = await mkdtemp(join(tmpdir(), "publishing-lifecycle-"));
   const collection = await startCollectionFixture((resource) => resources.push(resource));
   const adapters = {
@@ -289,7 +293,12 @@ export async function addPlatformStore(
   const store = await request(baseUrl, "/v1/target-stores", {
     method: "POST",
     headers: { "content-type": "application/json", "idempotency-key": `store-${key}` },
-    body: JSON.stringify({ name: `store-${key}`, platform }),
+    body: JSON.stringify({
+      name: `store-${key}`,
+      platform,
+      // SHEIN 店铺必须带平台店铺 ID，否则创建会被拒绝。
+      ...(platform === "shein-us-marketplace" ? { platformStoreId: `GS-${key}` } : {}),
+    }),
   });
   const { storeId } = await store.json() as { storeId: string };
   await request(baseUrl, `/v1/target-stores/${storeId}/connect`, { method: "POST" });
@@ -307,4 +316,60 @@ export async function addPlatformStore(
     }),
   });
   return storeId;
+}
+
+export interface ReadyPlatformDraft {
+  platformProductId: string;
+  revisionId: string;
+  title: string;
+}
+
+/**
+ * 一次领取多份发布草稿并完善到可发布状态：批量预检和批量确认需要同一家店铺
+ * 上的多份草稿，这跟 readyPlatformDraft 的单草稿场景不一样。
+ */
+export async function readyPlatformDrafts(
+  baseUrl: string,
+  platform: string,
+  sourceProductIds: string[],
+  key: string,
+  overrides: { descriptions?: Record<string, string> } = {},
+): Promise<ReadyPlatformDraft[]> {
+  const claim = await request(baseUrl, "/v1/platform-drafts/claims", {
+    method: "POST",
+    headers: { "content-type": "application/json", "idempotency-key": `batch-claim-${key}` },
+    body: JSON.stringify({ sourceProductIds, platform }),
+  });
+  expect(claim.status).toBe(201);
+  const items = (await claim.json() as {
+    items: Array<{ draftId: string; content: { skus: Array<Record<string, unknown>> } }>;
+  }).items;
+  const drafts: ReadyPlatformDraft[] = [];
+  for (const item of items) {
+    const title = `Ready ${item.draftId.slice(0, 4)}`;
+    const saved = await request(baseUrl, `/v1/platform-drafts/${item.draftId}/revisions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: { value: title, source: "manual" },
+        description: {
+          value: overrides.descriptions?.[item.draftId] ?? "Ready description for this product.",
+          source: "manual",
+        },
+        categoryId: "necklaces",
+        dynamicFields: { brand: { value: "no-brand", source: "platform_rule" } },
+        defaults: {
+          shipFrom: "US", warehouse: "default", currency: "USD",
+          logisticsTemplate: "standard", serviceTemplate: "standard",
+        },
+        skus: item.content.skus.map((sku) => ({
+          ...sku, enabled: true, price: { amount: "19.99", currency: "USD", confirmed: true },
+        })),
+      }),
+    });
+    expect(saved.status).toBe(201);
+    const { revisionId } = await saved.json() as { revisionId: string };
+    drafts.push({ platformProductId: item.draftId, revisionId, title });
+  }
+  return drafts;
 }

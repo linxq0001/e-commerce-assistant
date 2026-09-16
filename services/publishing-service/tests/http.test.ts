@@ -140,6 +140,30 @@ describe("publishing service HTTP API", () => {
             responses: expect.objectContaining({ "409": expect.any(Object) }),
           }),
         }),
+        "/v1/platform-drafts/batch-preflight": expect.objectContaining({
+          post: expect.objectContaining({
+            operationId: "preflightPlatformDraftBatch",
+            requestBody: expect.objectContaining({ required: true }),
+            responses: expect.objectContaining({ "400": expect.any(Object) }),
+          }),
+        }),
+        "/v1/platform-drafts/batch-publish": expect.objectContaining({
+          post: expect.objectContaining({
+            operationId: "publishPlatformDraftBatch",
+            parameters: expect.arrayContaining([expect.objectContaining({ name: "Idempotency-Key", required: true })]),
+            responses: expect.objectContaining({
+              "200": expect.any(Object),
+              "202": expect.any(Object),
+              "409": expect.any(Object),
+            }),
+          }),
+        }),
+        "/v1/platform-drafts/{draftId}/copy/confirm": expect.objectContaining({
+          post: expect.objectContaining({ operationId: "confirmPlatformDraftCopy" }),
+        }),
+        "/v1/platform-drafts/{draftId}/copy/regenerate": expect.objectContaining({
+          post: expect.objectContaining({ operationId: "regeneratePlatformDraftCopy" }),
+        }),
       },
     });
   });

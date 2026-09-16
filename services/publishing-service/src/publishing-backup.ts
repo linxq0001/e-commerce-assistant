@@ -37,6 +37,7 @@ const businessTables = [
   "platform_product_revisions",
   "platform_product_idempotency",
   "platform_draft_publication_idempotency",
+  "platform_draft_batch_publications",
   "placement_tasks",
   "publishing_drafts",
   "store_media",

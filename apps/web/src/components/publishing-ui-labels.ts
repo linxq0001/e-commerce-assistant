@@ -170,6 +170,8 @@ const draftIssueLabels: Record<string, string> = {
   "media:dimensions": "缺少符合尺寸要求的商品图片",
   "media:maximum-count": "商品图片数量超过平台限制",
   "media:classification-pending": "商品图片分类未完成",
+  "title:too-long": "英文标题超过 150 个字符",
+  "copy:ai-pending": "AI 文案待确认，确认或改写后才能发布",
 };
 
 /** 草稿未通过预检的原因；未知代码原样透出，避免隐藏没见过的失败原因。 */

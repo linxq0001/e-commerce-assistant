@@ -18,6 +18,16 @@ import { evaluateComplianceIssues } from "./publishing-draft-readiness.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
 import { evaluateStorePublicationEligibility } from "./publication-history.js";
 
+export type StoreRules = Awaited<ReturnType<typeof readTargetStoreRules>>;
+
+/**
+ * 一次批量请求里 (店铺, 类目) 只读一次平台页面：单草稿预检本来就会逐店铺读规则，
+ * 放大到多草稿时不做缓存会把浏览器读爆。
+ */
+export interface PlatformDraftPreflightOptions {
+  storeRules?: Map<string, Promise<StoreRules>>;
+}
+
 export async function preflightPlatformDraft(
   database: DatabaseSync,
   dataDir: string,
@@ -26,6 +36,7 @@ export async function preflightPlatformDraft(
   body: unknown,
   now: Date,
   collectionService?: CollectionServiceConnection,
+  options: PlatformDraftPreflightOptions = {},
 ) {
   const storeIds = parseStoreIds(body);
   const draft = getPlatformProduct(database, draftId);
@@ -37,13 +48,8 @@ export async function preflightPlatformDraft(
     try {
       validatePlatformDraftStore(database, draft.platform, storeId);
       assertPublicationEligible(database, draft, storeId);
-      const rules = await readTargetStoreRules(
-        database,
-        dataDir,
-        adapters,
-        storeId,
-        draft.content.categoryId,
-        now,
+      const rules = await readRulesOnce(
+        database, dataDir, adapters, storeId, draft.content.categoryId, now, options,
       );
       const sourceMappedFields = product ? mapSourceParameters(product, rules.fields) : {};
       const effectiveDynamicFields = {
@@ -75,6 +81,25 @@ export async function preflightPlatformDraft(
     }
   }
   return { draftId: draft.draftId, revisionId: draft.revisionId, items };
+}
+
+async function readRulesOnce(
+  database: DatabaseSync,
+  dataDir: string,
+  adapters: PublishingAdapters,
+  storeId: string,
+  categoryId: string,
+  now: Date,
+  options: PlatformDraftPreflightOptions,
+): Promise<StoreRules> {
+  const cache = options.storeRules;
+  if (!cache) return await readTargetStoreRules(database, dataDir, adapters, storeId, categoryId, now);
+  const key = `${storeId}:${categoryId}`;
+  const cached = cache.get(key);
+  if (cached) return await cached;
+  const pending = readTargetStoreRules(database, dataDir, adapters, storeId, categoryId, now);
+  cache.set(key, pending);
+  return await pending;
 }
 
 export async function preparePlatformDraftFieldSchema(
