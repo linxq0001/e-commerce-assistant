@@ -5,11 +5,54 @@ export interface StoreServiceConnection {
   token: string;
 }
 
+export const storeConnectionRecoveryStatuses = [
+  "waiting_login",
+  "connected",
+  "identity_mismatch",
+  "needs_attention",
+  "proxy_unavailable",
+  "cancelled",
+] as const;
+
+export type StoreConnectionRecoveryStatus = (typeof storeConnectionRecoveryStatuses)[number];
+
+/** 店铺服务是恢复流程的唯一所有者，这里只缓存它返回的视图。 */
+export interface StoreConnectionRecoveryView {
+  recoveryId: string;
+  storeId: string;
+  status: StoreConnectionRecoveryStatus;
+  detailCode: string | null;
+  attempts: number;
+  lastCheckedAt: string | null;
+  nextCheckAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  endedAt: string | null;
+  reused?: boolean;
+}
+
+export interface StoreConnectionStateView {
+  connectionStatus: string;
+  recovery: StoreConnectionRecoveryView | null;
+}
+
+/** 发布服务用到的店铺服务能力子集；测试替身只需要实现这些方法。 */
+export interface StoreConnectionRecoveryBoundary {
+  startConnectionRecovery(storeId: string): Promise<StoreConnectionRecoveryView>;
+  readConnectionRecovery(storeId: string): Promise<StoreConnectionStateView | undefined>;
+}
+
 export interface StoreServiceClient {
   createStore(body: unknown, idempotencyKey: string, storeId: string): Promise<{ storeId: string; idempotent: boolean }>;
   deleteStore(storeId: string): Promise<void>;
   setConnectionStatus(storeId: string, status: string): Promise<void>;
+  startConnectionRecovery(storeId: string): Promise<StoreConnectionRecoveryView>;
+  readConnectionRecovery(storeId: string): Promise<StoreConnectionStateView | undefined>;
 }
+
+/** 外部状态读取都有明确超时：挂起的店铺服务不能把发布 worker 拖住。 */
+const stateReadTimeoutMs = Number(process.env.STORE_SERVICE_STATE_TIMEOUT_MS ?? 8_000);
+const recoveryStartTimeoutMs = Number(process.env.STORE_SERVICE_START_TIMEOUT_MS ?? 15_000);
 
 export function createStoreServiceClient(connection: StoreServiceConnection): StoreServiceClient {
   const request = async (path: string, init: RequestInit = {}) => {
@@ -52,6 +95,36 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
           409,
         );
       }
+    },
+    async startConnectionRecovery(storeId) {
+      const response = await request(
+        `/v1/stores/${encodeURIComponent(storeId)}/connection-recoveries`,
+        { method: "POST", signal: AbortSignal.timeout(recoveryStartTimeoutMs) },
+      );
+      if (!response.ok) {
+        throw new PublishingRequestError(
+          "store_recovery_rejected",
+          "The store service could not start the connection recovery.",
+          response.status === 404 ? 404 : 409,
+        );
+      }
+      return await response.json() as StoreConnectionRecoveryView;
+    },
+    async readConnectionRecovery(storeId) {
+      const response = await request(
+        `/v1/stores/${encodeURIComponent(storeId)}/connection-recovery`,
+        { signal: AbortSignal.timeout(stateReadTimeoutMs) },
+      );
+      // 店铺在恢复期间被删除时没有可读状态，调用方按不可用退避即可。
+      if (response.status === 404) return undefined;
+      if (!response.ok) {
+        throw new PublishingRequestError(
+          "store_service_rejected",
+          "The store service could not report the connection recovery state.",
+          409,
+        );
+      }
+      return await response.json() as StoreConnectionStateView;
     },
   };
 }

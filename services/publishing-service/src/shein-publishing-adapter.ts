@@ -183,7 +183,8 @@ export function createStoreServicePublishingAdapter(
         };
       }
       if (problem.code === "store_connection_required") {
-        return { state: "connection_required", verified: false, reason };
+        // 任务停顿原因必须是稳定错误码：界面按码本地化，不解析服务端英文原文。
+        return { state: "connection_required", verified: false, reason: problem.code };
       }
       return { state: "mismatch", verified: false, mismatches: [reason] };
     },

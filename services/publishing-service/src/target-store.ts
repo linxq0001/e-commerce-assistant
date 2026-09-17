@@ -11,6 +11,7 @@ import { addSqliteColumnIfMissing } from "@commerce/service-runtime";
 import { refreshDraftStatuses } from "./publishing-drafts.js";
 import { hashJson } from "./json-hash.js";
 import type { StoreServiceClient } from "./store-service-client.js";
+import type { StoreConnectionRecoveryView } from "./store-service-client.js";
 
 export class PublishingRequestError extends Error {
   constructor(
@@ -245,6 +246,18 @@ export function ensureTargetStoreCanBeDeleted(database: DatabaseSync, storeId: s
   return store;
 }
 
+export interface TargetStoreConnectionResult {
+  storeId: string;
+  /**
+   * 连接结果。恢复了持久恢复流程时这里是店铺服务给出的稳定恢复状态；
+   * 旧平台仍然是直接连接的 connected / needs_login / store_mismatch。
+   */
+  status: "connected" | "needs_login" | "store_mismatch"
+    | "waiting_login" | "identity_mismatch" | "needs_attention" | "proxy_unavailable" | "cancelled";
+  /** 店铺服务启动的持久恢复流程；只有还在等待人工登录的场景才有这一项。 */
+  recovery?: StoreConnectionRecoveryView;
+}
+
 export async function connectTargetStore(
   database: DatabaseSync,
   dataDir: string,
@@ -252,8 +265,22 @@ export async function connectTargetStore(
   storeId: string,
   now = new Date(),
   storeService?: StoreServiceClient,
-) {
+): Promise<TargetStoreConnectionResult> {
   const store = getStore(database, storeId);
+  // SHEIN 店铺的连接由店铺服务拥有。这里只启动或复用它的恢复流程并立即返回，
+  // 不在这个请求里等待人工登录，也不再把结果当成发布服务的权威连接状态。
+  if (store.platform === "shein-us-marketplace" && storeService) {
+    const recovery = await storeService.startConnectionRecovery(storeId);
+    // 店铺服务的恢复状态本身就是稳定状态码：identity_mismatch 表示打开了别的店铺，
+    // 必须和登录失效区分开，界面再按状态码给出中文说明。
+    return {
+      storeId,
+      status: recovery.status,
+      recovery,
+    };
+  }
+  // 没有配置店铺服务时（旧平台，或单独运行发布服务的兼容模式）保留原来的直接连接：
+  // 那条路径仍然会等完登录预算，所以它不是 SHEIN 在标准部署下的连接方式。
   const status = await withTargetStoreProfile(database, storeId, now, () =>
     adapters[store.platform].connect({
       storeId,
@@ -285,7 +312,7 @@ export async function connectTargetStore(
       WHERE store_id = ? AND status = 'awaiting_connection'
     `).run(storeId);
     database.prepare(`
-      UPDATE publication_attempts SET status = 'queued', execution_state = NULL,
+      UPDATE publication_attempts SET status = 'queued', execution_state = NULL, platform_reason = NULL,
         next_attempt_at = NULL, locked_by = NULL, locked_at = NULL, heartbeat_at = NULL
       WHERE store_id = ? AND status = 'awaiting_connection'
     `).run(storeId);
@@ -293,8 +320,9 @@ export async function connectTargetStore(
   return { storeId, status };
 }
 
-// 店铺管理页读的是店铺服务，而发布流程读的是本服务的 target_stores。登录只发生在这里，
-// 所以把结果回写给店铺服务，避免同一个店铺在两个页面显示不同状态。
+// 旧平台（例如 AliExpress）还没有店铺服务，直接连接的结果要回写一份，
+// 否则店铺管理页和发布流程会对同一家店显示不同状态。SHEIN 的连接由店铺服务拥有，
+// 不再走这条兼容回写。
 async function mirrorStoreConnection(
   storeService: StoreServiceClient | undefined,
   storeId: string,

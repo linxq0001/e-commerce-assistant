@@ -5,6 +5,7 @@ import { expect, vi } from "vitest";
 import { close, listen } from "../../../../tests/support/http-service.js";
 import type { PublishingPlatformAdapter } from "../../src/publishing-browser.js";
 import type { DraftCopyAiBoundary } from "../../src/draft-copy-ai.js";
+import type { StoreConnectionRecoveryBoundary } from "../../src/store-service-client.js";
 import { createPublishingService } from "../../src/service.js";
 import { createPublishingWorker } from "../../src/worker-runtime.js";
 import { startCollectionFixture } from "../collection-fixture.js";
@@ -40,7 +41,14 @@ function recordingAdapter(): PublishingPlatformAdapter {
 
 async function startHarness(
   adapter: PublishingPlatformAdapter,
-  options: { now?: () => Date; draftCopyAi?: DraftCopyAiBoundary } = {},
+  options: {
+    now?: () => Date;
+    draftCopyAi?: DraftCopyAiBoundary;
+    /** 店铺连接恢复的测试替身：worker 用它判断店铺是否已经确认连接。 */
+    storeService?: StoreConnectionRecoveryBoundary;
+    /** 打开后 worker 能读取采集商品，用于验证发布前补齐包装数据这类兜底。 */
+    withCollectionService?: boolean;
+  } = {},
 ) {
   const dataDir = await mkdtemp(join(tmpdir(), "publishing-lifecycle-"));
   const collection = await startCollectionFixture((resource) => resources.push(resource));
@@ -52,7 +60,12 @@ async function startHarness(
     dataDir, token: "publishing-secret", adapters,
     collectionService: { baseUrl: collection.baseUrl, token: "collection-secret" },
   });
-  const workers = [createPublishingWorker({ dataDir, adapters, ...options })];
+  const { withCollectionService, ...workerOptions } = options;
+  const collectionService = { baseUrl: collection.baseUrl, token: "collection-secret" };
+  const workers = [createPublishingWorker({
+    dataDir, adapters, ...workerOptions,
+    ...(withCollectionService ? { collectionService } : {}),
+  })];
   const worker = workers[0]!;
   const baseUrl = await listen(service.server);
   resources.push({ close: async () => {

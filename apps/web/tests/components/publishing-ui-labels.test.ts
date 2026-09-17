@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
   draftIssueLabel,
+  publicationAttemptReasonLabel,
   publicationFailureDetail,
   publicationFailureLabel,
   publicationExecutionStateLabel,
@@ -8,6 +9,7 @@ import {
   publicationStepLabel,
   publicationTaskEventLabel,
   publicationTaskStatusLabel,
+  storeConnectionProblemLabel,
 } from "../../src/components/publishing-ui-labels.js";
 
 describe("publication task console labels", () => {
@@ -111,5 +113,53 @@ describe("publication failure details", () => {
       .toBe("店铺登录态已失效，请到店铺管理重新连接。");
     expect(publicationFailureDetail({ code: "draft_not_ready", detail: "The current draft revision is not ready." }))
       .toBe("当前草稿还有待完善或待确认的内容，请完善草稿后重新检查。");
+  });
+});
+
+describe("store connection labels", () => {
+  test("keeps login recovery and store identity mismatch apart", () => {
+    expect(storeConnectionProblemLabel({
+      code: "store_connection_needs_login", detail: "Complete login in the visible browser.",
+    })).toContain("等待");
+    expect(storeConnectionProblemLabel({
+      code: "store_identity_mismatch",
+      detail: "The logged-in SHEIN store does not match the configured store ID.",
+    })).toContain("另一家 SHEIN 店铺");
+  });
+
+  test("never asks the operator to click connect or continue again after logging in", () => {
+    const copies = [
+      storeConnectionProblemLabel({ code: "store_connection_needs_login" }),
+      storeConnectionProblemLabel({ code: "store_connection_recovery_started" }),
+      storeConnectionProblemLabel({ code: "store_identity_mismatch" }),
+      storeConnectionProblemLabel({ code: "store_proxy_unavailable" }),
+      publicationAttemptReasonLabel("store_connection_required"),
+      publicationAttemptReasonLabel("store_connection_needs_login"),
+      publicationExecutionStateLabel("waiting_for_store_connection"),
+      publicationTaskEventLabel("publication_store_connection_recovered"),
+      publicationTaskStatusLabel({ status: "awaiting_connection", controlState: "active",
+        executionState: "waiting_for_store_connection" }),
+    ];
+    for (const copy of copies) {
+      expect(copy).not.toContain("再点一次");
+      expect(copy).not.toContain("点击「继续任务」");
+    }
+    expect(publicationExecutionStateLabel("waiting_for_store_connection")).toContain("登录成功后");
+    expect(publicationTaskEventLabel("publication_store_connection_recovered")).toBe(
+      "已检测到店铺登录，正在恢复任务",
+    );
+    expect(publicationTaskStatusLabel({
+      status: "awaiting_connection", controlState: "active",
+      executionState: "waiting_for_store_connection",
+    })).toBe("等待店铺登录");
+  });
+
+  test("keeps the service detail for codes the web layer does not know yet", () => {
+    expect(storeConnectionProblemLabel({
+      code: "some_future_store_problem", detail: "服务端返回了还没有本地化的说明。",
+    })).toBe("服务端返回了还没有本地化的说明。");
+    expect(storeConnectionProblemLabel({ detail: "The SHEIN store session needs login." }))
+      .toBe("SHEIN 店铺登录已失效，请重新登录。");
+    expect(storeConnectionProblemLabel({})).toBe("发布服务未能完成操作。");
   });
 });

@@ -13,26 +13,85 @@ import {
   setActiveBrowserProvider, setStoreBrowserBinding, setStoreConnectionStatus,
   storeProfileDirectory, StoreRequestError,
 } from "./stores.js";
+import {
+  cancelStoreConnectionRecovery,
+  createStoreConnectionRecoveryRunner,
+  getStoreConnectionRecovery,
+  listActiveStoreConnectionRecoveries,
+  migrateStoreRecoveries,
+  startStoreConnectionRecovery,
+  stopStoreConnectionRecovery,
+  type StoreConnectionRecoveryOptions,
+} from "./store-recovery.js";
+import type { DatabaseSync } from "node:sqlite";
 
 interface Dependencies {
   dataDir: string;
   adapters: StoreAdapters;
   providerAdapters: Partial<Record<BrowserProvider, StoreAdapters>>;
   now: () => Date;
+  recovery?: StoreConnectionRecoveryOptions;
+  /** 发起恢复后是否立刻跑一次检查；测试关掉它以便手动驱动调度。 */
+  kickRecoveryOnStart?: boolean;
 }
 
-export function createStoreServiceExtension(dependencies: Dependencies): LocalServiceExtension {
+export interface StoreServiceExtension extends LocalServiceExtension {
+  /** 后台连接恢复调度；服务进程按固定间隔调用它，测试可以直接驱动。 */
+  tickRecoveries: () => Promise<boolean>;
+}
+
+export function createStoreServiceExtension(dependencies: Dependencies): StoreServiceExtension {
   const lanes = createStoreLaneQueue();
+  // 数据库由 createLocalService 内部创建后回传，迁移阶段把它固定下来供后台调度使用。
+  let recoveryDatabase: DatabaseSync | undefined;
   const availableProviders = (): BrowserProvider[] => [
     ...(dependencies.providerAdapters.cloak ? ["cloak" as const] : []),
     ...(dependencies.providerAdapters.ziniao ? ["ziniao" as const] : []),
   ];
+  const recoveries = createStoreConnectionRecoveryRunner({
+    database: () => recoveryDatabase,
+    lanes,
+    now: dependencies.now,
+    resolveBrowser: async (storeId) => {
+      if (!recoveryDatabase) throw new StoreRequestError("not_found", "The store does not exist.", 404);
+      const store = await getStore(recoveryDatabase, storeId);
+      const provider = await getActiveBrowserProvider(recoveryDatabase);
+      const adapter = providerAdapter(dependencies, provider, store.platform);
+      const binding = provider === "ziniao"
+        ? await requireBinding(recoveryDatabase, store.storeId, provider)
+        : undefined;
+      return {
+        adapter,
+        input: {
+          storeId: store.storeId,
+          platformStoreId: store.platformStoreId,
+          profileDirectory: storeProfileDirectory(dependencies.dataDir, store.platform, store.platformStoreId),
+          visible: true,
+          ...(binding ? {
+            externalStoreId: binding.externalStoreId,
+            externalStoreName: binding.externalStoreName,
+          } : {}),
+        },
+      };
+    },
+    ...dependencies.recovery,
+  });
   return {
-    migrateDatabase: migrateStores,
+    tickRecoveries: recoveries.tick,
+    migrateDatabase: (database) => {
+      migrateStores(database);
+      migrateStoreRecoveries(database);
+      recoveryDatabase = database;
+    },
     extendOpenApi: (document) => {
       const paths = document.paths as Record<string, unknown>;
       paths["/v1/stores"] = { get: { operationId: "listStores", responses: { "200": { description: "Stores" } } }, post: { operationId: "createStore", responses: { "201": { description: "Created" } } } };
       paths["/v1/stores/{storeId}/connect"] = { post: { operationId: "connectStore", responses: { "200": { description: "Connected" } } } };
+      paths["/v1/stores/{storeId}/connection-recoveries"] = { post: { operationId: "startStoreConnectionRecovery", responses: { "202": { description: "Connection recovery started or reused" } } } };
+      paths["/v1/stores/{storeId}/connection-recovery"] = {
+        get: { operationId: "getStoreConnectionRecovery", responses: { "200": { description: "Current connection recovery" } } },
+        delete: { operationId: "cancelStoreConnectionRecovery", responses: { "200": { description: "Connection recovery cancelled" } } },
+      };
       paths["/v1/stores/{storeId}/connection-status"] = { put: { operationId: "recordStoreConnectionStatus", responses: { "200": { description: "Connection status recorded" } } } };
       paths["/v1/browser-settings"] = {
         get: { operationId: "getBrowserSettings", responses: { "200": { description: "Browser settings" } } },
@@ -52,7 +111,16 @@ export function createStoreServiceExtension(dependencies: Dependencies): LocalSe
       const url = new URL(request.url ?? "/", "http://store-service.local");
       try {
         if (request.method === "GET" && url.pathname === "/v1/stores") {
-          sendJson(response, 200, { items: await listStores(database) });
+          const recoveries = new Map(
+            listActiveStoreConnectionRecoveries(database).map((recovery) => [recovery.storeId, recovery]),
+          );
+          const stores = (await listStores(database)) as Array<Record<string, unknown> & { storeId: string }>;
+          sendJson(response, 200, {
+            items: stores.map((store) => ({
+              ...store,
+              connectionRecovery: recoveries.get(store.storeId) ?? null,
+            })),
+          });
           return true;
         }
         if (request.method === "GET" && url.pathname === "/v1/browser-settings") {
@@ -124,6 +192,8 @@ export function createStoreServiceExtension(dependencies: Dependencies): LocalSe
           }));
           await setStoreConnectionStatus(database, store.storeId, status === "store_mismatch" ? "needs_login" : status);
           if (status === "store_mismatch") {
+            // 身份不一致同样要留下可查询的恢复记录，界面才能说清是「打开了别的店铺」。
+            startStoreConnectionRecovery(database, store.storeId, dependencies.now());
             // 打开的是别的店铺属于身份问题，不是登录问题：不能提示用户重新登录后重试。
             sendProblem(response, problem(
               "store_identity_mismatch",
@@ -132,11 +202,44 @@ export function createStoreServiceExtension(dependencies: Dependencies): LocalSe
               false,
             ));
           } else if (status !== "connected") {
+            // 同步等待用完了登录预算并不代表恢复结束：由店铺服务继续按周期检查。
+            startStoreConnectionRecovery(database, store.storeId, dependencies.now());
             sendProblem(response, problem("store_connection_needs_login", "Complete login in the visible browser.", 409, true));
           } else sendJson(response, 200, { storeId: store.storeId, status });
           return true;
         }
-        // 发布服务会自己驱动一次店铺登录，并把结果回写到这里，避免两个服务对同一店铺给出不同状态。
+        const recoveryStart = /^\/v1\/stores\/([^/]+)\/connection-recoveries$/.exec(url.pathname);
+        if (request.method === "POST" && recoveryStart) {
+          const storeId = decodeURIComponent(recoveryStart[1]!);
+          // 恢复流程由店铺服务拥有：这里只创建或复用记录并立即返回，
+          // 人工登录要花多久都不影响响应，也不依赖这个请求是否还开着。
+          const { recovery, reused } = startStoreConnectionRecovery(database, storeId, dependencies.now());
+          // 立刻检查一次：可见店铺窗口马上打开，而响应仍然不等人工登录。
+          if (dependencies.kickRecoveryOnStart !== false) {
+            void recoveries.tick().catch(() => undefined);
+          }
+          sendJson(response, 202, { ...recovery, reused });
+          return true;
+        }
+        const recoveryRead = /^\/v1\/stores\/([^/]+)\/connection-recovery$/.exec(url.pathname);
+        if (recoveryRead && (request.method === "GET" || request.method === "DELETE")) {
+          const storeId = decodeURIComponent(recoveryRead[1]!);
+          // 不存在的店铺要明确 404，而不是给出 null 让调用方误判成“没有恢复”。
+          const store = await getStore(database, storeId);
+          if (request.method === "DELETE") {
+            const recovery = cancelStoreConnectionRecovery(database, storeId, dependencies.now());
+            sendJson(response, 200, { storeId, cancelled: Boolean(recovery), recovery: recovery ?? null });
+            return true;
+          }
+          sendJson(response, 200, {
+            storeId,
+            connectionStatus: store.connectionStatus,
+            recovery: getStoreConnectionRecovery(database, storeId) ?? null,
+          });
+          return true;
+        }
+        // 兼容入口：旧的同步连接接口在未连接时也启动同一条恢复流程，
+        // 这样调用方不会以为“连接失败”就等于“没有恢复在进行”。
         const connectionStatus = /^\/v1\/stores\/([^/]+)\/connection-status$/.exec(url.pathname);
         if (request.method === "PUT" && connectionStatus) {
           const storeId = decodeURIComponent(connectionStatus[1]!);
@@ -168,6 +271,8 @@ export function createStoreServiceExtension(dependencies: Dependencies): LocalSe
           if (!external) {
             throw new StoreRequestError("browser_store_not_found", "The Ziniao store does not exist.", 404);
           }
+          // 换绑之后旧窗口不再代表这家店铺，旧恢复必须停下来重新发起。
+          stopStoreConnectionRecovery(database, storeId, dependencies.now(), "browser_binding_replaced");
           sendJson(response, 200, await setStoreBrowserBinding(
             database, storeId, "ziniao", external.externalStoreId, external.name, dependencies.now(),
           ));
@@ -331,6 +436,9 @@ export function createStoreServiceExtension(dependencies: Dependencies): LocalSe
             }
           } catch (error) {
             if (!(error instanceof StoreRequestError)) throw error;
+            if (error.code === "store_connection_required") {
+              setStoreConnectionStatus(database, store.storeId, "needs_login");
+            }
             const expectedTargetId = (error.details.expectedIdentity as { targetId?: unknown } | undefined)?.targetId;
             const observedTargetId = (error.details.observedIdentity as { targetId?: unknown } | undefined)?.targetId;
             const knownTargetId = typeof expectedTargetId === "string" && expectedTargetId
@@ -344,6 +452,9 @@ export function createStoreServiceExtension(dependencies: Dependencies): LocalSe
               { identity: { ...identity, ...(knownTargetId ? { targetId: knownTargetId } : {}) }, ...error.details },
             ));
             return true;
+          }
+          if (result.state === "connection_required") {
+            setStoreConnectionStatus(database, store.storeId, "needs_login");
           }
           sendJson(response, 200, withExecutionIdentity(result, identity));
           return true;
@@ -423,6 +534,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): LocalSe
         const deletion = /^\/v1\/stores\/([^/]+)$/.exec(url.pathname);
         if (request.method === "DELETE" && deletion) {
           const storeId = decodeURIComponent(deletion[1]!);
+          stopStoreConnectionRecovery(database, storeId, dependencies.now(), "store_deleted");
           await deleteStore(database, dependencies.dataDir, storeId);
           sendJson(response, 200, { deleted: true, storeId });
           return true;

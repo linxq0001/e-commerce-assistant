@@ -24,6 +24,7 @@ export function publicationTaskStatusLabel(task: {
   if (task.controlState === "pause_requested") return "正在安全暂停";
   if (task.controlState === "paused") return "已暂停";
   if (task.controlState === "cancel_requested") return "正在结束";
+  if (task.executionState === "waiting_for_store_connection") return "等待店铺登录";
   if (task.executionState === "waiting_for_store_lane") return "排队等待店铺通道";
   if (task.executionState === "waiting_for_upload_dialog") return "等待上传授权";
   if (task.executionState === "waiting_for_provider_switch") return "等待浏览器切换";
@@ -92,6 +93,7 @@ const publicationTaskEventLabels: Record<string, string> = {
   publication_form_failed: "填表核对未通过",
   publication_identity_mismatch: "浏览器页面属于其他店铺或商品",
   publication_binding_mismatch: "浏览器绑定与这次发布不一致",
+  publication_store_connection_recovered: "已检测到店铺登录，正在恢复任务",
   browser_submission_recorded: "记录平台提交结果",
   publication_pause_requested: "收到暂停请求，等当前步骤结束",
   publication_paused: "已暂停",
@@ -200,8 +202,26 @@ export function publicationFailureDetail(item: {
 
 // 填表阶段的差异来自店铺页面本身：进程式的失败原因要给出可执行的下一步动作。
 const publicationAttemptReasonLabels: Record<string, string> = {
+  // 店铺服务返回的稳定错误码：界面只认码，不解析服务端英文原文。
+  store_connection_required: "店铺登录态已失效，正在等待店铺重新登录。",
+  store_connection_needs_login: "店铺还在等待登录，登录成功后任务会自动继续。",
+  store_identity_mismatch: "当前打开的是另一家 SHEIN 店铺，请切换到本任务对应的店铺。",
+  store_proxy_unavailable: "店铺代理不可用，请检查该店铺的设备绑定后重试。",
+  store_service_unavailable: "暂时读不到店铺服务，任务保持等待并会自动重试。",
+  store_connection_recovery_started: "已打开店铺窗口并开始等待登录。",
+  store_connection_recovery_cancelled: "这家店铺的登录恢复已被取消，如需继续请重新发起登录。",
+  connection_check_timeout: "店铺登录检查超时，任务保持等待并会自动重试。",
+  connection_check_failed: "店铺登录检查暂时失败，任务保持等待并会自动重试。",
+  browser_binding_required: "该店铺还没有绑定紫鸟店铺，请先在店铺管理完成绑定。",
+  browser_binding_replaced: "店铺换绑后旧的登录恢复已停止，请重新发起登录。",
+  "The SHEIN store session needs login.": "SHEIN 店铺登录已失效，请重新登录。",
+  "Reconnect this store first.": "店铺登录态已失效，请重新登录。",
+  "The open SHEIN session belongs to a different store.":
+    "当前打开的是另一家 SHEIN 店铺，请切换到本任务对应的店铺。",
+  "The SHEIN store session could not be revalidated after navigation.":
+    "页面跳转后无法确认 SHEIN 店铺登录态，请重新登录。",
   "category-editor:store-login-required":
-    "发布页需要重新登录：请在店铺窗口里点一次「商品发布」进入类目页，或到店铺管理重新连接后再试。",
+    "发布页需要重新登录：请在店铺窗口里点一次「商品发布」进入类目页，登录恢复会自动继续。",
   "category-editor:category-picker-missing": "发布页的分类面板没有渲染出来，请重试。",
   "category-editor:category-not-selected": "没有选中草稿里的末级类目，请重试。",
   "category-editor:attribute-form-missing": "进入类目后没有看到属性表单，请重试。",
@@ -216,12 +236,32 @@ export function publicationAttemptReasonLabel(reason?: string) {
     .join("、");
 }
 
+// 连接店铺失败时说清原因；恢复流程会一直跑，所以不再要求登录后重复点击。
+const storeConnectionProblemLabels: Record<string, string> = {
+  store_connection_recovery_started:
+    "已打开这家店铺的紫鸟窗口并开始等待登录，登录成功后任务会自动从当前步骤继续。",
+  store_connection_needs_login:
+    "已经在等待这家店铺的 SHEIN 登录：请在店铺窗口里完成登录，登录成功后任务会自动从当前步骤继续。",
+  store_identity_mismatch:
+    "当前打开的是另一家 SHEIN 店铺：请先在紫鸟里切到本店对应的店铺窗口，系统会自动继续检查。",
+  store_proxy_unavailable: "店铺代理暂时不可用，请检查该店铺的设备绑定；恢复流程会继续重试。",
+  browser_binding_required: "该店铺还没有绑定紫鸟店铺，请先在店铺管理完成绑定。",
+};
+
+/** 连接店铺失败时给出可执行的下一步；未知错误保留服务端原文，避免隐藏真实原因。 */
+export function storeConnectionProblemLabel(problem: { code?: string; detail?: string }) {
+  const mapped = problem.code ? storeConnectionProblemLabels[problem.code] : undefined;
+  if (mapped) return mapped;
+  return publicationAttemptReasonLabel(problem.detail) || "发布服务未能完成操作。";
+}
+
 // 排队中的尝试不是卡住，只是还没轮到店铺通道或正在等机器级资源。
 const publicationExecutionStateLabels: Record<string, string> = {
   running: "正在执行这一步。",
   waiting_for_store_lane: "同一店铺上一步还没结束，正在排队等待店铺通道。",
   waiting_for_upload_dialog: "本机正在上传或等待上传授权，稍后会自动重试这一步。",
   waiting_for_provider_switch: "浏览器提供方正在切换，稍后会自动重试这一步。",
+  waiting_for_store_connection: "正在等待店铺登录，登录成功后会自动从当前步骤继续。",
 };
 
 export function publicationExecutionStateLabel(state?: string | null) {
