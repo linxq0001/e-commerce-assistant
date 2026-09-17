@@ -37,8 +37,10 @@ import { PublishingRequestError } from "./target-store.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
 import {
   defaultPackage,
+  isCompletePackage,
   normalizePackageSnapshot,
   resolvePackage,
+  resolveSnapshotPackage,
   type ResolvedPackage,
 } from "./package-field-defaults.js";
 
@@ -571,7 +573,41 @@ export async function dispatchPlatformProduct(
   if (item.draftId && previousPlacement?.platformProductRevisionId !== platformProduct.revisionId) {
     applyPlatformContentToDraft(database, item.draftId, platformProduct.content, now);
   }
+  if (item.draftId) {
+    await completeStoreSnapshotPackage(
+      database, item.draftId, platformProduct.sourceProductId, collectionService, now,
+    );
+  }
   return { ...result, platformProductId };
+}
+
+/**
+ * 店铺发布快照的包装数据必须完整，否则发布时只能读到空值。
+ * 草稿页显示的是「显示期兜底」：内容里没有 package 时，页面用来源商品的采集值、
+ * 再退到系统默认值渲染，但这份兜底只在运营人员保存表单时才写回。包装字段上线前
+ * 创建的旧草稿因此一直是空的——页面上看得到数值，发布时却读不到。
+ * 这里在生成店铺快照时补一次并写成新的快照修订，让页面显示的值和发布填入的值
+ * 来自同一份持久数据；已经有完整件重尺时不动它。
+ */
+async function completeStoreSnapshotPackage(
+  database: DatabaseSync,
+  draftId: string,
+  sourceProductId: string,
+  collectionService: CollectionServiceConnection | undefined,
+  now: Date,
+): Promise<void> {
+  const draft = getDraft(database, draftId);
+  const content = draft.revision.content as Record<string, unknown>;
+  if (isCompletePackage(content.package)) return;
+  const product = collectionService
+    ? await readCollectedProduct(collectionService, sourceProductId).catch(() => undefined)
+    : undefined;
+  saveStoreSnapshotRevision(
+    database,
+    draftId,
+    { ...content, package: resolveSnapshotPackage(content.package, product) } as DraftContent,
+    now,
+  );
 }
 
 function claimOne(

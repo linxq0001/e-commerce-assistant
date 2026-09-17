@@ -1651,10 +1651,14 @@ describe("Ziniao store browser adapter", () => {
     expect(selectors).toContain("[data-commerce-assistant-package-expand]");
   });
 
-  test("stops with a structured error instead of filling its own packaging defaults", async () => {
+  test("falls back to the system default packaging and says so when the snapshot has none", async () => {
+    const packageRows = [
+      { weight: "500", size: ["25", "15", "10"], unit: "cm" },
+      { weight: "500", size: ["25", "15", "10"], unit: "cm" },
+    ];
     const { run, calls } = targetAwareRunner(
       { "zn-1": { targetId: "target-A", platformStoreId: "GS10001" } },
-      { packageRows: [] },
+      { packageRows },
     );
     const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
 
@@ -1671,12 +1675,19 @@ describe("Ziniao store browser adapter", () => {
       },
     });
 
-    expect(result).toMatchObject({ state: "mismatch", verified: false });
-    expect(result).toMatchObject({ mismatches: ["sales-package:package-parameters-missing"] });
-    // 适配器不再自备一套会静默生效的默认件重尺：快照缺值时根本不点批量填写。
+    // 快照缺值不能让发布停在一个可自愈的缺项上：填系统默认件重尺，并把这件事报出来。
+    expect(result).toMatchObject({
+      state: "verified",
+      verified: true,
+      reason: "sales-package:system-default-package",
+    });
     expect(calls.some((args) =>
-      args.includes("[data-commerce-assistant-package-apply]"))).toBe(false);
-    expect(calls.every((args) => !args.some((arg) => arg.includes("byPlaceholder")))).toBe(true);
+      args.includes("[data-commerce-assistant-package-apply]"))).toBe(true);
+    const batchValues = calls
+      .map((args) => String(args[args.indexOf("--script") + 1] ?? ""))
+      .find((script) => script.includes("byPlaceholder"));
+    expect(batchValues).toContain("500");
+    expect(batchValues).toContain("25");
   });
 
   test("accepts equivalent decimal formatting when every package row matches the snapshot", async () => {

@@ -92,6 +92,23 @@ export function normalizePackageSnapshot(
   };
 }
 
+/** 一份包装快照是否重量与长宽高都齐全：只有齐全的一组才能原样填进 SHEIN。 */
+export function isCompletePackage(value: unknown): boolean {
+  return readPackage(value) !== undefined;
+}
+
+/**
+ * 店铺发布快照要用的包装数据：已经有完整一组就原样返回，
+ * 缺项时按来源商品的采集值补齐，连采集值都没有才用系统默认件重尺。
+ * 草稿页显示走的是同一条优先级，所以补齐后页面与发布看到的是同一组值。
+ */
+export function resolveSnapshotPackage(
+  current: unknown,
+  product: CollectedProduct | undefined,
+): ResolvedPackage {
+  return readPackage(current) ?? (product ? resolvePackage(product) : defaultPackage());
+}
+
 /** 读取一份已经物化的包装快照；缺项或非法时不返回半成品。 */
 function readPackage(value: unknown): ResolvedPackage | undefined {
   if (!value || typeof value !== "object") return undefined;

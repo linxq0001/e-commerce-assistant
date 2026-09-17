@@ -803,17 +803,10 @@ export function createZiniaoStoreAdapter(
           : verified();
       }
       if (input.step === "sales_package_data") {
-        // 包装数值是发布确认绑定的快照内容；快照不完整时必须在填表前停下，
-        // 否则页面会拿到一组运营人员没确认过的默认件重尺。
-        const packagePlan = publicationPackagePlan(input.content);
-        if (!packagePlan) {
-          return {
-            state: "mismatch",
-            verified: false,
-            mismatches: ["sales-package:package-parameters-missing"],
-            identity,
-          };
-        }
+        // 包装数值优先取发布确认绑定的快照；快照确实缺值时退回系统默认件重尺并说明，
+        // 不让一个可自愈的缺项把整条发布卡住。
+        const snapshotPackagePlan = publicationPackagePlan(input.content);
+        const packagePlan = snapshotPackagePlan ?? systemDefaultPackagePlan;
         if (!await activateStepTab(runner, externalStoreId, "供应及销售信息")) {
           return { state: "mismatch", verified: false, mismatches: ["step-tab:sales-package-data"], identity };
         }
@@ -824,7 +817,9 @@ export function createZiniaoStoreAdapter(
         const mismatches = [...salesMismatches, ...packageMismatches];
         return mismatches.length
           ? { state: "mismatch", verified: false, mismatches, identity }
-          : verified();
+          : verified(snapshotPackagePlan ? {} : {
+            reason: "sales-package:system-default-package",
+          });
       }
       if (input.step === "media_upload") {
         if (!await activateStepTab(runner, externalStoreId, "媒体信息")) {
@@ -2594,8 +2589,8 @@ interface PackagePlan {
 /**
  * 从店铺发布快照读取商品级包装数据。
  * SHEIN 的包装信息按每个 SKU 填同一组数值，所以快照里只有一组重量和长宽高；
- * 快照是发布确认绑定的权威值，缺哪一项都在这里返回 undefined，
- * 由调用方报出结构化差异，适配器自己不再补一套会静默覆盖草稿的默认件重尺。
+ * 快照绑定的是发布确认的草稿修订，所以它才是权威值；缺哪一项都在这里返回
+ * undefined，由调用方退回系统默认值并把「用了默认值」报成可见说明。
  */
 function publicationPackagePlan(content: unknown): PackagePlan | undefined {
   const pkg = record(record(content).package);
@@ -2609,6 +2604,17 @@ function publicationPackagePlan(content: unknown): PackagePlan | undefined {
     dimensionsCm: { length: sides[0]!, width: sides[1]!, height: sides[2]! },
   };
 }
+
+/**
+ * 快照里确实读不到完整件重尺时的最后兜底：重量 500 g、长宽高 25×15×10 cm。
+ * 与发布草稿生成默认值时用的是同一组数字。这里填默认值是为了不让整条发布停在
+ * 一个可自愈的缺项上；调用方会把「用了系统默认值」带回调度台，运营人员能看到
+ * 填入的不是草稿里的值，而不是被静默顶掉。
+ */
+const systemDefaultPackagePlan: PackagePlan = {
+  weightGrams: 500,
+  dimensionsCm: { length: 25, width: 15, height: 10 },
+};
 
 /** 从店铺草稿提取要写进供应信息表的 SKU 行（价格 / 库存 / 商家 SKU）。 */
 function salesSkuPlan(content: unknown): SalesSkuPlan[] {

@@ -869,6 +869,8 @@ async function runDurableBrowserStep(
   recordPublishingOperation(database, "publication_step_completed", "publication_attempt", attemptId, {
     step,
     ...flatExecutionIdentity(executionIdentity(context, step, result)),
+    // 适配器在步骤成功时给出的说明也要留在证据里：例如包装数据缺项、本次填的是系统默认值。
+    ...(result.reason ? { reason: result.reason } : {}),
   }, now);
   if (step === "manual_review") {
     setAttemptStatus(database, attemptId, "awaiting_manual_submit", null);

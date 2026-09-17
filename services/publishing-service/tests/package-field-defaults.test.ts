@@ -1,10 +1,12 @@
 import { describe, expect, test } from "vitest";
 import type { CollectedProduct } from "../src/collection-service-import.js";
 import {
+  isCompletePackage,
   packageFieldDefault,
   parsePackageDimensions,
-  resolvePackage,
   normalizePackageSnapshot,
+  resolvePackage,
+  resolveSnapshotPackage,
 } from "../src/package-field-defaults.js";
 
 describe("package field defaults", () => {
@@ -212,6 +214,49 @@ describe("package field defaults", () => {
         collected,
       )).toEqual(collected);
       expect(normalizePackageSnapshot(undefined, undefined)).toBeUndefined();
+    });
+  });
+
+  describe("store snapshot package", () => {
+    // 旧草稿内容里没有 package：草稿页显示的是显示期兜底，发布时必须补齐成持久值。
+    const product = collectedProduct([]);
+    product.variants.skus = [skuPackage("1001-36", {
+      weightGrams: 620, dimensionsCm: { length: 28, width: 18, height: 11 },
+    })];
+
+    test("keeps a complete snapshot package untouched", () => {
+      const complete = {
+        weightGrams: 890,
+        dimensionsCm: { length: 40, width: 30, height: 16 },
+        volumeCubicCm: 19_200,
+        weightSource: "collected_product" as const,
+        dimensionsSource: "collected_product" as const,
+      };
+      expect(isCompletePackage(complete)).toBe(true);
+      // 只有重量没有长宽高不算完整：回读无从逐边比对。
+      expect(isCompletePackage({ weightGrams: 650 })).toBe(false);
+      expect(resolveSnapshotPackage(complete, product)).toEqual(complete);
+    });
+
+    test("completes a missing snapshot package from the collected product", () => {
+      // 只有重量、没有长宽高也算缺项：单边不全会让回读无从比对。
+      expect(resolveSnapshotPackage({ weightGrams: 650 }, product)).toEqual({
+        weightGrams: 620,
+        dimensionsCm: { length: 28, width: 18, height: 11 },
+        volumeCubicCm: 5_544,
+        weightSource: "collected_product",
+        dimensionsSource: "collected_product",
+      });
+    });
+
+    test("falls back to the system default when the collection has none either", () => {
+      expect(resolveSnapshotPackage(undefined, collectedProduct([]))).toEqual({
+        weightGrams: 500,
+        dimensionsCm: { length: 25, width: 15, height: 10 },
+        volumeCubicCm: 3_750,
+        weightSource: "generated",
+        dimensionsSource: "generated",
+      });
     });
   });
 });
