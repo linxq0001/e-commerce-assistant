@@ -113,11 +113,30 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
         dependencies.adapters,
         decodeURIComponent(connectMatch[1]!),
         dependencies.now(),
+        dependencies.storeService,
       );
       recordPublishingOperation(database, "target_store_connection_checked", "target_store", result.storeId, {
         status: result.status,
       }, dependencies.now());
-      if (result.status === "needs_login") {
+      if (result.recovery) {
+        // SHEIN 店铺的连接由店铺服务拥有：这里只启动或复用它的恢复流程并立刻返回，
+        // 人工登录花多久、页面是否还开着都不影响它。需要人工处理的状态（打开了别的
+        // 店铺、代理不可用等）按稳定错误码返回给页面。
+        if (result.recovery.status === "waiting_login" || result.recovery.status === "connected") {
+          sendJson(response, 202, {
+            storeId: result.storeId,
+            status: result.status,
+            recovery: result.recovery,
+          });
+        } else {
+          sendProblem(response, requestProblem(
+            result.recovery.detailCode ?? result.recovery.status,
+            "The store connection recovery needs attention.",
+            409,
+            true,
+          ));
+        }
+      } else if (result.status === "needs_login") {
         sendProblem(response, requestProblem(
           "store_connection_needs_login",
           "Complete login in the visible browser.",
