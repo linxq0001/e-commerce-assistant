@@ -35,10 +35,18 @@ import type { PlatformDraftAiBoundary } from "./platform-draft-ai.js";
 import { processDraftCopyJobs } from "./draft-copy-job.js";
 import { createDraftCopyAi, type DraftCopyAiBoundary } from "./draft-copy-ai.js";
 import { readDraftCopyAiConfig } from "./draft-copy-ai-config.js";
+import { recoverAwaitingConnectionPublications } from "./store-connection-recovery.js";
+import {
+  createStoreServiceClient,
+  type StoreConnectionRecoveryBoundary,
+  type StoreServiceConnection,
+} from "./store-service-client.js";
 
 export interface PublishingWorkerOptions extends LocalWorkerOptions {
   adapters?: PublishingAdapters;
   collectionService?: CollectionServiceConnection;
+  /** 店铺连接恢复的权威来源；没配置时等待连接的任务不会被自动恢复。 */
+  storeService?: StoreServiceConnection | StoreConnectionRecoveryBoundary;
   now?: () => Date;
   pollIntervalMs?: number;
   categoryAi?: PlatformDraftAiBoundary;
@@ -69,6 +77,11 @@ export function createPublishingWorker(
   const draftCopyConfig = readDraftCopyAiConfig();
   const draftCopyMaxAttempts = draftCopyConfig?.maxAttempts;
   const draftCopyConcurrency = draftCopyConfig?.concurrency ?? 2;
+  const storeService = options.storeService
+    ? ("startConnectionRecovery" in options.storeService
+      ? options.storeService
+      : createStoreServiceClient(options.storeService))
+    : undefined;
   // 每个 worker 进程一个稳定的 claim owner，便于区分存活工作与被遗弃的工作。
   const claimOwner = `worker-${randomUUID()}`;
   let closed = false;
@@ -81,7 +94,16 @@ export function createPublishingWorker(
     running = true;
     try {
       const cycleNow = now();
-      if (await processPublicationBatch(database, options.dataDir, adapters, cycleNow, claimOwner)) return true;
+      // 连接恢复是业务关键路径：先让店铺服务确认登录并把原任务放回队列，
+      // 同一周期里的领取才能立刻从保留的当前步骤继续。
+      const recovered = storeService
+        ? await recoverAwaitingConnectionPublications({
+          database, boundary: storeService, now: cycleNow,
+        })
+        : false;
+      if (await processPublicationBatch(
+        database, options.dataDir, adapters, cycleNow, claimOwner,
+      )) return true;
       if (await processDraftCopyJobs(
         database, draftCopyAi, options.collectionService, cycleNow,
         draftCopyConcurrency, draftCopyMaxAttempts,
@@ -94,7 +116,8 @@ export function createPublishingWorker(
       )) return true;
       if (await processMediaColorBackfill(database, options.collectionService, options.dataDir, cycleNow)) return true;
       // 采集作业只由 Settings 页显式排队，启动时不会自动生成。
-      return await processCategoryCollectionJob(database, options.dataDir, adapters, cycleNow);
+      if (await processCategoryCollectionJob(database, options.dataDir, adapters, cycleNow)) return true;
+      return recovered;
     } finally { running = false; }
   };
   const polling = options.pollIntervalMs

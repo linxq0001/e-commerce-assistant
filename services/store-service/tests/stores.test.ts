@@ -234,6 +234,50 @@ describe("store service", () => {
     expect(items.find((store) => store.storeId === storeId)?.connectionStatus).toBe("connected");
   });
 
+  test("marks a connected store as needing login when a publication step loses its session", async () => {
+    const cloak = {
+      ...adapter(),
+      runPublicationStep: vi.fn(async () => ({
+        state: "connection_required" as const,
+        verified: false as const,
+        reason: "The SHEIN store session needs login.",
+      })),
+    };
+    const baseUrl = await startService(cloak);
+    const created = await request(baseUrl, "/v1/stores", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "lost-login" },
+      body: JSON.stringify({
+        name: "女鞋-失效店", platform: "shein-us-marketplace", platformStoreId: "GS10006",
+      }),
+    });
+    const { storeId } = await created.json() as { storeId: string };
+    expect((await request(baseUrl, `/v1/stores/${storeId}/connect`, { method: "POST" })).status).toBe(200);
+
+    const step = await request(baseUrl, `/v1/stores/${storeId}/publication-steps/editor_binding`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        attemptId: "attempt-login",
+        revisionId: "revision-login",
+        productCode: "PRODUCT-LOGIN",
+        categoryId: "2859",
+        content: {},
+        submissionMode: "manual",
+      }),
+    });
+    expect(await step.json()).toMatchObject({
+      state: "connection_required",
+      reason: "The SHEIN store session needs login.",
+    });
+
+    const listed = await request(baseUrl, "/v1/stores");
+    const { items } = await listed.json() as {
+      items: Array<{ storeId: string; connectionStatus: string }>;
+    };
+    expect(items.find((store) => store.storeId === storeId)?.connectionStatus).toBe("needs_login");
+  });
+
   test("rejects an unsupported connection status and an unknown store", async () => {
     const baseUrl = await startService(adapter());
     const created = await request(baseUrl, "/v1/stores", {
@@ -446,6 +490,13 @@ describe("store service", () => {
       if (script.includes("data-commerce-assistant-tab")) {
         return pageResponse({ found: true, active: true }, targetId);
       }
+      // 媒体表必须按颜色身份可读：上传前先定位行，再回读槽位数量。
+      if (script.includes("#media_info")) {
+        return pageResponse({
+          state: "read",
+          rows: [{ color: "米白色", counts: [0, 0, 0, 1, 1] }],
+        }, targetId);
+      }
       if (script.includes("attachedMedia")) return pageResponse({ attachedMedia: [] }, targetId);
       return pageResponse({}, targetId);
     });
@@ -476,7 +527,13 @@ describe("store service", () => {
       revisionId: `revision-${index}`,
       productCode: `PRODUCT-${index}`,
       categoryId: "2859",
-      content: { media: [{ assetRef: `/data/product-${index}.jpg` }] },
+      content: {
+        variantAxes: [{
+          axisCode: "color",
+          values: [{ valueId: `color-${index}`, sourceLabel: "米白色" }],
+        }],
+        media: [{ assetRef: `/data/product-${index}.jpg`, colorValueId: `color-${index}`, sourceRole: "sku" }],
+      },
       submissionMode: "manual",
     });
     for (const index of [0, 1]) {
@@ -512,10 +569,11 @@ describe("store service", () => {
         body: JSON.stringify(stepBody(1)),
       },
     );
-    expect(await secondUpload.json()).toMatchObject({
-      state: "mismatch",
-      mismatches: ["media:slot-order-and-crop-verification-required"],
-    });
+    // 闸门释放后第二个店铺的上传确实执行了（mock 不模拟页面的裁剪弹窗，
+    // 所以这里只断言不再是「尚未实现」的占位缺口）。
+    const secondBody = await secondUpload.json() as { state: string; mismatches?: string[] };
+    expect(secondBody.state).toBe("mismatch");
+    expect(JSON.stringify(secondBody)).not.toContain("slot-order-and-crop-verification-required");
     expect(uploadCount).toBe(2);
 
     const expired = await request(

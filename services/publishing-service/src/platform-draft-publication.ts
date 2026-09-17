@@ -319,12 +319,17 @@ export async function publishPlatformDraft(
     try {
       validatePlatformDraftStore(database, draft.platform, storeId);
       assertPublicationEligible(database, draft, storeId);
-      // 缓存规则仅用于构建店铺快照；打开编辑页前不执行草稿预检。
+      // 最终确认只做数据库内的编排：平台规则必须在预检阶段读完并缓存。
+      // 这里读平台页面会把任务创建挂到浏览器响应时间上，也绕过运营人员的预检复核。
       const cachedRules = database.prepare(`
         SELECT 1 FROM platform_rule_versions WHERE store_id = ? AND category_id = ? LIMIT 1
       `).get(storeId, draft.content.categoryId);
       if (!cachedRules) {
-        await readTargetStoreRules(database, dataDir, adapters, storeId, draft.content.categoryId, now);
+        throw new PublishingRequestError(
+          "preflight_required",
+          "Run store preflight for this draft before confirming the publication.",
+          409,
+        );
       }
       const dispatched = await dispatchPlatformProduct(
         database,

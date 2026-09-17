@@ -19,7 +19,6 @@ import {
   type PublicationStep,
 } from "@commerce/publishing-contracts";
 import type { BrowserActionResult, BrowserBinding } from "./publishing-browser.js";
-
 export type { PublicationStep } from "@commerce/publishing-contracts";
 
 /**
@@ -504,7 +503,7 @@ export function publicationConcurrency(): number {
   return initialPublicationConcurrency;
 }
 
-function claimLeaseMs(): number {
+export function claimLeaseMs(): number {
   return positiveNumberFromEnv("PUBLICATION_CLAIM_LEASE_MS", claimLeaseDefaultMs);
 }
 
@@ -805,6 +804,20 @@ async function runDurableBrowserStep(
     recordStepWait(database, context, step, result, "waiting_for_provider_switch", now);
     return true;
   }
+  // 命令超时是外部资源的可重试等待：保留当前步骤，退避后从页面已落位结果继续。
+  if (result.state === "resource_timeout") {
+    onRelease(defer(now, "waiting_for_upload_dialog"));
+    recordStepWait(database, context, step, result, "waiting_for_upload_dialog", now);
+    return true;
+  }
+  // 有界的媒体进度单元：这一步确实完成了一个文件，但整个步骤还没完成。
+  // 保持当前步骤并立刻重新排队，让长任务在调度台持续有可见进展。
+  if (result.state === "progressed") {
+    recordStepProgress(database, context, step, result, now);
+    setAttemptStatus(database, attemptId, "queued", null);
+    onRelease({ executionState: null, nextAttemptAt: null });
+    return true;
+  }
   if (result.state === "authorization_required" && result.challenge) {
     saveBrowserChallenge(database, attemptId, result.challenge);
     recordPublishingOperation(
@@ -938,6 +951,24 @@ function recordStepWait(
     step,
     executionState,
     reason: result.reason ?? "The browser resource is busy.",
+    identity: executionIdentity(context, step, result),
+  }, now);
+}
+
+/**
+ * 媒体上传按「一个文件」推进：每个成功进度都留一条操作记录，
+ * 调度台的最近进展时间和原因因此能反映当前颜色与槽位。
+ */
+function recordStepProgress(
+  database: DatabaseSync,
+  context: AttemptContext,
+  step: PublicationStep,
+  result: BrowserActionResult,
+  now: Date,
+): void {
+  recordPublishingOperation(database, "publication_step_progress", "publication_attempt", context.attemptId, {
+    step,
+    reason: result.reason ?? "The step advanced one file.",
     identity: executionIdentity(context, step, result),
   }, now);
 }
@@ -1176,6 +1207,7 @@ function setAttemptStatus(
   status: string,
   reason?: string | null,
 ): void {
+  if (status === "awaiting_connection") markAttemptStoreNeedsLogin(database, attemptId);
   if (reason === undefined) {
     database.prepare(`UPDATE publication_attempts SET status = ? WHERE attempt_id = ?`)
       .run(status, attemptId);
@@ -1234,6 +1266,7 @@ interface AttemptContext {
   storeId: string;
   submissionMode: string;
   platformProductId: string | null;
+  sourceProductId: string;
   submittedAt: string | null;
   platform: TargetPlatform;
   platformStoreId: string;
@@ -1257,6 +1290,7 @@ function getAttemptContext(database: DatabaseSync, attemptId: string): AttemptCo
       s.platform, s.platform_store_id AS platformStoreId,
       s.connection_status AS connectionStatus,
       t.category_id AS categoryId, r.content_json AS contentJson,
+      t.source_product_id AS sourceProductId,
       a.browser_challenge_id AS browserChallengeId,
       a.browser_challenge_expires_at AS browserChallengeExpiresAt,
       a.binding_external_store_id AS bindingExternalStoreId,
@@ -1273,6 +1307,7 @@ function getAttemptContext(database: DatabaseSync, attemptId: string): AttemptCo
     platformProductId: string | null; submittedAt: string | null;
     platform: TargetPlatform; platformStoreId: string; connectionStatus: string;
     categoryId: string; contentJson: string;
+    sourceProductId: string;
     browserChallengeId: string | null; browserChallengeExpiresAt: string | null;
     bindingExternalStoreId: string | null; bindingTargetId: string | null;
   } | undefined;
@@ -1353,6 +1388,7 @@ function clearBrowserChallenge(
   status: string,
   reason?: string,
 ) {
+  if (status === "awaiting_connection") markAttemptStoreNeedsLogin(database, attemptId);
   database.prepare(`
     UPDATE publication_attempts SET status = ?, platform_reason = ?,
       browser_challenge_id = NULL, browser_challenge_kind = NULL,
@@ -1360,6 +1396,15 @@ function clearBrowserChallenge(
       browser_challenge_expires_at = NULL
     WHERE attempt_id = ?
   `).run(status, reason ?? null, attemptId);
+}
+
+function markAttemptStoreNeedsLogin(database: DatabaseSync, attemptId: string): void {
+  database.prepare(`
+    UPDATE target_stores SET connection_status = 'needs_login'
+    WHERE store_id = (
+      SELECT store_id FROM publication_attempts WHERE attempt_id = ?
+    )
+  `).run(attemptId);
 }
 
 function applyBrowserActionResult(

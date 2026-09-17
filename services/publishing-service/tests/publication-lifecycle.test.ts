@@ -5,6 +5,7 @@ import {
   closePublicationFixtures,
   confirmDraft,
   createReadyDraft,
+  durableStepAdapter,
   readyDraft,
   readyPlatformDraft,
   recordingAdapter,
@@ -372,16 +373,13 @@ describe("publication lifecycle", () => {
       platformReason: "The open SHEIN session belongs to a different store.",
     })]);
 
-    // 这家店铺的发布在会话建立前就中断过，重试时必须还能重新开始，而不是被旧尝试永久拦住。
-    const retry = await request(harness.baseUrl, `/v1/platform-drafts/${platformProductId}/publish`, {
-      method: "POST", headers: { "content-type": "application/json", "idempotency-key": "stalled-retry" },
-      body: JSON.stringify({ confirmed: true, revisionId, storeIds: [storeId] }),
-    });
-    expect(retry.status).toBe(202);
-    const retried = (await retry.json() as { items: Array<{ storeId: string; ok: boolean; attemptId?: string }> }).items[0]!;
-    expect(retried).toMatchObject({ storeId, ok: true, attemptId: expect.any(String) });
-    // 同一次发布复用原来的尝试，重新排队后由 worker 继续，不再重复建一条记录。
-    expect(retried.attemptId).toBe(stalled[0]!.attemptId);
+    // 重新连接本身就恢复原任务，不要求运营人员再发起一次发布，也不新建尝试。
+    const reconnected = await request(
+      harness.baseUrl,
+      `/v1/target-stores/${storeId}/connect`,
+      { method: "POST" },
+    );
+    expect(reconnected.status).toBe(200);
     expect(await attempts()).toEqual([expect.objectContaining({ status: "queued", platformReason: null })]);
 
     await harness.worker.runUntilIdle();
@@ -390,6 +388,68 @@ describe("publication lifecycle", () => {
       attemptId: stalled[0]!.attemptId,
       status: "awaiting_manual_submit",
     })]);
+  });
+
+  test("automatically resumes the same publication after the store logs back in", async () => {
+    const adapter: PublishingPlatformAdapter = {
+      platform: "aliexpress-global",
+      connect: vi.fn(async () => "connected" as const),
+      readRules: vi.fn(async () => ({
+        parserVersion: "fixture-1",
+        categories: [{ id: "necklaces", label: "Necklaces" }],
+        fields: [{ id: "brand", required: true, options: ["no-brand"] }],
+      })),
+      fillAndVerify: vi.fn()
+        .mockResolvedValueOnce({
+          verified: false as const,
+          state: "connection_required" as const,
+          reason: "The SHEIN store session needs login.",
+        })
+        .mockResolvedValue({ verified: true as const }),
+      submit: vi.fn(async () => ({ state: "platform_processing" as const })),
+      syncStatus: vi.fn(async () => ({ state: "not_found" as const })),
+    };
+    const harness = await startHarness(adapter);
+    const { storeId, platformProductId, revisionId } = await readyPlatformDraft(
+      harness.baseUrl,
+      "login-resume",
+    );
+    const published = await request(
+      harness.baseUrl,
+      `/v1/platform-drafts/${platformProductId}/publish`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": "login-resume" },
+        body: JSON.stringify({ confirmed: true, revisionId, storeIds: [storeId] }),
+      },
+    );
+    const attemptId = (await published.json() as {
+      items: Array<{ attemptId: string }>;
+    }).items[0]!.attemptId;
+
+    await harness.worker.runUntilIdle();
+    expect(await (await request(harness.baseUrl, `/v1/publication-attempts/${attemptId}`)).json())
+      .toMatchObject({
+        attemptId,
+        status: "awaiting_connection",
+        platformReason: "The SHEIN store session needs login.",
+      });
+    expect(await (await request(harness.baseUrl, "/v1/target-stores")).json())
+      .toMatchObject({ items: [expect.objectContaining({ storeId, connectionStatus: "needs_login" })] });
+
+    const reconnected = await request(
+      harness.baseUrl,
+      `/v1/target-stores/${storeId}/connect`,
+      { method: "POST" },
+    );
+    expect(reconnected.status).toBe(200);
+    expect(await (await request(harness.baseUrl, `/v1/publication-attempts/${attemptId}`)).json())
+      .toMatchObject({ attemptId, status: "queued", platformReason: null });
+
+    await harness.worker.runUntilIdle();
+    expect(await (await request(harness.baseUrl, `/v1/publication-attempts/${attemptId}`)).json())
+      .toMatchObject({ attemptId, status: "awaiting_manual_submit" });
+    expect(adapter.fillAndVerify).toHaveBeenCalledTimes(2);
   });
 
   test("requeues a failed attempt instead of reporting a started publication that never runs", async () => {
@@ -540,6 +600,84 @@ describe("publication lifecycle", () => {
       executionState: "waiting_for_provider_switch",
       lockedBy: null,
     });
+  });
+
+  test("keeps the media step queued while bounded upload units advance one file at a time", async () => {
+    const { adapter } = durableStepAdapter();
+    const baseStep = adapter.runPublicationStep!;
+    adapter.runPublicationStep = vi.fn(async (input: Parameters<typeof baseStep>[0]) =>
+      input.step === "media_upload"
+        ? {
+          state: "progressed" as const,
+          verified: false as const,
+          reason: "media:progressed:color-1:detail:2/3:cream.jpg",
+        }
+        : await baseStep(input));
+    const harness = await startHarness(adapter);
+    const { draftId } = await readyDraft(harness.baseUrl, "media-progress");
+    const attemptId = await confirmDraft(harness.baseUrl, draftId, "media-progress");
+
+    // editor_binding → … → sales_package_data 之后进入媒体步骤。
+    for (let cycle = 0; cycle < 6; cycle += 1) await harness.worker.runOnce();
+
+    // 有界进度单元结束时步骤未完成：保持当前步骤、立刻重新排队，不写成等待也不写成完成。
+    expect(await attempt(harness.baseUrl, attemptId)).toMatchObject({
+      status: "queued",
+      executionState: null,
+      currentStep: "media_upload",
+      nextAttemptAt: null,
+      lockedBy: null,
+    });
+    const tasks = await (await request(harness.baseUrl, "/v1/publication-tasks")).json() as {
+      items: Array<{
+        attemptId: string;
+        currentStep: string | null;
+        steps: Array<{ step: string; status: string }>;
+        events: Array<{ action: string; reason?: string }>;
+      }>;
+    };
+    const task = tasks.items.find((item) => item.attemptId === attemptId)!;
+    expect(task.currentStep).toBe("media_upload");
+    // 每个成功进度都留在调度台可见的进展记录里，包含具体颜色和槽位。
+    expect(task.events.some((event) =>
+      event.action === "publication_step_progress"
+      && event.reason === "media:progressed:color-1:detail:2/3:cream.jpg")).toBe(true);
+    expect(task.steps.find((step) => step.step === "media_upload")?.status).not.toBe("completed");
+  });
+
+  test("backs off when a browser command times out instead of leaving the task stuck", async () => {
+    let clock = new Date("2026-09-14T10:00:00.000Z");
+    const { adapter } = durableStepAdapter();
+    const baseStep = adapter.runPublicationStep!;
+    adapter.runPublicationStep = vi.fn(async (input: Parameters<typeof baseStep>[0]) =>
+      input.step === "media_upload"
+        ? {
+          state: "resource_timeout" as const,
+          verified: false as const,
+          reason: "media:timeout:color-1:detail:upload",
+        }
+        : await baseStep(input));
+    const harness = await startHarness(adapter, { now: () => clock });
+    const { draftId } = await readyDraft(harness.baseUrl, "media-timeout");
+    const attemptId = await confirmDraft(harness.baseUrl, draftId, "media-timeout");
+
+    for (let cycle = 0; cycle < 6; cycle += 1) await harness.worker.runOnce();
+    const deferred = await attempt(harness.baseUrl, attemptId);
+    expect(deferred).toMatchObject({
+      status: "queued",
+      executionState: "waiting_for_upload_dialog",
+      currentStep: "media_upload",
+      lockedBy: null,
+    });
+    expect(deferred.nextAttemptAt).toEqual(expect.any(String));
+    // 超时会退避，不空转重试。
+    const callsBefore = (adapter.runPublicationStep as ReturnType<typeof vi.fn>).mock.calls.length;
+    await harness.worker.runOnce();
+    expect((adapter.runPublicationStep as ReturnType<typeof vi.fn>).mock.calls.length).toBe(callsBefore);
+
+    clock = new Date(clock.getTime() + 6_000);
+    await harness.worker.runOnce();
+    expect((adapter.runPublicationStep as ReturnType<typeof vi.fn>).mock.calls.length).toBe(callsBefore + 1);
   });
 
   test("releases the store claim on every exit path", async () => {
@@ -873,4 +1011,222 @@ describe("publication lifecycle", () => {
     });
     expect(JSON.stringify(body)).not.toContain("must-not-leak");
   });
+
+  test("keeps the collected packaging source when a store draft resubmits the same values", async () => {
+    const harness = await startHarness(recordingAdapter());
+    const { storeId } = await readyDraft(harness.baseUrl, "package-keep");
+    // 采集端逐 SKU 的件重尺（43 码 890 g、40 × 30 × 16 cm）才是这份草稿的权威包装值。
+    const draftId = await createReadyDraft(harness.baseUrl, storeId, "sku-package-product", "package-keep-2");
+    const [revision] = await draftRevisions(harness.baseUrl, draftId);
+    expect(revision!.content.package).toEqual({
+      weightGrams: 890,
+      dimensionsCm: { length: 40, width: 30, height: 16 },
+      volumeCubicCm: 19_200,
+      weightSource: "collected_product",
+      dimensionsSource: "collected_product",
+    });
+
+    // 表单原样回传：来源不能被改写成人工值。
+    const resubmitted = await saveDraftRevision(harness.baseUrl, draftId, {
+      ...revision!.content,
+      title: { value: "Renamed necklace", source: "manual" },
+    });
+    expect(resubmitted.content.package).toMatchObject({
+      weightGrams: 890,
+      weightSource: "collected_product",
+      dimensionsSource: "collected_product",
+    });
+
+    // 只有真正改过的那一项才标成人工值，未改动的长宽高仍保留采集来源。
+    const edited = await saveDraftRevision(harness.baseUrl, draftId, {
+      ...resubmitted.content,
+      package: { ...resubmitted.content.package, weightGrams: 620 },
+    });
+    expect(edited.content.package).toMatchObject({
+      weightGrams: 620,
+      dimensionsCm: { length: 40, width: 30, height: 16 },
+      weightSource: "manual",
+      dimensionsSource: "collected_product",
+    });
+  });
+
+  test("keeps the generated packaging source when a platform draft resubmits the same defaults", async () => {
+    const harness = await startHarness(recordingAdapter());
+    const target = await readyPlatformDraft(harness.baseUrl, "package-source");
+    const before = await platformDraft(harness.baseUrl, target.platformProductId);
+    expect(before.content.package).toMatchObject({
+      weightGrams: 500,
+      dimensionsCm: { length: 25, width: 15, height: 10 },
+      weightSource: "generated",
+      dimensionsSource: "generated",
+    });
+
+    const resubmitted = await savePlatformDraftRevision(harness.baseUrl, target.platformProductId, {
+      ...before.content,
+      title: { value: "Renamed necklace", source: "manual" },
+    });
+    expect(resubmitted.content.package).toMatchObject({
+      weightSource: "generated",
+      dimensionsSource: "generated",
+    });
+
+    const edited = await savePlatformDraftRevision(harness.baseUrl, target.platformProductId, {
+      ...resubmitted.content,
+      package: {
+        ...resubmitted.content.package,
+        weightGrams: 620,
+        dimensionsCm: { length: 28, width: 18, height: 11 },
+      },
+    });
+    expect(edited.content.package).toMatchObject({
+      weightGrams: 620,
+      dimensionsCm: { length: 28, width: 18, height: 11 },
+      volumeCubicCm: 5_544,
+      weightSource: "manual",
+      dimensionsSource: "manual",
+    });
+  });
+
+  test("refuses to confirm the publication instead of reading the platform during confirmation", async () => {
+    const adapter = recordingAdapter();
+    const harness = await startHarness(adapter);
+    const target = await readyPlatformDraft(harness.baseUrl, "confirm-preflight");
+    const draft = await platformDraft(harness.baseUrl, target.platformProductId);
+    // 换成这家店铺还没有缓存过规则的类目：预检没跑过就不能确认。
+    const changed = await savePlatformDraftRevision(harness.baseUrl, target.platformProductId, {
+      ...draft.content,
+      categoryId: "boots",
+    });
+    const rulesReads = (adapter.readRules as ReturnType<typeof vi.fn>).mock.calls.length;
+
+    const response = await request(
+      harness.baseUrl,
+      `/v1/platform-drafts/${target.platformProductId}/publish`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": "confirm-preflight-1" },
+        body: JSON.stringify({
+          confirmed: true, revisionId: changed.revisionId, storeIds: [target.storeId],
+        }),
+      },
+    );
+
+    expect(response.status).toBe(202);
+    const body = await response.json() as { items: Array<Record<string, unknown>> };
+    expect(body.items[0]).toMatchObject({ ok: false, code: "preflight_required" });
+    // 最终确认只做数据库编排：平台规则必须在预检阶段就绪。
+    expect((adapter.readRules as ReturnType<typeof vi.fn>).mock.calls.length).toBe(rulesReads);
+  });
+
+  test("publishes the collected packaging values the confirmed draft revision already binds", async () => {
+    const contents: Array<Record<string, unknown>> = [];
+    const adapter: PublishingPlatformAdapter = {
+      platform: "aliexpress-global",
+      connect: vi.fn(async () => "connected" as const),
+      readRules: vi.fn(async () => rules()),
+      fillAndVerify: vi.fn(async (input: Parameters<PublishingPlatformAdapter["fillAndVerify"]>[0]) => {
+        contents.push(input.content as Record<string, unknown>);
+        return { verified: true as const };
+      }),
+      submit: vi.fn(async () => ({ state: "platform_processing" as const })),
+      syncStatus: vi.fn(async () => ({ state: "not_found" as const })),
+    };
+    const harness = await startHarness(adapter, { withCollectionService: true });
+    const store = await request(harness.baseUrl, "/v1/target-stores", {
+      method: "POST", headers: { "content-type": "application/json", "idempotency-key": "store-package-enrich" },
+      body: JSON.stringify({ name: "store-package-enrich", platform: "aliexpress-global" }),
+    });
+    const { storeId } = await store.json() as { storeId: string };
+    await request(harness.baseUrl, `/v1/target-stores/${storeId}/connect`, { method: "POST" });
+    await request(harness.baseUrl, `/v1/target-stores/${storeId}/rules`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ categoryId: "necklaces" }),
+    });
+    await request(harness.baseUrl, `/v1/target-stores/${storeId}/defaults`, {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        shipFrom: "US", warehouse: "default", currency: "USD",
+        logisticsTemplate: "standard", serviceTemplate: "standard",
+      }),
+    });
+    // createReadyDraft 的修订体只带标题、价格等字段：包装值必须来自草稿本身，
+    // 而不是 worker 在执行阶段临时补一个运营人员没确认过的值。
+    const draftId = await createReadyDraft(harness.baseUrl, storeId, "sku-package-product", "package-enrich");
+    const draft = await (await request(harness.baseUrl, `/v1/drafts/${draftId}`)).json() as {
+      revision: { content: { package?: unknown } };
+    };
+    expect(draft.revision.content.package).toEqual({
+      weightGrams: 890,
+      dimensionsCm: { length: 40, width: 30, height: 16 },
+      volumeCubicCm: 19_200,
+      weightSource: "collected_product",
+      dimensionsSource: "collected_product",
+    });
+
+    await confirmDraft(harness.baseUrl, draftId, "package-enrich");
+    await harness.worker.runUntilIdle();
+
+    expect(contents[0]?.package).toEqual({
+      weightGrams: 890,
+      dimensionsCm: { length: 40, width: 30, height: 16 },
+      volumeCubicCm: 19200,
+      weightSource: "collected_product",
+      dimensionsSource: "collected_product",
+    });
+  });
 });
+
+/** 草稿修订体的最小形状：能原样回传，也能读出绑定的包装值。 */
+type DraftRevision = {
+  revisionId: string;
+  content: Record<string, unknown> & { package?: Record<string, unknown> };
+};
+
+/** 店铺草稿的修订列表，用来读当前绑定的包装值与来源。 */
+async function draftRevisions(
+  baseUrl: string,
+  draftId: string,
+): Promise<DraftRevision[]> {
+  const response = await request(baseUrl, `/v1/drafts/${draftId}/revisions`);
+  expect(response.status).toBe(200);
+  const body = await response.json() as { items: DraftRevision[] };
+  return body.items;
+}
+
+async function saveDraftRevision(
+  baseUrl: string,
+  draftId: string,
+  content: Record<string, unknown>,
+): Promise<DraftRevision> {
+  const response = await request(baseUrl, `/v1/drafts/${draftId}/revisions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(content),
+  });
+  expect(response.status).toBe(201);
+  const [revision] = await draftRevisions(baseUrl, draftId);
+  return revision!;
+}
+
+async function platformDraft(
+  baseUrl: string,
+  platformProductId: string,
+): Promise<DraftRevision> {
+  const response = await request(baseUrl, `/v1/platform-drafts/${platformProductId}`);
+  expect(response.status).toBe(200);
+  return await response.json() as DraftRevision;
+}
+
+async function savePlatformDraftRevision(
+  baseUrl: string,
+  platformProductId: string,
+  content: Record<string, unknown>,
+): Promise<DraftRevision> {
+  const response = await request(baseUrl, `/v1/platform-drafts/${platformProductId}/revisions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(content),
+  });
+  expect(response.status).toBe(201);
+  return await platformDraft(baseUrl, platformProductId);
+}

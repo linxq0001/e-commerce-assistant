@@ -87,6 +87,7 @@ export interface BrowserActionResult {
   verified: boolean;
   state?: "verified" | "mismatch" | "identity_mismatch" | "connection_required" |
     "authorization_required" | "result_unknown" | "upload_busy" | "provider_busy" |
+    "resource_timeout" | "progressed" |
     "platform_processing" | "published" | "rejected" | "not_found";
   mismatches?: string[];
   reason?: string;

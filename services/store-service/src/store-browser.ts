@@ -48,6 +48,8 @@ export type BrowserActionResult = (
   | { state: "connection_required"; verified: false; reason: string }
   | { state: "authorization_required"; verified: false; challenge: BrowserChallenge }
   | { state: "upload_busy"; verified: false; reason: string }
+  | { state: "resource_timeout"; verified: false; reason: string }
+  | { state: "progressed"; verified: false; reason: string }
   | { state: "result_unknown"; verified: false; reason: string }
   | {
     state: "platform_processing" | "published" | "rejected" | "not_found";
@@ -141,6 +143,11 @@ export interface StoreBrowserSessions {
 
 export interface ManagedStoreBrowser {
   connect(input: StoreBrowserInput): Promise<"connected" | "needs_login" | "store_mismatch">;
+  /**
+   * 短时身份检查：只读当前店铺窗口的登录态与平台店铺身份，不等待人工登录。
+   * 连接恢复流程按周期调用它，所以实现不能长时间阻塞，也不能把用户正在操作的页面导航走。
+   */
+  checkConnection?(input: StoreBrowserInput): Promise<StoreConnectionCheck>;
   openPublishingPage(input: StoreBrowserInput & { title: string }): Promise<{ verified: boolean; mismatches?: string[] }>;
   listExternalStores?(): Promise<Array<{ externalStoreId: string; name: string }>>;
   readRules?(input: StoreBrowserInput & {
@@ -207,6 +214,12 @@ export interface StoreBrowserInput {
   externalStoreName?: string;
 }
 
+/**
+ * 短时连接检查的结果。`unavailable` 表示窗口或代理当前不可达，
+ * 它不是登录失效，恢复流程会把它转成需要处理而不是继续空等。
+ */
+export type StoreConnectionCheck = "connected" | "needs_login" | "store_mismatch" | "unavailable";
+
 interface ActiveSession { context: BrowserContext; profileDirectory: string }
 
 export function createCloakStoreBrowserSessions(): StoreBrowserSessions {
@@ -226,6 +239,21 @@ export function createSheinStoreAdapter(browserSessions: StoreBrowserSessions): 
   const activeSessions = new Map<string, ActiveSession>();
   const verifiedAttempts = new Map<string, { page: Page; content: unknown }>();
   return {
+    checkConnection: async (input) => {
+      const context = await activeContext(activeSessions, browserSessions, input);
+      const page = context.pages()[0] ?? await context.newPage();
+      // 窗口可能正停在用户正在操作的登录页；只有完全没打开过卖家页面时才导航，
+      // 否则会把验证码或密码输入打断。
+      if (!isSellerHostname(safeHostname(page.url()))) {
+        try {
+          await page.goto(sheinSellerLoginUrl, { waitUntil: "domcontentloaded" });
+        } catch {
+          return "unavailable";
+        }
+      }
+      await page.bringToFront();
+      return await expectedStoreStatus(page, input.platformStoreId);
+    },
     connect: async (input) => {
       const context = await activeContext(activeSessions, browserSessions, input);
       const page = context.pages()[0] ?? await context.newPage();
@@ -898,6 +926,21 @@ async function expectedStoreStatus(page: Page, platformStoreId: string): Promise
   const bodyText = await page.locator("body").innerText().catch(() => "");
   if (bodyText.includes(platformStoreId)) return "connected";
   return hostname === "www.geiwohuo.com" || hostname.endsWith(".sheincorp.cn") ? "store_mismatch" : "needs_login";
+}
+
+function safeHostname(value: string): string {
+  try {
+    return new URL(value).hostname;
+  } catch {
+    return "";
+  }
+}
+
+/** 卖家中心可能运行在多个域名下；只要还停在其中一个就不该重新导航。 */
+function isSellerHostname(hostname: string): boolean {
+  return hostname === "sso.geiwohuo.com" || hostname === "www.geiwohuo.com" ||
+    hostname === "sellerhub.shein.com" || hostname.endsWith(".sheincorp.cn") ||
+    hostname.endsWith(".shein.com");
 }
 
 function showPublishingNotice(input: { platformStoreId: string; title: string }): void {

@@ -220,7 +220,12 @@ export function PlatformDraftBatchDialog({
           </p> : null}
         </> : null}
 
-        {stage !== "review" ? <BatchMatrix drafts={drafts} stores={stores} results={results} /> : null}
+        {stage !== "review" ? <BatchMatrix
+          drafts={drafts}
+          stores={stores}
+          results={results}
+          stage={stage === "done" ? "done" : "preflight"}
+        /> : null}
 
         {stage === "done" && summary ? <p role="status" className="mt-4 rounded-xl bg-[var(--garden-leaf)]/25 p-3 text-sm text-[var(--garden-leaf-ink)]">
           已启动 {summary.started} 个发布任务，未启动 {summary.blocked} 个。
@@ -264,10 +269,13 @@ export function BatchMatrix({
   drafts,
   stores,
   results,
+  stage = "preflight",
 }: {
   drafts: BatchDraft[];
   stores: BatchStore[];
   results: BatchItem[];
+  /** done 表示这次调用已经过了明确确认，单元格可以直接给出发布尝试标识。 */
+  stage?: "preflight" | "done";
 }) {
   const byCombination = useMemo(
     () => new Map(results.map((item) => [`${item.draftId}|${item.storeId}`, item])),
@@ -292,7 +300,16 @@ export function BatchMatrix({
               const item = byCombination.get(`${draft.draftId}|${store.storeId}`);
               return <td key={store.storeId} className="px-3 py-3">
                 {!item ? <span className="garden-caption text-[var(--garden-muted)]">未检查</span> : item.ok ? (
-                  <span className="garden-caption rounded-full bg-[var(--garden-leaf)]/25 px-2.5 py-1 text-[var(--garden-leaf-ink)]">可发布</span>
+                  <span className="block">
+                    <span className="garden-caption rounded-full bg-[var(--garden-leaf)]/25 px-2.5 py-1 text-[var(--garden-leaf-ink)]">
+                      {stage === "done" && item.attemptId ? "已启动" : "可发布"}
+                    </span>
+                    {/* 发布尝试是“已启动”的唯一凭据：没有任务标识就不宣称启动成功。 */}
+                    {stage === "done" && item.attemptId ? <span className="mt-1 flex flex-col gap-1">
+                      <span className="garden-caption block font-mono text-[var(--garden-muted)]">{item.attemptId}</span>
+                      <Link href="/publishing" className={matrixLinkClass}>发布调度台</Link>
+                    </span> : null}
+                  </span>
                 ) : <span className="block">
                   <span className="garden-caption rounded-full bg-[var(--garden-lilac)] px-2.5 py-1 text-[var(--garden-muted)]">
                     {publicationFailureLabel(item.code)}

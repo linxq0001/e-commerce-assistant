@@ -87,6 +87,32 @@ describe("batch publishing dialog", () => {
     expect(html).toContain("/publishing/drafts/draft-2");
     expect(html).toContain('href="/stores"');
   });
+
+  test("claims a task started only when the server returned a publication attempt", () => {
+    const preflight = renderToStaticMarkup(<BatchMatrix
+      drafts={[drafts[0]!]}
+      stores={[stores[0]!]}
+      results={[
+        { draftId: "draft-1", revisionId: "revision-1", storeId: "store-a", ok: true, issues: [] },
+      ]}
+    />);
+    // 预检通过只说明可以发布：这一刻还没有发布尝试。
+    expect(preflight).toContain("可发布");
+    expect(preflight).not.toContain("已启动");
+
+    const published = renderToStaticMarkup(<BatchMatrix
+      drafts={[drafts[0]!]}
+      stores={[stores[0]!]}
+      stage="done"
+      results={[{
+        draftId: "draft-1", revisionId: "revision-1", storeId: "store-a",
+        ok: true, issues: [], attemptId: "attempt-1",
+      }]}
+    />);
+    expect(published).toContain("已启动");
+    expect(published).toContain("attempt-1");
+    expect(published).toContain('href="/publishing"');
+  });
 });
 
 describe("draft copy states", () => {

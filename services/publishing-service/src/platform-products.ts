@@ -35,6 +35,12 @@ import { getDraft, saveStoreSnapshotRevision } from "./publishing-drafts.js";
 import type { DraftContent } from "./publishing-draft-readiness.js";
 import { PublishingRequestError } from "./target-store.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
+import {
+  defaultPackage,
+  normalizePackageSnapshot,
+  resolvePackage,
+  type ResolvedPackage,
+} from "./package-field-defaults.js";
 
 // 新草稿直接带上可发布的默认售价与库存，商家按实际采购价和备货再调整。
 const defaultSkuPrice = "99";
@@ -95,6 +101,8 @@ export type PlatformProductContent = {
     selections?: Array<{ axisCode: string; valueId: string }>;
   }>;
   media: PlatformProductMedia[];
+  /** 商品级包装数据：发布时按同一组数值填进每个 SKU 的包装字段。 */
+  package?: ResolvedPackage;
   mediaClassification?: MediaClassification;
   /** 按 SKC 生成的方块图/色块图；店铺上传优先用它们填方形图和色块图槽位。 */
   generatedSkcMedia?: GeneratedSkcMedia;
@@ -651,6 +659,7 @@ function initialContent(
       selections: sku.selections ?? [],
     })),
     media: classifiedMedia(product, result),
+    package: resolvePackage(product),
     mediaClassification: result.classification,
     ...(generatedSkcMedia ? { generatedSkcMedia } : {}),
   };
@@ -790,6 +799,11 @@ function normalizeContent(value: unknown, current: PlatformProductContent): Plat
       }]];
     }))
     : current.dynamicFields;
+  // 人工改过的件重尺写进商品级包装数据；原样回传不改变字段来源，空提交也不清掉已有值。
+  const packageContent = normalizePackageSnapshot(
+    candidate.package,
+    current.package ?? defaultPackage(),
+  );
   const productCode = candidate.productCode && typeof candidate.productCode.value === "string"
     ? {
         value: candidate.productCode.value.trim(),
@@ -821,6 +835,7 @@ function normalizeContent(value: unknown, current: PlatformProductContent): Plat
     ...(categoryResolution ? { categoryResolution } : {}),
     dynamicFields,
     media,
+    ...(packageContent ? { package: packageContent } : {}),
     ...(variantAxes ? { variantAxes } : {}),
     defaults,
     skus: current.skus.map((sku) => {
@@ -918,6 +933,8 @@ function applyPlatformContentToDraft(database: DatabaseSync, draftId: string, co
     description: content.description,
     sourceTitle: content.sourceTitle,
     dynamicFields: { ...currentDynamicFields, ...content.dynamicFields },
+    // 包装数据是商品级的一组数值，平台草稿是它的来源；草稿里已有的取值不被空值覆盖。
+    package: content.package ?? current.package,
     // 平台商品池里的发布配置优先；草稿里没填的项沿用店铺默认值，空字符串不算填写。
     defaults: mergeStoreDefaults(current.defaults, content.defaults),
     variantAxes: applyPlatformVariantMapping(
