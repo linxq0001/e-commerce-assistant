@@ -1,9 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ProductSelectionEvaluationDetails } from "@/components/product-selection-evaluation";
+import { ForwarderSelect, ProductSelectionEvaluationDetails } from "@/components/product-selection-evaluation";
 import type { SharedProduct } from "@/lib/collection-service-client";
-import type { ProductSelectionEvaluation, ProductSelectionInput } from "@/lib/product-selection-types";
+import type { ForwarderDirectory, ProductSelectionEvaluation, ProductSelectionInput } from "@/lib/product-selection-types";
 
 const defaultWeightKg = "0.5";
 
@@ -22,6 +22,8 @@ export function ProductSelectionDialog({ product, onClose, onSaved }: ProductSel
   const [saveError, setSaveError] = useState("");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [forwarders, setForwarders] = useState<ForwarderDirectory | null>(null);
+  const [forwarderId, setForwarderId] = useState("");
   const prefilledPrice = useMemo(() => {
     const amount = product.purchasePrice?.money.amount.trim();
     return amount && Number(amount) > 0 ? amount : "";
@@ -34,6 +36,18 @@ export function ProductSelectionDialog({ product, onClose, onSaved }: ProductSel
   useEffect(() => {
     const dialog = dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();
+    let cancelled = false;
+    void (async () => {
+      try {
+        const response = await fetch("/api/selection/forwarders");
+        if (!response.ok) return;
+        const directory = await response.json() as ForwarderDirectory;
+        if (!cancelled) setForwarders(directory);
+      } catch {
+        // 目录加载失败时仍可用主货代评估。
+      }
+    })();
+    return () => { cancelled = true; };
   }, []);
 
   async function preview(event: FormEvent<HTMLFormElement>) {
@@ -42,11 +56,13 @@ export function ProductSelectionDialog({ product, onClose, onSaved }: ProductSel
     setPreviewError("");
     setSaveError("");
     const formData = new FormData(event.currentTarget);
+    const selectedForwarderId = String(formData.get("forwarderId") ?? "");
+    setForwarderId(selectedForwarderId);
     try {
       const response = await fetch("/api/collection/product-selection-previews", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ...formInput(formData), category }),
+        body: JSON.stringify({ ...formInput(formData), category, ...(selectedForwarderId ? { forwarderId: selectedForwarderId } : {}) }),
       });
       const body = await response.json() as ProductSelectionEvaluation | { detail?: string };
       if (!response.ok) {
@@ -71,6 +87,7 @@ export function ProductSelectionDialog({ product, onClose, onSaved }: ProductSel
     const formData = new FormData();
     formData.set("selectionKey", selectionKey);
     for (const [name, value] of Object.entries(evaluation.input)) formData.set(name, String(value));
+    if (forwarderId) formData.set("forwarderId", forwarderId);
     try {
       const response = await fetch("/api/collection/product-selections", {
         method: "POST",
@@ -137,6 +154,13 @@ export function ProductSelectionDialog({ product, onClose, onSaved }: ProductSel
             </Field>
             <Field label="竞品价格（美元）">
               <input name="competitorPriceUsd" type="number" min="0.01" step="0.01" inputMode="decimal" required className={inputClassName} />
+            </Field>
+          </fieldset>
+
+          <fieldset className="grid gap-3 border-l-4 border-[#cbaeb5] pl-4">
+            <legend className="mb-1 text-sm font-semibold">货代</legend>
+            <Field label="货代">
+              <ForwarderSelect directory={forwarders} className={inputClassName} />
             </Field>
           </fieldset>
 

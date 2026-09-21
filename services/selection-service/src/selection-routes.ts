@@ -2,7 +2,8 @@ import { sendJson, sendProblem, type LocalServiceExtension } from "@commerce/ser
 import type { CollectionServiceClient, PublishingServiceClient } from "./collection-service-client.js";
 import { extendSelectionOpenApi } from "./selection-openapi.js";
 import { matchSelectionRoute } from "./selection-route-directory.js";
-import { deleteProductSelections, evaluateProductSelection, getProductSelection, listProductSelections, listSelectedSupplierProductIds, migrateProductSelections, saveSelectedProduct, startProductSelectionCollection, startProductSelectionPublishing, updateProductSelectionBackupLinks, updateSelectedProduct } from "./product-selection.js";
+import { createForwarder, readForwarderDirectory, setPrimaryForwarder, updateForwarder } from "./forwarders.js";
+import { deleteProductSelections, evaluateWithForwarder, getProductSelection, listProductSelections, listSelectedSupplierProductIds, migrateProductSelections, recalculateStoredSelections, requestForwarder, saveSelectedProduct, startProductSelectionCollection, startProductSelectionPublishing, updateProductSelectionBackupLinks, updateSelectedProduct, withForwarderComparison } from "./product-selection.js";
 import { parseBoundedInteger, readRequestJson, sendSelectionError } from "./selection-http.js";
 import { SelectionRequestError } from "./selection-errors.js";
 
@@ -22,8 +23,47 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
       const route = matchSelectionRoute(request.method, url.pathname);
       if (!route) return false;
       if (route.id === "previewProductSelection") {
-        try { sendJson(response, 200, evaluateProductSelection(await readRequestJson(request))); }
+        try {
+          const body = await readRequestJson(request);
+          const evaluation = evaluateWithForwarder(body, requestForwarder(database, body));
+          sendJson(response, 200, withForwarderComparison(database, evaluation));
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "listForwarders") {
+        try { sendJson(response, 200, readForwarderDirectory(database)); }
         catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "createForwarder") {
+        try { sendJson(response, 201, createForwarder(database, await readRequestJson(request), dependencies.now())); }
+        catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "updateForwarder") {
+        try {
+          const updated = updateForwarder(
+            database,
+            decodeURIComponent(route.parameters.forwarderId!),
+            await readRequestJson(request),
+            dependencies.now(),
+          );
+          recalculateStoredSelections(database);
+          sendJson(response, 200, updated);
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "setPrimaryForwarder") {
+        try {
+          const body = await readRequestJson(request);
+          const forwarderId = body && typeof body === "object" && !Array.isArray(body)
+            ? String((body as { forwarderId?: unknown }).forwarderId ?? "").trim()
+            : "";
+          if (!forwarderId) throw new SelectionRequestError("invalid_request", "Choose a forwarder to make primary.", 400);
+          const result = setPrimaryForwarder(database, forwarderId, dependencies.now());
+          recalculateStoredSelections(database);
+          sendJson(response, 200, result);
+        } catch (error) { sendSelectionError(response, error); }
         return true;
       }
       if (route.id === "createProductSelection") {

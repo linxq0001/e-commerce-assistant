@@ -1,5 +1,37 @@
 export type ProductSelectionCategory = "women_apparel" | "women_shoes";
 
+export interface ForwarderSummary {
+  forwarderId: string;
+  name: string;
+  isPrimary: boolean;
+}
+
+export interface ForwarderComparisonEntry {
+  forwarderId: string;
+  name: string;
+  isPrimary: boolean;
+  isEffective: boolean;
+  totalCostCny: number;
+  suggestedSalePriceUsd: number;
+  competitorMargin: number;
+  recommended: boolean;
+  failedChecks: Array<"purchase_price" | "weight" | "competitor_margin">;
+}
+
+export interface ForwarderDirectory {
+  primaryForwarderId: string | null;
+  items: Array<{
+    forwarderId: string;
+    name: string;
+    internationalFreightCnyPerKg: number;
+    packingFeeCny: number;
+    operationFeeCny: number;
+    lastMileFeeCny: number;
+    enabled: boolean;
+    isPrimary: boolean;
+  }>;
+}
+
 export interface ProductSelectionInput {
   category: ProductSelectionCategory;
   productCode: string;
@@ -20,6 +52,7 @@ export interface ProductSelectionEvaluation {
     shippingSubsidyCny: number;
     internationalFreightCnyPerKg: number;
     packingFeeCny: number;
+    operationFeeCny: number;
     lastMileFeeCny: number;
     womenApparelPurchaseLimitCny: number;
     womenShoesPurchaseLimitCny: number;
@@ -48,6 +81,8 @@ export interface ProductSelectionEvaluation {
     competitorProfitCny: number;
     competitorMargin: number;
   };
+  forwarder: ForwarderSummary;
+  forwarderComparison?: ForwarderComparisonEntry[];
   recommendation: {
     recommended: boolean;
     failedChecks: Array<"purchase_price" | "weight" | "competitor_margin">;
@@ -58,6 +93,8 @@ export interface ProductSelectionRecord extends ProductSelectionEvaluation {
   selectionId: string;
   decision: "selected";
   backupSupplierProductUrls: string[];
+  forwarderId: string | null;
+  forwarderComparison?: ForwarderComparisonEntry[];
   marketingPricing?: {
     quoteUsd: number;
     discountRate: number;

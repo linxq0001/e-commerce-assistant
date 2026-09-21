@@ -1,6 +1,6 @@
 import "server-only";
 import { selectionServiceFetch } from "@/lib/selection-service-client";
-import type { ProductSelectionPageData } from "@/lib/product-selection-types";
+import type { ForwarderDirectory, ProductSelectionPageData } from "@/lib/product-selection-types";
 
 export interface ProductSelectionFilters {
   productCode?: string;
@@ -44,5 +44,15 @@ export async function loadSelectedSupplierProductIds(): Promise<string[]> {
     return Array.isArray(body.productIds) ? body.productIds.filter((id): id is string => typeof id === "string") : [];
   } catch {
     return [];
+  }
+}
+
+export async function loadForwarderDirectory(): Promise<ForwarderDirectory | null> {
+  try {
+    const response = await selectionServiceFetch("/v1/forwarders");
+    if (!response.ok) throw new Error("Selection service unavailable.");
+    return await response.json() as ForwarderDirectory;
+  } catch {
+    return null;
   }
 }

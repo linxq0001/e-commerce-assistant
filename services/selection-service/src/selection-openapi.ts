@@ -84,7 +84,7 @@ export function extendSelectionOpenApi(document: Record<string, unknown>): void 
   }, { parameters: [parameter("selectionId", "path", { type: "string" }, true)] }));
   setOperation(paths, "updateProductSelection", operation("updateProductSelection", {
     "200": { description: "Product costs and selected pricing updated; evaluation recalculated." },
-    "400": { description: "Product costs, quote, or discount are invalid." },
+    "400": { description: "Product costs, quote, discount, or forwarder are invalid." },
     "404": { description: "Product selection not found." },
   }, {
     parameters: [parameter("selectionId", "path", { type: "string" }, true)],
@@ -98,6 +98,7 @@ export function extendSelectionOpenApi(document: Record<string, unknown>): void 
         competitorProductUrl: { type: "string", format: "uri" },
         suggestedSalePriceUsd: { type: "number", exclusiveMinimum: 0 },
         marketingDiscountRate: { type: "number", exclusiveMinimum: 0, maximum: 1 },
+        forwarderId: { type: ["string", "null"], description: "Explicit forwarder for this record; null follows the primary forwarder." },
       },
     }),
   }));
@@ -135,6 +136,52 @@ export function extendSelectionOpenApi(document: Record<string, unknown>): void 
       properties: { platform: { type: "string", minLength: 1, maxLength: 100 } },
     }),
   }));
+  setOperation(paths, "listForwarders", operation("listForwarders", {
+    "200": { description: "Freight forwarder quotes and the primary forwarder returned." },
+  }));
+  setOperation(paths, "createForwarder", operation("createForwarder", {
+    "201": { description: "Freight forwarder created." },
+    "400": { description: "Forwarder name or quote values are invalid." },
+    "409": { description: "A forwarder with this name already exists." },
+  }, { requestBody: jsonBody(forwarderSchema(true)) }));
+  setOperation(paths, "updateForwarder", operation("updateForwarder", {
+    "200": { description: "Forwarder quote, name, or enabled state updated; saved selections recalculated." },
+    "400": { description: "Forwarder name, quote values, or enabled state are invalid." },
+    "404": { description: "Forwarder not found." },
+    "409": { description: "A forwarder with this name already exists." },
+  }, {
+    parameters: [parameter("forwarderId", "path", { type: "string" }, true)],
+    requestBody: jsonBody(forwarderSchema(false)),
+  }));
+  setOperation(paths, "setPrimaryForwarder", operation("setPrimaryForwarder", {
+    "200": { description: "Primary forwarder updated; saved selections that follow it recalculated." },
+    "400": { description: "The chosen forwarder is disabled." },
+    "404": { description: "Forwarder not found." },
+  }, {
+    requestBody: jsonBody({
+      type: "object",
+      required: ["forwarderId"],
+      properties: { forwarderId: { type: "string", minLength: 1 } },
+    }),
+  }));
+}
+
+function forwarderSchema(requireAll: boolean) {
+  const properties = {
+    name: { type: "string", minLength: 1 },
+    internationalFreightCnyPerKg: { type: "number", exclusiveMinimum: 0 },
+    packingFeeCny: { type: "number", minimum: 0 },
+    operationFeeCny: { type: "number", minimum: 0 },
+    lastMileFeeCny: { type: "number", minimum: 0 },
+    enabled: { type: "boolean" },
+  };
+  return requireAll
+    ? {
+      type: "object",
+      required: ["name", "internationalFreightCnyPerKg", "packingFeeCny", "operationFeeCny", "lastMileFeeCny"],
+      properties,
+    }
+    : { type: "object", properties };
 }
 
 function productSelectionInputSchema() {
@@ -147,6 +194,7 @@ function productSelectionInputSchema() {
       supplierPriceCny: { type: "number", exclusiveMinimum: 0 }, shippingCostCny: { type: "number", minimum: 0 },
       weightKg: { type: "number", exclusiveMinimum: 0 },
       competitorProductUrl: { type: "string", format: "uri" }, competitorPriceUsd: { type: "number", exclusiveMinimum: 0 },
+      forwarderId: { type: ["string", "null"], description: "Optional freight forwarder; defaults to the primary forwarder." },
     },
   };
 }

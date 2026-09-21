@@ -108,6 +108,9 @@ describe("selection service HTTP API", () => {
       "/v1/product-selections/{selectionId}/backup-links": { put: expect.any(Object) },
       "/v1/product-selections/{selectionId}/collection": { post: expect.any(Object) },
       "/v1/product-selections/{selectionId}/publish": { post: expect.any(Object) },
+      "/v1/forwarders": { get: expect.any(Object), post: expect.any(Object) },
+      "/v1/forwarders/{forwarderId}": { patch: expect.any(Object) },
+      "/v1/primary-forwarder": { put: expect.any(Object) },
     } });
   });
 
@@ -185,6 +188,138 @@ describe("selection service HTTP API", () => {
     expect(claimed).toBe(1);
     expect(await json(request(baseUrl, `/v1/product-selections?productCode=1001`))).toMatchObject({ items: [{ publishing: { status: "draft_created", sourceProductId: "source-1", draftId: "draft-1" } }] });
   });
+
+  test("manages forwarder quotes and recalculates stored selections", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "selection-service-forwarders-"));
+    const service = createSelectionService({
+      dataDir,
+      token: "selection-secret",
+      collectionService: { async createBatch() { return { batchId: "batch-1" }; }, async getBatch() { return undefined; } },
+    });
+    const baseUrl = await listen(service.server);
+    resources.push({ close: async () => { await close(service.server); service.close(); await rm(dataDir, { recursive: true, force: true }); } });
+
+    const directory = await json(request(baseUrl, "/v1/forwarders")) as {
+      primaryForwarderId: string;
+      items: Array<{ forwarderId: string; name: string; isPrimary: boolean; enabled: boolean }>;
+    };
+    expect(directory.items).toHaveLength(1);
+    expect(directory.items[0]).toMatchObject({ name: "默认货代", isPrimary: true, enabled: true });
+
+    const created = await request(baseUrl, "/v1/forwarders", {
+      method: "POST",
+      body: JSON.stringify({ name: "林小姐", internationalFreightCnyPerKg: 118, packingFeeCny: 5, operationFeeCny: 2, lastMileFeeCny: 45 }),
+    });
+    expect(created.status).toBe(201);
+    const forwarderId = (await created.json() as { forwarderId: string }).forwarderId;
+
+    const duplicate = await request(baseUrl, "/v1/forwarders", {
+      method: "POST",
+      body: JSON.stringify({ name: "林小姐", internationalFreightCnyPerKg: 100, packingFeeCny: 0, operationFeeCny: 0, lastMileFeeCny: 0 }),
+    });
+    expect(duplicate.status).toBe(409);
+    const invalidQuote = await request(baseUrl, "/v1/forwarders", {
+      method: "POST",
+      body: JSON.stringify({ name: "零运费", internationalFreightCnyPerKg: 0, packingFeeCny: 0, operationFeeCny: 0, lastMileFeeCny: 0 }),
+    });
+    expect(invalidQuote.status).toBe(400);
+
+    const preview = await request(baseUrl, "/v1/product-selection-previews", {
+      method: "POST",
+      body: JSON.stringify({ ...input(), forwarderId }),
+    });
+    expect(preview.status).toBe(200);
+    expect(await preview.json()).toMatchObject({
+      forwarder: { forwarderId, name: "林小姐", isPrimary: false },
+      calculations: { totalCostCny: 127.4 },
+    });
+
+    const saved = await request(baseUrl, "/v1/product-selections", {
+      method: "POST",
+      headers: { "idempotency-key": "forwarder-1" },
+      body: JSON.stringify({ ...input(), forwarderId }),
+    });
+    expect(saved.status).toBe(201);
+    const selectionId = (await saved.json() as { item: { selectionId: string } }).item.selectionId;
+    expect(await json(request(baseUrl, `/v1/product-selections/${selectionId}`))).toMatchObject({
+      forwarderId,
+      forwarder: { name: "林小姐" },
+      calculations: { totalCostCny: 127.4 },
+      forwarderComparison: expect.arrayContaining([
+        expect.objectContaining({ name: "默认货代", isPrimary: true, isEffective: false }),
+        expect.objectContaining({ name: "林小姐", isPrimary: false, isEffective: true }),
+      ]),
+    });
+
+    const follow = await request(baseUrl, `/v1/product-selections/${selectionId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ ...quoteChanges(), forwarderId: null }),
+    });
+    expect(follow.status).toBe(200);
+    expect(await follow.json()).toMatchObject({
+      forwarderId: null,
+      forwarder: { name: "默认货代" },
+      calculations: { totalCostCny: 120 },
+    });
+
+    const quoteUpdate = await request(baseUrl, `/v1/forwarders/${directory.primaryForwarderId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ internationalFreightCnyPerKg: 105 }),
+    });
+    expect(quoteUpdate.status).toBe(200);
+    expect(await json(request(baseUrl, `/v1/product-selections/${selectionId}`))).toMatchObject({
+      calculations: { totalCostCny: 118.5 },
+      parameters: { internationalFreightCnyPerKg: 105 },
+    });
+
+    const pick = await request(baseUrl, `/v1/product-selections/${selectionId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ ...quoteChanges(), forwarderId }),
+    });
+    expect(pick.status).toBe(200);
+    expect(await pick.json()).toMatchObject({
+      forwarderId,
+      forwarder: { name: "林小姐" },
+      calculations: { totalCostCny: 127.4 },
+    });
+
+    const disable = await request(baseUrl, `/v1/forwarders/${forwarderId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(disable.status).toBe(200);
+    const stored = await json(request(baseUrl, `/v1/product-selections/${selectionId}`)) as {
+      forwarder: { name: string };
+      calculations: { totalCostCny: number };
+      forwarderComparison: Array<{ name: string }>;
+    };
+    expect(stored.forwarder).toMatchObject({ name: "林小姐" });
+    expect(stored.calculations.totalCostCny).toBe(127.4);
+    expect(stored.forwarderComparison.map((entry) => entry.name)).toEqual(["默认货代"]);
+
+    const pickDisabled = await request(baseUrl, `/v1/product-selections/${selectionId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ ...quoteChanges(), forwarderId }),
+    });
+    expect(pickDisabled.status).toBe(400);
+    const disablePrimary = await request(baseUrl, `/v1/forwarders/${directory.primaryForwarderId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(disablePrimary.status).toBe(400);
+
+    const primaryDisabled = await request(baseUrl, "/v1/primary-forwarder", {
+      method: "PUT",
+      body: JSON.stringify({ forwarderId }),
+    });
+    expect(primaryDisabled.status).toBe(400);
+    const primaryDefault = await request(baseUrl, "/v1/primary-forwarder", {
+      method: "PUT",
+      body: JSON.stringify({ forwarderId: directory.primaryForwarderId }),
+    });
+    expect(primaryDefault.status).toBe(200);
+    expect(await primaryDefault.json()).toMatchObject({ primaryForwarderId: directory.primaryForwarderId });
+  });
 });
 
 function input() {
@@ -196,6 +331,10 @@ function input() {
     competitorProductUrl: "https://us.shein.com/example-p-2002.html",
     competitorPriceUsd: 28,
   };
+}
+
+function quoteChanges() {
+  return { supplierPriceCny: 40, weightKg: 0.3, suggestedSalePriceUsd: 50, marketingDiscountRate: 0.9 };
 }
 
 function request(baseUrl: string, path: string, init?: RequestInit) {

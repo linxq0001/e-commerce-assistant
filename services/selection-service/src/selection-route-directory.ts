@@ -10,6 +10,10 @@ export const selectionRoutes = [
   ["listSelectedSupplierProductIds", "GET", "/v1/selected-supplier-product-ids"],
   ["publishProductSelection", "POST", "/v1/product-selections/{selectionId}/publish"],
   ["collectProductSelection", "POST", "/v1/product-selections/{selectionId}/collection"],
+  ["listForwarders", "GET", "/v1/forwarders"],
+  ["createForwarder", "POST", "/v1/forwarders"],
+  ["updateForwarder", "PATCH", "/v1/forwarders/{forwarderId}"],
+  ["setPrimaryForwarder", "PUT", "/v1/primary-forwarder"],
 ] as const;
 
 export type SelectionRouteId = (typeof selectionRoutes)[number][0];

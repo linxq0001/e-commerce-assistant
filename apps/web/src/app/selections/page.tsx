@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { ProductSelectionList } from "@/components/product-selection-workspace";
-import { loadProductSelections, type ProductSelectionFilters } from "@/lib/product-selection-service-client";
+import { loadForwarderDirectory, loadProductSelections, type ProductSelectionFilters } from "@/lib/product-selection-service-client";
 import { loadSelectionProductImages } from "@/lib/collection-service-client";
 import { loadPublishingStoreOptions } from "@/lib/publishing-service-client";
 
@@ -21,9 +21,10 @@ export default async function SelectedProductsPage({
     recommended: params.recommended ?? "",
     createdDate: params.createdDate ?? "",
   };
-  const [initialData, publishingStores] = await Promise.all([
+  const [initialData, publishingStores, forwarders] = await Promise.all([
     loadProductSelections(requestedPage, pageSize, filters),
     loadPublishingStoreOptions(),
+    loadForwarderDirectory(),
   ]);
   let data = initialData;
   const pageCount = Math.max(1, Math.ceil(data.page.total / data.page.limit));
@@ -55,7 +56,7 @@ export default async function SelectedProductsPage({
         ) : null}
 
         <div className="mt-5">
-          <ProductSelectionList data={data} currentPage={currentPage} pageCount={pageCount} pageSize={pageSize} productCode={filters.productCode} category={filters.category} recommended={filters.recommended} createdDate={filters.createdDate} publishingStores={publishingStores} collectionImages={collectionImages} />
+          <ProductSelectionList data={data} currentPage={currentPage} pageCount={pageCount} pageSize={pageSize} productCode={filters.productCode} category={filters.category} recommended={filters.recommended} createdDate={filters.createdDate} publishingStores={publishingStores} collectionImages={collectionImages} forwarders={forwarders} />
         </div>
       </div>
     </main>

@@ -20,6 +20,7 @@ export const navigationGroups: NavigationGroup[] = [
     items: [
       { href: "/selection", label: "选品评估", shortLabel: "选" },
       { href: "/selections", label: "已入选商品", shortLabel: "入" },
+      { href: "/forwarders", label: "货代报价", shortLabel: "货" },
     ],
   },
   {

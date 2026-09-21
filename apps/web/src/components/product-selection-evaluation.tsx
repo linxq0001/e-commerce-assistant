@@ -1,5 +1,5 @@
 import { moneyCny, moneyUsd, percent } from "@/lib/money-format";
-import type { ProductSelectionEvaluation } from "@/lib/product-selection-types";
+import type { ForwarderComparisonEntry, ForwarderDirectory, ProductSelectionEvaluation } from "@/lib/product-selection-types";
 
 const failedCheckLabels = {
   purchase_price: "供货价超过品类上限",
@@ -15,13 +15,14 @@ export function ProductSelectionEvaluationDetails({
   children?: React.ReactNode;
 }) {
   const { calculations, recommendation, parameters, input } = evaluation;
+  const effectiveForwarderName = evaluation.forwarder.name;
   return <>
     <div className={`border-b px-5 py-4 sm:px-6 ${recommendation.recommended ? "border-emerald-200 bg-emerald-50" : "border-rose-200 bg-rose-50"}`}>
       <p className="text-sm font-medium text-stone-600">系统建议</p>
       <h2 className={`mt-1 text-2xl font-semibold ${recommendation.recommended ? "text-emerald-900" : "text-rose-900"}`}>
         {recommendation.recommended ? "建议入选" : "不建议入选"}
       </h2>
-      <p className="mt-2 text-sm leading-6 text-stone-700">建议仅供参考，你可以按自己的判断确认入选。</p>
+      <p className="mt-2 text-sm leading-6 text-stone-700">生效货代：{effectiveForwarderName}。建议仅供参考，你可以按自己的判断确认入选。</p>
     </div>
 
     <div className="bg-stone-200">
@@ -52,6 +53,13 @@ export function ProductSelectionEvaluationDetails({
         ) : null}
       </div>
 
+      {evaluation.forwarderComparison?.length ? (
+        <div>
+          <h3 className="text-sm font-semibold">货代对比</h3>
+          <div className="mt-3"><ForwarderComparisonTable entries={evaluation.forwarderComparison} /></div>
+        </div>
+      ) : null}
+
       <details className="rounded-lg border border-stone-200 bg-stone-50 p-4">
         <summary className="cursor-pointer text-sm font-semibold">查看全部计算数据</summary>
         <div className="mt-4 grid gap-3 sm:grid-cols-2">
@@ -67,6 +75,7 @@ export function ProductSelectionEvaluationDetails({
             <Data label="运费" value={moneyCny(input.shippingCostCny)} />
             <Data label="国际物流费" value={moneyCny(calculations.internationalFreightCny)} />
             <Data label="打包费" value={moneyCny(parameters.packingFeeCny)} />
+            <Data label="操作费" value={moneyCny(parameters.operationFeeCny)} />
             <Data label="尾程运费" value={moneyCny(parameters.lastMileFeeCny)} />
             <Data label="总成本" value={moneyCny(calculations.totalCostCny)} />
           </CalculationGroup>
@@ -92,7 +101,7 @@ export function ProductSelectionEvaluationDetails({
               />
               <FormulaStep
                 label="总成本"
-                formula={`${moneyCny(input.supplierPriceCny)} + ${moneyCny(input.shippingCostCny)} + ${moneyCny(calculations.internationalFreightCny)} + ${moneyCny(parameters.packingFeeCny)} + ${moneyCny(parameters.lastMileFeeCny)} = ${moneyCny(calculations.totalCostCny)}`}
+                formula={`${moneyCny(input.supplierPriceCny)} + ${moneyCny(input.shippingCostCny)} + ${moneyCny(calculations.internationalFreightCny)} + ${moneyCny(parameters.packingFeeCny)} + ${moneyCny(parameters.operationFeeCny)} + ${moneyCny(parameters.lastMileFeeCny)} = ${moneyCny(calculations.totalCostCny)}`}
               />
               <FormulaStep
                 label="竞品总收入"
@@ -133,6 +142,72 @@ export function ProductSelectionEvaluationDetails({
 
 function Metric({ label, value }: { label: string; value: string }) {
   return <div className="bg-white px-5 py-4"><p className="text-xs text-stone-500">{label}</p><p className="mt-1 font-mono text-xl font-semibold tracking-tight">{value}</p></div>;
+}
+
+export function ForwarderComparisonTable({ entries }: { entries: ForwarderComparisonEntry[] | undefined }) {
+  if (!entries?.length) return null;
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full min-w-[420px] border-collapse text-sm" aria-label="货代报价对比">
+        <thead>
+          <tr className="border-b border-stone-200 text-left text-xs text-stone-500">
+            <th scope="col" className="py-2 pr-3 font-medium">货代</th>
+            <th scope="col" className="py-2 pr-3 text-right font-medium">总成本</th>
+            <th scope="col" className="py-2 pr-3 text-right font-medium">重新报价</th>
+            <th scope="col" className="py-2 pr-3 text-right font-medium">竞品毛利率</th>
+            <th scope="col" className="py-2 text-right font-medium">建议</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-stone-100">
+          {entries.map((entry) => (
+            <tr key={entry.forwarderId} className={entry.isEffective ? "bg-amber-50" : undefined}>
+              <td className="py-2 pr-3">
+                <span className={entry.isPrimary ? "font-semibold text-stone-950" : "text-stone-700"}>{entry.name}</span>
+                {entry.isPrimary ? <span className="ml-1.5 text-[11px] font-medium text-amber-800">主货代</span> : null}
+                {entry.isEffective ? <span className="ml-1.5 text-[11px] font-medium text-emerald-700">生效</span> : null}
+              </td>
+              <td className="py-2 pr-3 text-right font-mono text-stone-900">{moneyCny(entry.totalCostCny)}</td>
+              <td className="py-2 pr-3 text-right font-mono text-stone-900">{moneyUsd(entry.suggestedSalePriceUsd)}</td>
+              <td className="py-2 pr-3 text-right font-mono text-stone-900">{percent(entry.competitorMargin)}</td>
+              <td className={`py-2 text-right text-xs font-medium ${entry.recommended ? "text-emerald-700" : "text-rose-700"}`}>
+                {entry.recommended ? "建议入选" : entry.failedChecks.map((check) => failedCheckLabels[check]).join("、") || "不建议入选"}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+export function ForwarderSelect({
+  directory,
+  name = "forwarderId",
+  ariaLabel = "货代",
+  followLabel = "主货代",
+  value,
+  onChange,
+  className,
+}: {
+  directory: ForwarderDirectory | null | undefined;
+  name?: string;
+  ariaLabel?: string;
+  followLabel?: string;
+  value?: string;
+  onChange?: (event: React.ChangeEvent<HTMLSelectElement>) => void;
+  className?: string;
+}) {
+  const enabled = (directory?.items ?? []).filter((item) => item.enabled);
+  return (
+    <select name={name} aria-label={ariaLabel} value={value} onChange={onChange} className={className}>
+      <option value="">{followLabel}</option>
+      {enabled.map((item) => (
+        <option key={item.forwarderId} value={item.forwarderId}>
+          {item.name}{item.isPrimary ? "（主货代）" : ""}
+        </option>
+      ))}
+    </select>
+  );
 }
 
 function Check({ label, passed }: { label: string; passed: boolean }) {

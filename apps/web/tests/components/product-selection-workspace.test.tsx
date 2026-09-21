@@ -107,6 +107,7 @@ describe("product selection workspace", () => {
               shippingSubsidyCny: 21,
               internationalFreightCnyPerKg: 110,
               packingFeeCny: 5,
+              operationFeeCny: 0,
               lastMileFeeCny: 42,
               womenApparelPurchaseLimitCny: 60,
               womenShoesPurchaseLimitCny: 50,
@@ -136,8 +137,34 @@ describe("product selection workspace", () => {
               competitorMargin: 0.432356,
             },
             recommendation: { recommended: true, failedChecks: [] },
+            forwarder: { forwarderId: "forwarder-default", name: "默认货代", isPrimary: true },
             decision: "selected",
             backupSupplierProductUrls: ["https://detail.1688.com/offer/1002.html"],
+            forwarderId: null,
+            forwarderComparison: [
+              {
+                forwarderId: "forwarder-default",
+                name: "默认货代",
+                isPrimary: true,
+                isEffective: true,
+                totalCostCny: 120,
+                suggestedSalePriceUsd: 43.872549,
+                competitorMargin: 0.432356,
+                recommended: true,
+                failedChecks: [],
+              },
+              {
+                forwarderId: "forwarder-b",
+                name: "林小姐",
+                isPrimary: false,
+                isEffective: false,
+                totalCostCny: 127.4,
+                suggestedSalePriceUsd: 46.705882,
+                competitorMargin: 0.384281,
+                recommended: true,
+                failedChecks: [],
+              },
+            ],
             collection: {
               batchId: null,
               batchStatus: null,
@@ -205,6 +232,10 @@ describe("product selection workspace", () => {
     expect(html).toContain("报价");
     expect(html).toContain(">商品图片</th>");
     expect(html).toContain(">货号</th>");
+    expect(html).toContain(">货代</th>");
+    expect(html).toContain("默认货代");
+    expect(html).toContain("跟随主货代");
+    expect(html).toContain('aria-label="货代报价对比"');
     expect(html).toContain(">总成本</th>");
     expect(html).toContain(">报价</th>");
     expect(html).toContain(">毛利率</th>");
@@ -228,6 +259,8 @@ describe("product selection workspace", () => {
     const editor = html.match(/<dialog[^>]*aria-label="调整商品 1001"[\s\S]*?<\/dialog>/)?.[0] ?? "";
     expect(editor).toContain("更新保存");
     expect(editor).toContain('aria-label="SHEIN 竞品链接"');
+    expect(editor).toContain('aria-label="货代"');
+    expect(editor).toContain("跟随主货代");
     expect(editor).not.toContain("查看 1688 供货链接");
     expect(editor).not.toContain("查看 SHEIN");
     expect(editor).not.toContain("查看计算与规则明细");

@@ -5,6 +5,7 @@ export const runtime = "nodejs";
 export async function POST(request: Request) {
   const formData = await request.formData();
   const wantsJson = request.headers.get("accept")?.includes("application/json");
+  const forwarderId = String(formData.get("forwarderId") ?? "").trim();
   const body = {
     category: String(formData.get("category") ?? ""),
     productCode: String(formData.get("productCode") ?? ""),
@@ -13,6 +14,7 @@ export async function POST(request: Request) {
     weightKg: Number(formData.get("weightKg")),
     competitorProductUrl: String(formData.get("competitorProductUrl") ?? ""),
     competitorPriceUsd: Number(formData.get("competitorPriceUsd")),
+    ...(forwarderId ? { forwarderId } : {}),
   };
   const response = await selectionServiceFetch("/v1/product-selections", {
     method: "POST",

@@ -4,9 +4,10 @@ import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { PaginationNav } from "@/components/ui/pagination-nav";
-import { ProductSelectionEvaluationDetails } from "@/components/product-selection-evaluation";
+import { ForwarderComparisonTable, ForwarderSelect, ProductSelectionEvaluationDetails } from "@/components/product-selection-evaluation";
 import { moneyCny, moneyUsd, percent } from "@/lib/money-format";
 import type {
+  ForwarderDirectory,
   ProductSelectionEvaluation,
   ProductSelectionInput,
   ProductSelectionPageData,
@@ -25,17 +26,20 @@ const lastSelectionCategoryKey = "commerce-assistant:last-selection-category";
 interface ProductSelectionWorkspaceProps {
   notice?: string;
   error?: string;
+  forwarders?: ForwarderDirectory | null;
 }
 
 export function ProductSelectionWorkspace({
   notice,
   error,
+  forwarders,
 }: ProductSelectionWorkspaceProps) {
   const [evaluation, setEvaluation] = useState<ProductSelectionEvaluation>();
   const [selectionKey, setSelectionKey] = useState("");
   const [previewError, setPreviewError] = useState("");
   const [loading, setLoading] = useState(false);
   const [category, setCategory] = useState<ProductSelectionInput["category"]>("women_apparel");
+  const [forwarderId, setForwarderId] = useState("");
 
   useEffect(() => {
     const lastCategory = window.localStorage.getItem(lastSelectionCategoryKey);
@@ -55,11 +59,13 @@ export function ProductSelectionWorkspace({
     setPreviewError("");
     const formData = new FormData(event.currentTarget);
     const input = formInput(formData);
+    const forwarderId = String(formData.get("forwarderId") ?? "");
+    setForwarderId(forwarderId);
     try {
       const response = await fetch("/api/collection/product-selection-previews", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(input),
+        body: JSON.stringify(forwarderId ? { ...input, forwarderId } : input),
       });
       const body = await response.json() as ProductSelectionEvaluation | { detail?: string };
       if (!response.ok) {
@@ -127,6 +133,9 @@ export function ProductSelectionWorkspace({
                 <Field label="重量（kg）">
                   <input name="weightKg" type="number" required min="0.001" step="0.001" inputMode="decimal" className={inputClassName} />
                 </Field>
+                <Field label="货代">
+                  <ForwarderSelect directory={forwarders} className={inputClassName} />
+                </Field>
               </fieldset>
 
               <fieldset className="grid gap-4 border-l-4 border-stone-300 pl-4 sm:grid-cols-2">
@@ -146,7 +155,7 @@ export function ProductSelectionWorkspace({
             </form>
           </div>
 
-          <EvaluationPanel key={selectionKey} evaluation={evaluation} selectionKey={selectionKey} />
+          <EvaluationPanel key={selectionKey} evaluation={evaluation} selectionKey={selectionKey} forwarderId={forwarderId} />
         </section>
 
         <section className="mt-6 flex flex-col gap-4 rounded-xl border border-amber-200 bg-amber-50 px-5 py-5 sm:flex-row sm:items-center sm:justify-between sm:px-6">
@@ -166,9 +175,11 @@ export function ProductSelectionWorkspace({
 function EvaluationPanel({
   evaluation,
   selectionKey,
+  forwarderId,
 }: {
   evaluation: ProductSelectionEvaluation | undefined;
   selectionKey: string;
+  forwarderId: string;
 }) {
   const [saveError, setSaveError] = useState("");
   if (!evaluation) {
@@ -197,6 +208,7 @@ function EvaluationPanel({
         <form action="/api/collection/product-selections" method="post" onSubmit={saveSelection}>
           <input type="hidden" name="selectionKey" value={selectionKey} />
           {Object.entries(input).map(([name, value]) => <input key={name} type="hidden" name={name} value={value} />)}
+          {forwarderId ? <input type="hidden" name="forwarderId" value={forwarderId} /> : null}
           {saveError ? <p id="selection-save-error" role="alert" className="mb-3 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-800">{saveError}</p> : null}
           <Button type="submit" className="w-full" aria-describedby={saveError ? "selection-save-error" : undefined}>确认入选并采集</Button>
           <p className="mt-2 text-center text-xs leading-5 text-stone-500">保存后会自动采集 1688 商品到共享商品库；发布仍需在已入选商品中手动操作。</p>
@@ -217,6 +229,7 @@ export function ProductSelectionList({
   createdDate = "",
   publishingStores = [],
   collectionImages = [],
+  forwarders = null,
 }: {
   data: ProductSelectionPageData;
   currentPage: number;
@@ -228,6 +241,7 @@ export function ProductSelectionList({
   createdDate?: string | undefined;
   publishingStores?: PublishingStoreOption[];
   collectionImages?: SelectionProductImage[];
+  forwarders?: ForwarderDirectory | null;
 }) {
   const { items, page } = data;
   const total = page.total;
@@ -335,6 +349,7 @@ export function ProductSelectionList({
               <col className="w-11" />
               <col className="w-24" />
               <col className="w-40" />
+              <col className="w-24" />
               <col className="w-48" />
               <col className="w-24" />
               <col className="w-28" />
@@ -349,6 +364,7 @@ export function ProductSelectionList({
                 <th scope="col" className="px-5 py-3"><span className="sr-only">选择</span></th>
                 <th scope="col" className="px-3 py-3">商品图片</th>
                 <th scope="col" className="px-3 py-3">货号</th>
+                <th scope="col" className="px-3 py-3">货代</th>
                 <th scope="col" className="px-3 py-3">供货价</th>
                 <th scope="col" className="px-3 py-3">重量</th>
                 <th scope="col" className="px-3 py-3">总成本</th>
@@ -360,7 +376,7 @@ export function ProductSelectionList({
               </tr>
             </thead>
             <tbody className="divide-y divide-stone-200">
-              {items.map((item) => <SelectedProductRow key={item.selectionId} item={item} image={item.collection.sourceProductId ? collectionImagesByProductId.get(item.collection.sourceProductId) : undefined} selected={selectedIds.has(item.selectionId)} onToggle={() => toggleSelection(item.selectionId)} onPublish={() => setPublishingItem(item)} />)}
+              {items.map((item) => <SelectedProductRow key={item.selectionId} item={item} image={item.collection.sourceProductId ? collectionImagesByProductId.get(item.collection.sourceProductId) : undefined} selected={selectedIds.has(item.selectionId)} onToggle={() => toggleSelection(item.selectionId)} onPublish={() => setPublishingItem(item)} forwarders={forwarders} />)}
             </tbody>
           </table>
         </div>
@@ -392,12 +408,14 @@ function SelectedProductRow({
   selected,
   onToggle,
   onPublish,
+  forwarders,
 }: {
   item: ProductSelectionRecord;
   image?: SelectionProductImage | undefined;
   selected: boolean;
   onToggle: () => void;
   onPublish: () => void;
+  forwarders?: ForwarderDirectory | null;
 }) {
   const [baselineItem, setBaselineItem] = useState(savedItem);
   const [item, setItem] = useState(savedItem);
@@ -414,6 +432,7 @@ function SelectedProductRow({
   const [supplierPriceCny, setSupplierPriceCny] = useState(String(item.input.supplierPriceCny));
   const [shippingCostCny, setShippingCostCny] = useState(String(item.input.shippingCostCny));
   const [weightKg, setWeightKg] = useState(String(item.input.weightKg));
+  const [forwarderId, setForwarderId] = useState(savedItem.forwarderId ?? "");
   const [competitorProductUrl, setCompetitorProductUrl] = useState(item.input.competitorProductUrl);
   const [backupLinks, setBackupLinks] = useState<string[]>(savedItem.backupSupplierProductUrls);
   const [backupDraft, setBackupDraft] = useState("");
@@ -433,17 +452,19 @@ function SelectedProductRow({
     Number(supplierPriceCny) !== baselineItem.input.supplierPriceCny ||
     Number(shippingCostCny) !== baselineItem.input.shippingCostCny ||
     Number(weightKg) !== baselineItem.input.weightKg;
+  const forwarderChanged = forwarderId !== (baselineItem.forwarderId ?? "");
   const competitorLinkChanged = competitorProductUrl.trim() !== baselineItem.input.competitorProductUrl;
   const calculationPending =
     Number(supplierPriceCny) !== item.input.supplierPriceCny ||
     Number(shippingCostCny) !== item.input.shippingCostCny ||
     Number(weightKg) !== item.input.weightKg;
+  const forwarderSelectionPending = forwarderId !== (item.forwarderId ?? "");
   const costValid = Number.isFinite(Number(supplierPriceCny)) && Number(supplierPriceCny) > 0 &&
     Number.isFinite(Number(shippingCostCny)) && Number(shippingCostCny) >= 0 &&
     Number.isFinite(Number(weightKg)) && Number(weightKg) > 0;
 
   useEffect(() => {
-    if (!calculationPending) return;
+    if (!calculationPending && !forwarderSelectionPending) return;
     const price = Number(supplierPriceCny);
     const shipping = Number(shippingCostCny);
     const weight = Number(weightKg);
@@ -455,7 +476,13 @@ function SelectedProductRow({
         const response = await fetch("/api/collection/product-selection-previews", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ ...baselineItem.input, supplierPriceCny: price, shippingCostCny: shipping, weightKg: weight }),
+          body: JSON.stringify({
+            ...baselineItem.input,
+            supplierPriceCny: price,
+            shippingCostCny: shipping,
+            weightKg: weight,
+            ...(forwarderId ? { forwarderId } : {}),
+          }),
           signal: controller.signal,
         });
         if (!response.ok) throw new Error("无法重新计算，请检查输入或稍后重试。");
@@ -475,7 +502,7 @@ function SelectedProductRow({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [supplierPriceCny, shippingCostCny, weightKg, quoteUsd, discountPercent, baselineItem, calculationPending]);
+  }, [supplierPriceCny, shippingCostCny, weightKg, forwarderId, quoteUsd, discountPercent, baselineItem, calculationPending, forwarderSelectionPending]);
 
   function updateQuote(value: string) {
     setSaveNotice("");
@@ -576,6 +603,7 @@ function SelectedProductRow({
             competitorProductUrl: competitorProductUrl.trim(),
             suggestedSalePriceUsd: quote,
             marketingDiscountRate: discountRate,
+            forwarderId: forwarderId || null,
           }),
         },
       );
@@ -590,6 +618,7 @@ function SelectedProductRow({
       setSupplierPriceCny(String(updated.input.supplierPriceCny));
       setShippingCostCny(String(updated.input.shippingCostCny));
       setWeightKg(String(updated.input.weightKg));
+      setForwarderId(updated.forwarderId ?? "");
       setCompetitorProductUrl(updated.input.competitorProductUrl);
       const updatedQuoteUsd = updated.marketingPricing?.quoteUsd ?? updated.calculations.suggestedSalePriceUsd;
       const updatedDiscountRate = updated.marketingPricing?.discountRate ?? updated.parameters.marketingDiscountRate;
@@ -619,7 +648,7 @@ function SelectedProductRow({
     pricingItem,
   );
   const savedPricing = temporaryPricingFromQuote(savedQuoteUsd, savedPricingItem);
-  const hasChanges = costChanged || competitorLinkChanged || pricingChanged;
+  const hasChanges = costChanged || competitorLinkChanged || pricingChanged || forwarderChanged;
 
   const collectionFailed = item.collection.itemStatus === "failed" || item.collection.batchStatus === "failed" || Boolean(item.collection.errorDetail);
 
@@ -636,6 +665,10 @@ function SelectedProductRow({
         <p className="break-all font-mono text-sm font-semibold text-[#351b35]">{item.input.productCode}</p>
         <p className="mt-1 text-xs text-[#835c71]">{categoryLabels[item.input.category]} · {formatDate(item.createdAt)}</p>
         <p className={`mt-1 text-xs font-medium ${item.recommendation.recommended ? "text-emerald-700" : "text-rose-700"}`}>{item.recommendation.recommended ? "建议入选" : "不建议入选"}</p>
+      </td>
+      <td className="px-3 py-5">
+        <p className="text-sm font-semibold text-[#351b35]">{item.forwarder.name}</p>
+        <p className="mt-1 text-xs text-[#835c71]">{item.forwarderId ? "指定货代" : "跟随主货代"}</p>
       </td>
       <td className="px-3 py-5">
         <p className="font-mono text-sm font-semibold text-[#351b35]">{moneyCny(Number(supplierPriceCny))}</p>
@@ -770,6 +803,16 @@ function SelectedProductRow({
                 <input aria-label="运费（人民币）" type="number" min="0" step="0.01" inputMode="decimal" value={shippingCostCny} onChange={(event) => { setSaveNotice(""); setShippingCostCny(event.target.value); }} className="min-h-10 w-full rounded-md border border-[#d9c0c6] bg-[#fffaf7] py-1 pl-5 pr-2 font-mono text-sm font-semibold text-[#351b35] outline-none transition-colors focus:border-[#c24b61] focus:ring-2 focus:ring-[#ffc8b4]/60" />
               </span>
             </label>
+            <label className="min-w-0 text-[11px] font-medium text-[#835c71]">
+              <span className="mb-1 block">货代</span>
+              <ForwarderSelect
+                directory={forwarders}
+                followLabel="跟随主货代"
+                value={forwarderId}
+                onChange={(event) => { setSaveNotice(""); setForwarderId(event.target.value); }}
+                className="min-h-10 w-full rounded-md border border-[#d9c0c6] bg-[#fffaf7] px-2 text-sm font-semibold text-[#351b35] outline-none transition-colors focus:border-[#c24b61] focus:ring-2 focus:ring-[#ffc8b4]/60"
+              />
+            </label>
           </div>
           <dl className="mt-3 flex flex-wrap items-baseline justify-between gap-2 border-t border-[#e2cfd0] pt-2">
             <dt className="text-[11px] text-[#835c71]">总成本</dt>
@@ -851,7 +894,7 @@ function SelectedProductRow({
       </td>
     </tr>
     <tr className="bg-[#fffdfb]">
-      <td colSpan={11} className="px-5 py-3">
+      <td colSpan={12} className="px-5 py-3">
         <SelectionDataPanel item={baselineItem} pricing={savedPricing} compact />
       </td>
     </tr>
@@ -1059,6 +1102,7 @@ function SelectionDataPanel({
           <Data label="运费" value={moneyCny(item.input.shippingCostCny)} />
           <Data label="国际物流费" value={moneyCny(calculations.internationalFreightCny)} />
           <Data label="打包费" value={moneyCny(parameters.packingFeeCny)} />
+          <Data label="操作费" value={moneyCny(parameters.operationFeeCny)} />
           <Data label="尾程运费" value={moneyCny(parameters.lastMileFeeCny)} />
           <Data label="总成本" value={moneyCny(calculations.totalCostCny)} emphasis />
         </DetailGroup>
@@ -1089,6 +1133,9 @@ function SelectionDataPanel({
           <Data label="原始产品折扣" value={percent(parameters.discountRate)} />
           <Data label="营销折扣" value={percent(parameters.marketingDiscountRate)} />
         </DetailGroup>
+      </div>
+      <div className="mt-3 border-t border-stone-200 pt-3">
+        <ForwarderComparisonTable entries={item.forwarderComparison} />
       </div>
     </details>
   );

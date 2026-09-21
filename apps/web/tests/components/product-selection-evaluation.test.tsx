@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, test } from "vitest";
-import { ProductSelectionEvaluationDetails } from "../../src/components/product-selection-evaluation.js";
-import type { ProductSelectionEvaluation } from "../../src/lib/product-selection-types.js";
+import { ForwarderComparisonTable, ProductSelectionEvaluationDetails } from "../../src/components/product-selection-evaluation.js";
+import type { ForwarderComparisonEntry, ProductSelectionEvaluation } from "../../src/lib/product-selection-types.js";
 
 const evaluation: ProductSelectionEvaluation = {
   input: {
@@ -21,6 +21,7 @@ const evaluation: ProductSelectionEvaluation = {
     shippingSubsidyCny: 21,
     internationalFreightCnyPerKg: 110,
     packingFeeCny: 5,
+    operationFeeCny: 0,
     lastMileFeeCny: 42,
     womenApparelPurchaseLimitCny: 60,
     womenShoesPurchaseLimitCny: 50,
@@ -50,6 +51,7 @@ const evaluation: ProductSelectionEvaluation = {
     competitorMargin: 0.394513,
   },
   recommendation: { recommended: false, failedChecks: ["competitor_margin"] },
+  forwarder: { forwarderId: "forwarder-default", name: "默认货代", isPrimary: true },
 };
 
 describe("product selection evaluation details", () => {
@@ -73,6 +75,23 @@ describe("product selection evaluation details", () => {
     expect(html).toContain("运费");
     expect(html).toContain("¥8.00");
     expect(html).toContain("国际物流费");
+    expect(html).toContain("操作费");
+    expect(html).toContain("¥40.00 + ¥8.00 + ¥33.00 + ¥5.00 + ¥0.00 + ¥42.00 = ¥128.00");
     expect(html).toContain("确认入选并采集");
+  });
+
+  test("renders the forwarder comparison with primary and effective markers", () => {
+    const entries: ForwarderComparisonEntry[] = [
+      { forwarderId: "forwarder-default", name: "默认货代", isPrimary: true, isEffective: false, totalCostCny: 128, suggestedSalePriceUsd: 52.287582, competitorMargin: 0.394513, recommended: true, failedChecks: [] },
+      { forwarderId: "forwarder-b", name: "林小姐", isPrimary: false, isEffective: true, totalCostCny: 141.4, suggestedSalePriceUsd: 55.985294, competitorMargin: 0.331128, recommended: false, failedChecks: ["competitor_margin"] },
+    ];
+    const html = renderToStaticMarkup(<ForwarderComparisonTable entries={entries} />);
+
+    expect(html).toContain('aria-label="货代报价对比"');
+    expect(html).toContain("主货代");
+    expect(html).toContain("生效");
+    expect(html).toContain("¥128.00");
+    expect(html).toContain("$52.29");
+    expect(html).toContain("竞品毛利率低于 20%");
   });
 });

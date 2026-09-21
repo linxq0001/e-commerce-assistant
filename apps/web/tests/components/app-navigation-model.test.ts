@@ -14,6 +14,7 @@ describe("app navigation model", () => {
       "/",
       "/selection",
       "/selections",
+      "/forwarders",
       "/collection",
       "/shared-products",
     "/publishing",

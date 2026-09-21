@@ -1,11 +1,21 @@
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test } from "vitest";
 import {
+  createForwarder,
+  readForwarderDirectory,
+  seedForwarderQuote,
+  setPrimaryForwarder,
+  updateForwarder,
+  type ForwarderRecord,
+} from "../src/forwarders.js";
+import {
+  evaluateWithForwarder,
   evaluateProductSelection,
   getProductSelection,
   listProductSelections,
   listSelectedSupplierProductIds,
   migrateProductSelections,
+  recalculateStoredSelections,
   saveSelectedProduct,
   startProductSelectionCollection,
   updateProductSelectionBackupLinks,
@@ -349,11 +359,250 @@ describe("product selection service", () => {
     const stored = await getProductSelection(database, saved.item.selectionId);
     expect(stored?.backupSupplierProductUrls).toEqual([]);
   });
+
+  test("includes the forwarder operation fee in the total cost", () => {
+    const evaluation = evaluateWithForwarder(input(), forwarder({ operationFeeCny: 3 }));
+
+    expect(evaluation.forwarder).toEqual({ forwarderId: "forwarder-1", name: "测试货代", isPrimary: false });
+    expect(evaluation.parameters.operationFeeCny).toBe(3);
+    expect(evaluation.calculations.totalCostCny).toBe(123);
+  });
+
+  test("keeps the pre-upgrade numbers on the seeded default forwarder", () => {
+    const evaluation = evaluateProductSelection(input({
+      category: "women_shoes",
+      supplierPriceCny: 51,
+      weightKg: 0.8,
+      competitorPriceUsd: 34,
+    }));
+
+    expect(evaluation.calculations.totalCostCny).toBe(186);
+    expect(evaluation.calculations.suggestedSalePriceUsd).toBe(56.985294);
+    expect(evaluation.calculations.competitorMargin).toBe(0.195502);
+    expect(evaluation.recommendation).toEqual({
+      recommended: false,
+      failedChecks: ["purchase_price", "competitor_margin"],
+    });
+  });
+
+  test("bootstraps the default forwarder on an empty database", () => {
+    const database = createDatabase();
+    const directory = readForwarderDirectory(database);
+
+    expect(directory.items).toHaveLength(1);
+    expect(directory.items[0]).toMatchObject({
+      name: "默认货代",
+      ...seedForwarderQuote,
+      enabled: true,
+      isPrimary: true,
+    });
+    expect(directory.primaryForwarderId).toBe(directory.items[0]!.forwarderId);
+  });
+
+  test("keeps stored numbers after the upgrade that introduced forwarders", async () => {
+    const database = createDatabase();
+    const saved = saveSelectedProduct(database, input({
+      category: "women_shoes",
+      supplierPriceCny: 51,
+      weightKg: 0.8,
+      competitorPriceUsd: 34,
+    }), "forwarder-upgrade", new Date());
+    const before = await getProductSelection(database, saved.item.selectionId);
+
+    // 退回升级前的形态：没有货代表，选品记录也不带货代。
+    database.exec("ALTER TABLE product_selections DROP COLUMN forwarder_id");
+    database.exec("DROP TABLE selection_settings");
+    database.exec("DROP TABLE forwarders");
+
+    migrateProductSelections(database, new Date("2026-09-21T00:00:00.000Z"));
+
+    const after = await getProductSelection(database, saved.item.selectionId);
+    expect(after?.forwarderId).toBeNull();
+    expect(after?.forwarder).toMatchObject({ name: "默认货代", isPrimary: true });
+    expect(after?.calculations).toEqual(before?.calculations);
+    expect(after?.recommendation).toEqual(before?.recommendation);
+  });
+
+  test("validates forwarder names and quotes", () => {
+    const database = createDatabase();
+    const created = createForwarder(database, {
+      name: " 林小姐 ",
+      internationalFreightCnyPerKg: 118,
+      packingFeeCny: 5,
+      operationFeeCny: 2,
+      lastMileFeeCny: 45,
+    }, new Date("2026-09-21T00:00:00.000Z"));
+    expect(created).toMatchObject({ name: "林小姐", operationFeeCny: 2, enabled: true, isPrimary: false });
+
+    expect(() => createForwarder(database, {
+      name: "林小姐",
+      internationalFreightCnyPerKg: 100,
+      packingFeeCny: 0,
+      operationFeeCny: 0,
+      lastMileFeeCny: 0,
+    }, new Date())).toThrow("already exists");
+    expect(() => createForwarder(database, {
+      name: " ",
+      internationalFreightCnyPerKg: 100,
+      packingFeeCny: 0,
+      operationFeeCny: 0,
+      lastMileFeeCny: 0,
+    }, new Date())).toThrow("forwarder name");
+    expect(() => createForwarder(database, {
+      name: "零运费",
+      internationalFreightCnyPerKg: 0,
+      packingFeeCny: 0,
+      operationFeeCny: 0,
+      lastMileFeeCny: 0,
+    }, new Date())).toThrow("positive international freight per kilogram");
+    expect(() => createForwarder(database, {
+      name: "负操作费",
+      internationalFreightCnyPerKg: 100,
+      packingFeeCny: 0,
+      operationFeeCny: -1,
+      lastMileFeeCny: 0,
+    }, new Date())).toThrow("non-negative operation fee");
+  });
+
+  test("recalculates stored selections when a forwarder quote changes", async () => {
+    const database = createDatabase();
+    const saved = saveSelectedProduct(database, input(), "forwarder-recalc", new Date());
+    const directory = readForwarderDirectory(database);
+    const primary = directory.items[0]!;
+    expect(saved.item.forwarderId).toBeNull();
+    expect(saved.item.calculations.totalCostCny).toBe(120);
+
+    updateForwarder(database, primary.forwarderId, { internationalFreightCnyPerKg: 105 }, new Date());
+    recalculateStoredSelections(database);
+
+    const recalculated = await getProductSelection(database, saved.item.selectionId);
+    expect(recalculated?.calculations.totalCostCny).toBe(118.5);
+    expect(recalculated?.parameters.internationalFreightCnyPerKg).toBe(105);
+  });
+
+  test("compares every enabled forwarder and marks the primary and effective rows", async () => {
+    const database = createDatabase();
+    const saved = saveSelectedProduct(database, input(), "forwarder-compare", new Date());
+    const added = createForwarder(database, {
+      name: "林小姐",
+      internationalFreightCnyPerKg: 118,
+      packingFeeCny: 5,
+      operationFeeCny: 2,
+      lastMileFeeCny: 45,
+    }, new Date("2026-09-21T01:00:00.000Z"));
+
+    const listed = (await listProductSelections(database, {})).items[0]!;
+    expect(listed.forwarderComparison).toHaveLength(2);
+    expect(listed.forwarderComparison?.[0]).toMatchObject({
+      name: "默认货代",
+      isPrimary: true,
+      isEffective: true,
+      totalCostCny: 120,
+      recommended: true,
+      failedChecks: [],
+    });
+    expect(listed.forwarderComparison?.[1]).toMatchObject({
+      forwarderId: added.forwarderId,
+      name: "林小姐",
+      isPrimary: false,
+      isEffective: false,
+      totalCostCny: 127.4,
+    });
+
+    const reassigned = updateSelectedProduct(database, saved.item.selectionId, {
+      supplierPriceCny: 40,
+      weightKg: 0.3,
+      suggestedSalePriceUsd: 50,
+      marketingDiscountRate: 0.9,
+      forwarderId: added.forwarderId,
+    }, new Date());
+    expect(reassigned.forwarderId).toBe(added.forwarderId);
+    expect(reassigned.forwarder).toEqual({ forwarderId: added.forwarderId, name: "林小姐", isPrimary: false });
+    expect(reassigned.calculations.totalCostCny).toBe(127.4);
+    expect(reassigned.forwarderComparison?.map((entry) => entry.isEffective)).toEqual([false, true]);
+
+    const following = updateSelectedProduct(database, saved.item.selectionId, {
+      supplierPriceCny: 40,
+      weightKg: 0.3,
+      suggestedSalePriceUsd: 50,
+      marketingDiscountRate: 0.9,
+      forwarderId: null,
+    }, new Date());
+    expect(following.forwarderId).toBeNull();
+    expect(following.forwarder.name).toBe("默认货代");
+    expect(following.calculations.totalCostCny).toBe(120);
+  });
+
+  test("rejects an unknown or disabled forwarder when a record picks one", () => {
+    const database = createDatabase();
+    const saved = saveSelectedProduct(database, input(), "forwarder-validation", new Date());
+    const added = createForwarder(database, {
+      name: "林小姐",
+      internationalFreightCnyPerKg: 118,
+      packingFeeCny: 5,
+      operationFeeCny: 2,
+      lastMileFeeCny: 45,
+    }, new Date("2026-09-21T01:00:00.000Z"));
+    updateForwarder(database, added.forwarderId, { enabled: false }, new Date());
+    const changes = { supplierPriceCny: 40, weightKg: 0.3, suggestedSalePriceUsd: 50, marketingDiscountRate: 0.9 };
+
+    expect(() => updateSelectedProduct(database, saved.item.selectionId, {
+      ...changes,
+      forwarderId: "missing-forwarder",
+    }, new Date())).toThrow("Choose an enabled forwarder");
+    expect(() => updateSelectedProduct(database, saved.item.selectionId, {
+      ...changes,
+      forwarderId: added.forwarderId,
+    }, new Date())).toThrow("Choose an enabled forwarder");
+  });
+
+  test("keeps a disabled forwarder's saved records calculable but out of the comparison", async () => {
+    const database = createDatabase();
+    const added = createForwarder(database, {
+      name: "林小姐",
+      internationalFreightCnyPerKg: 118,
+      packingFeeCny: 5,
+      operationFeeCny: 2,
+      lastMileFeeCny: 45,
+    }, new Date("2026-09-21T01:00:00.000Z"));
+    const saved = saveSelectedProduct(database, { ...input(), forwarderId: added.forwarderId }, "disabled-forwarder", new Date());
+    expect(saved.item.calculations.totalCostCny).toBe(127.4);
+
+    updateForwarder(database, added.forwarderId, { enabled: false }, new Date());
+    recalculateStoredSelections(database);
+
+    const stored = (await listProductSelections(database, {})).items[0]!;
+    expect(stored.forwarder).toEqual({ forwarderId: added.forwarderId, name: "林小姐", isPrimary: false });
+    expect(stored.calculations.totalCostCny).toBe(127.4);
+    expect(stored.forwarderComparison?.map((entry) => entry.name)).toEqual(["默认货代"]);
+    expect(() => updateForwarder(database, readForwarderDirectory(database).items[0]!.forwarderId, { enabled: false }, new Date()))
+      .toThrow("primary forwarder cannot be disabled");
+  });
+
+  test("follows a new primary forwarder for records without an explicit one", async () => {
+    const database = createDatabase();
+    const saved = saveSelectedProduct(database, input(), "primary-follow", new Date());
+    const added = createForwarder(database, {
+      name: "林小姐",
+      internationalFreightCnyPerKg: 118,
+      packingFeeCny: 5,
+      operationFeeCny: 2,
+      lastMileFeeCny: 45,
+    }, new Date("2026-09-21T01:00:00.000Z"));
+
+    setPrimaryForwarder(database, added.forwarderId, new Date());
+    recalculateStoredSelections(database);
+
+    const stored = await getProductSelection(database, saved.item.selectionId);
+    expect(stored?.forwarderId).toBeNull();
+    expect(stored?.forwarder).toEqual({ forwarderId: added.forwarderId, name: "林小姐", isPrimary: true });
+    expect(stored?.calculations.totalCostCny).toBe(127.4);
+  });
 });
 
-function createDatabase() {
+function createDatabase(now = new Date("2026-09-21T00:00:00.000Z")) {
   const database = new DatabaseSync(":memory:");
-  migrateProductSelections(database);
+  migrateProductSelections(database, now);
   databases.push(database);
   return database;
 }
@@ -366,6 +615,19 @@ function input(overrides: Record<string, unknown> = {}) {
     weightKg: 0.3,
     competitorProductUrl: "https://us.shein.com/example-p-2002.html",
     competitorPriceUsd: 28,
+    ...overrides,
+  };
+}
+
+function forwarder(overrides: Partial<ForwarderRecord> = {}): ForwarderRecord {
+  return {
+    forwarderId: "forwarder-1",
+    name: "测试货代",
+    ...seedForwarderQuote,
+    enabled: true,
+    isPrimary: false,
+    createdAt: "2026-09-21T00:00:00.000Z",
+    updatedAt: "2026-09-21T00:00:00.000Z",
     ...overrides,
   };
 }

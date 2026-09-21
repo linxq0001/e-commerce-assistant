@@ -1,3 +1,4 @@
+import { loadForwarderDirectory } from "@/lib/product-selection-service-client";
 import { ProductSelectionWorkspace } from "@/components/product-selection-workspace";
 
 export const dynamic = "force-dynamic";
@@ -11,11 +12,13 @@ export default async function ProductSelectionPage({
     notice?: string;
     error?: string;
   }>({}));
+  const forwarders = await loadForwarderDirectory();
 
   return (
     <ProductSelectionWorkspace
       {...(params.notice ? { notice: params.notice } : {})}
       {...(params.error ? { error: params.error } : {})}
+      forwarders={forwarders}
     />
   );
 }
