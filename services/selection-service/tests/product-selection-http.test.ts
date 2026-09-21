@@ -1,0 +1,205 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, test } from "vitest";
+import { close, listen } from "../../../tests/support/http-service.js";
+import type { CollectionServiceClient } from "../src/collection-service-client.js";
+import type { PublishingServiceClient } from "../src/collection-service-client.js";
+import { createSelectionService } from "../src/service.js";
+import { createSelectionWorker } from "../src/worker-runtime.js";
+
+const resources: Array<{ close: () => Promise<void> }> = [];
+
+afterEach(async () => {
+  await Promise.all(resources.splice(0).map((resource) => resource.close()));
+});
+
+describe("selection service HTTP API", () => {
+  test("previews, saves, automatically queues collection, and searches through the collection service adapter", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "selection-service-http-"));
+    const client: CollectionServiceClient = {
+      async createBatch() { return { batchId: "batch-1" }; },
+      async getBatch() { return { batchId: "batch-1", status: "queued", items: [{ status: "queued" }] }; },
+    };
+    const service = createSelectionService({ dataDir, token: "selection-secret", collectionService: client });
+    const baseUrl = await listen(service.server);
+    resources.push({
+      close: async () => {
+        await close(service.server);
+        service.close();
+        await rm(dataDir, { recursive: true, force: true });
+      },
+    });
+
+    const preview = await request(baseUrl, "/v1/product-selection-previews", { method: "POST", body: JSON.stringify(input()) });
+    expect(preview.status).toBe(200);
+    expect(await preview.json()).toMatchObject({ input: { productCode: "1001" } });
+
+    const linkFreePreview = await request(baseUrl, "/v1/product-selection-previews", {
+      method: "POST",
+      body: JSON.stringify({ ...input(), productCode: "DRAFT-1", supplierProductUrl: "", competitorProductUrl: "" }),
+    });
+    expect(linkFreePreview.status).toBe(200);
+    expect(await linkFreePreview.json()).toMatchObject({ input: { supplierProductUrl: "", competitorProductUrl: "" } });
+
+    const created = await request(baseUrl, "/v1/product-selections", {
+      method: "POST",
+      headers: { "idempotency-key": "selection-1" },
+      body: JSON.stringify(input()),
+    });
+    expect(created.status).toBe(201);
+    const createdBody = await created.json() as { item: { selectionId: string; collection: { batchId: string; itemStatus: string } } };
+    expect(createdBody.item.collection).toMatchObject({ batchId: "batch-1", itemStatus: "queued" });
+    expect(await json(request(baseUrl, "/v1/product-selections?productCode=001"))).toMatchObject({ page: { total: 1 } });
+    expect(await json(request(baseUrl, "/v1/selected-supplier-product-ids"))).toEqual({ productIds: ["1001"] });
+
+    const updated = await request(baseUrl, `/v1/product-selections/${createdBody.item.selectionId}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        supplierPriceCny: 55,
+        weightKg: 0.5,
+        competitorProductUrl: "https://us.shein.com/updated-example-p-3003.html",
+        suggestedSalePriceUsd: 50,
+        marketingDiscountRate: 0.9,
+      }),
+    });
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({
+      input: {
+        supplierPriceCny: 55,
+        weightKg: 0.5,
+        competitorProductUrl: "https://us.shein.com/product-p-3003.html",
+      },
+      parameters: { discountRate: 0.6, marketingDiscountRate: 0.5 },
+      calculations: { totalCostCny: 157, suggestedSalePriceUsd: 64.133987, targetProductRevenueCny: 261.666667 },
+      marketingPricing: { quoteUsd: 50, discountRate: 0.9, productRevenueCny: 306, grossProfitCny: 149 },
+    });
+
+    const collected = await request(baseUrl, `/v1/product-selections/${createdBody.item.selectionId}/collection`, { method: "POST" });
+    expect(collected.status).toBe(202);
+    expect(await collected.json()).toMatchObject({ collection: { batchId: "batch-1", itemStatus: "queued" } });
+
+    const backupLinks = await request(baseUrl, `/v1/product-selections/${createdBody.item.selectionId}/backup-links`, {
+      method: "PUT",
+      body: JSON.stringify({ backupSupplierProductUrls: ["https://detail.1688.com/offer/9009.html?spm=a1"] }),
+    });
+    expect(backupLinks.status).toBe(200);
+    expect(await backupLinks.json()).toMatchObject({
+      input: { supplierProductUrl: "https://detail.1688.com/offer/1001.html" },
+      backupSupplierProductUrls: ["https://detail.1688.com/offer/9009.html"],
+    });
+  });
+
+  test("documents selection endpoints in OpenAPI", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "selection-service-openapi-"));
+    const service = createSelectionService({
+      dataDir,
+      token: "selection-secret",
+      collectionService: { async createBatch() { return { batchId: "batch-1" }; }, async getBatch() { return undefined; } },
+    });
+    const baseUrl = await listen(service.server);
+    resources.push({ close: async () => { await close(service.server); service.close(); await rm(dataDir, { recursive: true, force: true }); } });
+    expect(await json(request(baseUrl, "/v1/openapi.json"))).toMatchObject({ paths: {
+      "/v1/product-selection-previews": { post: expect.any(Object) },
+      "/v1/product-selections": { get: expect.any(Object), post: expect.any(Object) },
+      "/v1/selected-supplier-product-ids": { get: expect.any(Object) },
+      "/v1/product-selections/bulk-delete": { post: expect.any(Object) },
+      "/v1/product-selections/{selectionId}": { delete: expect.any(Object), patch: expect.any(Object) },
+      "/v1/product-selections/{selectionId}/backup-links": { put: expect.any(Object) },
+      "/v1/product-selections/{selectionId}/collection": { post: expect.any(Object) },
+      "/v1/product-selections/{selectionId}/publish": { post: expect.any(Object) },
+    } });
+  });
+
+  test("deletes selected records in one request", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "selection-service-delete-"));
+    const service = createSelectionService({
+      dataDir,
+      token: "selection-secret",
+      collectionService: { async createBatch() { return { batchId: "batch-1" }; }, async getBatch() { return undefined; } },
+    });
+    const baseUrl = await listen(service.server);
+    resources.push({ close: async () => { await close(service.server); service.close(); await rm(dataDir, { recursive: true, force: true }); } });
+    const created = await request(baseUrl, "/v1/product-selections", {
+      method: "POST",
+      headers: { "idempotency-key": "selection-1" },
+      body: JSON.stringify(input()),
+    });
+    const selectionId = (await created.json() as { item: { selectionId: string } }).item.selectionId;
+    const deleted = await request(baseUrl, "/v1/product-selections/bulk-delete", {
+      method: "POST",
+      body: JSON.stringify({ selectionIds: [selectionId, "missing"] }),
+    });
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toMatchObject({ deleted: 1 });
+  });
+
+  test("publishes only after collection succeeds", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "selection-service-publish-"));
+    let claimed = 0;
+    const collectionService: CollectionServiceClient = {
+      async createBatch() { return { batchId: "batch-publish" }; },
+      async getBatch() {
+        return {
+          batchId: "batch-publish",
+          status: "succeeded",
+          items: [{ status: "succeeded", sourceProductId: "source-1" }],
+        };
+      },
+    };
+    const publishingService: PublishingServiceClient = {
+      async claimPublishingDraft(sourceProductId, platform) {
+        claimed += 1;
+        expect(sourceProductId).toBe("source-1");
+        expect(platform).toBe("shein-us-marketplace");
+        return { items: [{ sourceProductId, platform, draftId: "draft-1", platformProductId: "draft-1", existing: false }] };
+      },
+    };
+    const service = createSelectionService({ dataDir, token: "selection-secret", collectionService, publishingService });
+    const worker = createSelectionWorker({ dataDir, collectionService, publishingService });
+    const baseUrl = await listen(service.server);
+    resources.push({
+      close: async () => {
+        worker.close();
+        await close(service.server);
+        service.close();
+        await rm(dataDir, { recursive: true, force: true });
+      },
+    });
+    const created = await request(baseUrl, "/v1/product-selections", {
+      method: "POST",
+      headers: { "idempotency-key": "selection-publish" },
+      body: JSON.stringify(input()),
+    });
+    const selectionId = (await created.json() as { item: { selectionId: string } }).item.selectionId;
+    const missingPlatform = await request(baseUrl, `/v1/product-selections/${selectionId}/publish`, { method: "POST" });
+    expect(missingPlatform.status).toBe(400);
+    const queued = await request(baseUrl, `/v1/product-selections/${selectionId}/publish`, {
+      method: "POST",
+      body: JSON.stringify({ platform: "shein-us-marketplace" }),
+    });
+    expect(queued.status).toBe(202);
+    expect(await queued.json()).toMatchObject({ publishing: { status: "collecting", platform: "shein-us-marketplace", storeIds: [] } });
+    expect(claimed).toBe(0);
+    expect(await worker.runOnce()).toBe(true);
+    expect(claimed).toBe(1);
+    expect(await json(request(baseUrl, `/v1/product-selections?productCode=1001`))).toMatchObject({ items: [{ publishing: { status: "draft_created", sourceProductId: "source-1", draftId: "draft-1" } }] });
+  });
+});
+
+function input() {
+  return {
+    category: "women_apparel",
+    supplierProductUrl: "https://detail.1688.com/offer/1001.html",
+    supplierPriceCny: 40,
+    weightKg: 0.3,
+    competitorProductUrl: "https://us.shein.com/example-p-2002.html",
+    competitorPriceUsd: 28,
+  };
+}
+
+function request(baseUrl: string, path: string, init?: RequestInit) {
+  return fetch(`${baseUrl}${path}`, { ...init, headers: { authorization: "Bearer selection-secret", "content-type": "application/json", ...init?.headers } });
+}
+
+async function json(response: Promise<Response>) { return await (await response).json() as unknown; }

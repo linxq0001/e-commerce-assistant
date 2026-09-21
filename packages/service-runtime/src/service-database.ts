@@ -30,6 +30,8 @@ export function openServiceDatabase(
 ): DatabaseSync {
   const environmentName = `${definition.serviceName.replace(/-/g, "_").toUpperCase()}_DATABASE_URL`;
   if (!options.databaseUrl && !process.env[environmentName]) {
+    // 运行库固定为 PostgreSQL（docs/adr/0019）。这个分支只服务单元测试和一次性
+    // 历史数据迁移，不要在它上面增加新的运行行为或迁移步骤。
     mkdirSync(options.dataDir, { recursive: true });
     const sqlite = new DatabaseSync(join(options.dataDir, `${definition.serviceName}.sqlite`));
     sqlite.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");

@@ -21,7 +21,7 @@ afterEach(async () => {
 });
 
 describe("collection service backup and restore", () => {
-  test("restores snapshots and media without carrying browser or secret state", async () => {
+  test("restores collected products and local media without carrying browser or secret state", async () => {
     const source = await startHarness("source-secret");
     await connect(source.baseUrl, source.token);
     await collect(source);
@@ -33,7 +33,8 @@ describe("collection service backup and restore", () => {
     const paths = Object.keys(files);
     expect(paths).toContain("database.sqlite");
     expect(paths).toContain("config/non-sensitive.json");
-    expect(paths.some((path) => path.startsWith("assets/"))).toBe(true);
+    expect(paths.some((path) => path.startsWith("resources/"))).toBe(true);
+    expect(paths.some((path) => path.includes("/evidence/"))).toBe(true);
     expect(paths.some((path) => /profile|cookie|secret|staging/i.test(path))).toBe(false);
     const config = strFromU8(files["config/non-sensitive.json"]!);
     expect(config).not.toContain(source.token);
@@ -45,12 +46,18 @@ describe("collection service backup and restore", () => {
       body: backup,
     });
     expect(restore.status).toBe(200);
-    expect((await json(request(target.baseUrl, target.token, "/v1/shared-products"))).items)
-      .toEqual([
-        expect.objectContaining({
-          title: expect.objectContaining({ text: "Backup necklace" }),
-        }),
-      ]);
+    const restoredProducts = await json(request(target.baseUrl, target.token, "/v1/shared-products"));
+    expect(restoredProducts.items).toEqual([
+      expect.objectContaining({
+        title: expect.objectContaining({ text: "Backup necklace" }),
+      }),
+    ]);
+    const restoredProduct = await json(
+      request(target.baseUrl, target.token, `/v1/shared-products/${restoredProducts.items[0].sourceProductId}`),
+    );
+    expect(restoredProduct.evidence).toEqual([
+      expect.objectContaining({ kind: "binary", byteSize: 27 }),
+    ]);
     expect(
       (await json(request(target.baseUrl, target.token, "/v1/collection-connections"))).items,
     ).toEqual([

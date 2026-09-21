@@ -1,0 +1,169 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import type { CollectionBatch } from "@/lib/collection-service-client";
+
+interface CollectionProgressProps {
+  initialBatches: CollectionBatch[];
+  onlyActive?: boolean;
+  maxItems?: number;
+}
+
+interface BatchProgress {
+  batchId: string;
+  stage: string;
+  detail: string;
+  percent: number;
+  active: boolean;
+}
+
+const terminalStatuses = new Set(["succeeded", "completed_with_errors", "failed", "cancelled"]);
+const itemStatusLabels: Record<string, string> = {
+  queued: "排队中",
+  collecting: "采集中",
+  needs_login: "需要登录",
+  succeeded: "成功",
+  duplicate: "已采集",
+  failed: "失败",
+  interrupted: "已中断",
+  cancelled: "已取消",
+};
+
+export function CollectionProgress({
+  initialBatches,
+  onlyActive = false,
+  maxItems,
+}: CollectionProgressProps) {
+  const [batches, setBatches] = useState(initialBatches);
+  const progress = batches.map((batch) => ({
+    batch,
+    summary: describeCollectionProgress(batch),
+  }));
+  const active = progress.some(({ summary }) => summary.active);
+  const displayed = (onlyActive ? progress.filter(({ summary }) => summary.active) : progress)
+    .slice(0, maxItems);
+
+  useEffect(() => {
+    if (!active) return;
+    const refresh = async () => {
+      const response = await fetch("/api/collection/batches?limit=12", { cache: "no-store" });
+      if (!response.ok) return;
+      const body = await response.json() as { items?: CollectionBatch[] };
+      if (Array.isArray(body.items)) setBatches(body.items);
+    };
+    const timer = window.setInterval(() => void refresh(), 2_000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+
+  if (!displayed.length) return null;
+  return (
+    <div aria-live="polite" className="mt-4 space-y-2">
+      {displayed.map(({ batch, summary }) => (
+        <article key={summary.batchId} className="rounded-2xl border border-[#eadfdf] bg-[#fffaf7] px-4 py-3">
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-[#c24b61]">
+                {summary.active ? "实时采集进度" : "最近采集结果"}
+              </p>
+              <p className="mt-1 text-sm font-semibold text-[#351b35]">{summary.stage}</p>
+              <p className="mt-0.5 text-xs text-[#835c71]">{summary.detail}</p>
+            </div>
+            <span className="shrink-0 font-mono text-sm text-[#7b283a]">{summary.percent}%</span>
+          </div>
+          <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-[#eadfdf]" aria-label={`${summary.stage} ${summary.percent}%`}>
+            <div
+              className={`h-full rounded-full bg-[#c24b61] transition-[width] duration-500 ${summary.active ? "animate-pulse" : ""}`}
+              style={{ width: `${summary.percent}%` }}
+            />
+          </div>
+          {batch.discoveryErrorDetail ? (
+            <p className="mt-3 rounded-xl bg-[#fff0e7] px-3 py-2 text-xs text-[#7b283a]">{batch.discoveryErrorDetail}</p>
+          ) : null}
+          {batch.items.length ? (
+            <div className="mt-3 space-y-2 border-t border-[#eadfdf] pt-3">
+              {batch.items.map((item) => (
+                <div key={item.itemId} className="flex min-w-0 flex-wrap items-center gap-2 rounded-xl bg-white/60 px-3 py-2 text-xs">
+                  <span className="shrink-0 font-mono text-[#c24b61]">{item.platform}</span>
+                  <span className="min-w-0 flex-1 truncate text-[#835c71]">{item.errorDetail ?? item.submittedUrl}</span>
+                  <span className="shrink-0 font-medium">{itemStatusLabels[item.status] ?? item.status}</span>
+                  {item.status === "failed" || item.status === "interrupted" || item.status === "needs_login" ? (
+                    <form action={`/api/collection/items/${encodeURIComponent(item.itemId)}/retry`} method="post">
+                      <button className="rounded-full border border-[#cbaeb5] px-2 py-1 hover:bg-white">重试</button>
+                    </form>
+                  ) : null}
+                  {item.status === "queued" ? (
+                    <form action={`/api/collection/items/${encodeURIComponent(item.itemId)}/cancel`} method="post">
+                      <button className="rounded-full border border-[#e47a55]/50 px-2 py-1 text-[#7b283a] hover:bg-white">取消</button>
+                    </form>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </article>
+      ))}
+    </div>
+  );
+}
+
+export function describeCollectionProgress(batch: CollectionBatch): BatchProgress {
+  const counts = batch.counts;
+  const total = Object.values(counts).reduce((sum, value) => sum + value, 0);
+  const completed = (counts.succeeded ?? 0) + (counts.duplicate ?? 0) +
+    (counts.failed ?? 0) + (counts.cancelled ?? 0);
+  const blocked = counts.needs_login ?? 0;
+  const working = counts.collecting ?? 0;
+
+  if (blocked || batch.status === "needs_login") {
+    return {
+      batchId: batch.batchId,
+      stage: "等待登录或验证",
+      detail: "登录或验证页面已打开；完成后将自动继续全部待处理采集。",
+      percent: total ? Math.round((completed / total) * 100) : 0,
+      active: true,
+    };
+  }
+  if (batch.kind === "list" && (batch.discoveryStatus === "queued" || batch.discoveryStatus === "discovering")) {
+    return {
+      batchId: batch.batchId,
+      stage: batch.discoveryStatus === "discovering" ? "正在发现列表商品" : "等待发现列表商品",
+      detail: `已发现 ${batch.discoveredCount} 件，最多收集 100 件。`,
+      percent: Math.min(20, Math.max(4, Math.round(batch.discoveredCount / 5))),
+      active: true,
+    };
+  }
+  if (terminalStatuses.has(batch.status)) {
+    const alreadyCollected = total > 0 && (counts.duplicate ?? 0) === total;
+    return {
+      batchId: batch.batchId,
+      stage: alreadyCollected
+        ? "已采集"
+        : batch.status === "succeeded"
+        ? "采集完成"
+        : batch.status === "cancelled"
+          ? "采集已取消"
+          : batch.status === "failed"
+            ? "采集失败"
+            : "采集完成，存在需处理项目",
+      detail: `已处理 ${completed}/${total || batch.discoveredCount} 件。`,
+      percent: 100,
+      active: false,
+    };
+  }
+  if (batch.status === "interrupted") {
+    return {
+      batchId: batch.batchId,
+      stage: "采集已中断",
+      detail: `已处理 ${completed}/${total || batch.discoveredCount} 件，可逐项重试。`,
+      percent: total ? Math.round((completed / total) * 100) : 0,
+      active: false,
+    };
+  }
+  return {
+    batchId: batch.batchId,
+    stage: working ? "正在采集商品详情" : "等待采集商品详情",
+    detail: `已处理 ${completed}/${total || batch.discoveredCount} 件${working ? `，当前正在处理 ${working} 件` : ""}。`,
+    percent: total ? Math.max(10, Math.round((completed / total) * 100)) : 10,
+    active: true,
+  };
+}

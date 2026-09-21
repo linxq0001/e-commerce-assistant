@@ -4,6 +4,16 @@ import { collectionActionRedirect } from "@/lib/collection-route-response";
 
 export const runtime = "nodejs";
 
+export async function GET(request: Request) {
+  const url = new URL(request.url);
+  const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit")) || 12));
+  const response = await collectionServiceFetch(`/v1/collection-batches?limit=${limit}`);
+  return new Response(response.body, {
+    status: response.status,
+    headers: { "content-type": response.headers.get("content-type") ?? "application/json" },
+  });
+}
+
 export async function POST(request: Request) {
   const formData = await request.formData();
   const urls = String(formData.get("urls") ?? "").split(/\r?\n/).map((url) => url.trim()).filter(Boolean);

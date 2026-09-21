@@ -16,6 +16,7 @@ import { POST as acceptSuggestion } from "../../src/app/api/publishing/drafts/[d
 import { POST as rejectSuggestion } from "../../src/app/api/publishing/drafts/[draftId]/ai-suggestions/[suggestionId]/reject/route.js";
 import { POST as uploadDraftMedia } from "../../src/app/api/publishing/drafts/[draftId]/media/route.js";
 import { POST as savePlatformProduct } from "../../src/app/api/publishing/platform-products/[platformProductId]/revisions/route.js";
+import { POST as loadPlatformDraftFieldSchema } from "../../src/app/api/publishing/platform-drafts/[draftId]/field-schema/route.js";
 
 beforeEach(() => publishingServiceFetch.mockReset());
 
@@ -87,12 +88,14 @@ describe("publishing web route handlers", () => {
       .mockResolvedValueOnce(new Response("{}", { status: 200 }));
     await createStore(formRequest("http://web.local/api/publishing/stores", {
       name: "SHEIN US", platform: "shein-us-marketplace", platformStoreId: "GS10001",
+      proxyUrl: "http://127.0.0.1:7901",
     }));
     expect(publishingServiceFetch).toHaveBeenNthCalledWith(
       1,
       "/v1/target-stores",
       expect.objectContaining({ body: JSON.stringify({
         name: "SHEIN US", platform: "shein-us-marketplace", platformStoreId: "GS10001",
+        proxyUrl: "http://127.0.0.1:7901",
       }) }),
     );
     expect(publishingServiceFetch).toHaveBeenNthCalledWith(
@@ -141,6 +144,86 @@ describe("publishing web route handlers", () => {
     expect(response.status).toBe(303);
     expect(decodeURIComponent(response.headers.get("location")!)).toContain("目前仅支持添加 SHEIN 店铺。");
     expect(publishingServiceFetch).not.toHaveBeenCalled();
+  });
+
+  test("tells the operator the login wait continues instead of asking for another click", async () => {
+    publishingServiceFetch.mockResolvedValue(new Response(JSON.stringify({
+      code: "store_connection_needs_login", detail: "Complete login in the visible browser.",
+    }), { status: 409, headers: { "content-type": "application/json" } }));
+
+    const response = await connectStore(
+      new Request("http://web.local/api/publishing/stores/store-1/connect", { method: "POST" }),
+      { params: Promise.resolve({ storeId: "store-1" }) },
+    );
+
+    expect(response.status).toBe(303);
+    const location = decodeURIComponent(response.headers.get("location")!);
+    // 恢复流程还在跑：文案只说系统在等待登录，不再让运营人员登录后再点一次。
+    expect(location).toContain("等待");
+    expect(location).toContain("当前步骤继续");
+    expect(location).not.toContain("再点一次");
+    expect(location).not.toContain("Complete login in the visible browser.");
+  });
+
+  test("reports a started recovery as an accepted wait instead of a failed connection", async () => {
+    publishingServiceFetch.mockResolvedValue(new Response(JSON.stringify({
+      storeId: "store-1",
+      status: "waiting_login",
+      recovery: { recoveryId: "recovery-1", status: "waiting_login" },
+    }), { status: 202, headers: { "content-type": "application/json" } }));
+
+    const response = await connectStore(
+      new Request("http://web.local/api/publishing/stores/store-1/connect", { method: "POST" }),
+      { params: Promise.resolve({ storeId: "store-1" }) },
+    );
+
+    expect(response.status).toBe(303);
+    const location = decodeURIComponent(response.headers.get("location")!);
+    expect(location).toContain("success=");
+    expect(location).toContain("等待店铺登录");
+    expect(location).not.toContain("error=");
+  });
+
+  test("reports a store identity mismatch as another store, not as a login problem", async () => {
+    publishingServiceFetch.mockResolvedValue(new Response(JSON.stringify({
+      code: "store_identity_mismatch",
+      detail: "The logged-in SHEIN store does not match the configured store ID.",
+    }), { status: 409, headers: { "content-type": "application/json" } }));
+
+    const response = await connectStore(
+      new Request("http://web.local/api/publishing/stores/store-1/connect", { method: "POST" }),
+      { params: Promise.resolve({ storeId: "store-1" }) },
+    );
+
+    const location = decodeURIComponent(response.headers.get("location")!.replaceAll("+", " "));
+    expect(location).toContain("另一家 SHEIN 店铺");
+    expect(location).not.toContain("The logged-in SHEIN store does not match the configured store ID.");
+  });
+
+  test("keeps a reused recovery idempotent and explains a proxy problem in Chinese", async () => {
+    // 重复点击重新登录：店铺服务复用同一条恢复，页面仍显示「等待店铺登录」。
+    publishingServiceFetch.mockResolvedValue(new Response(JSON.stringify({
+      storeId: "store-1",
+      status: "waiting_login",
+      recovery: { recoveryId: "recovery-1", status: "waiting_login", reused: true },
+    }), { status: 202, headers: { "content-type": "application/json" } }));
+    const reused = await connectStore(
+      new Request("http://web.local/api/publishing/stores/store-1/connect", { method: "POST" }),
+      { params: Promise.resolve({ storeId: "store-1" }) },
+    );
+    expect(decodeURIComponent(reused.headers.get("location")!)).toContain("等待店铺登录");
+
+    publishingServiceFetch.mockResolvedValue(new Response(JSON.stringify({
+      code: "store_proxy_unavailable",
+      detail: "The store proxy is unavailable.",
+    }), { status: 409, headers: { "content-type": "application/problem+json" } }));
+    const proxied = await connectStore(
+      new Request("http://web.local/api/publishing/stores/store-1/connect", { method: "POST" }),
+      { params: Promise.resolve({ storeId: "store-1" }) },
+    );
+    const location = decodeURIComponent(proxied.headers.get("location")!.replaceAll("+", " "));
+    expect(location).toContain("代理");
+    expect(location).not.toContain("The store proxy is unavailable.");
   });
 
   test("forwards draft edits and explicit AI suggestion decisions", async () => {
@@ -196,17 +279,75 @@ describe("publishing web route handlers", () => {
     expect(publishingServiceFetch).not.toHaveBeenCalled();
   });
 
+  test("serializes rule-driven select, multi-select and ratio fields without creating empty optional values", async () => {
+    publishingServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
+    const form = new FormData();
+    form.set("baseContent", JSON.stringify({
+      title: { value: "Women shoes", source: "manual" },
+      description: { value: "Description", source: "manual" },
+      dynamicFields: {
+        "112": {
+          value: [{ optionId: "pu", ratio: 100 }],
+          source: "collected_product",
+          evidenceRef: "collected-product:source-1#attribute:material",
+        },
+      },
+      skus: [],
+    }));
+    form.set("title", "Women shoes");
+    form.set("description", "Description");
+    for (const [fieldId, control] of [["112", "ratio-list"], ["106", "select"], ["31", "multi-select"]]) {
+      form.append("dynamicFieldId", fieldId);
+      form.set(`dynamicFieldControl-${fieldId}`, control);
+    }
+    form.append("dynamic-112", "pu");
+    form.set("dynamicRatio-112-pu", "70");
+    form.append("dynamic-112", "canvas");
+    form.set("dynamicRatio-112-canvas", "30");
+    form.append("dynamic-31", "bow");
+    form.append("dynamic-31", "buckle");
+
+    await saveDraft(
+      new Request("http://web.local/api/publishing/drafts/draft-1/revisions", { method: "POST", body: form }),
+      { params: Promise.resolve({ draftId: "draft-1" }) },
+    );
+
+    const [, init] = publishingServiceFetch.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as { dynamicFields: Record<string, unknown> };
+    expect(body.dynamicFields).toEqual({
+      "112": { value: [{ optionId: "pu", ratio: 70 }, { optionId: "canvas", ratio: 30 }], source: "manual" },
+      "31": { value: ["bow", "buckle"], source: "manual" },
+    });
+    expect(body.dynamicFields).not.toHaveProperty("106");
+  });
+
   test("forwards platform product content and SKU edits", async () => {
     publishingServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
     const form = new FormData();
+    form.set("productCode", "M59-82");
+    form.set("productCodeSource", "collected_product");
     form.set("title", "Pearl Bow Necklace");
     form.set("description", "A delicate necklace.");
+    form.set("categoryId", "women-shoes");
+    form.set("shipFrom", "US");
+    form.set("warehouse", "warehouse-1");
+    form.set("currency", "USD");
+    form.set("logisticsTemplate", "logistics-1");
+    form.set("serviceTemplate", "service-1");
+    form.set("dynamicFieldsJson", JSON.stringify({ brand: { value: "no-brand", source: "manual" } }));
+    form.set("mediaSelectionJson", JSON.stringify([
+      { sourceResourceId: "black-detail" },
+      { sourceResourceId: "black-sku" },
+    ]));
     form.append("skuSourceId", "sku-white");
     form.append("skuName", "White");
     form.append("skuSourceId", "sku-gold");
     form.append("skuName", "Gold");
+    form.set("unifiedPrice", "19.99");
+    form.set("unifiedInventory", "120");
     form.append("enabledSkuId", "sku-white");
     form.set("returnPlatform", "shein-us-marketplace");
+    form.set("returnPath", "/publishing/drafts/platform-product-1");
 
     const response = await savePlatformProduct(
       new Request("http://web.local/api/publishing/platform-products/platform-product-1/revisions", {
@@ -217,18 +358,154 @@ describe("publishing web route handlers", () => {
     );
 
     expect(publishingServiceFetch).toHaveBeenCalledWith(
-      "/v1/platform-products/platform-product-1/revisions",
+      "/v1/platform-drafts/platform-product-1/revisions",
       expect.objectContaining({ body: JSON.stringify({
+        productCode: { value: "M59-82", source: "collected_product" },
         title: { value: "Pearl Bow Necklace" },
         description: { value: "A delicate necklace." },
+        categoryId: "women-shoes",
+        dynamicFields: { brand: { value: "no-brand", source: "manual" } },
+        media: [
+          { sourceResourceId: "black-detail" },
+          { sourceResourceId: "black-sku" },
+        ],
+        defaults: {
+          shipFrom: "US", warehouse: "warehouse-1", currency: "USD",
+          logisticsTemplate: "logistics-1", serviceTemplate: "service-1",
+        },
         skus: [
-          { sourceSkuId: "sku-white", name: "White", enabled: true },
-          { sourceSkuId: "sku-gold", name: "Gold", enabled: false },
+          { sourceSkuId: "sku-white", name: "White", enabled: true, inventory: 120, price: { amount: "19.99", confirmed: true } },
+          { sourceSkuId: "sku-gold", name: "Gold", enabled: false, inventory: 120, price: { amount: "19.99", confirmed: true } },
         ],
       }) }),
     );
     expect(response.status).toBe(303);
+    expect(response.headers.get("location")).toContain("/publishing/drafts/platform-product-1?");
     expect(response.headers.get("location")).toContain("platform=shein-us-marketplace");
+  });
+
+  test("forwards the packaging weight together with the sizes it was shown", async () => {
+    publishingServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
+    const form = new FormData();
+    form.set("title", "Women sandals");
+    form.set("description", "Sandals.");
+    form.set("categoryId", "women-shoes");
+    form.set("packageWeight", "600");
+    form.set("packageLength", "28");
+    form.set("packageWidth", "18");
+    form.set("packageHeight", "11");
+    form.set("packageDimensionsSource", "collected_product");
+
+    const response = await savePlatformProduct(
+      new Request("http://web.local/api/publishing/platform-products/platform-product-1/revisions", {
+        method: "POST",
+        body: form,
+      }),
+      { params: Promise.resolve({ platformProductId: "platform-product-1" }) },
+    );
+
+    const [, init] = publishingServiceFetch.mock.calls[0] as [string, RequestInit];
+    // 长宽高必须一起提交：只发重量会让服务端把采集尺寸覆盖成系统默认值。
+    expect(JSON.parse(String(init.body)).package).toEqual({
+      weightGrams: 600,
+      dimensionsCm: { length: 28, width: 18, height: 11 },
+      dimensionsSource: "collected_product",
+    });
+    expect(response.status).toBe(303);
+  });
+
+  test("loads a category field schema without a store choice", async () => {
+    publishingServiceFetch.mockResolvedValue(new Response(JSON.stringify({
+      categoryId: "women-shoes", fields: [], dynamicFields: {},
+    }), { status: 200, headers: { "content-type": "application/json" } }));
+
+    const response = await loadPlatformDraftFieldSchema(new Request(
+      "http://web.local/api/publishing/platform-drafts/draft-1/field-schema",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ categoryId: "women-shoes", localOnly: true }),
+      },
+    ), { params: Promise.resolve({ draftId: "draft-1" }) });
+
+    expect(publishingServiceFetch).toHaveBeenCalledWith(
+      "/v1/platform-drafts/draft-1/field-schema",
+      expect.objectContaining({ body: JSON.stringify({ categoryId: "women-shoes", localOnly: true }) }),
+    );
+    expect(response.status).toBe(200);
+  });
+
+  test("preserves source evidence when a mapped platform-draft field is saved unchanged", async () => {
+    publishingServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
+    const mapped = {
+      value: [{ optionId: "pu", ratio: 100 }],
+      source: "collected_product",
+      evidenceRef: "collected-product:source-1#attribute:material",
+    };
+    const form = new FormData();
+    form.set("title", "Women shoes");
+    form.set("description", "Description");
+    form.set("categoryId", "women-shoes");
+    form.set("dynamicFieldsJson", JSON.stringify({ "112": mapped }));
+    form.append("dynamicFieldId", "112");
+    form.set("dynamicFieldControl-112", "ratio-list");
+    form.append("dynamic-112", "pu");
+    form.set("dynamicRatio-112-pu", "100");
+
+    await savePlatformProduct(new Request(
+      "http://web.local/api/publishing/platform-products/draft-1/revisions",
+      { method: "POST", body: form },
+    ), { params: Promise.resolve({ platformProductId: "draft-1" }) });
+
+    const [, init] = publishingServiceFetch.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toMatchObject({ dynamicFields: { "112": mapped } });
+  });
+
+  test("writes the manually edited package weight back to the SHEIN package weight field", async () => {
+    publishingServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
+    const form = new FormData();
+    form.set("title", "Women shoes");
+    form.set("description", "Description");
+    form.set("categoryId", "women-shoes");
+    form.set("dynamicFieldsJson", JSON.stringify({
+      packageWeight: { value: 500, source: "generated" },
+    }));
+    form.append("dynamicFieldId", "packageWeight");
+    form.set("dynamicFieldControl-packageWeight", "number");
+    form.append("dynamic-packageWeight", "500");
+    form.append("packageWeightFieldId", "packageWeight");
+    form.set("packageWeight", "620");
+
+    await savePlatformProduct(new Request(
+      "http://web.local/api/publishing/platform-products/draft-1/revisions",
+      { method: "POST", body: form },
+    ), { params: Promise.resolve({ platformProductId: "draft-1" }) });
+
+    const [, init] = publishingServiceFetch.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      dynamicFields: { packageWeight: { value: 620, source: "manual" } },
+    });
+  });
+
+  test("keeps each SKU price and inventory when the pool editor submits no unified values", async () => {
+    publishingServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
+    const form = new FormData();
+    form.set("title", "Women shoes");
+    form.set("description", "Description");
+    form.set("categoryId", "women-shoes");
+    form.append("skuSourceId", "sku-white");
+    form.append("skuName", "White");
+
+    await savePlatformProduct(new Request(
+      "http://web.local/api/publishing/platform-products/draft-1/revisions",
+      { method: "POST", body: form },
+    ), { params: Promise.resolve({ platformProductId: "draft-1" }) });
+
+    const [, init] = publishingServiceFetch.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as { skus: Array<Record<string, unknown>> };
+    expect(body.skus[0]).toMatchObject({ sourceSkuId: "sku-white", name: "White" });
+    expect(body.skus[0]).not.toHaveProperty("price");
+    expect(body.skus[0]).not.toHaveProperty("inventory");
   });
 });
 

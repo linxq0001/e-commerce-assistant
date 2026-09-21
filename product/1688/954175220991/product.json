@@ -1,0 +1,169 @@
+{
+  "collectedAt": "2026-08-29T10:35:43.377Z",
+  "persisted": true,
+  "source": {
+    "platform": "1688",
+    "productId": "954175220991",
+    "url": "https://detail.1688.com/offer/954175220991.html"
+  },
+  "title": {
+    "language": "zh-CN",
+    "text": "欧美时尚气质粗跟优雅刺绣女靴尖头拉链中筒舒适粉色西部靴高跟"
+  },
+  "category": null,
+  "attributes": {
+    "3": "时装靴",
+    "1227": "粗跟",
+    "人造革": "橡胶",
+    "棉质": "增高,防滑,保暖,耐磨",
+    "气质通勤": "人造短毛绒",
+    "高跟（6-8CM）": "粉红色",
+    "35,36,37,38,39,40,41,42,43": "圆头",
+    "女": "冬季,春季,秋季",
+    "四川成都": "现货+订货",
+    "车缝线": "纯色",
+    "拉链": "高帮",
+    "粗跟": "侧拉链",
+    "粘胶鞋": "日常",
+    "2025年秋季": "4-7天",
+    "商品发布时间": "2025年7月"
+  },
+  "skuDimensions": {
+    "source-3216": [
+      "粉红色"
+    ],
+    "source-450": [
+      "35",
+      "36",
+      "37",
+      "38",
+      "39",
+      "40",
+      "41",
+      "42",
+      "43"
+    ]
+  },
+  "skus": [
+    {
+      "sourceSkuId": "6039419182587",
+      "attributes": {
+        "source-3216": "粉红色",
+        "source-450": "41"
+      },
+      "purchasePrice": {
+        "amount": "99.90",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6039419182588",
+      "attributes": {
+        "source-3216": "粉红色",
+        "source-450": "42"
+      },
+      "purchasePrice": {
+        "amount": "99.90",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6039419182586",
+      "attributes": {
+        "source-3216": "粉红色",
+        "source-450": "40"
+      },
+      "purchasePrice": {
+        "amount": "99.90",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6039419182584",
+      "attributes": {
+        "source-3216": "粉红色",
+        "source-450": "38"
+      },
+      "purchasePrice": {
+        "amount": "99.90",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6039419182585",
+      "attributes": {
+        "source-3216": "粉红色",
+        "source-450": "39"
+      },
+      "purchasePrice": {
+        "amount": "99.90",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6039419182582",
+      "attributes": {
+        "source-3216": "粉红色",
+        "source-450": "36"
+      },
+      "purchasePrice": {
+        "amount": "99.90",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6039419182583",
+      "attributes": {
+        "source-3216": "粉红色",
+        "source-450": "37"
+      },
+      "purchasePrice": {
+        "amount": "99.90",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6039419182581",
+      "attributes": {
+        "source-3216": "粉红色",
+        "source-450": "35"
+      },
+      "purchasePrice": {
+        "amount": "99.90",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6039419182589",
+      "attributes": {
+        "source-3216": "粉红色",
+        "source-450": "43"
+      },
+      "purchasePrice": {
+        "amount": "99.90",
+        "currency": "CNY"
+      }
+    }
+  ],
+  "media": {
+    "mainImages": [
+      "https://cbu01.alicdn.com/img/ibank/O1CN01G6Xtw71cECElqEVvu_!!2214490553568-0-cib.jpg"
+    ],
+    "skuImages": [],
+    "detailImages": [],
+    "video": null
+  },
+  "localMedia": {
+    "mainImages": [
+      "product/1688/954175220991/main/01.jpg",
+      "product/1688/954175220991/main/02.jpg",
+      "product/1688/954175220991/main/03.jpg",
+      "product/1688/954175220991/main/04.jpg",
+      "product/1688/954175220991/main/05.jpg"
+    ],
+    "skuImages": {},
+    "detailImages": [],
+    "video": null,
+    "totalBytes": 1834477
+  }
+}

@@ -98,6 +98,14 @@ export interface PublishingWorkspaceData {
         model?: string;
         provider?: string;
       };
+      /** 商品级包装数据：发布时按同一组数值填进每个 SKU 的包装字段。 */
+      package?: {
+        weightGrams?: number;
+        dimensionsCm?: { length?: number; width?: number; height?: number };
+        volumeCubicCm?: number;
+        weightSource?: "collected_product" | "generated" | "manual";
+        dimensionsSource?: "collected_product" | "generated" | "manual";
+      };
     };
   }>;
   stores: Array<{

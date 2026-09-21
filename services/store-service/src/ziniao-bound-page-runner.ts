@@ -154,7 +154,11 @@ export function stringValue(value: unknown): string | undefined {
 
 function isTargetNotFound(error: unknown): boolean {
   return error instanceof StoreRequestError &&
-    /TARGET_NOT_FOUND|target[^\n]*not found|目标[^\n]*不存在/i.test(`${error.code} ${error.message}`);
+    (/TARGET_NOT_FOUND|target[^\n]*not found|目标[^\n]*不存在/i.test(`${error.code} ${error.message}`)
+      // 店铺窗口重建后，ZClaw 对旧 target 不总是返回 TARGET_NOT_FOUND；
+      // 这个精确 CDP 错误同样表示目标已失效，可以安全地重新发现并只重放一次。
+      || (error.code === "ziniao_cli_failed"
+        && /\[CDP_ERROR\]: Browser automation failed/i.test(error.message)));
 }
 
 function validateRecoveredTarget(

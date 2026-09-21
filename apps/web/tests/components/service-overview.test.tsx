@@ -7,6 +7,7 @@ describe("service overview", () => {
     const html = renderToStaticMarkup(
       <ServiceOverview
         collection={{ status: "available" }}
+        selection={{ status: "available" }}
         publishing={{
           status: "unavailable",
           reason: "Publishing service did not respond.",
@@ -29,6 +30,41 @@ describe("service overview", () => {
       html.indexOf('data-service="publishing-service"'),
     );
     expect(collectionPanel).not.toContain('disabled=""');
+    expect(collectionPanel).toContain('href="/collection#collection-tasks"');
+    expect(collectionPanel).toContain('href="/collection#shared-product-pool"');
     expect(publishingPanel).toContain('disabled=""');
+  });
+
+  test("links every available workspace to its concrete destination", () => {
+    const html = renderToStaticMarkup(
+      <ServiceOverview
+        collection={{ status: "available" }}
+        selection={{ status: "available" }}
+        publishing={{ status: "available" }}
+      />,
+    );
+
+    for (const href of [
+      "/selection",
+      "/selections",
+      "/collection#collection-tasks",
+      "/collection#shared-product-pool",
+      "/publishing#claims",
+      "/publishing#drafts",
+      "/publishing#review-products",
+    ]) expect(html).toContain(`href="${href}"`);
+  });
+
+  test("keeps every service status badge in the title row", () => {
+    const html = renderToStaticMarkup(
+      <ServiceOverview
+        collection={{ status: "available" }}
+        selection={{ status: "available" }}
+        publishing={{ status: "available" }}
+      />,
+    );
+
+    expect(html.match(/class="flex items-start justify-between gap-4"/g)).toHaveLength(3);
+    expect(html).not.toContain("flex flex-wrap items-start justify-between gap-4");
   });
 });

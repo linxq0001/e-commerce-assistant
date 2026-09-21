@@ -1,12 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
-const { loadPublicationHistory, loadPublishingWorkspace } = vi.hoisted(() => ({
+const { loadPublicationHistory } = vi.hoisted(() => ({
   loadPublicationHistory: vi.fn(),
-  loadPublishingWorkspace: vi.fn(),
 }));
 vi.mock("@/lib/publication-console-client", () => ({ loadPublicationHistory }));
-vi.mock("@/lib/publishing-service-client", () => ({ loadPublishingWorkspace }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => undefined }) }));
 
 import PublishingHistoryPage from "../../../src/app/publishing/history/page.js";
@@ -17,8 +15,6 @@ import {
 
 beforeEach(() => {
   loadPublicationHistory.mockReset();
-  loadPublishingWorkspace.mockReset();
-  loadPublishingWorkspace.mockResolvedValue({ operations: [] });
 });
 
 describe("publishing history page", () => {
@@ -27,7 +23,14 @@ describe("publishing history page", () => {
       available: true,
       stores: [{ storeId: "store-1", name: "广州女鞋旗舰店", platform: "shein-us-marketplace", connectionStatus: "connected" }],
       records: [
-        record({ historyId: "published-1", result: "published", platformProductId: "SKC-1" }),
+        record({
+          historyId: "published-1",
+          result: "published",
+          platformProductId: "SKC-1",
+          sourcePlatform: "1688",
+          sourceUrl: "https://detail.1688.com/offer/123.html",
+          imageResourceRef: "main/01.jpg",
+        }),
         record({ historyId: "processing-1", result: "platform_processing", platformProductId: null }),
       ],
       page: 1,
@@ -82,11 +85,16 @@ describe("publishing history page", () => {
     expect(html).toContain("下一页");
     // 第一页没有上一页，只给出一个禁用的占位而不是链接。
     expect(html).toContain('aria-disabled="true"');
-    // 列表要有列刻度，扫读时才落得下眼。
-    expect(html).toContain("提交 / 同步");
-    expect(html).toContain(">结果<");
+    // 列表要有商品图、可跳转来源平台和开始/结束时间。
+    expect(html).toContain("开始 / 结束");
+    expect(html).toContain("平台 / 结果");
     expect(html).toContain(">商品<");
     expect(html).toContain(">操作<");
+    expect(html).toContain("main%2F01.jpg");
+    expect(html).toContain('href="https://detail.1688.com/offer/123.html"');
+    expect(html).toContain(">1688<");
+    expect(html).toContain("开始时间");
+    expect(html).toContain("结束时间");
     // 结果用色块区分，而不是和正文同一种灰。
     expect(html).toContain("bg-[#c24b61] text-white");
     expect(html).toContain("bg-[#efd6d5] text-[#7b283a]");
@@ -100,7 +108,7 @@ describe("publishing history page", () => {
       record({ historyId: "published-1", result: "published", platformProductId: "SKC-1" }),
       record({
         historyId: "unknown-1", result: "result_unknown", platformProductId: null,
-        deletable: false, submittedAt: null, lastSyncedAt: null,
+        deletable: false, submittedAt: null, lastSyncedAt: null, finishedAt: null,
       }),
       ],
       page: 1,
@@ -119,6 +127,28 @@ describe("publishing history page", () => {
     expect(html).toContain("—");
     expect(html).not.toContain("尚未提交");
     expect(html).not.toContain("尚未同步");
+  });
+
+  test("shows the recorded failure reason on failed records", async () => {
+    loadPublicationHistory.mockResolvedValue({
+      available: true,
+      stores: [],
+      records: [record({
+        historyId: "failed-1",
+        result: "failed",
+        failureReason: "平台拒绝了缺少尺码图的商品。",
+      })],
+      page: 1,
+      pageSize: 20,
+      total: 1,
+      hasMore: false,
+      eligibility: null,
+    });
+
+    const html = renderToStaticMarkup(await PublishingHistoryPage());
+
+    expect(html).toContain("失败原因");
+    expect(html).toContain("平台拒绝了缺少尺码图的商品。");
   });
 });
 
@@ -145,13 +175,20 @@ describe("publication history removal confirmation", () => {
 function record(overrides: Record<string, unknown> = {}) {
   return {
     historyId: "history-1",
+    sourceProductId: "collected-product-1",
+    imageResourceRef: null,
+    sourcePlatform: null,
+    sourceUrl: null,
     productCode: "M59-82",
     title: "Classic necklace",
     platform: "shein-us-marketplace",
     storeId: "store-1",
     storeName: "广州女鞋旗舰店",
     result: "published",
+    failureReason: null,
     platformProductId: "SKC-1",
+    startedAt: "2026-09-16T01:00:00.000Z",
+    finishedAt: "2026-09-16T03:00:00.000Z",
     submittedAt: "2026-09-16T02:00:00.000Z",
     lastSyncedAt: "2026-09-16T03:00:00.000Z",
     createdAt: "2026-09-16T01:00:00.000Z",

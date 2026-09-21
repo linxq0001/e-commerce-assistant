@@ -3,6 +3,7 @@ import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { inspectImage } from "@commerce/service-runtime";
+import { productMediaDir } from "@commerce/service-runtime";
 import { getDraft, saveDraftRevision } from "./publishing-drafts.js";
 import type { DraftContent } from "./publishing-draft-readiness.js";
 import { PublishingRequestError } from "./target-store.js";
@@ -34,8 +35,10 @@ export function addDraftMedia(
   const mediaId = randomUUID();
   const extension = image.mimeType === "image/png" ? "png" : image.mimeType === "image/webp" ? "webp" : "jpg";
   const storagePath = `store-media/${context.storeId}/${draftId}/${mediaId}.${extension}`;
-  const finalPath = join(dataDir, storagePath);
-  const temporaryPath = join(dataDir, "staging", mediaId);
+  // 店铺上传的图片属于商品媒体，落在媒体根目录的发布子树下。
+  const mediaDir = productMediaDir(dataDir, "publishing");
+  const finalPath = join(mediaDir, storagePath);
+  const temporaryPath = join(mediaDir, "staging", mediaId);
   mkdirSync(dirname(finalPath), { recursive: true });
   mkdirSync(dirname(temporaryPath), { recursive: true });
   writeFileSync(temporaryPath, body);

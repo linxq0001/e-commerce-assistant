@@ -1,5 +1,6 @@
 import { publishingActionRedirect } from "@/lib/publishing-route-response";
 import { publishingServiceFetch } from "@/lib/publishing-service-client";
+import { readRuleDrivenDynamicFields } from "@/lib/rule-driven-dynamic-field-form";
 
 export async function POST(
   request: Request,
@@ -15,8 +16,13 @@ export async function POST(
       const editable = content as {
         title?: unknown;
         description?: unknown;
-        dynamicFields?: Record<string, { value?: unknown; source?: string }>;
+        dynamicFields?: Record<string, { value?: unknown; source?: string; evidenceRef?: string }>;
         skus?: Array<Record<string, unknown>>;
+        variantAxes?: Array<{
+          platformAttributeId?: string;
+          platformAttributeLabel?: string;
+          values?: Array<{ platformValueId?: string; platformValueLabel?: string }>;
+        }>;
       };
       const previousTitle = editable.title as { value?: unknown; source?: unknown } | undefined;
       const previousDescription = editable.description as { value?: unknown; source?: unknown } | undefined;
@@ -28,19 +34,17 @@ export async function POST(
       editable.description = description === String(previousDescription?.value ?? "")
         ? previousDescription ?? { value: description, source: "manual" }
         : { value: description, source: "manual" };
-      for (const [fieldId, field] of Object.entries(editable.dynamicFields ?? {})) {
-        const value = form.get(`dynamic-${fieldId}`);
-        if (value !== null) {
-          const normalized = String(value);
-          editable.dynamicFields![fieldId] = normalized === String(field.value ?? "")
-            ? field
-            : {
-              ...field,
-              value: normalized,
-              source: fieldId === "brand" && value === "no-brand" ? "platform_rule" : "manual",
-            };
-        }
-      }
+      editable.dynamicFields = readRuleDrivenDynamicFields(form, editable.dynamicFields);
+      editable.variantAxes = (editable.variantAxes ?? []).map((axis, axisIndex) => ({
+        ...axis,
+        platformAttributeId: String(form.get(`variantAttributeId-${axisIndex}`) ?? axis.platformAttributeId ?? ""),
+        platformAttributeLabel: String(form.get(`variantAttributeLabel-${axisIndex}`) ?? axis.platformAttributeLabel ?? ""),
+        values: (axis.values ?? []).map((value, valueIndex) => ({
+          ...value,
+          platformValueId: String(form.get(`variantValueId-${axisIndex}-${valueIndex}`) ?? value.platformValueId ?? ""),
+          platformValueLabel: String(form.get(`variantValueLabel-${axisIndex}-${valueIndex}`) ?? value.platformValueLabel ?? ""),
+        })),
+      }));
       editable.skus = (editable.skus ?? []).map((sku, index) => {
         const amount = String(form.get(`skuPrice-${index}`) ?? "");
         const storeSku = String(form.get(`skuStoreSku-${index}`) ?? sku.storeSku ?? "");

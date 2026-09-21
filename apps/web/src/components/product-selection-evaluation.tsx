@@ -1,0 +1,177 @@
+import { moneyCny, moneyUsd, percent } from "@/lib/money-format";
+import type { ProductSelectionEvaluation } from "@/lib/product-selection-types";
+
+const failedCheckLabels = {
+  purchase_price: "供货价超过品类上限",
+  weight: "重量不在 0.05-0.8 kg",
+  competitor_margin: "竞品毛利率低于 20%",
+} as const;
+
+export function ProductSelectionEvaluationDetails({
+  evaluation,
+  children,
+}: {
+  evaluation: ProductSelectionEvaluation;
+  children?: React.ReactNode;
+}) {
+  const { calculations, recommendation, parameters, input } = evaluation;
+  return <>
+    <div className={`border-b px-5 py-4 sm:px-6 ${recommendation.recommended ? "border-emerald-200 bg-emerald-50" : "border-rose-200 bg-rose-50"}`}>
+      <p className="text-sm font-medium text-stone-600">系统建议</p>
+      <h2 className={`mt-1 text-2xl font-semibold ${recommendation.recommended ? "text-emerald-900" : "text-rose-900"}`}>
+        {recommendation.recommended ? "建议入选" : "不建议入选"}
+      </h2>
+      <p className="mt-2 text-sm leading-6 text-stone-700">建议仅供参考，你可以按自己的判断确认入选。</p>
+    </div>
+
+    <div className="bg-stone-200">
+      <div className="border-l-4 border-amber-500 bg-amber-50 px-5 py-4">
+        <p className="text-xs font-medium text-amber-900">SHEIN 重新报价</p>
+        <p className="mt-1 font-mono text-3xl font-semibold tracking-tight text-amber-950">{moneyUsd(calculations.suggestedSalePriceUsd)}</p>
+        <p className="mt-1 text-xs text-amber-900">最终成交报价，请以此价格在 SHEIN 设置商品售价。</p>
+      </div>
+      <div className="grid grid-cols-1 gap-px sm:grid-cols-3">
+        <Metric label="产品原价（人民币）" value={moneyCny(calculations.suggestedListPriceCny)} />
+        <Metric label="总成本" value={moneyCny(calculations.totalCostCny)} />
+        <Metric label="竞品毛利率" value={percent(calculations.competitorMargin)} />
+      </div>
+    </div>
+
+    <div className="space-y-5 p-5 sm:p-6">
+      <div>
+        <h3 className="text-sm font-semibold">判断明细</h3>
+        <ul className="mt-3 space-y-2 text-sm">
+          <Check label={`供货价不高于 ${moneyCny(calculations.purchaseLimitCny)}`} passed={!recommendation.failedChecks.includes("purchase_price")} />
+          <Check label={`重量在 ${parameters.minimumWeightKg}-${parameters.maximumWeightKg} kg`} passed={!recommendation.failedChecks.includes("weight")} />
+          <Check label={`竞品毛利率不低于 ${percent(parameters.minimumCompetitorMargin)}`} passed={!recommendation.failedChecks.includes("competitor_margin")} />
+        </ul>
+        {recommendation.failedChecks.length ? (
+          <p className="mt-3 text-sm text-rose-700">
+            未通过：{recommendation.failedChecks.map((check) => failedCheckLabels[check]).join("、")}
+          </p>
+        ) : null}
+      </div>
+
+      <details className="rounded-lg border border-stone-200 bg-stone-50 p-4">
+        <summary className="cursor-pointer text-sm font-semibold">查看全部计算数据</summary>
+        <div className="mt-4 grid gap-3 sm:grid-cols-2">
+          <CalculationGroup title="竞品分析">
+            <Data label="竞品人民币价" value={moneyCny(calculations.competitorPriceCny)} />
+            <Data label="竞品运补" value={moneyCny(calculations.competitorShippingSubsidyCny)} />
+            <Data label="竞品总收入" value={moneyCny(calculations.competitorRevenueCny)} />
+            <Data label="竞品利润" value={moneyCny(calculations.competitorProfitCny)} />
+            <Data label="竞品毛利率" value={percent(calculations.competitorMargin)} />
+          </CalculationGroup>
+          <CalculationGroup title="履约成本">
+            <Data label="供货价" value={moneyCny(input.supplierPriceCny)} />
+            <Data label="运费" value={moneyCny(input.shippingCostCny)} />
+            <Data label="国际物流费" value={moneyCny(calculations.internationalFreightCny)} />
+            <Data label="打包费" value={moneyCny(parameters.packingFeeCny)} />
+            <Data label="尾程运费" value={moneyCny(parameters.lastMileFeeCny)} />
+            <Data label="总成本" value={moneyCny(calculations.totalCostCny)} />
+          </CalculationGroup>
+          <CalculationGroup title="建议定价">
+            <Data label="目标总收入" value={moneyCny(calculations.targetRevenueCny)} />
+            <Data label="目标运补" value={moneyCny(calculations.targetShippingSubsidyCny)} />
+            <Data label="产品收入" value={moneyCny(calculations.targetProductRevenueCny)} />
+            <Data label="SHEIN 重新报价" value={moneyUsd(calculations.suggestedSalePriceUsd)} />
+            <Data label="建议原价人民币" value={moneyCny(calculations.suggestedListPriceCny)} />
+          </CalculationGroup>
+          <CalculationGroup title="利润目标">
+            <Data label="目标毛利润" value={moneyCny(calculations.targetGrossProfitCny)} />
+            <Data label="目标毛利率" value={percent(calculations.targetGrossMargin)} />
+            <Data label="供货价上限" value={moneyCny(calculations.purchaseLimitCny)} />
+            <Data label="重量" value={`${input.weightKg} kg`} />
+            <Data label="美元汇率" value={`${parameters.exchangeRateCnyPerUsd}`} />
+          </CalculationGroup>
+          <CalculationGroup title="计算过程" className="sm:col-span-2" kind="process">
+            <ol className="space-y-2 text-sm leading-6 text-stone-700">
+              <FormulaStep
+                label="国际物流费"
+                formula={`${input.weightKg} kg × ${moneyCny(parameters.internationalFreightCnyPerKg)}/kg = ${moneyCny(calculations.internationalFreightCny)}`}
+              />
+              <FormulaStep
+                label="总成本"
+                formula={`${moneyCny(input.supplierPriceCny)} + ${moneyCny(input.shippingCostCny)} + ${moneyCny(calculations.internationalFreightCny)} + ${moneyCny(parameters.packingFeeCny)} + ${moneyCny(parameters.lastMileFeeCny)} = ${moneyCny(calculations.totalCostCny)}`}
+              />
+              <FormulaStep
+                label="竞品总收入"
+                formula={`${moneyUsd(input.competitorPriceUsd)} × ${parameters.exchangeRateCnyPerUsd} + ${moneyCny(calculations.competitorShippingSubsidyCny)} = ${moneyCny(calculations.competitorRevenueCny)}`}
+                note={calculations.competitorShippingSubsidyCny > 0 ? "竞品售价低于 $29，计入 ¥21 运补。" : "竞品售价不低于 $29，不计运补。"}
+              />
+              <FormulaStep
+                label="竞品毛利率"
+                formula={`(${moneyCny(calculations.competitorRevenueCny)} - ${moneyCny(calculations.totalCostCny)}) ÷ ${moneyCny(calculations.competitorRevenueCny)} = ${percent(calculations.competitorMargin)}`}
+              />
+              <FormulaStep
+                label="目标总收入"
+                formula={`${moneyCny(calculations.totalCostCny)} ÷ (1 - ${percent(parameters.targetGrossMargin)}) = ${moneyCny(calculations.targetRevenueCny)}`}
+              />
+              <FormulaStep
+                label="产品收入"
+                formula={`${moneyCny(calculations.targetRevenueCny)} - ${moneyCny(calculations.targetShippingSubsidyCny)} = ${moneyCny(calculations.targetProductRevenueCny)}`}
+                note={calculations.targetShippingSubsidyCny > 0 ? "目标总收入低于 ¥150，计入 ¥21 运补。" : "目标总收入不低于 ¥150，不计运补。"}
+              />
+              <FormulaStep
+                label="产品原价"
+                formula={`${moneyCny(calculations.targetProductRevenueCny)} ÷ ${percent(parameters.discountRate)} = ${moneyCny(calculations.suggestedListPriceCny)}`}
+                note="这里使用成品评估的原始产品折扣，不使用后期营销折扣。"
+              />
+              <FormulaStep
+                label="重新报价美金"
+                formula={`${moneyCny(calculations.suggestedListPriceCny)} ÷ ${parameters.exchangeRateCnyPerUsd} = ${moneyUsd(calculations.suggestedSalePriceUsd)}`}
+              />
+            </ol>
+          </CalculationGroup>
+        </div>
+      </details>
+
+      {children}
+    </div>
+  </>;
+}
+
+function Metric({ label, value }: { label: string; value: string }) {
+  return <div className="bg-white px-5 py-4"><p className="text-xs text-stone-500">{label}</p><p className="mt-1 font-mono text-xl font-semibold tracking-tight">{value}</p></div>;
+}
+
+function Check({ label, passed }: { label: string; passed: boolean }) {
+  return <li className="flex items-start justify-between gap-4"><span className="text-stone-700">{label}</span><span className={passed ? "font-medium text-emerald-700" : "font-medium text-rose-700"}>{passed ? "通过" : "未通过"}</span></li>;
+}
+
+function Data({ label, value }: { label: string; value: string }) {
+  return <div><dt className="text-xs text-stone-500">{label}</dt><dd className="mt-1 font-mono font-medium text-stone-900">{value}</dd></div>;
+}
+
+function CalculationGroup({
+  title,
+  children,
+  className = "",
+  kind = "data",
+}: {
+  title: string;
+  children: React.ReactNode;
+  className?: string;
+  kind?: "data" | "process";
+}) {
+  return (
+    <section className={`border-l-2 border-amber-400 bg-white px-4 py-3 ${className}`}>
+      <h4 className="text-sm font-semibold text-stone-800">{title}</h4>
+      {kind === "data" ? (
+        <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-3">{children}</dl>
+      ) : (
+        <div className="mt-3">{children}</div>
+      )}
+    </section>
+  );
+}
+
+function FormulaStep({ label, formula, note }: { label: string; formula: string; note?: string }) {
+  return (
+    <li>
+      <span className="font-semibold text-stone-900">{label}：</span>
+      <span className="font-mono text-xs text-stone-800 sm:text-sm">{formula}</span>
+      {note ? <span className="ml-2 text-xs text-stone-500">{note}</span> : null}
+    </li>
+  );
+}

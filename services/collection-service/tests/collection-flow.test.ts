@@ -1,9 +1,9 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserContext } from "playwright-core";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { unzipSync, strFromU8 } from "fflate";
 import { close, listen } from "../../../tests/support/http-service.js";
 import type {
   BrowserSessionBoundary,
@@ -21,7 +21,32 @@ afterEach(async () => {
 });
 
 describe("durable collection flow", () => {
-  test("collects three source platforms into the same snapshot contract and exports packages", async () => {
+  test("does not start another worker cycle while a capture is pending", async () => {
+    const harness = await startHarness();
+    await connectAll(harness.baseUrl);
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const original = harness.adapters["1688"].captureProduct;
+    harness.adapters["1688"].captureProduct = async (context, url) => {
+      entered();
+      await gate;
+      return original(context, url);
+    };
+    await createBatch(harness.baseUrl, "first-cycle", { urls: ["https://detail.1688.com/offer/1001.html"] });
+    const first = harness.worker.runOnce();
+    await started;
+    try {
+      await createBatch(harness.baseUrl, "second-cycle", { urls: ["https://us.shein.com/Minimal-Necklace-p-2002.html"] });
+      expect(await harness.worker.runOnce()).toBe(false);
+    } finally {
+      release();
+      await first;
+    }
+    await harness.worker.runUntilIdle();
+  });
+  test("collects three source platforms with local image and video resources", async () => {
     const harness = await startHarness();
     await connectAll(harness.baseUrl);
 
@@ -58,43 +83,58 @@ describe("durable collection flow", () => {
       expect(item).toMatchObject({
         standardCategoryId: "adult-fashion-jewelry.necklace",
         skuCount: 1,
+        imageCount: 4,
+        videoCount: 1,
         media: expect.objectContaining({ width: 1400, height: 1400 }),
       });
+      expect(item.resources).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: "image", resourceRef: expect.stringMatching(/^skc\//) }),
+        expect.objectContaining({ kind: "video", resourceRef: expect.stringMatching(/^skc\//) }),
+      ]));
     }
-
-    const aliexpressProduct = pool.items.find(
-      (item: { source: { platform: string } }) =>
-        item.source.platform === "aliexpress",
-    );
-    const exported = await request(
+    const rootCategory = await json(request(
       harness.baseUrl,
-      `/v1/shared-products/${aliexpressProduct.sourceProductId}/snapshot-package`,
-    );
-    expect(exported.status).toBe(200);
-    expect(exported.headers.get("content-type")).toContain("application/zip");
-    const files = unzipSync(new Uint8Array(await exported.arrayBuffer()));
-    const manifest = JSON.parse(strFromU8(files["manifest.json"]!));
-    expect(manifest).toMatchObject({
-      schemaVersion: "1.0.0",
-      snapshot: {
-        schemaVersion: "1.0.0",
-        source: { platform: "aliexpress", productId: "3003" },
-        media: [
-          expect.objectContaining({ role: "main", width: 1400, height: 1400 }),
-          expect.objectContaining({ role: "gallery" }),
-          expect.objectContaining({ role: "gallery" }),
-        ],
-        variants: {
-          skus: [expect.objectContaining({
-            sourceSkuId: "3003-sku",
-            mediaIds: ["media-1", "media-2"],
-          })],
-        },
+      "/v1/shared-products?standardCategoryId=adult-fashion-jewelry",
+    ));
+    expect(rootCategory.items).toHaveLength(3);
+    const otherCategory = await json(request(
+      harness.baseUrl,
+      "/v1/shared-products?standardCategoryId=women-shoes",
+    ));
+    expect(otherCategory.items).toHaveLength(0);
+    const product = await json(request(
+      harness.baseUrl,
+      `/v1/shared-products/${pool.items[0].sourceProductId}`,
+    ));
+    expect(product).toMatchObject({
+      source: {
+        platform: expect.any(String),
+        productId: expect.any(String),
+        canonicalUrl: expect.stringMatching(/^https:\/\//),
+        submittedUrl: expect.stringMatching(/^https:\/\//),
+        parserVersion: expect.any(String),
       },
-      assets: expect.arrayContaining([
-        expect.objectContaining({ kind: "original-media" }),
-        expect.objectContaining({ kind: "raw-evidence" }),
-      ]),
+      title: { language: expect.any(String), text: expect.any(String) },
+      standardCategoryId: "adult-fashion-jewelry.necklace",
+      attributes: [{ name: "Material", value: "Alloy" }],
+      variants: {
+        axes: [],
+        skus: [expect.objectContaining({
+          sourceSkuId: expect.any(String),
+          enabled: true,
+          imageResourceIds: expect.any(Array),
+        })],
+      },
+      purchasePrice: {
+        money: { amount: "2.50", currency: expect.any(String) },
+        basis: "non_discounted_unit",
+      },
+      qualityIssues: [expect.objectContaining({
+        code: "original_media_low_resolution",
+        resourceId: expect.any(String),
+      })],
+      collectedAt: expect.any(String),
+      evidence: [expect.objectContaining({ evidenceId: "evidence-1" })],
     });
   });
 
@@ -113,6 +153,7 @@ describe("durable collection flow", () => {
     expect(await replay.json()).toEqual({ ...firstBody, idempotent: true });
 
     await harness.worker.runUntilIdle();
+    expect(harness.adapters["1688"].captureProduct).toHaveBeenCalledOnce();
     const duplicateBatch = await createBatch(harness.baseUrl, "new-request", {
       urls: ["https://m.1688.com/offer/1001.html?share_token=abc"],
     });
@@ -127,9 +168,35 @@ describe("durable collection flow", () => {
         ),
       ),
     ).toMatchObject({ status: "succeeded", counts: { duplicate: 1 } });
+    expect(harness.adapters["1688"].captureProduct).toHaveBeenCalledOnce();
     expect(
       (await json(request(harness.baseUrl, "/v1/shared-products"))).items,
     ).toHaveLength(1);
+  });
+
+  test("returns a not-found response when an asset file is missing without stopping the service", async () => {
+    const harness = await startHarness();
+    await connect(harness.baseUrl, "1688");
+    const created = await createBatch(harness.baseUrl, "missing-asset", {
+      urls: ["https://detail.1688.com/offer/1001.html"],
+    });
+    expect(created.status).toBe(201);
+    await harness.worker.runUntilIdle();
+    const pool = await json(request(harness.baseUrl, "/v1/shared-products"));
+    const product = await json(request(
+      harness.baseUrl,
+      `/v1/shared-products/${pool.items[0].sourceProductId}`,
+    ));
+    const resource = product.resources.find((entry: { kind: string }) => entry.kind === "image");
+    expect(resource).toBeDefined();
+    await rm(join(harness.dataDir, resource.storagePath), { force: true });
+
+    const missing = await request(
+      harness.baseUrl,
+      `/v1/shared-products/${product.sourceProductId}/assets?ref=${encodeURIComponent(resource.resourceRef)}`,
+    );
+    expect(missing.status).toBe(404);
+    expect((await request(harness.baseUrl, "/v1/health")).status).toBe(200);
   });
 
   test("rejects search URLs and caps list discovery at 100 direct products", async () => {
@@ -157,6 +224,25 @@ describe("durable collection flow", () => {
       discoveredCount: 100,
       counts: { succeeded: 100 },
     });
+  });
+
+  test("completes a list batch that discovers no products", async () => {
+    const harness = await startHarness({ discoveredCount: 0 });
+    await connect(harness.baseUrl, "shein");
+    const created = await createBatch(harness.baseUrl, "empty-list", {
+      listUrl: "https://us.shein.com/Women-Jewelry-c-3634.html",
+    });
+    const { batchId } = (await created.json()) as { batchId: string };
+
+    await harness.worker.runUntilIdle();
+
+    expect(await json(request(harness.baseUrl, `/v1/collection-batches/${batchId}`)))
+      .toMatchObject({
+        status: "succeeded",
+        discoveryStatus: "completed",
+        discoveredCount: 0,
+        items: [],
+      });
   });
 
   test("recovers collecting items as interrupted and retries only the item", async () => {
@@ -233,7 +319,7 @@ describe("durable collection flow", () => {
       .toMatchObject({ status: "cancelled", counts: { cancelled: 1 } });
   });
 
-  test("waits for a supported standard category and continues after confirmation", async () => {
+  test("collects a non-jewelry product without an internal standard category", async () => {
     const harness = await startHarness({ omitCategory: true });
     await connect(harness.baseUrl, "1688");
     const created = await createBatch(harness.baseUrl, "needs-category", {
@@ -241,30 +327,87 @@ describe("durable collection flow", () => {
     });
     const body = (await created.json()) as { batchId: string };
     await harness.worker.runUntilIdle();
-    const waiting = await json(
+    const completed = await json(
       request(harness.baseUrl, `/v1/collection-batches/${body.batchId}`),
     );
-    expect(waiting).toMatchObject({
-      status: "needs_category",
-      items: [expect.objectContaining({ status: "needs_category" })],
+    expect(completed).toMatchObject({
+      status: "succeeded",
+      items: [expect.objectContaining({ status: "succeeded" })],
+    });
+    const pool = await json(request(harness.baseUrl, "/v1/shared-products"));
+    expect(pool.items).toHaveLength(1);
+    expect(pool.items[0].source.sourceCategory).toEqual({
+      id: "1031910",
+      name: "童凉鞋",
+      path: ["童鞋", "童凉鞋"],
+    });
+    const product = await json(request(
+      harness.baseUrl,
+      `/v1/shared-products/${pool.items[0].sourceProductId}`,
+    ));
+    expect(product.standardCategoryId).toBeUndefined();
+    expect(product.attributes).toEqual([
+      expect.objectContaining({ name: "Material", value: "Alloy" }),
+    ]);
+  });
+
+  test("physically deletes shared products with their stored resources", async () => {
+    const harness = await startHarness();
+    await connectAll(harness.baseUrl);
+    const created = await createBatch(harness.baseUrl, "delete-products", {
+      urls: [
+        "https://detail.1688.com/offer/1001.html",
+        "https://us.shein.com/Minimal-Necklace-p-2002.html",
+      ],
+    });
+    expect(created.status).toBe(201);
+    await harness.worker.runUntilIdle();
+
+    const pool = await json(request(harness.baseUrl, "/v1/shared-products"));
+    expect(pool.items).toHaveLength(2);
+    const removeId = pool.items[0].sourceProductId as string;
+    const detail = await json(request(
+      harness.baseUrl,
+      `/v1/shared-products/${removeId}`,
+    ));
+    const storedPaths = [
+      ...detail.resources.map((resource: { storagePath: string }) => resource.storagePath),
+      ...detail.evidence.map((evidence: { storagePath: string }) => evidence.storagePath),
+    ];
+    expect(storedPaths.length).toBeGreaterThan(0);
+
+    const response = await request(harness.baseUrl, "/v1/shared-products/delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sourceProductIds: [removeId, "missing-product"] }),
+    });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      deleted: [removeId],
+      missing: ["missing-product"],
     });
 
-    const confirmation = await request(
-      harness.baseUrl,
-      `/v1/collection-items/${waiting.items[0].itemId}/standard-category`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          standardCategoryId: "adult-fashion-jewelry.necklace",
-        }),
-      },
-    );
-    expect(confirmation.status).toBe(202);
-    await harness.worker.runUntilIdle();
+    const remaining = await json(request(harness.baseUrl, "/v1/shared-products"));
+    expect(remaining.items).toHaveLength(1);
     expect(
-      await json(request(harness.baseUrl, `/v1/collection-batches/${body.batchId}`)),
-    ).toMatchObject({ status: "succeeded", counts: { succeeded: 1 } });
+      remaining.items.map((item: { sourceProductId: string }) => item.sourceProductId),
+    ).not.toContain(removeId);
+    expect(
+      (await request(harness.baseUrl, `/v1/shared-products/${removeId}`)).status,
+    ).toBe(404);
+    for (const storagePath of storedPaths) {
+      expect(existsSync(join(harness.dataDir, storagePath))).toBe(false);
+    }
+  });
+
+  test("rejects a shared product deletion without product ids", async () => {
+    const harness = await startHarness();
+    const response = await request(harness.baseUrl, "/v1/shared-products/delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sourceProductIds: [] }),
+    });
+    expect(response.status).toBe(400);
   });
 });
 
@@ -288,6 +431,7 @@ async function startHarness(
   let worker = createCollectionWorker({ dataDir, browserSessions: boundary, adapters });
   const baseUrl = await listen(service.server);
   const harness = {
+    adapters,
     baseUrl,
     dataDir,
     get worker() {
@@ -348,7 +492,8 @@ function fixtureProduct(
         : platform === "shein"
           ? `https://us.shein.com/product-p-${productId}.html`
           : `https://www.aliexpress.com/item/${productId}.html`,
-    title: { language: platform === "1688" ? "zh-CN" : "en", text: `${platform} necklace ${productId}` },
+    title: { language: platform === "1688" ? "zh-CN" : "en", text: omitCategory ? `children sandals ${productId}` : `${platform} necklace ${productId}` },
+    ...(omitCategory ? { sourceCategory: { id: "1031910", name: "童凉鞋", path: ["童鞋", "童凉鞋"] } } : {}),
     ...(!omitCategory
       ? { standardCategoryId: "adult-fashion-jewelry.necklace" as const }
       : {}),
@@ -404,6 +549,11 @@ function fixtureProduct(
         logicalId: "gallery-b",
       },
     ],
+    videoCandidates: [{
+      url: `https://videos.example/${platform}/${productId}.mp4`,
+      mimeType: "video/mp4",
+      body: new Uint8Array([0, 0, 0, 0, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]),
+    }],
     rawEvidence: new TextEncoder().encode(JSON.stringify({ platform, productId })),
   };
 }

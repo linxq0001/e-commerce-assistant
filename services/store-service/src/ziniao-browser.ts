@@ -91,7 +91,13 @@ async function withCommandTimeout<T>(
 }
 
 function commandTimeoutOf(error: unknown): string | undefined {
-  return error instanceof CommandTimeoutError ? error.label : undefined;
+  if (error instanceof CommandTimeoutError) return error.label;
+  if (error instanceof StoreRequestError
+    && error.code === "ziniao_cli_failed"
+    && /\[TIMEOUT\]|Browser operation timed out/i.test(error.message)) {
+    return "zclaw";
+  }
+  return undefined;
 }
 
 export function createZiniaoCommandRunner(options: {
@@ -258,10 +264,32 @@ export function createZiniaoStoreAdapter(
     });
     const session = await openSession(input, sheinSellerHomeUrl);
     if (!session.ok) return session;
+    const previousTargetKey = bindingKeyOf(runner, session.externalStoreId);
+    const previousRevision = previousTargetKey
+      ? boundTargetRevisions.get(previousTargetKey)
+      : undefined;
+    const refreshEditor = input.step === "editor_binding"
+      && Boolean(input.revisionId)
+      && Boolean(previousRevision)
+      && previousRevision !== input.revisionId;
+    if (refreshEditor) {
+      // editor_binding 是新修订唯一允许接管页面的边界。先离开旧编辑器再进入发布页，
+      // 避免沿用旧修订已经填写的字段和媒体；后续步骤仍严格拒绝跨修订复用。
+      await runner.run([
+        "page", "visit", "--store-id", session.externalStoreId,
+        "--url", sheinSellerHomeUrl, "--wait-until", "domcontentloaded", "--timeout", "30000",
+      ]);
+      await rediscoverStoreTarget(runner, session.externalStoreId, input.platformStoreId);
+      await runner.run([
+        "page", "visit", "--store-id", session.externalStoreId,
+        "--url", sheinPublishingUrl, "--wait-until", "domcontentloaded", "--timeout", "30000",
+      ]);
+      await rediscoverStoreTarget(runner, session.externalStoreId, input.platformStoreId);
+    }
     const pageState = await readPublishingPageState(
       runner, session.externalStoreId, input.platformStoreId,
     );
-    if (!pageState.onEditor && !pageState.onCategory) {
+    if (!refreshEditor && !pageState.onEditor && !pageState.onCategory) {
       await runner.run([
         "page", "visit", "--store-id", session.externalStoreId,
         "--url", sheinPublishingUrl, "--wait-until", "domcontentloaded", "--timeout", "30000",
@@ -291,7 +319,7 @@ export function createZiniaoStoreAdapter(
     }
     const targetKey = bindingKeyOf(runner, session.externalStoreId);
     const boundRevision = targetKey ? boundTargetRevisions.get(targetKey) : undefined;
-    if (boundRevision && input.revisionId && boundRevision !== input.revisionId) {
+    if (!refreshEditor && boundRevision && input.revisionId && boundRevision !== input.revisionId) {
       return { ok: false, result: {
         state: "identity_mismatch",
         verified: false,
@@ -714,11 +742,12 @@ export function createZiniaoStoreAdapter(
       return normalizeCategoryCatalog(parsed, SHEIN_CATEGORY_CATALOG_PARSER_VERSION);
     },
     runPublicationStep: async (input) => {
-      const prepared = await prepareEditor(input);
-      if (!prepared.ok) return prepared.result;
-      const externalStoreId = prepared.externalStoreId;
-      const binding = bindingFor(input, externalStoreId);
-      const identity: BrowserExecutionIdentity = {
+      try {
+        const prepared = await prepareEditor(input);
+        if (!prepared.ok) return prepared.result;
+        const externalStoreId = prepared.externalStoreId;
+        const binding = bindingFor(input, externalStoreId);
+        const identity: BrowserExecutionIdentity = {
         storeId: input.storeId,
         attemptId: input.attemptId,
         step: input.step,
@@ -838,13 +867,22 @@ export function createZiniaoStoreAdapter(
           "--script", verifySkuRowsScript(input.content),
         ])));
       }
-      const review = readJsonResult(await runner.run([
-        "page", "exec", "--store-id", externalStoreId,
-        "--script", prepareSubmitScript(),
-      ]));
-      return review?.ready === true
-        ? verified()
-        : { state: "mismatch", verified: false, mismatches: ["manual-review:submit-control-missing"], identity };
+        const review = readJsonResult(await runner.run([
+          "page", "exec", "--store-id", externalStoreId,
+          "--script", prepareSubmitScript(),
+        ]));
+        return review?.ready === true
+          ? verified()
+          : { state: "mismatch", verified: false, mismatches: ["manual-review:submit-control-missing"], identity };
+      } catch (error) {
+        const timedOut = commandTimeoutOf(error);
+        if (!timedOut) throw error;
+        return {
+          state: "resource_timeout",
+          verified: false,
+          reason: `publication-step:timeout:${input.step}:${timedOut}`,
+        };
+      }
     },
     fillAndVerify: async (input) => {
       const session = await openSession(input, sheinSellerHomeUrl);
@@ -2315,7 +2353,9 @@ function readSpecRowsScript(): string {
       const axisControl = [...row.querySelectorAll('.so-select-inner')]
         .find((inner) => !inner.closest('[class*="specValueItem"]'));
       const items = [...row.querySelectorAll('[class*="specValueItem"]')];
-      const texts = items.map(norm);
+      // 条目还带着「编辑规格 / 删除」等操作文案；只读取选择框里的真实值，
+      // 否则平台规范化后的自定义颜色无法做可靠的等值回读。
+      const texts = items.map((item) => norm(item.querySelector('.so-select-input') || item));
       return {
         axisLabel: norm(axisControl).replace(/\\s*(重要|保存为模板).*$/, '').trim(),
         values: texts.filter((text) => text && !text.includes('请选择')),
@@ -2338,6 +2378,10 @@ function markSpecControlScript(kind: "axis" | "value" | "add-type", rowIndex: nu
     document.querySelectorAll('[data-commerce-assistant-blank]')
       .forEach((element) => element.removeAttribute('data-commerce-assistant-blank'));
     document.querySelectorAll('.so-popover').forEach((element) => { element.style.pointerEvents = 'none'; });
+    // 上一次规格选择的虚拟列表偶发延迟关闭，会覆盖下一行的空选择框。
+    // 选项由后续脚本直接命中并点击，不依赖这层的鼠标事件，因此可先让旧浮层穿透。
+    document.querySelectorAll('.so-select-box-options')
+      .forEach((element) => { element.style.pointerEvents = 'none'; });
     const spec = document.querySelector('#spec_info');
     if (!spec) return JSON.stringify({ found: false, reason: 'no-spec' });
     const kind = ${JSON.stringify(kind)};
@@ -2373,6 +2417,27 @@ function markSpecControlScript(kind: "axis" | "value" | "add-type", rowIndex: nu
     if (!hit) return JSON.stringify({ found: false, reason: 'not-hittable' });
     hit.setAttribute('data-commerce-assistant-spec', 'true');
     return JSON.stringify({ found: true });
+  })()`;
+}
+
+/** 标记规格校验弹窗的确认按钮；只处理阻塞继续编辑的「我知道了」，不代替业务确认。 */
+function markBlockingSpecModalScript(): string {
+  return `(() => {
+    document.querySelectorAll('[data-commerce-assistant-spec-modal]')
+      .forEach((element) => element.removeAttribute('data-commerce-assistant-spec-modal'));
+    const panels = [...document.querySelectorAll('.soui-modal-panel')]
+      .filter((element) => element.offsetWidth || element.offsetHeight);
+    const panel = panels.find((element) => (element.textContent || '').includes('请核实'));
+    const button = panel
+      ? [...panel.querySelectorAll('button')]
+        .find((element) => (element.textContent || '').trim() === '我知道了' && !element.disabled)
+      : null;
+    if (!button) return JSON.stringify({ found: false });
+    button.setAttribute('data-commerce-assistant-spec-modal', 'true');
+    return JSON.stringify({
+      found: true,
+      message: (panel.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 180),
+    });
   })()`;
 }
 
@@ -2480,6 +2545,19 @@ async function fillVariantAxes(
           "page", "exec", "--store-id", storeId, "--script", specPopupOpenScript(),
         ]));
         if (opened?.open === true) return null;
+      } else if (marked?.reason === "not-hittable") {
+        const modal = readJsonResult(await runner.run([
+          "page", "exec", "--store-id", storeId, "--script", markBlockingSpecModalScript(),
+        ]));
+        if (readBoolean(modal, "found")) {
+          await runner.run([
+            "page", "click", "--store-id", storeId,
+            "--selector", "[data-commerce-assistant-spec-modal]",
+          ]);
+          await wait();
+          continue;
+        }
+        if (attempt === 2) return String(marked.reason);
       } else if (attempt === 2) {
         return String(marked?.reason ?? "no-control");
       }
@@ -2537,7 +2615,7 @@ async function fillVariantAxes(
       const selected = Array.isArray(rows[axisIndex]?.values)
         ? (rows[axisIndex]?.values as string[])
         : [];
-      if (selected.some((text) => text.includes(value.label))) continue;
+      if (selected.some((text) => specValueMatches(text, value.label))) continue;
       const openFailure = await openPopup("value", axisIndex);
       if (openFailure) {
         mismatches.push(`variant-value:${axis.label}:${value.label}:${openFailure}`);
@@ -2564,7 +2642,7 @@ async function fillVariantAxes(
         const values = Array.isArray(rows[axisIndex]?.values)
           ? (rows[axisIndex]?.values as string[])
           : [];
-        applied = values.some((text) => text.includes(value.label));
+        applied = values.some((text) => specValueMatches(text, value.label));
         if (!applied) await wait();
       }
       if (!applied) {
@@ -2573,6 +2651,16 @@ async function fillVariantAxes(
     }
   }
   return mismatches;
+}
+
+/** SHEIN 会把部分自定义颜色末尾的「色」去掉；只接受这一种精确规范化，不做包含匹配。 */
+function specValueMatches(observed: string, expected: string): boolean {
+  const normalize = (value: string) => value.replace(/[\s\u00a0]/g, "").toLowerCase();
+  const actual = normalize(observed);
+  const target = normalize(expected);
+  if (actual === target) return true;
+  return (target.endsWith("色") && actual === target.slice(0, -1))
+    || (actual.endsWith("色") && actual.slice(0, -1) === target);
 }
 
 interface SalesSkuPlan {
@@ -3178,7 +3266,7 @@ function matchColorRow(
   const target = normalizeMediaColor(label);
   if (!target) return { kind: "missing" };
   const exact = rows.flatMap((row, index) =>
-    normalizeMediaColor(row.color) === target ? [index] : []);
+    mediaColorMatches(normalizeMediaColor(row.color), target) ? [index] : []);
   const matched = exact.length
     ? exact
     : rows.flatMap((row, index) => normalizeMediaColor(row.color).includes(target) ? [index] : []);
@@ -3187,7 +3275,15 @@ function matchColorRow(
 }
 
 function normalizeMediaColor(value: string): string {
-  return value.replace(/\s+/g, "").toLowerCase();
+  // 媒体行会在颜色下追加「SKC：编号」；它不是颜色身份的一部分。
+  return value.replace(/\s*SKC\s*[：:].*$/is, "").replace(/\s+/g, "").toLowerCase();
+}
+
+/** SHEIN 会省略部分自定义颜色末尾的「色」，媒体表与规格区使用同一条精确等值规则。 */
+function mediaColorMatches(observed: string, expected: string): boolean {
+  if (observed === expected) return true;
+  return (expected.endsWith("色") && observed === expected.slice(0, -1))
+    || (observed.endsWith("色") && observed.slice(0, -1) === expected);
 }
 
 /** 待人工确认的上传授权（镜像不可行时的兜底路径）。 */

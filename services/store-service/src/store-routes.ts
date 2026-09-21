@@ -10,7 +10,7 @@ import { createStoreLaneQueue } from "./store-lanes.js";
 import {
   createStore, deleteStore, getActiveBrowserProvider, getBrowserSettings,
   getStore, getStoreBrowserBinding, listStores, migrateStores,
-  setActiveBrowserProvider, setStoreBrowserBinding, setStoreConnectionStatus,
+  setActiveBrowserProvider, setStoreBrowserBinding, setStoreConnectionStatus, setStoreProxyUrl,
   storeProfileDirectory, StoreRequestError,
 } from "./stores.js";
 import {
@@ -67,6 +67,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           platformStoreId: store.platformStoreId,
           profileDirectory: storeProfileDirectory(dependencies.dataDir, store.platform, store.platformStoreId),
           visible: true,
+          ...(store.proxyUrl ? { proxyUrl: store.proxyUrl } : {}),
           ...(binding ? {
             externalStoreId: binding.externalStoreId,
             externalStoreName: binding.externalStoreName,
@@ -93,6 +94,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         delete: { operationId: "cancelStoreConnectionRecovery", responses: { "200": { description: "Connection recovery cancelled" } } },
       };
       paths["/v1/stores/{storeId}/connection-status"] = { put: { operationId: "recordStoreConnectionStatus", responses: { "200": { description: "Connection status recorded" } } } };
+      paths["/v1/stores/{storeId}/proxy"] = { put: { operationId: "setStoreProxy", responses: { "200": { description: "Store proxy saved" } } } };
       paths["/v1/browser-settings"] = {
         get: { operationId: "getBrowserSettings", responses: { "200": { description: "Browser settings" } } },
         put: { operationId: "setBrowserSettings", responses: { "200": { description: "Browser settings updated" } } },
@@ -185,6 +187,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             platformStoreId: store.platformStoreId,
             profileDirectory: storeProfileDirectory(dependencies.dataDir, store.platform, store.platformStoreId),
             visible: true,
+            ...(store.proxyUrl ? { proxyUrl: store.proxyUrl } : {}),
             ...(binding ? {
               externalStoreId: binding.externalStoreId,
               externalStoreName: binding.externalStoreName,
@@ -254,6 +257,12 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           sendJson(response, 200, await setStoreConnectionStatus(database, storeId, body.status));
           return true;
         }
+        const storeProxy = /^\/v1\/stores\/([^/]+)\/proxy$/.exec(url.pathname);
+        if (request.method === "PUT" && storeProxy) {
+          const storeId = decodeURIComponent(storeProxy[1]!);
+          sendJson(response, 200, await setStoreProxyUrl(database, storeId, await readJson(request)));
+          return true;
+        }
         const binding = /^\/v1\/stores\/([^/]+)\/browser-bindings\/ziniao$/.exec(url.pathname);
         if (request.method === "PUT" && binding) {
           const storeId = decodeURIComponent(binding[1]!);
@@ -295,6 +304,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             profileDirectory: storeProfileDirectory(dependencies.dataDir, store.platform, store.platformStoreId),
             visible: true,
             title,
+            ...(store.proxyUrl ? { proxyUrl: store.proxyUrl } : {}),
             ...(browserBinding ? {
               externalStoreId: browserBinding.externalStoreId,
               externalStoreName: browserBinding.externalStoreName,
@@ -626,6 +636,7 @@ async function resolveBrowserAction(
       platformStoreId: store.platformStoreId,
       profileDirectory: storeProfileDirectory(dependencies.dataDir, store.platform, store.platformStoreId),
       visible,
+      ...(store.proxyUrl ? { proxyUrl: store.proxyUrl } : {}),
       ...(binding ? {
         externalStoreId: binding.externalStoreId,
         externalStoreName: binding.externalStoreName,

@@ -69,7 +69,8 @@ export function createStoreServicePublishingAdapter(
     response: Response,
   ): Promise<{ state: "provider_busy"; reason: string } | undefined> => {
     if (response.status !== 409) return undefined;
-    const problem = await response.json().catch(() => ({})) as { code?: unknown; detail?: unknown };
+    // 非 busy 的 409 还要由调用方读取真实错误；克隆后探测，不能提前消费响应体。
+    const problem = await response.clone().json().catch(() => ({})) as { code?: unknown; detail?: unknown };
     if (problem.code !== "browser_provider_busy") return undefined;
     return {
       state: "provider_busy",

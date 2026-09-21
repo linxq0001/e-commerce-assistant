@@ -1,0 +1,23 @@
+# 只提供本机开发用的 PostgreSQL。应用在宿主机直接运行（npm run dev），
+# 采集使用的 CloakBrowser 依赖本机平台的浏览器构建，不放进容器。
+services:
+  postgres:
+    image: postgres:18-bookworm
+    environment:
+      POSTGRES_USER: commerce
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-commerce}
+      POSTGRES_DB: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U commerce -d postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./docker/postgres/init-databases.sql:/docker-entrypoint-initdb.d/001-init-databases.sql:ro
+    restart: unless-stopped
+
+volumes:
+  postgres-data:

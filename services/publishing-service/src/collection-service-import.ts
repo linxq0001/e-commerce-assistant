@@ -1,5 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
-import { importSnapshotPackage } from "./snapshot-package-import.js";
+import { isAbsolute } from "node:path";
 import { PublishingRequestError } from "./target-store.js";
 
 export interface CollectionServiceConnection {
@@ -7,13 +6,66 @@ export interface CollectionServiceConnection {
   token: string;
 }
 
-export async function importCollectionSnapshot(
-  database: DatabaseSync,
-  dataDir: string,
+export interface CollectedProduct {
+  sourceProductId: string;
+  archived: boolean;
+  source: { platform: string; productId: string; canonicalUrl: string };
+  title: { language: string; text: string };
+  sourceCategory?: { id?: string | null; name: string; path: string[] };
+  attributes?: Array<{
+    attributeId?: string | null;
+    name: string;
+    valueId?: string | null;
+    value: string;
+  }>;
+  package?: {
+    weightGrams?: number;
+    dimensionsCm?: { length: number; width: number; height: number };
+    volumeCubicCm?: number;
+  };
+  standardCategoryId?: string;
+  variants: {
+    axes: Array<{
+      code: string;
+      name?: string;
+      values: Array<{ valueId: string; label: string }>;
+    }>;
+    skus: Array<{
+      sourceSkuId: string;
+      enabled: boolean;
+      selections?: Array<{ axisCode: string; valueId: string }>;
+      imageResourceIds?: string[];
+      package?: {
+        weightGrams?: number;
+        dimensionsCm?: { length: number; width: number; height: number };
+      };
+    }>;
+  };
+  purchasePrice?: unknown;
+  resources: Array<{
+    resourceId: string;
+    kind: "image" | "video";
+    role: string | null;
+    skcId: string | null;
+    sourceUrl: string;
+    resourceRef: string;
+    localPath: string;
+    mimeType: string;
+    sha256: string;
+    byteSize: number;
+    width: number | null;
+    height: number | null;
+  }>;
+}
+
+export function collectedProductCode(product: CollectedProduct): string {
+  return product.source.productId;
+}
+
+export async function readCollectedProduct(
   connection: CollectionServiceConnection | undefined,
-  body: unknown,
-  idempotencyKey: string,
-) {
+  sourceProductId: string,
+): Promise<CollectedProduct> {
   if (!connection) {
     throw new PublishingRequestError(
       "collection_service_unavailable",
@@ -21,14 +73,13 @@ export async function importCollectionSnapshot(
       409,
     );
   }
-  const snapshotId = (body as { snapshotId?: unknown })?.snapshotId;
-  if (typeof snapshotId !== "string" || !snapshotId || snapshotId.includes("/")) {
-    throw new PublishingRequestError("invalid_request", "Snapshot ID is required.", 400);
+  if (!sourceProductId || sourceProductId.includes("/")) {
+    throw new PublishingRequestError("invalid_request", "Source product ID is required.", 400);
   }
   let response: Response;
   try {
     response = await fetch(
-      `${connection.baseUrl.replace(/\/$/, "")}/v1/product-snapshots/${encodeURIComponent(snapshotId)}/snapshot-package`,
+      `${connection.baseUrl.replace(/\/$/, "")}/v1/shared-products/${encodeURIComponent(sourceProductId)}`,
       { headers: { authorization: `Bearer ${connection.token}` } },
     );
   } catch {
@@ -38,17 +89,31 @@ export async function importCollectionSnapshot(
       409,
     );
   }
-  if (!response.ok || !response.headers.get("content-type")?.startsWith("application/zip")) {
+  if (!response.ok) {
     throw new PublishingRequestError(
-      "collection_snapshot_unavailable",
-      "The configured collection service did not return a snapshot package.",
+      "collected_product_unavailable",
+      "The collected product could not be read from the collection service.",
+      response.status === 404 ? 404 : 409,
+    );
+  }
+  const product = await response.json() as CollectedProduct;
+  if (product.archived) {
+    throw new PublishingRequestError(
+      "collected_product_archived",
+      "Archived collected products cannot be uploaded.",
       409,
     );
   }
-  return importSnapshotPackage(
-    database,
-    dataDir,
-    new Uint8Array(await response.arrayBuffer()),
-    idempotencyKey,
-  );
+  const images = Array.isArray(product.resources)
+    ? product.resources.filter((resource) => resource.kind === "image")
+    : [];
+  if (!images.length || images.some((resource) =>
+    typeof resource.localPath !== "string" || !isAbsolute(resource.localPath))) {
+    throw new PublishingRequestError(
+      "collected_product_media_missing",
+      "The collected product has no local images.",
+      409,
+    );
+  }
+  return product;
 }

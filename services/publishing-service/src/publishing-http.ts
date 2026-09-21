@@ -6,13 +6,14 @@ import type { PublishingAdapters } from "./publishing-browser.js";
 import type { CollectionServiceConnection } from "./collection-service-import.js";
 import type { StoreServiceClient } from "./store-service-client.js";
 import { PublishingRequestError } from "./target-store.js";
+import type { PlatformDraftAiBoundary } from "./platform-draft-ai.js";
 
 export interface PublishingRouteDependencies {
   dataDir: string;
   adapters: PublishingAdapters;
   now: () => Date;
-  randomInventory: () => number;
   ai: PublishingAiBoundary | undefined;
+  categoryAi: PlatformDraftAiBoundary | undefined;
   collectionService: CollectionServiceConnection | undefined;
   storeService: StoreServiceClient | undefined;
 }

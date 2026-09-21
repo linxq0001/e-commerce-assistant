@@ -9,22 +9,32 @@ export interface ServiceConnection {
 
 export interface ServiceConnections {
   collection: ServiceConnection;
+  selection?: ServiceConnection;
   publishing: ServiceConnection;
 }
 
 export interface ServiceStatuses {
   collection: ServiceAvailability;
+  selection: ServiceAvailability;
   publishing: ServiceAvailability;
 }
 
 export async function loadServiceStatuses(
   connections: ServiceConnections,
 ): Promise<ServiceStatuses> {
-  const [collection, publishing] = await Promise.all([
+  const [collection, selection, publishing] = await Promise.all([
     probeService(
       connections.collection,
       "collection-service",
       "采集服务",
+    ),
+    probeService(
+      connections.selection ?? {
+        baseUrl: "http://127.0.0.1:4103",
+        token: "",
+      },
+      "selection-service",
+      "选品服务",
     ),
     probeService(
       connections.publishing,
@@ -33,7 +43,7 @@ export async function loadServiceStatuses(
     ),
   ]);
 
-  return { collection, publishing };
+  return { collection, selection, publishing };
 }
 
 async function probeService(

@@ -221,7 +221,6 @@ async function startService(options: StartOptions = {}) {
       "aliexpress-global": adapter,
       "shein-us-marketplace": unavailable,
     },
-    randomInventory: () => 150,
     collectionService: { baseUrl: collection.baseUrl, token: "collection-secret" },
     ...options,
   });

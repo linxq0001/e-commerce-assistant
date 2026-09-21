@@ -9,16 +9,15 @@
     "build": "tsup --config tsup.config.ts",
     "typecheck": "tsc -p tsconfig.json",
     "migrate": "tsx src/migrate.ts",
-    "worker": "tsx src/worker.ts"
+    "worker": "tsx watch src/worker.ts"
   },
   "dependencies": {
-    "@commerce/service-runtime": "*",
-    "ajv": "8.20.0",
-    "ajv-formats": "3.0.1",
-    "fflate": "0.8.3",
     "@commerce/publishing-contracts": "*",
+    "@commerce/service-runtime": "*",
     "cloakbrowser": "0.5.8",
-    "playwright-core": "1.62.1"
+    "playwright-core": "1.62.1",
+    "fflate": "0.8.3",
+    "sharp": "0.35.3"
   },
   "devDependencies": {
     "@types/pg": "8.23.1"

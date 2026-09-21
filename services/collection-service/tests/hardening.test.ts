@@ -86,31 +86,30 @@ describe("collection service hardening", () => {
     const database = new DatabaseSync(join(harness.dataDir, "collection-service.sqlite"));
     const insertProduct = database.prepare(`
       INSERT INTO source_products (
-        source_product_id, platform, platform_product_id, active_snapshot_id,
-        archived, created_at
-      ) VALUES (?, ?, ?, ?, 0, ?)
-    `);
-    const insertSnapshot = database.prepare(`
-      INSERT INTO product_snapshots (
-        snapshot_id, source_product_id, snapshot_json, created_at
-      ) VALUES (?, ?, ?, ?)
+        source_product_id, platform, platform_product_id, canonical_url,
+        submitted_url, parser_version, source_category_json,
+        standard_category_id, title_language, title_text, attributes_json,
+        variant_axes_json, skus_json, purchase_price_json,
+        quality_issues_json, collected_at, archived, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'fixture-1.0.0', NULL, ?, 'en', ?, '[]',
+        '[]', ?, NULL, '[]', ?, 0, ?, ?)
     `);
     database.exec("BEGIN IMMEDIATE;");
     const insert = (index: number, platform: SourcePlatform) => {
       const sourceProductId = `product-${index}`;
-      const snapshotId = `snapshot-${index}`;
+      const collectedAt = "2026-08-20T00:00:00.000Z";
       insertProduct.run(
         sourceProductId,
         platform,
         String(index),
-        snapshotId,
-        "2026-08-20T00:00:00.000Z",
-      );
-      insertSnapshot.run(
-        snapshotId,
-        sourceProductId,
-        JSON.stringify(minimalSnapshot(platform, String(index))),
-        "2026-08-20T00:00:00.000Z",
+        `https://example.com/products/${index}`,
+        `https://example.com/products/${index}`,
+        "adult-fashion-jewelry.necklace",
+        `Necklace ${index}`,
+        JSON.stringify([{ sourceSkuId: `${index}-sku`, enabled: true }]),
+        collectedAt,
+        collectedAt,
+        collectedAt,
       );
     };
     insert(0, "shein");
@@ -206,7 +205,7 @@ describe("collection service hardening", () => {
     const operations = JSON.stringify(
       await (await request(harness.baseUrl, "/v1/operations")).json(),
     );
-    expect(operations).toContain("product_snapshot_captured");
+    expect(operations).toContain("product_collected");
     expect(operations).not.toContain("collection-secret");
     expect(operations).not.toMatch(/cookie|password/i);
   });
@@ -239,14 +238,17 @@ describe("collection service hardening", () => {
   });
 
   test("moves the whole claimed source group to login wait when one page detects login", async () => {
+    const recoveryUrl = "https://detail.1688.com/offer/1.html";
     let captures = 0;
     let openCount = 0;
+    const visibility: boolean[] = [];
     let stopOtherCaptures!: () => void;
     const contextClosed = new Promise<void>((resolve) => { stopOtherCaptures = resolve; });
     const workerContextClose = vi.fn(async () => stopOtherCaptures());
     const boundary: BrowserSessionBoundary = {
-      openPersistentContext: vi.fn(async () => {
+      openPersistentContext: vi.fn(async ({ visible }) => {
         openCount += 1;
+        visibility.push(visible);
         return {
           close: openCount === 1 ? vi.fn(async () => undefined) : workerContextClose,
         } as unknown as BrowserContext;
@@ -254,22 +256,25 @@ describe("collection service hardening", () => {
     };
     const createAdapter = (platform: SourcePlatform): CollectionSourceAdapter => ({
       platform,
-      connect: vi.fn(async () => "connected" as const),
+      connect: vi.fn(async (_context, options) =>
+        options?.waitForLogin ? "needs_login" as const : "connected" as const,
+      ),
       captureProduct: vi.fn(async (_context, url) => {
         captures += 1;
         if (platform === "1688" && captures === 1) {
-          throw new SourceLoginRequiredError(platform);
+          throw new SourceLoginRequiredError(platform, recoveryUrl);
         }
         await contextClosed;
         throw new Error(`capture aborted for ${url}`);
       }),
       discoverProducts: vi.fn(),
     });
-    const harness = await startHarness(boundary, {
+    const adapters = {
       "1688": createAdapter("1688"),
       shein: createAdapter("shein"),
       aliexpress: createAdapter("aliexpress"),
-    });
+    };
+    const harness = await startHarness(boundary, adapters);
     await connect(harness.baseUrl, "1688");
     const created = await request(harness.baseUrl, "/v1/collection-batches", {
       method: "POST",
@@ -287,9 +292,82 @@ describe("collection service hardening", () => {
       `/v1/collection-batches/${batchId}`,
     )).json() as { counts: Record<string, number> };
     expect(batch.counts.needs_login).toBe(3);
+    expect(visibility).toContain(true);
+    expect(adapters["1688"].connect).toHaveBeenCalledWith(
+      expect.anything(),
+      { waitForLogin: true, recoveryUrl },
+    );
     expect(workerContextClose).toHaveBeenCalled();
     expect((await (await request(harness.baseUrl, "/v1/shared-products")).json() as { items: unknown[] }).items)
       .toEqual([]);
+  });
+
+  test("opens the login page directly when a queued batch has no active source session", async () => {
+    const visibility: boolean[] = [];
+    const boundary: BrowserSessionBoundary = {
+      openPersistentContext: vi.fn(async ({ visible }) => {
+        visibility.push(visible);
+        return { close: vi.fn() } as unknown as BrowserContext;
+      }),
+    };
+    const adapters = defaultAdapters();
+    adapters["1688"].connect = vi.fn(async (_context, options) => {
+      expect(options).toEqual({
+        waitForLogin: true,
+        recoveryUrl: "https://detail.1688.com/offer/1001.html",
+      });
+      return "needs_login" as const;
+    });
+    const harness = await startHarness(boundary, adapters);
+    const created = await request(harness.baseUrl, "/v1/collection-batches", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "open-login-page" },
+      body: JSON.stringify({ urls: ["https://detail.1688.com/offer/1001.html"] }),
+    });
+    const { batchId } = await created.json() as { batchId: string };
+
+    await harness.worker.runOnce();
+
+    expect(visibility).toEqual([true]);
+    const batch = await (await request(
+      harness.baseUrl,
+      `/v1/collection-batches/${batchId}`,
+    )).json() as { counts: Record<string, number> };
+    expect(batch.counts.needs_login).toBe(1);
+  });
+
+  test("opens one visible login page after a worker restart for persisted login-blocked work", async () => {
+    const visibility: boolean[] = [];
+    const boundary: BrowserSessionBoundary = {
+      openPersistentContext: vi.fn(async ({ visible }) => {
+        visibility.push(visible);
+        return { close: vi.fn() } as unknown as BrowserContext;
+      }),
+    };
+    const adapters = defaultAdapters();
+    adapters["1688"].connect = vi.fn(async () => "needs_login" as const);
+    const harness = await startHarness(boundary, adapters);
+    const created = await request(harness.baseUrl, "/v1/collection-batches", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "recover-persisted-login" },
+      body: JSON.stringify({ urls: ["https://detail.1688.com/offer/1001.html"] }),
+    });
+    expect(created.status).toBe(201);
+    await harness.worker.runOnce();
+    expect(visibility).toEqual([true]);
+
+    harness.worker.close();
+    const restartedWorker = createCollectionWorker({
+      dataDir: harness.dataDir,
+      browserSessions: boundary,
+      adapters,
+    });
+    try {
+      await restartedWorker.runOnce();
+      expect(visibility).toEqual([true, true]);
+    } finally {
+      restartedWorker.close();
+    }
   });
 
   test("marks claimed items interrupted when the browser context cannot start", async () => {
@@ -454,17 +532,6 @@ function fixtureProduct(platform: SourcePlatform, url: string): CapturedProduct 
       mimeType: "image/jpeg", body: new Uint8Array([0xff, 0xd8, Number(id) % 255]),
     }],
     rawEvidence: new TextEncoder().encode(`{"id":"${id}"}`),
-  };
-}
-
-function minimalSnapshot(platform: SourcePlatform, id: string) {
-  return {
-    source: { platform, productId: id },
-    standardCategoryId: "adult-fashion-jewelry.necklace",
-    content: { sourceTitle: { language: "en", text: `Necklace ${id}` } },
-    media: [{ assetRef: "media/main.jpg", width: 1200, height: 1200 }],
-    variants: { skus: [{ sourceSkuId: `${id}-sku` }] },
-    qualityIssues: [],
   };
 }
 

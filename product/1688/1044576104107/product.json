@@ -1,0 +1,166 @@
+{
+  "collectedAt": "2026-08-29T10:31:48.120Z",
+  "persisted": true,
+  "source": {
+    "platform": "1688",
+    "productId": "1044576104107",
+    "url": "https://detail.1688.com/offer/1044576104107.html"
+  },
+  "title": {
+    "language": "zh-CN",
+    "text": "新款欧美风女士西部牛仔靴 高筒刺绣尖头粗跟女靴 时尚百搭骑士靴"
+  },
+  "category": {
+    "name": "西部靴",
+    "path": [
+      "西部靴"
+    ]
+  },
+  "attributes": {
+    "产品类别": "西部靴",
+    "/": "超纤",
+    "棉质": "布",
+    "西部靴": "成年",
+    "现货": "FY-10",
+    "橡胶": "女",
+    "欧美风": "尖头",
+    "坡跟": "高跟（6-8CM）",
+    "防水台": "高筒",
+    "普通厚": "纯色",
+    "四季通用": "否",
+    "2（天）": "否",
+    "sgs": "布",
+    "超纤": "0.78",
+    "粘胶鞋": "2026年春季",
+    "3天": "咖啡色",
+    "36,37,38,39,40,41,42,43": "wish,速卖通,独立站,LAZADA,其他",
+    "南美,东南亚,北美,东北亚,中东,其他": "否",
+    "是": "后拉链"
+  },
+  "skuDimensions": {
+    "source-3216": [
+      "咖啡色"
+    ],
+    "source-450": [
+      "36",
+      "37",
+      "38",
+      "39",
+      "40",
+      "41",
+      "42",
+      "43"
+    ]
+  },
+  "skus": [
+    {
+      "sourceSkuId": "6064738232865",
+      "attributes": {
+        "source-3216": "咖啡色",
+        "source-450": "38"
+      },
+      "purchasePrice": {
+        "amount": "75.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6064738232866",
+      "attributes": {
+        "source-3216": "咖啡色",
+        "source-450": "39"
+      },
+      "purchasePrice": {
+        "amount": "75.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6064738232863",
+      "attributes": {
+        "source-3216": "咖啡色",
+        "source-450": "36"
+      },
+      "purchasePrice": {
+        "amount": "75.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6064738232864",
+      "attributes": {
+        "source-3216": "咖啡色",
+        "source-450": "37"
+      },
+      "purchasePrice": {
+        "amount": "75.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6064738232868",
+      "attributes": {
+        "source-3216": "咖啡色",
+        "source-450": "41"
+      },
+      "purchasePrice": {
+        "amount": "75.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6064738232869",
+      "attributes": {
+        "source-3216": "咖啡色",
+        "source-450": "42"
+      },
+      "purchasePrice": {
+        "amount": "75.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6064738232870",
+      "attributes": {
+        "source-3216": "咖啡色",
+        "source-450": "43"
+      },
+      "purchasePrice": {
+        "amount": "75.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "6064738232867",
+      "attributes": {
+        "source-3216": "咖啡色",
+        "source-450": "40"
+      },
+      "purchasePrice": {
+        "amount": "75.00",
+        "currency": "CNY"
+      }
+    }
+  ],
+  "media": {
+    "mainImages": [
+      "https://cbu01.alicdn.com/img/ibank/O1CN01yKdbbd1qOdx1aB0qB_!!2220873415486-0-cib.jpg"
+    ],
+    "skuImages": [],
+    "detailImages": [],
+    "video": null
+  },
+  "localMedia": {
+    "mainImages": [
+      "product/1688/1044576104107/main/01.jpg",
+      "product/1688/1044576104107/main/02.jpg",
+      "product/1688/1044576104107/main/03.jpg",
+      "product/1688/1044576104107/main/04.jpg",
+      "product/1688/1044576104107/main/05.jpg"
+    ],
+    "skuImages": {},
+    "detailImages": [],
+    "video": null,
+    "totalBytes": 2294996
+  }
+}

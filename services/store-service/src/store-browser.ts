@@ -138,6 +138,8 @@ export interface StoreBrowserSessions {
     profileDirectory: string;
     fingerprintSeed: number;
     visible: boolean;
+    /** 该店铺固定的住宅代理出口。 */
+    proxyUrl: string;
   }): Promise<BrowserContext>;
 }
 
@@ -210,6 +212,8 @@ export interface StoreBrowserInput {
   platformStoreId: string;
   profileDirectory: string;
   visible: boolean;
+  /** CloakBrowser 店铺必填；紫鸟使用绑定设备的出口。 */
+  proxyUrl?: string;
   externalStoreId?: string;
   externalStoreName?: string;
 }
@@ -220,17 +224,25 @@ export interface StoreBrowserInput {
  */
 export type StoreConnectionCheck = "connected" | "needs_login" | "store_mismatch" | "unavailable";
 
-interface ActiveSession { context: BrowserContext; profileDirectory: string }
+interface ActiveSession {
+  context: BrowserContext;
+  profileDirectory: string;
+  proxyUrl: string | undefined;
+}
 
 export function createCloakStoreBrowserSessions(): StoreBrowserSessions {
   return {
-    openPersistentContext: ({ profileDirectory, fingerprintSeed: seed, visible }) => launchPersistentContext({
+    openPersistentContext: ({ profileDirectory, fingerprintSeed: seed, visible, proxyUrl }) => launchPersistentContext({
       userDataDir: profileDirectory,
       headless: !visible,
       args: [`--fingerprint=${seed}`],
       browserVersion: "145.0.7632.109.2",
       releaseChannel: "stable",
       humanize: true,
+      // 每个店铺一个固定的住宅 IP。geoip 让时区、语言和 WebRTC 出口跟着代理落地
+      // 区域走，否则指纹里的时区会和 IP 地区互相矛盾。
+      proxy: proxyUrl,
+      geoip: true,
     }),
   };
 }
@@ -893,19 +905,33 @@ function browserString(value: unknown): string | undefined {
 async function activeContext(
   activeSessions: Map<string, ActiveSession>, browserSessions: StoreBrowserSessions, input: StoreBrowserInput,
 ): Promise<BrowserContext> {
+  if (!input.proxyUrl) {
+    throw new StoreRequestError(
+      "store_proxy_required",
+      "Configure a fixed residential proxy before opening this CloakBrowser store.",
+      409,
+    );
+  }
   const existing = activeSessions.get(input.storeId);
   if (existing) {
     if (existing.profileDirectory !== input.profileDirectory) {
       throw new Error("A store cannot switch browser profiles while its browser is open.");
     }
-    return existing.context;
+    if (existing.proxyUrl === input.proxyUrl) return existing.context;
+    await existing.context.close();
+    activeSessions.delete(input.storeId);
   }
   const context = await browserSessions.openPersistentContext({
     profileDirectory: input.profileDirectory,
     fingerprintSeed: fingerprintSeed(input.platformStoreId),
     visible: input.visible,
+    proxyUrl: input.proxyUrl,
   });
-  activeSessions.set(input.storeId, { context, profileDirectory: input.profileDirectory });
+  activeSessions.set(input.storeId, {
+    context,
+    profileDirectory: input.profileDirectory,
+    proxyUrl: input.proxyUrl,
+  });
   return context;
 }
 

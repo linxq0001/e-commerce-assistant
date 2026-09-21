@@ -10,14 +10,15 @@ import {
   type PublishingAdapters,
 } from "./publishing-browser.js";
 import type { PublishingAiBoundary } from "./publishing-ai.js";
+import type { PlatformDraftAiBoundary } from "./platform-draft-ai.js";
 import type { CollectionServiceConnection } from "./collection-service-import.js";
 import { createStoreServiceClient, type StoreServiceClient, type StoreServiceConnection } from "./store-service-client.js";
 
 export interface PublishingServiceOptions extends LocalServiceOptions {
   adapters?: PublishingAdapters;
   now?: () => Date;
-  randomInventory?: () => number;
   ai?: PublishingAiBoundary;
+  categoryAi?: PlatformDraftAiBoundary;
   collectionService?: CollectionServiceConnection;
   storeService?: StoreServiceConnection | StoreServiceClient;
 }
@@ -35,8 +36,8 @@ export function createPublishingService(
       dataDir: options.dataDir,
       adapters: options.adapters ?? unavailablePublishingAdapters(),
       now: options.now ?? (() => new Date()),
-      randomInventory: options.randomInventory ?? (() => 100 + Math.floor(Math.random() * 201)),
       ai: options.ai,
+      categoryAi: options.categoryAi,
       collectionService: options.collectionService,
       storeService,
     }),

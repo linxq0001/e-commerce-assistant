@@ -53,16 +53,9 @@ function seedTenThousandDrafts(dataDir: string): void {
         content_hash, rules_json, fetched_at
       ) VALUES ('rules-scale', 'store-scale', 'necklaces', 'fixture', ?, '{}', ?)
     `).run("0".repeat(64), now);
-    const product = database.prepare(`
-      INSERT INTO imported_products (
-        imported_product_id, package_id, package_sha256, source_platform,
-        source_product_id, schema_version, snapshot_json, assets_json,
-        storage_directory, imported_at
-      ) VALUES (?, ?, ?, '1688', ?, '1.0.0', '{}', '[]', ?, ?)
-    `);
     const task = database.prepare(`
       INSERT INTO placement_tasks (
-        task_id, imported_product_id, store_id, category_id,
+        task_id, source_product_id, store_id, category_id,
         rule_version_id, status, created_at
       ) VALUES (?, ?, 'store-scale', 'necklaces', 'rules-scale', 'drafting', ?)
     `);
@@ -85,13 +78,12 @@ function seedTenThousandDrafts(dataDir: string): void {
     `);
     for (let index = 0; index < 10_000; index += 1) {
       const suffix = String(index).padStart(5, "0");
-      const importedProductId = `product-${suffix}`;
+      const sourceProductId = `product-${suffix}`;
       const taskId = `task-${suffix}`;
       const draftId = `draft-${suffix}`;
       const revisionId = `revision-${suffix}`;
       const hash = index.toString(16).padStart(64, "0");
-      product.run(importedProductId, `package-${suffix}`, hash, `source-${suffix}`, `storage-${suffix}`, now);
-      task.run(taskId, importedProductId, now);
+      task.run(taskId, sourceProductId, now);
       draft.run(draftId, taskId, revisionId, now);
       revision.run(revisionId, draftId, hash, now);
       attempt.run(`attempt-${suffix}`, draftId, revisionId, `publish-${suffix}`, hash, now);

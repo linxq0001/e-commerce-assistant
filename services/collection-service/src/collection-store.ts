@@ -2,12 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { normalizeSourceUrl, type NormalizedSourceUrl } from "./collection-url.js";
 import { migrateOperationLog, recordCollectionOperation } from "./operation-log.js";
+import { extractPackageParameters } from "./package-parameters.js";
 
 export type CollectionItemStatus =
   | "queued"
   | "collecting"
   | "needs_login"
-  | "needs_category"
   | "succeeded"
   | "duplicate"
   | "failed"
@@ -61,47 +61,11 @@ export function migrateCollectionStore(database: DatabaseSync): void {
       error_code TEXT,
       error_detail TEXT,
       source_product_id TEXT,
-      correction_source_product_id TEXT,
-      correction_reason TEXT,
-      supersedes_snapshot_id TEXT,
-      standard_category_id TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       UNIQUE(batch_id, canonical_url)
     ) STRICT;
 
-    CREATE TABLE IF NOT EXISTS source_products (
-      source_product_id TEXT PRIMARY KEY,
-      platform TEXT NOT NULL,
-      platform_product_id TEXT NOT NULL,
-      active_snapshot_id TEXT NOT NULL,
-      archived INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      UNIQUE(platform, platform_product_id)
-    ) STRICT;
-
-    CREATE TABLE IF NOT EXISTS product_snapshots (
-      snapshot_id TEXT PRIMARY KEY,
-      source_product_id TEXT NOT NULL REFERENCES source_products(source_product_id),
-      snapshot_json TEXT NOT NULL,
-      supersedes_snapshot_id TEXT,
-      correction_reason TEXT,
-      created_at TEXT NOT NULL
-    ) STRICT;
-
-    CREATE TABLE IF NOT EXISTS snapshot_assets (
-      snapshot_id TEXT NOT NULL REFERENCES product_snapshots(snapshot_id),
-      asset_ref TEXT NOT NULL,
-      kind TEXT NOT NULL,
-      sha256 TEXT NOT NULL,
-      byte_size INTEGER NOT NULL,
-      mime_type TEXT NOT NULL,
-      storage_path TEXT NOT NULL,
-      PRIMARY KEY(snapshot_id, asset_ref)
-    ) STRICT;
-
-    CREATE INDEX IF NOT EXISTS source_products_pool_idx
-      ON source_products(archived, created_at DESC);
     CREATE INDEX IF NOT EXISTS collection_items_work_idx
       ON collection_items(status, platform, created_at);
 
@@ -111,12 +75,8 @@ export function migrateCollectionStore(database: DatabaseSync): void {
       decided_at TEXT NOT NULL
     ) STRICT;
   `);
-  ensureColumn(database, "collection_items", "correction_source_product_id", "TEXT");
-  ensureColumn(database, "collection_items", "correction_reason", "TEXT");
-  ensureColumn(database, "collection_items", "supersedes_snapshot_id", "TEXT");
-  ensureColumn(database, "collection_items", "standard_category_id", "TEXT");
-  ensureColumn(database, "collection_batches", "discovery_error_code", "TEXT");
-  ensureColumn(database, "collection_batches", "discovery_error_detail", "TEXT");
+  migrateCollectedProductTables(database);
+  backfillCollectedPackageParameters(database);
   migrateOperationLog(database);
   database.exec(`
     UPDATE collection_items
@@ -130,6 +90,113 @@ export function migrateCollectionStore(database: DatabaseSync): void {
       updated_at = CURRENT_TIMESTAMP
     WHERE discovery_status = 'discovering';
   `);
+}
+
+function migrateCollectedProductTables(database: DatabaseSync): void {
+  const existingColumns = database.prepare(
+    "PRAGMA table_info(source_products)",
+  ).all() as Array<{ name: string }>;
+  if (
+    existingColumns.length > 0 &&
+    !existingColumns.some(({ name }) => name === "canonical_url")
+  ) {
+    throw new Error(
+      "The collection data directory uses an unsupported product schema. " +
+        "Start collection-service with a new COLLECTION_DATA_DIR.",
+    );
+  }
+
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS source_products (
+      source_product_id TEXT PRIMARY KEY,
+      platform TEXT NOT NULL,
+      platform_product_id TEXT NOT NULL,
+      canonical_url TEXT NOT NULL,
+      submitted_url TEXT NOT NULL,
+      parser_version TEXT NOT NULL,
+      source_category_json TEXT
+        CHECK (source_category_json IS NULL OR json_valid(source_category_json)),
+      standard_category_id TEXT,
+      title_language TEXT NOT NULL,
+      title_text TEXT NOT NULL,
+      attributes_json TEXT NOT NULL CHECK (json_valid(attributes_json)),
+      variant_axes_json TEXT NOT NULL CHECK (json_valid(variant_axes_json)),
+      skus_json TEXT NOT NULL CHECK (json_valid(skus_json)),
+      purchase_price_json TEXT
+        CHECK (purchase_price_json IS NULL OR json_valid(purchase_price_json)),
+      package_json TEXT
+        CHECK (package_json IS NULL OR json_valid(package_json)),
+      quality_issues_json TEXT NOT NULL CHECK (json_valid(quality_issues_json)),
+      collected_at TEXT NOT NULL,
+      archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(platform, platform_product_id)
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS collected_resources (
+      source_product_id TEXT NOT NULL
+        REFERENCES source_products(source_product_id) ON DELETE CASCADE,
+      resource_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('image', 'video')),
+      role TEXT,
+      skc_id TEXT,
+      source_url TEXT NOT NULL,
+      resource_ref TEXT NOT NULL,
+      storage_path TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
+      width INTEGER CHECK (width IS NULL OR width > 0),
+      height INTEGER CHECK (height IS NULL OR height > 0),
+      PRIMARY KEY (source_product_id, resource_id),
+      UNIQUE (source_product_id, resource_ref)
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS collected_evidence (
+      source_product_id TEXT NOT NULL
+        REFERENCES source_products(source_product_id) ON DELETE CASCADE,
+      evidence_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (
+        kind IN ('html', 'json', 'network-response', 'binary')
+      ),
+      source_url TEXT NOT NULL,
+      evidence_ref TEXT NOT NULL,
+      storage_path TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
+      PRIMARY KEY (source_product_id, evidence_id),
+      UNIQUE (source_product_id, evidence_ref)
+    ) STRICT;
+
+    CREATE INDEX IF NOT EXISTS source_products_pool_idx
+      ON source_products(archived, created_at DESC);
+    CREATE INDEX IF NOT EXISTS source_products_category_idx
+      ON source_products(standard_category_id, archived, created_at DESC);
+  `);
+  const productColumns = database.prepare(
+    "PRAGMA table_info(source_products)",
+  ).all() as Array<{ name: string }>;
+  if (!productColumns.some(({ name }) => name === "package_json")) {
+    database.exec("ALTER TABLE source_products ADD COLUMN package_json TEXT;");
+  }
+}
+
+// 包装参数是从已保存的来源属性整理出的派生数据，历史采集商品无需重新采集。
+function backfillCollectedPackageParameters(database: DatabaseSync): void {
+  const rows = database.prepare(`
+    SELECT source_product_id AS sourceProductId, attributes_json AS attributesJson
+    FROM source_products WHERE package_json IS NULL
+  `).all() as Array<{ sourceProductId: string; attributesJson: string }>;
+  if (!rows.length) return;
+  const update = database.prepare(
+    "UPDATE source_products SET package_json = ? WHERE source_product_id = ?",
+  );
+  for (const row of rows) {
+    const parameters = extractPackageParameters(JSON.parse(row.attributesJson));
+    if (parameters) update.run(JSON.stringify(parameters), row.sourceProductId);
+  }
 }
 
 export function createCollectionBatch(
@@ -229,12 +296,19 @@ export function insertCollectionItem(
   url: NormalizedSourceUrl,
   timestamp: string,
 ): boolean {
+  const existing = url.productId
+    ? database.prepare(`
+        SELECT source_product_id AS sourceProductId
+        FROM source_products
+        WHERE platform = ? AND platform_product_id = ?
+      `).get(url.platform, url.productId) as { sourceProductId: string } | undefined
+    : undefined;
   const result = database
     .prepare(`
       INSERT OR IGNORE INTO collection_items (
         item_id, batch_id, platform, submitted_url, canonical_url,
-        platform_product_id, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+        platform_product_id, status, source_product_id, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     .run(
       randomUUID(),
@@ -243,6 +317,8 @@ export function insertCollectionItem(
       submittedUrl,
       url.canonicalUrl,
       url.productId ?? null,
+      existing ? "duplicate" : "queued",
+      existing?.sourceProductId ?? null,
       timestamp,
       timestamp,
     );
@@ -273,7 +349,6 @@ export function getCollectionBatch(database: DatabaseSync, batchId: string) {
     queued: 0,
     collecting: 0,
     needs_login: 0,
-    needs_category: 0,
     succeeded: 0,
     duplicate: 0,
     failed: 0,
@@ -288,11 +363,6 @@ export function getCollectionBatch(database: DatabaseSync, batchId: string) {
     counts,
     items.length,
   );
-  if (batch.status !== status) {
-    database
-      .prepare("UPDATE collection_batches SET status = ? WHERE batch_id = ?")
-      .run(status, batchId);
-  }
   return {
     ...batch,
     capped: Boolean(batch.capped),
@@ -362,53 +432,6 @@ export function cancelCollectionItem(
   recordCollectionOperation(database, "collection_item_cancelled", "collection_item", itemId, {}, now);
 }
 
-export function confirmCollectionItemCategory(
-  database: DatabaseSync,
-  itemId: string,
-  standardCategoryId: unknown,
-  now: Date,
-): void {
-  const supported = [
-    "adult-fashion-jewelry.necklace",
-    "adult-fashion-jewelry.earring",
-    "adult-fashion-jewelry.bracelet",
-    "adult-fashion-jewelry.ring",
-  ];
-  if (typeof standardCategoryId !== "string" || !supported.includes(standardCategoryId)) {
-    throw new CollectionRequestError(
-      "invalid_request",
-      "Choose a supported adult fashion jewelry category.",
-      400,
-    );
-  }
-  const result = database
-    .prepare(`
-      UPDATE collection_items SET standard_category_id = ?, status = 'queued',
-        error_code = NULL, error_detail = NULL, updated_at = ?
-      WHERE item_id = ? AND status = 'needs_category'
-    `)
-    .run(standardCategoryId, now.toISOString(), itemId);
-  if (result.changes === 0) {
-    throw new CollectionRequestError(
-      database.prepare("SELECT 1 FROM collection_items WHERE item_id = ?").get(itemId)
-        ? "item_not_retryable"
-        : "not_found",
-      "The collection item is not waiting for category confirmation.",
-      database.prepare("SELECT 1 FROM collection_items WHERE item_id = ?").get(itemId)
-        ? 409
-        : 404,
-    );
-  }
-  recordCollectionOperation(
-    database,
-    "standard_category_confirmed",
-    "collection_item",
-    itemId,
-    { standardCategoryId },
-    now,
-  );
-}
-
 function parseBatchRequest(body: unknown):
   | { kind: "details"; urls: Array<{ original: string; url?: NormalizedSourceUrl }> }
   | { kind: "list"; url: NormalizedSourceUrl } {
@@ -447,29 +470,15 @@ function deriveBatchStatus(
   if (discoveryStatus === "queued" || discoveryStatus === "discovering") return "queued";
   if (counts.collecting || counts.queued) return "queued";
   if (counts.needs_login) return "needs_login";
-  if (counts.needs_category) return "needs_category";
   if (counts.interrupted) return "interrupted";
   if (counts.failed) return counts.succeeded || counts.duplicate ? "completed_with_errors" : "failed";
   if (counts.cancelled === itemCount && itemCount > 0) return "cancelled";
   if (counts.cancelled) return counts.succeeded || counts.duplicate ? "completed_with_errors" : "cancelled";
   if (itemCount > 0) return "succeeded";
-  return discoveryStatus === "failed" ? "failed" : "queued";
+  if (discoveryStatus === "failed") return "failed";
+  return discoveryStatus === "completed" ? "succeeded" : "queued";
 }
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
-}
-
-function ensureColumn(
-  database: DatabaseSync,
-  table: string,
-  column: string,
-  type: string,
-) {
-  const columns = database.prepare(`PRAGMA table_info(${table})`).all() as Array<{
-    name: string;
-  }>;
-  if (!columns.some((candidate) => candidate.name === column)) {
-    database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
-  }
 }

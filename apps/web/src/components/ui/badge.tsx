@@ -3,14 +3,14 @@ import type { ComponentProps } from "react";
 import { cn } from "@/lib/utils";
 
 const badgeVariants = cva(
-  "inline-flex w-fit items-center gap-2 rounded-md border px-2.5 py-1 text-xs font-medium",
+  "inline-flex w-fit items-center gap-2 rounded-full border px-2.5 py-1 text-xs font-medium",
   {
     variants: {
       variant: {
         available:
-          "border-emerald-200 bg-emerald-50 text-emerald-800",
+          "border-[#b9d59f] bg-[#eaf3e3] text-[#244332]",
         unavailable:
-          "border-rose-200 bg-rose-50 text-rose-800",
+          "border-[#ffc8b4] bg-[#fff0e7] text-[#7b283a]",
       },
     },
     defaultVariants: {

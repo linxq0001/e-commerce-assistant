@@ -8,7 +8,7 @@ import { POST } from "../../../../../src/app/api/publishing/shared-product-claim
 beforeEach(() => publishingServiceFetch.mockReset());
 
 describe("shared product claim route", () => {
-  test("claims selected products into one platform pool and returns to the filtered shared pool", async () => {
+  test("creates publishing drafts for selected products and returns to the filtered shared pool", async () => {
     publishingServiceFetch.mockResolvedValue(new Response(JSON.stringify({ items: [
       { platformProductId: "platform-product-1", existing: false },
       { platformProductId: "platform-product-2", existing: true },
@@ -18,7 +18,7 @@ describe("shared product claim route", () => {
     form.append("sourceProductId", "product-1");
     form.append("sourceProductId", "product-2");
     form.set("platform", "shein-us-marketplace");
-    form.set("returnSearch", "platform=1688&archived=false");
+    form.set("returnSearch", "platform=1688&selectionStatus=unselected&page=2&limit=50");
 
     const response = await POST(new Request("http://web.local/api/publishing/shared-product-claims", {
       method: "POST",
@@ -26,13 +26,13 @@ describe("shared product claim route", () => {
     }));
 
     expect(publishingServiceFetch).toHaveBeenCalledWith(
-      "/v1/platform-products/claims",
+      "/v1/platform-drafts/claims",
       expect.objectContaining({ body: JSON.stringify({
         sourceProductIds: ["product-1", "product-2"],
         platform: "shein-us-marketplace",
       }) }),
     );
     expect(response.status).toBe(303);
-    expect(decodeURIComponent(response.headers.get("location")!.replaceAll("+", " "))).toContain("/shared-products?platform=1688&archived=false&notice=认领完成：1 个新增，1 个已存在");
+    expect(decodeURIComponent(response.headers.get("location")!.replaceAll("+", " "))).toContain("/shared-products?platform=1688&selectionStatus=unselected&page=2&limit=50&notice=认领完成：1 个新增，1 个已存在");
   });
 });

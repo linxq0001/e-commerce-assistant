@@ -10,14 +10,45 @@ export function inspectImage(
     declaredMimeType !== mimeType) {
     throw new Error("The original media content does not match its declared MIME type.");
   }
+  verifyContainerCompleteness(body, mimeType);
   return { mimeType, ...readDimensions(body) };
 }
 
 function detectMimeType(body: Uint8Array): SupportedImageMimeType | undefined {
-  if (body[0] === 0x89 && body[1] === 0x50) return "image/png";
-  if (String.fromCharCode(...body.slice(8, 12)) === "WEBP") return "image/webp";
+  if (matches(body, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
+  if (String.fromCharCode(...body.slice(0, 4)) === "RIFF" &&
+    String.fromCharCode(...body.slice(8, 12)) === "WEBP") return "image/webp";
   if (body[0] === 0xff && body[1] === 0xd8) return "image/jpeg";
   return undefined;
+}
+
+function verifyContainerCompleteness(
+  body: Uint8Array,
+  mimeType: SupportedImageMimeType,
+): void {
+  if (mimeType === "image/jpeg" &&
+    !matches(body, body.length - 2, [0xff, 0xd9])) {
+    throw new Error("The original media file is incomplete.");
+  }
+  if (mimeType === "image/png" &&
+    !matches(body, body.length - 12, [0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44])) {
+    throw new Error("The original media file is incomplete.");
+  }
+  if (mimeType === "image/webp") {
+    if (body.length < 12) throw new Error("The original media file is incomplete.");
+    const declaredLength = new DataView(
+      body.buffer,
+      body.byteOffset,
+      body.byteLength,
+    ).getUint32(4, true) + 8;
+    if (declaredLength !== body.length) {
+      throw new Error("The original media file is incomplete.");
+    }
+  }
+}
+
+function matches(body: Uint8Array, offset: number, expected: number[]): boolean {
+  return offset >= 0 && expected.every((value, index) => body[offset + index] === value);
 }
 
 function readDimensions(body: Uint8Array): { width: number; height: number } {

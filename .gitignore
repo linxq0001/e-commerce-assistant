@@ -3,11 +3,13 @@ node_modules/
 dist/
 coverage/
 data/
+.run/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
 .env
 .env.local
+config/*.json
 .DS_Store
 *.log
 *.tsbuildinfo

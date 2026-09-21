@@ -21,6 +21,7 @@ export async function publishingActionRedirect(
   response: Response,
   success: string,
   destination = "/publishing",
+  describeError?: (problem: { code?: string; detail?: string }) => string,
 ): Promise<Response> {
   const url = new URL(destination, requestUrl);
   if (response.ok) {
@@ -28,8 +29,12 @@ export async function publishingActionRedirect(
   } else {
     let detail = "发布服务未能完成操作。";
     try {
-      const body = await response.json() as { detail?: unknown };
-      if (typeof body.detail === "string") detail = body.detail;
+      const body = await response.json() as { code?: unknown; detail?: unknown };
+      const problem = {
+        ...(typeof body.code === "string" ? { code: body.code } : {}),
+        ...(typeof body.detail === "string" ? { detail: body.detail } : {}),
+      };
+      detail = describeError?.(problem) || problem.detail || detail;
     } catch {
       // Keep a safe generic message when the service did not return problem details.
     }

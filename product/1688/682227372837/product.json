@@ -1,0 +1,278 @@
+{
+  "collectedAt": "2026-08-29T10:22:22.869Z",
+  "persisted": true,
+  "source": {
+    "platform": "1688",
+    "productId": "682227372837",
+    "url": "https://detail.1688.com/offer/682227372837.html"
+  },
+  "title": {
+    "language": "zh-CN",
+    "text": "秋季新款外贸欧美现货大码中跟女士尖头骑士靴一件代发wish亚马逊"
+  },
+  "category": null,
+  "attributes": {
+    "人造PU": "仿皮",
+    "PU": "黏胶鞋",
+    "保暖,耐磨": "马丁靴",
+    "成年": "现货",
+    "百灵鸟&3019": "橡胶",
+    "女": "欧美",
+    "尖头": "粗跟",
+    "平跟": "车缝线,图腾",
+    "低筒": "普通厚",
+    "套筒/套鞋": "纯色",
+    "夏季,冬季,春季,秋季": "否",
+    "是": "套简",
+    "3（天）": "否",
+    "sgs": "PU",
+    "2022年秋季": "4-7天",
+    "白色,棕色": "35,36,37,38,39,40,41,42,43",
+    "ebay,亚马逊,wish,速卖通,独立站,LAZADA": "非洲,欧洲,南美,东南亚,北美,东北亚,中东",
+    "商品发布时间": "2022年9月"
+  },
+  "skuDimensions": {
+    "source-3216": [
+      "白色",
+      "棕色"
+    ],
+    "source-450": [
+      "35",
+      "36",
+      "37",
+      "38",
+      "39",
+      "40",
+      "41",
+      "42",
+      "43"
+    ]
+  },
+  "skus": [
+    {
+      "sourceSkuId": "5055754134625",
+      "attributes": {
+        "source-3216": "棕色",
+        "source-450": "39"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134617",
+      "attributes": {
+        "source-3216": "白色",
+        "source-450": "40"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134624",
+      "attributes": {
+        "source-3216": "棕色",
+        "source-450": "38"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134618",
+      "attributes": {
+        "source-3216": "白色",
+        "source-450": "41"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134623",
+      "attributes": {
+        "source-3216": "棕色",
+        "source-450": "37"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134619",
+      "attributes": {
+        "source-3216": "白色",
+        "source-450": "42"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134622",
+      "attributes": {
+        "source-3216": "棕色",
+        "source-450": "36"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134620",
+      "attributes": {
+        "source-3216": "白色",
+        "source-450": "43"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134612",
+      "attributes": {
+        "source-3216": "白色",
+        "source-450": "35"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134628",
+      "attributes": {
+        "source-3216": "棕色",
+        "source-450": "42"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134627",
+      "attributes": {
+        "source-3216": "棕色",
+        "source-450": "41"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134626",
+      "attributes": {
+        "source-3216": "棕色",
+        "source-450": "40"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134621",
+      "attributes": {
+        "source-3216": "棕色",
+        "source-450": "35"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134629",
+      "attributes": {
+        "source-3216": "棕色",
+        "source-450": "43"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134613",
+      "attributes": {
+        "source-3216": "白色",
+        "source-450": "36"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134614",
+      "attributes": {
+        "source-3216": "白色",
+        "source-450": "37"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134615",
+      "attributes": {
+        "source-3216": "白色",
+        "source-450": "38"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    },
+    {
+      "sourceSkuId": "5055754134616",
+      "attributes": {
+        "source-3216": "白色",
+        "source-450": "39"
+      },
+      "purchasePrice": {
+        "amount": "58.00",
+        "currency": "CNY"
+      }
+    }
+  ],
+  "media": {
+    "mainImages": [
+      "https://cbu01.alicdn.com/img/ibank/O1CN01s1pfw11gEQbgJRaXs_!!4075324110-0-cib.jpg"
+    ],
+    "skuImages": [
+      "https://cbu01.alicdn.com/img/ibank/O1CN01s1pfw11gEQbgJRaXs_!!4075324110-0-cib.jpg",
+      "https://cbu01.alicdn.com/img/ibank/O1CN01gGq8JX1gEQbolJhyF_!!4075324110-0-cib.jpg"
+    ],
+    "detailImages": [],
+    "video": "https://cloud.video.taobao.com/play/u/4075324110/p/2/e/6/t/1/233554816256.mp4"
+  },
+  "localMedia": {
+    "mainImages": [
+      "product/1688/682227372837/main/01.jpg",
+      "product/1688/682227372837/main/02.jpg",
+      "product/1688/682227372837/main/03.jpg",
+      "product/1688/682227372837/main/04.jpg",
+      "product/1688/682227372837/main/05.jpg"
+    ],
+    "skuImages": {
+      "3216-1": "product/1688/682227372837/sku/06.jpg",
+      "3216-2": "product/1688/682227372837/sku/07.jpg"
+    },
+    "detailImages": [],
+    "video": "product/1688/682227372837/video/08.mp4",
+    "totalBytes": 9204396
+  }
+}

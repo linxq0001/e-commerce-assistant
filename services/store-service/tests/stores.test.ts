@@ -48,6 +48,61 @@ describe("store service", () => {
     }));
   });
 
+  test("stores one unique proxy per store and passes it to CloakBrowser actions", async () => {
+    const cloak = adapter();
+    const baseUrl = await startService(cloak);
+    const first = await request(baseUrl, "/v1/stores", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "proxy-store-1" },
+      body: JSON.stringify({
+        name: "女鞋一店",
+        platform: "shein-us-marketplace",
+        platformStoreId: "GS-PROXY-1",
+        proxyUrl: "http://127.0.0.1:7901",
+      }),
+    });
+    expect(first.status).toBe(201);
+    const { storeId } = await first.json() as { storeId: string };
+
+    await request(baseUrl, `/v1/stores/${storeId}/connect`, { method: "POST" });
+    expect(cloak.connect).toHaveBeenCalledWith(expect.objectContaining({
+      storeId,
+      proxyUrl: "http://127.0.0.1:7901",
+    }));
+    expect(await (await request(baseUrl, "/v1/stores")).json()).toMatchObject({
+      items: [expect.objectContaining({ storeId, proxyUrl: "http://127.0.0.1:7901" })],
+    });
+
+    const updated = await request(baseUrl, `/v1/stores/${storeId}/proxy`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ proxyUrl: "socks5://127.0.0.1:7902" }),
+    });
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toEqual({ storeId, proxyUrl: "socks5://127.0.0.1:7902" });
+
+    const invalid = await request(baseUrl, `/v1/stores/${storeId}/proxy`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ proxyUrl: "ftp://127.0.0.1:7903" }),
+    });
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ code: "invalid_store_proxy" });
+
+    const duplicate = await request(baseUrl, "/v1/stores", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "proxy-store-2" },
+      body: JSON.stringify({
+        name: "女鞋二店",
+        platform: "shein-us-marketplace",
+        platformStoreId: "GS-PROXY-2",
+        proxyUrl: "socks5://127.0.0.1:7902",
+      }),
+    });
+    expect(duplicate.status).toBe(409);
+    expect(await duplicate.json()).toMatchObject({ code: "store_proxy_already_bound" });
+  });
+
   test("keeps CloakBrowser as the default and switches globally after every store is bound", async () => {
     const cloak = adapter();
     const ziniao = adapter({ externalStores: [

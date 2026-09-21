@@ -79,6 +79,38 @@ describe("SHEIN publishing browser adapter", () => {
     }
   });
 
+  test("preserves a non-busy publication-step 409 after checking provider state", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(problemResponse(
+      "ziniao_cli_failed",
+      "紫鸟页面命令暂时失败，请重试当前发布步骤。",
+    ));
+    try {
+      const adapter = createStoreServicePublishingAdapter({
+        baseUrl: "http://127.0.0.1:4104",
+        token: "store-secret",
+      });
+      await expect(adapter.runPublicationStep!({
+        attemptId: "attempt-a",
+        step: "editor_binding",
+        storeId: "store-a",
+        platformStoreId: "GS10001",
+        profileDirectory: "/profiles/store-a",
+        categoryId: "2859",
+        content: {},
+        maxPages: 2,
+        submissionMode: "manual",
+        revisionId: "revision-a",
+        productCode: "PRODUCT-A",
+      })).resolves.toMatchObject({
+        state: "mismatch",
+        verified: false,
+        mismatches: ["紫鸟页面命令暂时失败，请重试当前发布步骤。"],
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   test("keeps the requested store profile open at the login URL after verifying the store ID", async () => {
     const page = fakePage("https://www.geiwohuo.com/#/oversea-home", "卖家中心 GS10001");
     const context = fakeContext(page);

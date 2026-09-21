@@ -11,10 +11,13 @@ import type {
   SourcePlatform,
 } from "../src/browser-session.js";
 import { createCollectionService } from "../src/service.js";
+import { migrateCollectionStore } from "../src/collection-store.js";
 import {
   acquireCollectionProfileLease,
+  listCollectionConnections,
   migrateCollectionConnections,
   releaseCollectionProfileLease,
+  recoverCollectionConnection,
   renewCollectionProfileLease,
   withCollectionProfile,
 } from "../src/collection-connections.js";
@@ -28,9 +31,11 @@ afterEach(async () => {
 describe("collection connections", () => {
   test("persists an independently verified profile for each source platform", async () => {
     const openedProfiles: string[] = [];
+    const visibility: boolean[] = [];
     const boundary: BrowserSessionBoundary = {
-      openPersistentContext: vi.fn(async ({ profileDirectory }) => {
+      openPersistentContext: vi.fn(async ({ profileDirectory, visible }) => {
         openedProfiles.push(profileDirectory);
+        visibility.push(visible);
         return { close: vi.fn() } as unknown as BrowserContext;
       }),
     };
@@ -48,6 +53,7 @@ describe("collection connections", () => {
       lastVerifiedAt: expect.any(String),
     });
     expect(openedProfiles).toEqual([join(dataDir, "profiles", "1688")]);
+    expect(visibility).toEqual([false]);
 
     const listResponse = await request(baseUrl, "/v1/collection-connections");
     expect(await listResponse.json()).toEqual({
@@ -79,6 +85,110 @@ describe("collection connections", () => {
         expect.objectContaining({ platform: "shein", status: "needs_login" }),
       ]),
     });
+    expect(boundary.openPersistentContext).toHaveBeenCalledTimes(2);
+    expect(boundary.openPersistentContext).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ visible: false }),
+    );
+    expect(boundary.openPersistentContext).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ visible: true }),
+    );
+  });
+
+  test("opens a visible login window only after the background check needs it", async () => {
+    const visibility: boolean[] = [];
+    const boundary: BrowserSessionBoundary = {
+      openPersistentContext: vi.fn(async ({ visible }) => {
+        visibility.push(visible);
+        return { close: vi.fn() } as unknown as BrowserContext;
+      }),
+    };
+    const connect = vi.fn(async (_context: BrowserContext, options?: { waitForLogin?: boolean }) =>
+      options?.waitForLogin ? "connected" : "needs_login",
+    );
+    const adapters = createAdapters();
+    adapters["1688"].connect = connect;
+    const { baseUrl } = await startService({ boundary, adapters });
+
+    const response = await request(baseUrl, "/v1/collection-connections/1688", {
+      method: "POST",
+    });
+
+    expect(response.status).toBe(200);
+    expect(visibility).toEqual([false, true]);
+    expect(connect).toHaveBeenNthCalledWith(1, expect.anything());
+    expect(connect).toHaveBeenNthCalledWith(
+      2,
+      expect.anything(),
+      { waitForLogin: true },
+    );
+  });
+
+  test("reopens an interrupted background collection in a visible login window", async () => {
+    const recoveryUrl = "https://shop.example.1688.com/page/offerlist.htm";
+    const visibility: boolean[] = [];
+    const boundary: BrowserSessionBoundary = {
+      openPersistentContext: vi.fn(async ({ visible }) => {
+        visibility.push(visible);
+        return { close: vi.fn() } as unknown as BrowserContext;
+      }),
+    };
+    const adapters = createAdapters();
+    adapters["1688"].connect = vi.fn(async (_context, options) => {
+      expect(options).toEqual({ waitForLogin: true, recoveryUrl });
+      return "connected" as const;
+    });
+    const database = new DatabaseSync(":memory:");
+    migrateCollectionConnections(database);
+    migrateCollectionStore(database);
+
+    await expect(recoverCollectionConnection(database, "1688", {
+      dataDir: "/tmp/collection",
+      browserSessions: boundary,
+      adapters,
+      now: () => new Date("2026-08-21T00:00:00.000Z"),
+    }, recoveryUrl)).resolves.toBe("connected");
+
+    expect(visibility).toEqual([true]);
+    expect(listCollectionConnections(database)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ platform: "1688", status: "connected" }),
+    ]));
+    database.close();
+  });
+
+  test("resumes every login-blocked item after the visible login succeeds", async () => {
+    const boundary = createBoundary();
+    const adapters = createAdapters({ "1688": "connected" });
+    const database = new DatabaseSync(":memory:");
+    migrateCollectionConnections(database);
+    migrateCollectionStore(database);
+    database.prepare(`
+      INSERT INTO collection_batches (
+        batch_id, kind, status, idempotency_key, request_sha256, created_at, updated_at
+      ) VALUES ('blocked-batch', 'details', 'needs_login', 'blocked-key', 'blocked-sha', ?, ?)
+    `).run("2026-08-21T00:00:00.000Z", "2026-08-21T00:00:00.000Z");
+    database.prepare(`
+      INSERT INTO collection_items (
+        item_id, batch_id, platform, submitted_url, canonical_url, status,
+        error_code, error_detail, created_at, updated_at
+      ) VALUES ('blocked-item', 'blocked-batch', '1688', 'https://detail.1688.com/offer/1.html',
+        'https://detail.1688.com/offer/1.html', 'needs_login',
+        'collection_connection_needs_login', 'Reconnect this source before retrying.', ?, ?)
+    `).run("2026-08-21T00:00:00.000Z", "2026-08-21T00:00:00.000Z");
+
+    await expect(recoverCollectionConnection(database, "1688", {
+      dataDir: "/tmp/collection",
+      browserSessions: boundary,
+      adapters,
+      now: () => new Date("2026-08-21T00:01:00.000Z"),
+    })).resolves.toBe("connected");
+
+    expect(database.prepare(`
+      SELECT status, error_code AS errorCode, error_detail AS errorDetail
+      FROM collection_items WHERE item_id = 'blocked-item'
+    `).get()).toEqual({ status: "queued", errorCode: null, errorDetail: null });
+    database.close();
   });
 
   test("returns a stable conflict while the same profile lease is occupied", async () => {
@@ -397,7 +507,7 @@ function createBoundary(): BrowserSessionBoundary {
 function createAdapters(
   results: Partial<
     Record<SourcePlatform, "connected" | "needs_login" | Promise<"connected">>
-  >,
+  > = {},
 ): Record<SourcePlatform, CollectionSourceAdapter> {
   const createAdapter = (platform: SourcePlatform): CollectionSourceAdapter => ({
     platform,

@@ -55,10 +55,48 @@ export function migrateStores(database: DatabaseSync): void {
   `);
   addSqliteColumnIfMissing(database, "stores", "lease_owner", "TEXT");
   addSqliteColumnIfMissing(database, "stores", "lease_expires_at", "TEXT");
+  addSqliteColumnIfMissing(database, "stores", "proxy_url", "TEXT");
+  database.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS stores_proxy_url_unique
+    ON stores(proxy_url) WHERE proxy_url IS NOT NULL
+  `);
+}
+
+/**
+ * 每个店铺的固定住宅 IP 由本机代理端口提供。写错或漏填都会让该店直接走本机
+ * 出口 IP，与指纹和登录地互相矛盾，所以在写入时就拒绝不合法的值。
+ */
+export function normalizeStoreProxyUrl(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new StoreRequestError("invalid_store_proxy", "The store proxy must be a URL string.", 400);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new StoreRequestError(
+      "invalid_store_proxy",
+      "The store proxy must be a URL such as http://127.0.0.1:7903.",
+      400,
+    );
+  }
+  if (!["http:", "https:", "socks5:", "socks5h:"].includes(parsed.protocol) || !parsed.hostname) {
+    throw new StoreRequestError(
+      "invalid_store_proxy",
+      "The store proxy must use http, https, socks5 or socks5h.",
+      400,
+    );
+  }
+  return trimmed;
 }
 
 export function createStore(database: DatabaseSync, body: unknown, idempotencyKey: string, now: Date) {
-  const input = body as { storeId?: unknown; name?: unknown; platform?: unknown; platformStoreId?: unknown };
+  const input = body as {
+    storeId?: unknown; name?: unknown; platform?: unknown; platformStoreId?: unknown; proxyUrl?: unknown;
+  };
   if (typeof input?.name !== "string" || !input.name.trim()) {
     throw new StoreRequestError("invalid_request", "Store name is required.", 400);
   }
@@ -69,7 +107,11 @@ export function createStore(database: DatabaseSync, body: unknown, idempotencyKe
     throw new StoreRequestError("platform_store_id_required", "SHEIN store ID is required.", 400);
   }
   const platformStoreId = input.platformStoreId.trim();
-  const requestHash = JSON.stringify({ name: input.name.trim(), platform: input.platform, platformStoreId });
+  const proxyUrl = normalizeStoreProxyUrl(input.proxyUrl);
+  const requestHash = JSON.stringify({
+    name: input.name.trim(), platform: input.platform, platformStoreId,
+    ...(proxyUrl ? { proxyUrl } : {}),
+  });
   const existing = database.prepare(`
     SELECT request_hash AS requestHash, store_id AS storeId FROM store_idempotency WHERE idempotency_key = ?
   `).get(idempotencyKey) as { requestHash: string; storeId: string } | undefined;
@@ -85,9 +127,11 @@ export function createStore(database: DatabaseSync, body: unknown, idempotencyKe
     if (database.prepare("SELECT 1 FROM stores WHERE store_id = ? OR (platform = ? AND platform_store_id = ?)").get(storeId, input.platform, platformStoreId)) {
       throw new StoreRequestError("platform_store_id_exists", "This platform store ID has already been added.", 409);
     }
+    ensureStoreProxyAvailable(database, proxyUrl);
     database.prepare(`
-      INSERT INTO stores (store_id, name, platform, platform_store_id, created_at) VALUES (?, ?, ?, ?, ?)
-    `).run(storeId, input.name.trim(), input.platform, platformStoreId, now.toISOString());
+      INSERT INTO stores (store_id, name, platform, platform_store_id, proxy_url, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(storeId, input.name.trim(), input.platform, platformStoreId, proxyUrl, now.toISOString());
     database.prepare(`
       INSERT INTO store_idempotency (idempotency_key, request_hash, store_id) VALUES (?, ?, ?)
     `).run(idempotencyKey, requestHash, storeId);
@@ -102,7 +146,7 @@ export function createStore(database: DatabaseSync, body: unknown, idempotencyKe
 export function listStores(database: DatabaseSync) {
   const stores = database.prepare(`
     SELECT store_id AS storeId, name, platform, platform_store_id AS platformStoreId,
-      connection_status AS connectionStatus, created_at AS createdAt
+      connection_status AS connectionStatus, proxy_url AS proxyUrl, created_at AS createdAt
     FROM stores ORDER BY created_at DESC, store_id DESC
   `).all() as Array<Record<string, unknown> & { storeId: string }>;
   const bindingQuery = database.prepare(`
@@ -217,14 +261,37 @@ export function setStoreBrowserBinding(
 export function getStore(database: DatabaseSync, storeId: string) {
   const store = database.prepare(`
     SELECT store_id AS storeId, name, platform, platform_store_id AS platformStoreId,
-      connection_status AS connectionStatus, created_at AS createdAt
+      connection_status AS connectionStatus, proxy_url AS proxyUrl, created_at AS createdAt
     FROM stores WHERE store_id = ?
   `).get(storeId) as {
     storeId: string; name: string; platform: StorePlatform; platformStoreId: string;
-    connectionStatus: string; createdAt: string;
+    connectionStatus: string; proxyUrl: string | null; createdAt: string;
   } | undefined;
   if (!store) throw new StoreRequestError("not_found", "The store does not exist.", 404);
   return store;
+}
+
+export function setStoreProxyUrl(database: DatabaseSync, storeId: string, body: unknown) {
+  getStore(database, storeId);
+  const proxyUrl = normalizeStoreProxyUrl((body as { proxyUrl?: unknown } | null)?.proxyUrl);
+  ensureStoreProxyAvailable(database, proxyUrl, storeId);
+  database.prepare("UPDATE stores SET proxy_url = ? WHERE store_id = ?").run(proxyUrl, storeId);
+  return { storeId, proxyUrl };
+}
+
+function ensureStoreProxyAvailable(database: DatabaseSync, proxyUrl: string | null, storeId?: string): void {
+  if (!proxyUrl) return;
+  const assigned = database.prepare(`
+    SELECT store_id AS storeId FROM stores
+    WHERE proxy_url = ? AND (? IS NULL OR store_id <> ?)
+  `).get(proxyUrl, storeId ?? null, storeId ?? null) as { storeId: string } | undefined;
+  if (assigned) {
+    throw new StoreRequestError(
+      "store_proxy_already_bound",
+      "This proxy is already assigned to another store.",
+      409,
+    );
+  }
 }
 
 export function setStoreConnectionStatus(database: DatabaseSync, storeId: string, status: string) {

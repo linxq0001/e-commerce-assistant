@@ -1,187 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { productMediaDir } from "@commerce/service-runtime";
 import { CollectionRequestError } from "./collection-store.js";
 import { recordCollectionOperation } from "./operation-log.js";
-
-export function createCorrectiveCollection(
-  database: DatabaseSync,
-  sourceProductId: string,
-  reason: unknown,
-  idempotencyKey: string,
-  now: Date,
-): { batchId: string; idempotent: boolean } {
-  if (typeof reason !== "string" || !reason.trim()) {
-    throw new CollectionRequestError(
-      "invalid_request",
-      "A non-empty correction reason is required.",
-      400,
-    );
-  }
-  const product = database
-    .prepare(`
-      SELECT sp.platform, sp.platform_product_id AS productId,
-        sp.active_snapshot_id AS activeSnapshotId, ps.snapshot_json AS snapshotJson
-      FROM source_products sp
-      JOIN product_snapshots ps ON ps.snapshot_id = sp.active_snapshot_id
-      WHERE sp.source_product_id = ?
-    `)
-    .get(sourceProductId) as
-    | {
-        platform: string;
-        productId: string;
-        activeSnapshotId: string;
-        snapshotJson: string;
-      }
-    | undefined;
-  if (!product) {
-    throw new CollectionRequestError("not_found", "The shared product does not exist.", 404);
-  }
-  const requestSha256 = createHash("sha256")
-    .update(JSON.stringify({ sourceProductId, reason: reason.trim() }))
-    .digest("hex");
-  const existing = database
-    .prepare(`
-      SELECT batch_id AS batchId, request_sha256 AS requestSha256
-      FROM collection_batches WHERE idempotency_key = ?
-    `)
-    .get(idempotencyKey) as
-    | { batchId: string; requestSha256: string }
-    | undefined;
-  if (existing) {
-    if (existing.requestSha256 !== requestSha256) {
-      throw new CollectionRequestError(
-        "idempotency_key_reused",
-        "This idempotency key was used for a different correction.",
-        409,
-      );
-    }
-    return { batchId: existing.batchId, idempotent: true };
-  }
-  const inFlight = database
-    .prepare(`
-      SELECT 1 FROM collection_items
-      WHERE correction_source_product_id = ?
-        AND status NOT IN ('succeeded', 'duplicate', 'cancelled')
-    `)
-    .get(sourceProductId);
-  if (inFlight) {
-    throw new CollectionRequestError(
-      "invalid_request",
-      "A corrective collection is already in progress for this product.",
-      409,
-    );
-  }
-  const snapshot = JSON.parse(product.snapshotJson);
-  const batchId = randomUUID();
-  const itemId = randomUUID();
-  const timestamp = now.toISOString();
-  database.exec("BEGIN IMMEDIATE;");
-  try {
-    database
-      .prepare(`
-        INSERT INTO collection_batches (
-          batch_id, kind, platform, status, idempotency_key, request_sha256,
-          created_at, updated_at
-        ) VALUES (?, 'correction', ?, 'queued', ?, ?, ?, ?)
-      `)
-      .run(
-        batchId,
-        product.platform,
-        idempotencyKey,
-        requestSha256,
-        timestamp,
-        timestamp,
-      );
-    database
-      .prepare(`
-        INSERT INTO collection_items (
-          item_id, batch_id, platform, submitted_url, canonical_url,
-          platform_product_id, status, correction_source_product_id,
-          correction_reason, supersedes_snapshot_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
-      `)
-      .run(
-        itemId,
-        batchId,
-        product.platform,
-        snapshot.source.canonicalUrl,
-        snapshot.source.canonicalUrl,
-        product.productId,
-        sourceProductId,
-        reason.trim(),
-        product.activeSnapshotId,
-        timestamp,
-        timestamp,
-      );
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
-  recordCollectionOperation(
-    database,
-    "corrective_collection_requested",
-    "source_product",
-    sourceProductId,
-    { batchId, reason: reason.trim() },
-    now,
-  );
-  return { batchId, idempotent: false };
-}
-
-export function listSnapshotHistory(
-  database: DatabaseSync,
-  sourceProductId: string,
-) {
-  return database
-    .prepare(`
-      SELECT snapshot_id AS snapshotId, supersedes_snapshot_id AS supersedesSnapshotId,
-        correction_reason AS correctionReason, created_at AS capturedAt
-      FROM product_snapshots WHERE source_product_id = ?
-      ORDER BY created_at DESC, rowid DESC
-    `)
-    .all(sourceProductId);
-}
-
-export function compareSnapshots(
-  database: DatabaseSync,
-  sourceProductId: string,
-  fromSnapshotId: string,
-  toSnapshotId: string,
-) {
-  const rows = database
-    .prepare(`
-      SELECT snapshot_id AS snapshotId, snapshot_json AS snapshotJson
-      FROM product_snapshots
-      WHERE source_product_id = ? AND snapshot_id IN (?, ?)
-    `)
-    .all(sourceProductId, fromSnapshotId, toSnapshotId) as Array<{
-    snapshotId: string;
-    snapshotJson: string;
-  }>;
-  if (rows.length !== 2) return undefined;
-  const snapshots = new Map(rows.map((row) => [row.snapshotId, JSON.parse(row.snapshotJson)]));
-  const from = snapshots.get(fromSnapshotId);
-  const to = snapshots.get(toSnapshotId);
-  const sections = [
-    "content",
-    "standardCategoryId",
-    "jewelry",
-    "variants",
-    "purchasePrice",
-    "media",
-    "qualityIssues",
-  ];
-  return {
-    fromSnapshotId,
-    toSnapshotId,
-    changedSections: sections.filter(
-      (section) => JSON.stringify(from?.[section]) !== JSON.stringify(to?.[section]),
-    ),
-    from,
-    to,
-  };
-}
 
 export function listDuplicateHints(
   database: DatabaseSync,
@@ -190,31 +13,33 @@ export function listDuplicateHints(
   const rows = database
     .prepare(`
       SELECT sp.source_product_id AS sourceProductId, sp.platform,
-        ps.snapshot_json AS snapshotJson,
-        (SELECT sha256 FROM snapshot_assets sa
-         WHERE sa.snapshot_id = sp.active_snapshot_id AND sa.kind = 'original-media'
-         ORDER BY asset_ref LIMIT 1) AS mainMediaSha256
+        sp.standard_category_id AS standardCategoryId,
+        sp.title_text AS title,
+        (SELECT sha256 FROM collected_resources resource
+         WHERE resource.source_product_id = sp.source_product_id
+           AND resource.kind = 'image' AND resource.role = 'main'
+         ORDER BY resource.resource_id LIMIT 1) AS mainMediaSha256,
+        (SELECT resource_ref FROM collected_resources resource
+         WHERE resource.source_product_id = sp.source_product_id
+           AND resource.kind = 'image' AND resource.role = 'main'
+         ORDER BY resource.resource_id LIMIT 1) AS mainMediaResourceRef
       FROM source_products sp
-      JOIN product_snapshots ps ON ps.snapshot_id = sp.active_snapshot_id
       WHERE sp.archived = 0
       ORDER BY sp.source_product_id
     `)
     .all() as Array<{
     sourceProductId: string;
     platform: string;
-    snapshotJson: string;
+    standardCategoryId: string | null;
+    title: string;
     mainMediaSha256: string | null;
+    mainMediaResourceRef: string | null;
   }>;
-  const products = rows.map((row) => {
-    const snapshot = JSON.parse(row.snapshotJson);
-    return {
-      ...row,
-      snapshot,
-      category: snapshot.standardCategoryId as string,
-      title: snapshot.content.sourceTitle.text as string,
-      tokens: titleTokens(snapshot.content.sourceTitle.text),
-    };
-  });
+  const products = rows.map((row) => ({
+    ...row,
+    category: row.standardCategoryId ?? "uncategorized",
+    tokens: titleTokens(row.title),
+  }));
   const decisions = new Map(
     (database
       .prepare("SELECT hint_id AS hintId, decision FROM duplicate_hint_decisions")
@@ -265,7 +90,7 @@ export function listDuplicateHints(
           sourceProductId: product.sourceProductId,
           platform: product.platform,
           title: product.title,
-          mediaAssetRef: product.snapshot.media[0]?.assetRef as string | undefined,
+          mediaResourceRef: product.mainMediaResourceRef ?? undefined,
         })),
         evidence,
         decision: decisions.get(hintId) ?? "pending",
@@ -358,6 +183,61 @@ export function archiveSharedProduct(database: DatabaseSync, sourceProductId: st
     );
   }
   return archived;
+}
+
+// 物理删除共享商品：连同资源、证据和磁盘文件一起移除，并保留删除操作记录。
+export function deleteSharedProducts(
+  database: DatabaseSync,
+  dataDir: string,
+  sourceProductIds: string[],
+  now: Date = new Date(),
+): { deleted: string[]; missing: string[] } {
+  const deleted: string[] = [];
+  const missing: string[] = [];
+  const findProduct = database.prepare(
+    "SELECT 1 FROM source_products WHERE source_product_id = ?",
+  );
+  const deleteResources = database.prepare(
+    "DELETE FROM collected_resources WHERE source_product_id = ?",
+  );
+  const deleteEvidence = database.prepare(
+    "DELETE FROM collected_evidence WHERE source_product_id = ?",
+  );
+  const deleteProduct = database.prepare(
+    "DELETE FROM source_products WHERE source_product_id = ?",
+  );
+  database.exec("BEGIN IMMEDIATE;");
+  try {
+    for (const sourceProductId of [...new Set(sourceProductIds)]) {
+      if (!findProduct.get(sourceProductId)) {
+        missing.push(sourceProductId);
+        continue;
+      }
+      deleteResources.run(sourceProductId);
+      deleteEvidence.run(sourceProductId);
+      deleteProduct.run(sourceProductId);
+      deleted.push(sourceProductId);
+    }
+    database.exec("COMMIT;");
+  } catch (error) {
+    database.exec("ROLLBACK;");
+    throw error;
+  }
+  for (const sourceProductId of deleted) {
+    rmSync(join(productMediaDir(dataDir), "resources", sourceProductId), {
+      recursive: true,
+      force: true,
+    });
+    recordCollectionOperation(
+      database,
+      "shared_product_deleted",
+      "source_product",
+      sourceProductId,
+      {},
+      now,
+    );
+  }
+  return { deleted, missing };
 }
 
 function titleSimilarity(left: string, right: string): number {

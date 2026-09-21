@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import { AppNavigation } from "@/components/app-navigation";
 import "./globals.css";
 
 const geist = Geist({
@@ -19,9 +20,12 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="zh-CN">
+    <html lang="zh-CN" suppressHydrationWarning>
       <body className={`${geist.variable} ${geistMono.variable}`}>
-        {children}
+        <AppNavigation />
+        <div id="main-content" tabIndex={-1} className="min-h-[100dvh] pt-16 outline-none xl:pl-64 xl:pt-0">
+          {children}
+        </div>
       </body>
     </html>
   );

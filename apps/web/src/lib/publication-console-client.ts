@@ -1,5 +1,6 @@
 import "server-only";
 import { publishingServiceFetch, type PublishingStoreOption } from "./publishing-service-client";
+import { collectionServiceFetch } from "./collection-service-client";
 
 /** 发布任务的对外投影：字段与发布服务 /v1/publication-tasks 一致。 */
 export interface PublicationTaskSummary {
@@ -39,13 +40,20 @@ export interface PublicationTaskSummary {
 
 export interface PublicationHistoryRecord {
   historyId: string;
+  sourceProductId: string;
+  imageResourceRef: string | null;
+  sourcePlatform: string | null;
+  sourceUrl: string | null;
   productCode: string;
   title: string | null;
   platform: string;
   storeId: string;
   storeName: string;
   result: string;
+  failureReason: string | null;
   platformProductId: string | null;
+  startedAt: string;
+  finishedAt: string | null;
   submittedAt: string | null;
   lastSyncedAt: string | null;
   createdAt: string;
@@ -135,7 +143,7 @@ export async function loadPublicationHistory(
     const platform = filters.platform ?? "";
     return {
       available: true,
-      records: Array.isArray(body.items) ? body.items : [],
+      records: await enrichHistorySources(Array.isArray(body.items) ? body.items : []),
       // 选平台后只列出该平台的店铺，避免出现无效组合。
       stores: storesForPlatform(allStores, platform),
       page: body.page ?? 1,
@@ -147,6 +155,41 @@ export async function loadPublicationHistory(
   } catch {
     return empty;
   }
+}
+
+async function enrichHistorySources(
+  records: PublicationHistoryRecord[],
+): Promise<PublicationHistoryRecord[]> {
+  const summaries = new Map<string, { platform: string; canonicalUrl: string | null }>();
+  await Promise.all([...new Set(records.map((record) => record.sourceProductId).filter(Boolean))]
+    .map(async (sourceProductId) => {
+      try {
+        const response = await collectionServiceFetch(
+          `/v1/shared-products/${encodeURIComponent(sourceProductId)}`,
+        );
+        if (!response.ok) return;
+        const product = await response.json() as {
+          source?: { platform?: unknown; canonicalUrl?: unknown };
+        };
+        if (typeof product.source?.platform !== "string") return;
+        summaries.set(sourceProductId, {
+          platform: product.source.platform,
+          canonicalUrl: typeof product.source.canonicalUrl === "string"
+            ? product.source.canonicalUrl
+            : null,
+        });
+      } catch {
+        // 发布历史仍可独立使用；采集服务不可用时只隐藏来源跳转。
+      }
+    }));
+  return records.map((record) => {
+    const source = summaries.get(record.sourceProductId);
+    return {
+      ...record,
+      sourcePlatform: source?.platform ?? null,
+      sourceUrl: source?.canonicalUrl ?? null,
+    };
+  });
 }
 
 /**

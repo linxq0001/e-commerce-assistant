@@ -8,7 +8,7 @@ import {
 } from "./collection-connections.js";
 import {
   cancelCollectionItem,
-  confirmCollectionItemCategory,
+  CollectionRequestError,
   createCollectionBatch,
   getCollectionBatch,
   listCollectionBatches,
@@ -16,12 +16,11 @@ import {
   retryCollectionItem,
 } from "./collection-store.js";
 import {
-  getActiveSnapshotPackageData,
   getSharedProduct,
-  getSnapshotPackageData,
+  getSharedProductResource,
   listSharedProducts,
 } from "./shared-product-store.js";
-import { readSnapshotAsset } from "./snapshot-builder.js";
+import { readCollectedResource } from "./collected-product-store.js";
 import {
   CollectionBackupError,
   createCollectionBackup,
@@ -29,16 +28,13 @@ import {
 } from "./collection-backup.js";
 import {
   archiveSharedProduct,
-  compareSnapshots,
-  createCorrectiveCollection,
   decideDuplicateHint,
+  deleteSharedProducts,
   listDuplicateHints,
-  listSnapshotHistory,
 } from "./shared-product-management.js";
 import { listCollectionOperations } from "./operation-log.js";
 import { extendCollectionOpenApi } from "./collection-openapi.js";
 import { matchCollectionRoute } from "./collection-route-directory.js";
-import { sendSnapshotPackage } from "./snapshot-package-response.js";
 import {
   parseBoundedInteger,
   readRequestBody,
@@ -134,24 +130,6 @@ export function createCollectionServiceExtension(
             dependencies.now(),
           );
           sendJson(response, 200, { status: "cancelled" });
-        } catch (error) {
-          sendCollectionError(response, error);
-        }
-        return true;
-      }
-
-      if (route.id === "confirmCollectionItemCategory") {
-        try {
-          const body = (await readRequestJson(request)) as {
-            standardCategoryId?: unknown;
-          };
-          confirmCollectionItemCategory(
-            database,
-            decodeURIComponent(route.parameters.itemId!),
-            body?.standardCategoryId,
-            dependencies.now(),
-          );
-          sendJson(response, 202, { status: "queued" });
         } catch (error) {
           sendCollectionError(response, error);
         }
@@ -282,70 +260,6 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      if (route.id === "createCorrectiveCollection") {
-        const idempotencyKey = request.headers["idempotency-key"];
-        if (typeof idempotencyKey !== "string" || !idempotencyKey.trim()) {
-          sendProblem(response, {
-            type: "urn:commerce-assistant:problem:idempotency-key-required",
-            title: "Idempotency key required",
-            status: 400,
-            code: "idempotency_key_required",
-            detail: "Provide Idempotency-Key for corrective collection.",
-            retryable: false,
-          });
-          return true;
-        }
-        try {
-          const body = (await readRequestJson(request)) as { reason?: unknown };
-          const result = createCorrectiveCollection(
-            database,
-            decodeURIComponent(route.parameters.sourceProductId!),
-            body?.reason,
-            idempotencyKey,
-            dependencies.now(),
-          );
-          sendJson(response, result.idempotent ? 200 : 202, result);
-        } catch (error) {
-          sendCollectionError(response, error);
-        }
-        return true;
-      }
-
-      if (route.id === "listSnapshotHistory") {
-        const sourceProductId = decodeURIComponent(
-          route.parameters.sourceProductId!,
-        );
-        if (!getSharedProduct(database, sourceProductId)) {
-          sendNotFound(response, "The shared product does not exist.");
-        } else {
-          sendJson(response, 200, {
-            items: listSnapshotHistory(database, sourceProductId),
-          });
-        }
-        return true;
-      }
-
-      if (route.id === "compareSnapshots") {
-        const from = url.searchParams.get("from");
-        const to = url.searchParams.get("to");
-        const comparison =
-          from && to
-            ? compareSnapshots(
-                database,
-                decodeURIComponent(route.parameters.sourceProductId!),
-                from,
-                to,
-              )
-            : undefined;
-        if (comparison) sendJson(response, 200, comparison);
-        else
-          sendNotFound(
-            response,
-            "Both snapshots must belong to the shared product.",
-          );
-        return true;
-      }
-
       if (route.id === "archiveSharedProduct") {
         const archived = archiveSharedProduct(
           database,
@@ -356,53 +270,60 @@ export function createCollectionServiceExtension(
         return true;
       }
 
-      if (route.id === "exportSnapshotPackage") {
-        const packageData = getActiveSnapshotPackageData(
-          database,
-          decodeURIComponent(route.parameters.sourceProductId!),
-        );
-        if (!packageData) {
-          sendNotFound(response, "The shared product does not exist.");
-          return true;
-        }
-        sendSnapshotPackage(response, packageData, dependencies);
-        return true;
-      }
-
-      if (route.id === "exportHistoricalSnapshotPackage") {
-        const packageData = getSnapshotPackageData(
-          database,
-          decodeURIComponent(route.parameters.snapshotId!),
-        );
-        if (!packageData) {
-          sendNotFound(response, "The product snapshot does not exist.");
-        } else {
-          sendSnapshotPackage(response, packageData, dependencies);
+      if (route.id === "deleteSharedProducts") {
+        try {
+          const body = (await readRequestJson(request)) as {
+            sourceProductIds?: unknown;
+          };
+          const sourceProductIds = body?.sourceProductIds;
+          if (
+            !Array.isArray(sourceProductIds) ||
+            sourceProductIds.length === 0 ||
+            sourceProductIds.some((id) => typeof id !== "string" || !id.trim())
+          ) {
+            throw new CollectionRequestError(
+              "invalid_request",
+              "Provide a non-empty sourceProductIds array.",
+              400,
+            );
+          }
+          sendJson(
+            response,
+            200,
+            deleteSharedProducts(
+              database,
+              dependencies.dataDir,
+              sourceProductIds.map((id) => (id as string).trim()),
+              dependencies.now(),
+            ),
+          );
+        } catch (error) {
+          sendCollectionError(response, error);
         }
         return true;
       }
 
       if (route.id === "getSharedProductAsset") {
-        const packageData = getActiveSnapshotPackageData(
-          database,
-          decodeURIComponent(route.parameters.sourceProductId!),
-        );
+        const sourceProductId = decodeURIComponent(route.parameters.sourceProductId!);
         const assetRef = url.searchParams.get("ref");
-        const asset = packageData?.assets.find(
-          (candidate) =>
-            candidate.assetRef === assetRef &&
-            candidate.kind === "original-media",
-        );
+        const asset = assetRef ? getSharedProductResource(
+          database,
+          sourceProductId,
+          assetRef,
+        ) : undefined;
         if (!asset) {
-          sendNotFound(response, "The original media does not exist.");
+          sendNotFound(response, "The collected resource does not exist.");
         } else {
-          response.writeHead(200, {
-            "content-type": asset.mimeType,
-            "cache-control": "private, max-age=3600",
-          });
-          response.end(
-            readSnapshotAsset(dependencies.dataDir, asset.storagePath),
-          );
+          try {
+            const body = readCollectedResource(dependencies.dataDir, asset.storagePath);
+            response.writeHead(200, {
+              "content-type": asset.mimeType,
+              "cache-control": "private, max-age=3600",
+            });
+            response.end(body);
+          } catch {
+            sendNotFound(response, "The collected resource file does not exist.");
+          }
         }
         return true;
       }
@@ -410,6 +331,7 @@ export function createCollectionServiceExtension(
       if (route.id === "getSharedProduct") {
         const product = getSharedProduct(
           database,
+          dependencies.dataDir,
           decodeURIComponent(route.parameters.sourceProductId!),
         );
         if (product) sendJson(response, 200, product);

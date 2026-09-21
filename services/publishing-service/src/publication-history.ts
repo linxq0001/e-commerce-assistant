@@ -10,13 +10,18 @@ import { PublishingRequestError } from "./target-store.js";
  */
 export interface PublicationHistoryRecord {
   historyId: string;
+  sourceProductId: string;
+  imageResourceRef: string | null;
   productCode: string;
   title: string | null;
   platform: string;
   storeId: string;
   storeName: string;
   result: string;
+  failureReason: string | null;
   platformProductId: string | null;
+  startedAt: string;
+  finishedAt: string | null;
   submittedAt: string | null;
   lastSyncedAt: string | null;
   createdAt: string;
@@ -49,9 +54,20 @@ const activeStatuses = [
 ] as const;
 
 const historyColumns = `
-  a.attempt_id AS historyId, a.product_code AS productCode, a.status AS result,
+  a.attempt_id AS historyId, task.source_product_id AS sourceProductId,
+  a.product_code AS productCode, a.status AS result, a.platform_reason AS failureReason,
   a.platform_product_id AS platformProductId, a.submitted_at AS submittedAt,
   a.last_synced_at AS lastSyncedAt, a.created_at AS createdAt,
+  a.created_at AS startedAt,
+  CASE WHEN a.status IN ('published', 'failed', 'rejected', 'cancelled') THEN COALESCE(
+    a.last_synced_at,
+    (SELECT MAX(observation.observed_at) FROM publication_observations observation
+      WHERE observation.attempt_id = a.attempt_id),
+    (SELECT MAX(operation.occurred_at) FROM publishing_operations operation
+      WHERE operation.target_type = 'publication_attempt' AND operation.target_id = a.attempt_id),
+    a.submitted_at,
+    a.created_at
+  ) ELSE NULL END AS finishedAt,
   a.store_id AS storeId, s.name AS storeName, s.platform AS platform,
   r.content_json AS contentJson`;
 
@@ -71,7 +87,9 @@ const historyResults = [
 const historyJoins = `
   FROM publication_attempts a
   JOIN target_stores s ON s.store_id = a.store_id
-  JOIN draft_revisions r ON r.revision_id = a.revision_id`;
+  JOIN draft_revisions r ON r.revision_id = a.revision_id
+  JOIN publishing_drafts draft ON draft.draft_id = a.draft_id
+  JOIN placement_tasks task ON task.task_id = draft.task_id`;
 
 export function listPublicationHistory(
   database: DatabaseSync,
@@ -224,18 +242,38 @@ function eligibility(
 function projectHistoryRecord(row: Record<string, unknown>): PublicationHistoryRecord {
   return {
     historyId: String(row.historyId),
+    sourceProductId: String(row.sourceProductId),
+    imageResourceRef: mediaResourceRef(row.contentJson),
     productCode: String(row.productCode ?? ""),
     title: textValue(row.contentJson, "title"),
     platform: String(row.platform),
     storeId: String(row.storeId),
     storeName: String(row.storeName),
     result: String(row.result),
+    failureReason: typeof row.failureReason === "string" && row.failureReason.trim()
+      ? row.failureReason.trim()
+      : null,
     platformProductId: typeof row.platformProductId === "string" ? row.platformProductId : null,
+    startedAt: String(row.startedAt),
+    finishedAt: typeof row.finishedAt === "string" ? row.finishedAt : null,
     submittedAt: typeof row.submittedAt === "string" ? row.submittedAt : null,
     lastSyncedAt: typeof row.lastSyncedAt === "string" ? row.lastSyncedAt : null,
     createdAt: String(row.createdAt),
     deletable: isDeletableResult(String(row.result)),
   };
+}
+
+function mediaResourceRef(contentJson: unknown): string | null {
+  try {
+    const content = JSON.parse(String(contentJson)) as {
+      media?: Array<{ sourceAssetRef?: unknown; assetRef?: unknown }>;
+    };
+    const first = content.media?.[0];
+    const value = first?.sourceAssetRef ?? first?.assetRef;
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  } catch {
+    return null;
+  }
 }
 
 /** 只有没有活动执行、且已经落定的结果可以删除。 */

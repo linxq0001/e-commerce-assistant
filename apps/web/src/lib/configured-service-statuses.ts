@@ -8,6 +8,11 @@ export async function loadConfiguredServiceStatuses(): Promise<ServiceStatuses> 
         process.env.COLLECTION_SERVICE_URL ?? "http://127.0.0.1:4101",
       token: process.env.COLLECTION_SERVICE_TOKEN ?? "",
     },
+    selection: {
+      baseUrl:
+        process.env.SELECTION_SERVICE_URL ?? "http://127.0.0.1:4103",
+      token: process.env.SELECTION_SERVICE_TOKEN ?? "",
+    },
     publishing: {
       baseUrl:
         process.env.PUBLISHING_SERVICE_URL ?? "http://127.0.0.1:4102",

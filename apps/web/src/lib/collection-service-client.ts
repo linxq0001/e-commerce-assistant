@@ -28,16 +28,38 @@ export interface CollectionBatch {
 export interface SharedProduct {
   sourceProductId: string;
   archived: boolean;
-  source: { platform: string; productId: string };
+  source: {
+    platform: string;
+    productId: string;
+    canonicalUrl?: string;
+    sourceCategory?: { name: string; path: string[] };
+  };
   title: { language: string; text: string };
   standardCategoryId?: string | null;
+  attributes?: Array<{ name: string; value: string }>;
   purchasePrice: { money: { amount: string; currency: string } } | null;
+  package?: PackageParameters | null;
   skuCount: number;
   imageCount: number;
   videoCount: number;
   media: { resourceRef: string; width: number | null; height: number | null } | null;
-  resources: Array<{ resourceId: string; resourceRef: string; kind: "image" | "video"; skcId: string | null }>;
-  qualityIssues: Array<{ code: string; message: string }>;
+  resources: Array<{
+    resourceId: string;
+    resourceRef: string;
+    kind: "image" | "video";
+    role: "main" | "gallery" | "sku" | "detail" | null;
+    skcId: string | null;
+    width?: number | null;
+    height?: number | null;
+  }>;
+  qualityIssues: Array<{ code: string; severity?: "warning" | "error"; message: string; resourceId?: string }>;
+  collectedAt: string;
+}
+
+export interface PackageParameters {
+  weightGrams?: number;
+  dimensionsCm?: { length: number; width: number; height: number };
+  volumeCubicCm?: number;
 }
 
 export interface DuplicateHint {
@@ -56,17 +78,32 @@ export interface DuplicateHint {
 export interface CollectionWorkspaceFilters {
   platform?: string;
   standardCategoryId?: string;
-  qualityIssue?: string;
-  archived?: string;
-  offset?: number;
+  selectionStatus?: string;
   hintOffset?: number;
 }
 
 export interface SharedProductDetails extends Omit<SharedProduct, "purchasePrice"> {
-  title: { language: string; text: string };
-  attributes: unknown[];
-  variants: Record<string, unknown>;
-  purchasePrice: unknown;
+  source: SharedProduct["source"] & {
+    canonicalUrl?: string;
+    submittedUrl?: string;
+    sourceCategory?: { name: string; path: string[] };
+  };
+  attributes: Array<{ name: string; value: string }>;
+  variants: {
+    axes: Array<{ code: string; name?: string; values: Array<{ valueId: string; label: string }> }>;
+    skus: Array<{
+      sourceSkuId: string;
+      enabled: boolean;
+      selections: Array<{ axisCode: string; valueId: string }>;
+      imageResourceIds?: string[];
+      package?: PackageParameters;
+    }>;
+  };
+  purchasePrice: {
+    money: { amount: string; currency: string };
+    basis?: string;
+    observedAt?: string;
+  } | null;
   collectedAt: string;
   evidence: Array<{
     evidenceId: string;
@@ -103,8 +140,8 @@ export async function loadCollectionWorkspace() {
   try {
     const [connectionsResponse, batchesResponse] =
       await Promise.all([
-        collectionServiceFetch("/v1/collection-connections"),
-        collectionServiceFetch("/v1/collection-batches?limit=12"),
+        collectionServiceFetch("/v1/collection-connections", { signal: AbortSignal.timeout(8_000) }),
+        collectionServiceFetch("/v1/collection-batches?limit=12", { signal: AbortSignal.timeout(8_000) }),
       ]);
     if (!connectionsResponse.ok || !batchesResponse.ok) {
       throw new Error("Collection service unavailable.");
@@ -136,25 +173,21 @@ export async function loadCollectionWorkspace() {
 
 export async function loadSharedProductPool(filters: CollectionWorkspaceFilters = {}) {
   try {
-    const productQuery = new URLSearchParams({
-      limit: "25",
-      offset: String(filters.offset ?? 0),
-    });
-    for (const key of ["platform", "standardCategoryId", "qualityIssue", "archived"] as const) {
+    // 入选状态由选品服务判断，所以整池一次读回，再由页面过滤和分页。
+    const productQuery = new URLSearchParams({ limit: "1000" });
+    for (const key of ["platform", "standardCategoryId"] as const) {
       const value = filters[key];
       if (value) productQuery.set(key, value);
     }
     const response = await collectionServiceFetch(`/v1/shared-products?${productQuery}`);
     if (!response.ok) throw new Error("Collection service unavailable.");
     const body = await response.json() as { items?: unknown };
-    const items = Array.isArray(body.items) ? body.items as SharedProduct[] : [];
     return {
       available: true as const,
-      products: items.slice(0, 24),
-      hasNextPage: items.length > 24,
+      products: Array.isArray(body.items) ? body.items as SharedProduct[] : [],
     };
   } catch {
-    return { available: false as const, products: [], hasNextPage: false };
+    return { available: false as const, products: [] };
   }
 }
 
@@ -163,4 +196,26 @@ export async function loadCollectionProduct(sourceProductId: string) {
   const response = await collectionServiceFetch(`/v1/shared-products/${encodedId}`);
   if (!response.ok) return undefined;
   return { product: await response.json() as SharedProductDetails };
+}
+
+export interface SelectionProductImage {
+  sourceProductId: string;
+  resourceRef: string;
+  alt: string;
+}
+
+export async function loadSelectionProductImages(sourceProductIds: Array<string | null>): Promise<SelectionProductImage[]> {
+  const ids = [...new Set(sourceProductIds.filter((sourceProductId): sourceProductId is string => Boolean(sourceProductId)))];
+  const images = await Promise.all(ids.map(async (sourceProductId) => {
+    try {
+      const loaded = await loadCollectionProduct(sourceProductId);
+      if (!loaded) return undefined;
+      const resource = loaded.product.resources.find(({ kind, role }) => kind === "image" && role === "main")
+        ?? loaded.product.resources.find(({ kind }) => kind === "image");
+      return resource ? { sourceProductId, resourceRef: resource.resourceRef, alt: loaded.product.title.text } : undefined;
+    } catch {
+      return undefined;
+    }
+  }));
+  return images.filter((image): image is SelectionProductImage => Boolean(image));
 }

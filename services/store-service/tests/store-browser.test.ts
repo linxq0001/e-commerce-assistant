@@ -1,12 +1,62 @@
 import { describe, expect, test, vi } from "vitest";
 import type { BrowserContext, Page } from "playwright-core";
+import { launchPersistentContext } from "cloakbrowser";
 import {
+  createCloakStoreBrowserSessions,
   createSheinStoreAdapter,
   type StoreBrowserInput,
   type StoreBrowserSessions,
 } from "../src/store-browser.js";
 
+vi.mock("cloakbrowser", () => ({ launchPersistentContext: vi.fn() }));
+
 describe("CloakBrowser SHEIN adapter", () => {
+  test("refuses to open a store without a fixed proxy", async () => {
+    const { browserSessions } = browserFixture();
+    const adapter = createSheinStoreAdapter(browserSessions);
+
+    await expect(adapter.checkConnection!({
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/profiles/GS10001",
+      visible: false,
+    })).rejects.toMatchObject({ code: "store_proxy_required", status: 409 });
+    expect(browserSessions.openPersistentContext).not.toHaveBeenCalled();
+  });
+
+  test("launches the store profile through its proxy with GeoIP fingerprint alignment", async () => {
+    await createCloakStoreBrowserSessions().openPersistentContext({
+      profileDirectory: "/profiles/GS10001",
+      fingerprintSeed: 98196,
+      visible: true,
+      proxyUrl: "http://127.0.0.1:7903",
+    });
+
+    expect(launchPersistentContext).toHaveBeenCalledWith(expect.objectContaining({
+      userDataDir: "/profiles/GS10001",
+      args: ["--fingerprint=98196"],
+      proxy: "http://127.0.0.1:7903",
+      geoip: true,
+    }));
+  });
+
+  test("reopens only the store session when its proxy changes", async () => {
+    const { context, browserSessions } = browserFixture();
+    const replacement = { ...context, close: vi.fn(async () => undefined) } as unknown as BrowserContext;
+    vi.mocked(browserSessions.openPersistentContext)
+      .mockResolvedValueOnce(context)
+      .mockResolvedValueOnce(replacement);
+    const adapter = createSheinStoreAdapter(browserSessions);
+
+    await adapter.checkConnection!({ ...input(), proxyUrl: "http://127.0.0.1:7901" });
+    await adapter.checkConnection!({ ...input(), proxyUrl: "http://127.0.0.1:7902" });
+
+    expect(context.close).toHaveBeenCalledOnce();
+    expect(browserSessions.openPersistentContext).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      proxyUrl: "http://127.0.0.1:7902",
+    }));
+  });
+
   test("normalizes the same women-shoes rule contract used by the publishing service", async () => {
     const { page, browserSessions } = browserFixture();
     vi.mocked(page.evaluate).mockResolvedValueOnce({
@@ -102,6 +152,7 @@ function input(): StoreBrowserInput {
     platformStoreId: "GS10001",
     profileDirectory: "/profiles/GS10001",
     visible: false,
+    proxyUrl: "http://127.0.0.1:7901",
   };
 }
 
@@ -133,5 +184,5 @@ function browserFixture() {
   const browserSessions: StoreBrowserSessions = {
     openPersistentContext: vi.fn(async () => context),
   };
-  return { page, browserSessions, submitClick, setBodyText: (value: string) => { bodyText = value; } };
+  return { context, page, browserSessions, submitClick, setBodyText: (value: string) => { bodyText = value; } };
 }

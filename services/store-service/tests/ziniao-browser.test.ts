@@ -1220,8 +1220,45 @@ describe("Ziniao store browser adapter", () => {
     ))).toBe(true);
   });
 
-  test("reports expected and observed identities when a target is reused for another revision", async () => {
-    const { run } = targetAwareRunner({
+  test("accepts SHEIN-normalized custom colors and clears a stale variant popup before the next value", async () => {
+    const { run } = targetAwareRunner(
+      { "zn-1": { targetId: "target-A", platformStoreId: "GS10001" } },
+      {
+        variantValues: [],
+        customVariantLabels: { "实色黑色": "实色黑" },
+        blockedVariantControlAfter: 1,
+      },
+    );
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const common = {
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-colors", categoryId: "women-shoes", submissionMode: "manual" as const,
+      revisionId: "revision-colors", productCode: "953298591160",
+    };
+
+    await expect(adapter.runPublicationStep!({ ...common, step: "editor_binding", content: {} }))
+      .resolves.toMatchObject({ state: "verified" });
+    await expect(adapter.runPublicationStep!({
+      ...common,
+      step: "variants",
+      content: {
+        variantAxes: [{
+          platformAttributeLabel: "颜色",
+          values: [
+            {
+              sourceLabel: "实色黑色", platformValueLabel: "实色黑色",
+              platformValueId: "", platformValueSource: "custom",
+            },
+            { sourceLabel: "红色", platformValueLabel: "红色", platformValueId: "544" },
+          ],
+        }],
+      },
+    })).resolves.toMatchObject({ state: "verified", verified: true });
+  });
+
+  test("opens a fresh editor when a finished target is reused for a newer revision", async () => {
+    const { run, calls } = targetAwareRunner({
       "zn-1": { targetId: "target-A", platformStoreId: "GS10001" },
     });
     const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
@@ -1234,9 +1271,20 @@ describe("Ziniao store browser adapter", () => {
 
     await expect(step("revision-1")).resolves.toMatchObject({ state: "verified" });
     await expect(step("revision-2")).resolves.toMatchObject({
+      state: "verified",
+      identity: { targetId: "target-A", revisionId: "revision-2" },
+    });
+    expect(calls.filter((args) => args[0] === "page" && args[1] === "visit")).toHaveLength(2);
+
+    await expect(adapter.runPublicationStep!({
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-revision-1", step: "basic_information", categoryId: "women-shoes",
+      submissionMode: "manual", revisionId: "revision-1", productCode: "PRODUCT-1", content: {},
+    })).resolves.toMatchObject({
       state: "identity_mismatch",
-      expectedIdentity: { targetId: "target-A", revisionId: "revision-2" },
-      observedIdentity: { targetId: "target-A", revisionId: "revision-1" },
+      expectedIdentity: { targetId: "target-A", revisionId: "revision-1" },
+      observedIdentity: { targetId: "target-A", revisionId: "revision-2" },
     });
   });
 
@@ -1357,6 +1405,30 @@ describe("Ziniao store browser adapter", () => {
     });
     expect(replayedIdentityReads).toHaveLength(1);
     expect(calls.some((args) => args[0] === "page" && ["list", "tabs"].includes(args[1] ?? ""))).toBe(false);
+  });
+
+  test("rediscovers the page target after ZClaw reports a stale-target CDP error", async () => {
+    const { run } = targetAwareRunner(
+      { "zn-1": { targetId: "target-A", platformStoreId: "GS10001" } },
+      {
+        targetCdpErrorAfterEditorBinding: true,
+        replacementTargetId: "target-B",
+      },
+    );
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const common = {
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-cdp-recovery", categoryId: "women-shoes", submissionMode: "manual" as const,
+      revisionId: "revision-1", productCode: "PRODUCT-1", content: {
+        title: { value: "Women boots" }, productCode: { value: "PRODUCT-1" },
+      },
+    };
+
+    await expect(adapter.runPublicationStep!({ ...common, step: "editor_binding" }))
+      .resolves.toMatchObject({ state: "verified", identity: { targetId: "target-A" } });
+    await expect(adapter.runPublicationStep!({ ...common, step: "basic_information" }))
+      .resolves.toMatchObject({ state: "verified", identity: { targetId: "target-B" } });
   });
 
   test("does not replay a target-not-found command when the replacement identity differs", async () => {
@@ -1535,7 +1607,32 @@ describe("Ziniao store browser adapter", () => {
         state: "mismatch",
         verified: false,
         mismatches: ["media:color-row-duplicate:米白色"],
-      });
+    });
+  });
+
+  test("matches a SHEIN-normalized media-row color before its SKC suffix", async () => {
+    const { run } = targetAwareRunner(
+      { "zn-1": { targetId: "target-A", platformStoreId: "GS10001" } },
+      {
+        mediaSlots: [[0, 0, 0, 0, 0]],
+        mediaColors: ["实色黑\nSKC：\nsx260917160078316624743"],
+      },
+    );
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const input = {
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-media-normalized-color", categoryId: "women-shoes", submissionMode: "automatic" as const,
+      revisionId: "revision-1", productCode: "PRODUCT-1",
+    };
+    const content = {
+      variantAxes: [{ axisCode: "color", values: [{ valueId: "color-1", sourceLabel: "实色黑色" }] }],
+      media: [{ assetRef: "/data/black.jpg", colorValueId: "color-1", sourceRole: "sku" }],
+    };
+    await adapter.runPublicationStep!({ ...input, step: "editor_binding", content: {} });
+
+    await expect(adapter.runPublicationStep!({ ...input, step: "media_upload", content }))
+      .resolves.toMatchObject({ state: "verified", verified: true });
   });
 
   test("turns a hanging upload command into a retryable wait instead of waiting forever", async () => {
@@ -1649,6 +1746,38 @@ describe("Ziniao store browser adapter", () => {
       .map((args) => String(args[args.indexOf("--selector") + 1] ?? ""));
     expect(selectors).toContain("[data-commerce-assistant-package-apply]");
     expect(selectors).toContain("[data-commerce-assistant-package-expand]");
+  });
+
+  test("turns a native ZClaw timeout into a retryable publication wait", async () => {
+    const base = targetAwareRunner(
+      { "zn-1": { targetId: "target-A", platformStoreId: "GS10001" } },
+      { packageRows: [{ weight: "620", size: ["28", "18", "11"], unit: "cm" }] },
+    );
+    let injectTimeout = false;
+    const run = vi.fn(async (args: string[]) => {
+      const script = String(args[args.indexOf("--script") + 1] ?? "");
+      if (injectTimeout && script.includes("byPlaceholder")) {
+        throw new StoreRequestError(
+          "ziniao_cli_failed",
+          "ZClaw 工具调用失败 [TIMEOUT]: Browser operation timed out",
+          409,
+        );
+      }
+      return await base.run(args);
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    await adapter.runPublicationStep!({ ...packageEditorInput, step: "editor_binding", content: {} });
+    injectTimeout = true;
+
+    await expect(adapter.runPublicationStep!({
+      ...packageEditorInput,
+      step: "sales_package_data",
+      content: packageSnapshotContent,
+    })).resolves.toMatchObject({
+      state: "resource_timeout",
+      verified: false,
+      reason: "publication-step:timeout:sales_package_data:zclaw",
+    });
   });
 
   test("falls back to the system default packaging and says so when the snapshot has none", async () => {
@@ -1802,6 +1931,7 @@ function targetAwareRunner(
   options: {
     clickFailures?: number;
     targetNotFoundAfterEditorBinding?: boolean;
+    targetCdpErrorAfterEditorBinding?: boolean;
     replacementTargetId?: string;
     recoveredRevisionId?: string;
     /** 媒体表每行每个上传位里已落位的图片数；上传时会按 selector 累加。 */
@@ -1812,10 +1942,20 @@ function targetAwareRunner(
     mediaSlotsFrozen?: boolean;
     /** 包装信息表回读结果；unit 是页面为该行显示的长度单位。 */
     packageRows?: Array<{ weight: string | null; size: string[]; unit?: string | null }>;
+    /** 规格页当前已经选中的主规格值。 */
+    variantValues?: string[];
+    /** 自定义颜色提交后被 SHEIN 规范化成的页面显示值。 */
+    customVariantLabels?: Record<string, string>;
+    /** 选中这么多个值后，用遗留弹层模拟下一行控件被遮挡。 */
+    blockedVariantControlAfter?: number;
   } = {},
 ) {
   const calls: string[][] = [];
   const editorIdentities = new Map<string, { revisionId: string; productCode: string }>();
+  const variantValues = options.variantValues ? [...options.variantValues] : undefined;
+  let pendingCustomVariant: string | undefined;
+  let blockingSpecModal = false;
+  let blockingSpecModalDismissed = false;
   let remainingClickFailures = options.clickFailures ?? 0;
   let targetNotFoundRaised = false;
   const run = vi.fn(async (args: string[]) => {
@@ -1833,6 +1973,14 @@ function targetAwareRunner(
         remainingClickFailures -= 1;
         throw new StoreRequestError("ziniao_cli_failed", "page click failed: ELEMENT_NOT_INTERACTABLE", 409);
       }
+      if (args.includes("[data-commerce-assistant-blank]") && pendingCustomVariant && variantValues) {
+        variantValues.push(options.customVariantLabels?.[pendingCustomVariant] ?? pendingCustomVariant);
+        pendingCustomVariant = undefined;
+      }
+      if (args.includes("[data-commerce-assistant-spec-modal]")) {
+        blockingSpecModal = false;
+        blockingSpecModalDismissed = true;
+      }
       return { ok: true, data: { clicked: true } };
     }
     if (args[1] === "upload") {
@@ -1849,11 +1997,18 @@ function targetAwareRunner(
     if (args[1] === "input") return { ok: true, data: { typed: true } };
     if (args[1] === "visit") return pageEnvelope({ navigated: true }, targetId);
     const script = String(args[args.indexOf("--script") + 1] ?? "");
-    if (options.targetNotFoundAfterEditorBinding && !targetNotFoundRaised &&
+    if ((options.targetNotFoundAfterEditorBinding || options.targetCdpErrorAfterEditorBinding)
+      && !targetNotFoundRaised &&
       editorIdentities.has(storeId ?? "") && script.includes("commerceAssistantRevisionId") &&
       !script.includes("bodyText: document.body")) {
       targetNotFoundRaised = true;
-      throw new StoreRequestError("ziniao_cli_failed", "TARGET_NOT_FOUND", 409);
+      throw new StoreRequestError(
+        "ziniao_cli_failed",
+        options.targetCdpErrorAfterEditorBinding
+          ? "ZClaw 工具调用失败 [CDP_ERROR]: Browser automation failed"
+          : "TARGET_NOT_FOUND",
+        409,
+      );
     }
     if (script.includes("bodyText: document.body")) {
       const editorIdentity = editorIdentities.get(storeId ?? "") ?? { revisionId: "", productCode: "" };
@@ -1891,6 +2046,38 @@ function targetAwareRunner(
     }
     if (script.includes("needsSwitch")) return pageEnvelope({ needsSwitch: false }, targetId);
     if (script.includes("data-commerce-assistant-tab")) return pageEnvelope({ found: true, active: true }, targetId);
+    if (variantValues && script.includes("emptyRows") && script.includes("specContentRow")) {
+      return pageEnvelope({
+        found: true,
+        rows: [{ axisLabel: "颜色", values: [...variantValues], emptyRows: 1 }],
+      }, targetId);
+    }
+    if (variantValues && script.includes("elementFromPoint") && script.includes("data-commerce-assistant-spec")) {
+      const blocked = options.blockedVariantControlAfter === variantValues.length
+        && !blockingSpecModalDismissed;
+      if (blocked) blockingSpecModal = true;
+      return pageEnvelope(blocked
+        ? { found: false, reason: "not-hittable" }
+        : { found: true }, targetId);
+    }
+    if (variantValues && script.includes("data-commerce-assistant-spec-modal")) {
+      return pageEnvelope(blockingSpecModal
+        ? { found: true, message: "请核实【颜色】中已填写属性值是否符合格式规范" }
+        : { found: false }, targetId);
+    }
+    if (variantValues && script.includes("optionCount") && script.includes("so-select-option")) {
+      return pageEnvelope({ open: true, optionCount: 1 }, targetId);
+    }
+    if (variantValues && script.includes("const target = normalize(") && script.includes("popup-closed")) {
+      const literal = /const target = normalize\(("(?:[^"\\]|\\.)*")\)/.exec(script)?.[1];
+      const label = literal ? JSON.parse(literal) as string : "";
+      if (options.customVariantLabels?.[label]) {
+        pendingCustomVariant = label;
+        return pageEnvelope({ state: "no-match" }, targetId);
+      }
+      if (label) variantValues.push(label);
+      return pageEnvelope({ state: "clicked", text: label }, targetId);
+    }
     if (script.includes("priceWritten")) {
       return pageEnvelope({ state: "written", rowCount: 2, priceWritten: 2, skuWritten: 2 }, targetId);
     }

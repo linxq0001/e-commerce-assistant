@@ -1,0 +1,152 @@
+import { getSelectionRoute, type SelectionRouteId } from "./selection-route-directory.js";
+
+const bearerSecurity = [{ bearerAuth: [] }];
+const jsonBody = (schema: object) => ({ required: true, content: { "application/json": { schema } } });
+const parameter = (name: string, location: "path" | "query", schema: object, required = false) => ({ name, in: location, required, schema });
+const idempotencyParameter = { name: "Idempotency-Key", in: "header", required: true, schema: { type: "string", minLength: 1 } };
+
+function operation(operationId: string, responses: Record<string, { description: string }>, extra: Record<string, unknown> = {}) {
+  return {
+    operationId,
+    security: bearerSecurity,
+    responses: Object.fromEntries(Object.entries({ ...responses, "401": { description: "Authentication is required." } }).map(([status, response]) => [
+      status,
+      { ...response, content: status.startsWith("2") ? { "application/json": { schema: { type: "object" } } } : { "application/problem+json": { schema: { $ref: "#/components/schemas/Problem" } } } },
+    ])),
+    ...extra,
+  };
+}
+
+function setOperation(paths: Record<string, unknown>, routeId: SelectionRouteId, definition: Record<string, unknown>) {
+  const route = getSelectionRoute(routeId);
+  const pathItem = (paths[route.path] as Record<string, unknown> | undefined) ?? {};
+  pathItem[route.method.toLowerCase()] = definition;
+  paths[route.path] = pathItem;
+}
+
+export function extendSelectionOpenApi(document: Record<string, unknown>): void {
+  const paths = document.paths as Record<string, unknown>;
+  const components = document.components as Record<string, unknown>;
+  components.schemas = {
+    ...((components.schemas as Record<string, unknown> | undefined) ?? {}),
+    Problem: {
+      type: "object",
+      required: ["type", "title", "status", "code", "detail", "retryable"],
+      properties: {
+        type: { type: "string", format: "uri" }, title: { type: "string" }, status: { type: "integer" },
+        code: { type: "string" }, detail: { type: "string" }, retryable: { type: "boolean" },
+      },
+    },
+  };
+  setOperation(paths, "previewProductSelection", operation("previewProductSelection", {
+    "200": { description: "Product selection evaluation returned without persistence." },
+    "400": { description: "Product selection inputs are invalid." },
+  }, { requestBody: jsonBody(productSelectionInputSchema()) }));
+  setOperation(paths, "createProductSelection", operation("createProductSelection", {
+    "200": { description: "Existing idempotent product selection returned." },
+    "201": { description: "Merchant-selected product saved." },
+    "400": { description: "Product selection inputs or idempotency key are invalid." },
+    "409": { description: "Idempotency key conflicts." },
+  }, {
+    parameters: [idempotencyParameter],
+    requestBody: jsonBody(productSelectionInputSchema()),
+  }));
+  setOperation(paths, "bulkDeleteProductSelections", operation("bulkDeleteProductSelections", {
+    "200": { description: "Selected product records deleted." },
+    "400": { description: "Selection IDs are invalid." },
+  }, {
+    requestBody: jsonBody({
+      type: "object",
+      required: ["selectionIds"],
+      properties: { selectionIds: { type: "array", minItems: 1, maxItems: 100, items: { type: "string" } } },
+    }),
+  }));
+  setOperation(paths, "deleteProductSelection", operation("deleteProductSelection", {
+    "200": { description: "Product selection deleted." },
+    "404": { description: "Product selection not found." },
+  }, { parameters: [parameter("selectionId", "path", { type: "string" }, true)] }));
+  setOperation(paths, "listProductSelections", operation("listProductSelections", {
+    "200": { description: "Paginated merchant-selected products returned." },
+  }, { parameters: [
+    parameter("limit", "query", { type: "integer", minimum: 1, maximum: 200 }),
+    parameter("offset", "query", { type: "integer", minimum: 0, maximum: 1_000_000 }),
+    parameter("productCode", "query", { type: "string", minLength: 1 }),
+    parameter("category", "query", { enum: ["women_apparel", "women_shoes"] }),
+    parameter("recommended", "query", { type: "string", enum: ["true", "false"] }),
+    parameter("createdDate", "query", { type: "string", format: "date" }),
+  ] }));
+  setOperation(paths, "listSelectedSupplierProductIds", operation("listSelectedSupplierProductIds", {
+    "200": { description: "Supplier product IDs of every saved selection, for de-duplicating new evaluations." },
+  }));
+  setOperation(paths, "getProductSelection", operation("getProductSelection", {
+    "200": { description: "Merchant-selected product returned with its collection status." },
+    "404": { description: "Product selection not found." },
+  }, { parameters: [parameter("selectionId", "path", { type: "string" }, true)] }));
+  setOperation(paths, "updateProductSelection", operation("updateProductSelection", {
+    "200": { description: "Product costs and selected pricing updated; evaluation recalculated." },
+    "400": { description: "Product costs, quote, or discount are invalid." },
+    "404": { description: "Product selection not found." },
+  }, {
+    parameters: [parameter("selectionId", "path", { type: "string" }, true)],
+    requestBody: jsonBody({
+      type: "object",
+      required: ["supplierPriceCny", "weightKg", "suggestedSalePriceUsd", "marketingDiscountRate"],
+      properties: {
+        supplierPriceCny: { type: "number", exclusiveMinimum: 0 },
+        shippingCostCny: { type: "number", minimum: 0 },
+        weightKg: { type: "number", exclusiveMinimum: 0 },
+        competitorProductUrl: { type: "string", format: "uri" },
+        suggestedSalePriceUsd: { type: "number", exclusiveMinimum: 0 },
+        marketingDiscountRate: { type: "number", exclusiveMinimum: 0, maximum: 1 },
+      },
+    }),
+  }));
+  setOperation(paths, "updateProductSelectionBackupLinks", operation("updateProductSelectionBackupLinks", {
+    "200": { description: "Backup 1688 supplier links replaced; the stored backup link list is returned." },
+    "400": { description: "Backup supplier links are not a bounded list of 1688 product detail URLs." },
+    "404": { description: "Product selection not found." },
+  }, {
+    parameters: [parameter("selectionId", "path", { type: "string" }, true)],
+    requestBody: jsonBody({
+      type: "object",
+      required: ["backupSupplierProductUrls"],
+      properties: {
+        backupSupplierProductUrls: {
+          type: "array",
+          maxItems: 10,
+          items: { type: "string", format: "uri" },
+        },
+      },
+    }),
+  }));
+  setOperation(paths, "collectProductSelection", operation("collectProductSelection", {
+    "202": { description: "Supplier product collection queued." },
+    "404": { description: "Product selection not found." },
+  }, { parameters: [parameter("selectionId", "path", { type: "string" }, true)] }));
+  setOperation(paths, "publishProductSelection", operation("publishProductSelection", {
+    "202": { description: "Collection queued; the selection worker will create a target-platform publishing draft." },
+    "404": { description: "Product selection not found." },
+    "409": { description: "Publishing service is unavailable." },
+  }, {
+    parameters: [parameter("selectionId", "path", { type: "string" }, true)],
+    requestBody: jsonBody({
+      type: "object",
+      required: ["platform"],
+      properties: { platform: { type: "string", minLength: 1, maxLength: 100 } },
+    }),
+  }));
+}
+
+function productSelectionInputSchema() {
+  return {
+    type: "object",
+    required: ["category", "supplierProductUrl", "supplierPriceCny", "weightKg", "competitorPriceUsd"],
+    properties: {
+      category: { enum: ["women_apparel", "women_shoes"] },
+      productCode: { type: "string" }, supplierProductUrl: { type: "string", format: "uri" },
+      supplierPriceCny: { type: "number", exclusiveMinimum: 0 }, shippingCostCny: { type: "number", minimum: 0 },
+      weightKg: { type: "number", exclusiveMinimum: 0 },
+      competitorProductUrl: { type: "string", format: "uri" }, competitorPriceUsd: { type: "number", exclusiveMinimum: 0 },
+    },
+  };
+}

@@ -129,6 +129,19 @@ describe("publishing dispatch console", () => {
     expect(html).toContain("暂停不会替你确认授权");
   });
 
+  test("offers store login that automatically resumes an awaiting task", () => {
+    const html = renderToStaticMarkup(<PublicationTaskConsole initialTasks={[task({
+      status: "awaiting_connection",
+      platformReason: "The SHEIN store session needs login.",
+    })]} />);
+
+    expect(html).toContain("SHEIN 店铺登录已失效");
+    expect(html).not.toContain("The SHEIN store session needs login.");
+    expect(html).toContain('action="/api/publishing/stores/store-1/connect"');
+    expect(html).toContain("重新登录并自动继续");
+    expect(html).toContain("登录验证成功后，这条任务会自动回到队列并从当前步骤继续");
+  });
+
   test("polls only while the page is visible and unfinished tasks remain", () => {
     expect(shouldPollPublicationTasks({ visible: true, taskCount: 2 })).toBe(true);
     expect(shouldPollPublicationTasks({ visible: false, taskCount: 2 })).toBe(false);

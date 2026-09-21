@@ -4,12 +4,12 @@ import { publishingActionRedirect } from "@/lib/publishing-route-response";
 
 export async function POST(request: Request) {
   const form = await request.formData();
-  const importedProductIds = form.getAll("importedProductId").map(String);
+  const sourceProductIds = form.getAll("sourceProductId").map(String);
   const storeIds = form.getAll("storeId").map(String);
   const categoryId = String(form.get("categoryId") ?? "");
-  const targets = importedProductIds.flatMap((importedProductId) =>
+  const targets = sourceProductIds.flatMap((sourceProductId) =>
     storeIds.map((storeId) => ({
-      importedProductId,
+      sourceProductId,
       storeId,
       ...(categoryId ? { categoryId } : {}),
     })));

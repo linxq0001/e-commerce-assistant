@@ -43,9 +43,7 @@ export function CollectionWorkspace({
       <div className="mx-auto max-w-[1480px] px-4 py-5 sm:px-7 lg:px-10">
         <header className="flex flex-wrap items-end justify-between gap-5 border-b border-[#e2cfd0] pb-5">
           <div>
-            <Link href="/" className="font-mono text-[10px] uppercase tracking-[0.24em] text-[#c24b61] focus-visible:outline-2 focus-visible:outline-offset-4">
-              Commerce assistant / Collection
-            </Link>
+            <p className="text-xs font-medium text-[#c24b61]">商品采集</p>
             <h1 className="mt-3 font-[Iowan_Old_Style,Songti_SC,serif] text-4xl leading-none tracking-[-0.045em] sm:text-5xl">
               商品采集工作台
             </h1>
@@ -145,7 +143,7 @@ export function CollectionWorkspace({
         <section className="mt-5 rounded-[1.8rem] bg-[#351b35] p-5 text-white sm:p-7">
           <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-[#ffc8b4]">已校验采集商品</p>
           <h2 className="mt-2 font-[Iowan_Old_Style,Songti_SC,serif] text-3xl tracking-[-0.04em]">共享商品池已独立</h2>
-          <p className="mt-3 max-w-2xl text-sm leading-6 text-[#efd6d5]">在独立页面按行浏览、筛选和批量认领采集商品到目标平台的平台商品池。</p>
+          <p className="mt-3 max-w-2xl text-sm leading-6 text-[#efd6d5]">在独立页面按行浏览、筛选并批量认领采集商品，领取后立即生成目标平台的发布草稿。</p>
           <Link href="/shared-products" className="mt-5 inline-flex rounded-full bg-[#c24b61] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#a93750]">打开独立共享商品池</Link>
         </section>
       </div>

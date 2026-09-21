@@ -1,0 +1,5 @@
+CREATE DATABASE collection;
+CREATE DATABASE selection;
+CREATE DATABASE publishing;
+CREATE DATABASE store;
+CREATE DATABASE settlement;

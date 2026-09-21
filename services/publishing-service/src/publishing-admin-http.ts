@@ -15,10 +15,23 @@ import {
   deleteTargetStore,
   ensureTargetStoreCanBeDeleted,
   listTargetStores,
+  PublishingRequestError,
   readTargetStoreRules,
   setTargetStoreDefaults,
 } from "./target-store.js";
 import { setSubmissionMode } from "./publication-lifecycle.js";
+import {
+  localPlatformCategoryCatalog,
+  syncPlatformCategoryCatalog,
+  type LocalPlatformCategoryCatalog,
+} from "./platform-category-catalog.js";
+import {
+  cancelCategoryCollectionJobs,
+  categoryCollectionProgress,
+  enqueueCategoryCollectionJobs,
+} from "./platform-rule-prefetch.js";
+import { supportedScopeLeaves } from "./platform-category-resolver.js";
+import type { TargetPlatform } from "./publishing-browser.js";
 import {
   readRequestBody,
   readRequestJson,
@@ -26,6 +39,22 @@ import {
   sendPublishingError,
   type PublishingHttpHandler,
 } from "./publishing-http.js";
+
+function catalogSummary(catalog: LocalPlatformCategoryCatalog) {
+  const supportedLeaves = supportedScopeLeaves(catalog.categories);
+  return {
+    platform: catalog.platform,
+    categoryCount: catalog.categories.length,
+    leafCount: catalog.categories.filter((category) => category.leaf !== false).length,
+    supportedLeafCount: supportedLeaves.length,
+    ...(catalog.syncedAt ? { syncedAt: catalog.syncedAt } : {}),
+    ...(catalog.sourceStoreId ? { sourceStoreId: catalog.sourceStoreId } : {}),
+    ...(catalog.parserVersion ? { parserVersion: catalog.parserVersion } : {}),
+    ...(catalog.truncated !== undefined ? { truncated: catalog.truncated } : {}),
+    ...(catalog.nodeCount !== undefined ? { nodeCount: catalog.nodeCount } : {}),
+    ...(catalog.readSource ? { readSource: catalog.readSource } : {}),
+  };
+}
 
 export const handlePublishingAdmin: PublishingHttpHandler = async ({
   request, response, database, url, dependencies,
@@ -119,9 +148,9 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
         status: result.status,
       }, dependencies.now());
       if (result.recovery) {
-        // SHEIN 店铺的连接由店铺服务拥有：这里只启动或复用它的恢复流程并立刻返回，
-        // 人工登录花多久、页面是否还开着都不影响它。需要人工处理的状态（打开了别的
-        // 店铺、代理不可用等）按稳定错误码返回给页面。
+        // 恢复流程已经在店铺服务里跑起来了：请求立刻返回，页面显示「等待店铺登录」，
+        // 人工登录花多久、页面是否还开着都不影响它。只有确实需要人工处理的
+        // 恢复状态（打开了别的店铺、代理不可用等）才按稳定错误码返回给页面。
         if (result.recovery.status === "waiting_login" || result.recovery.status === "connected") {
           sendJson(response, 202, {
             storeId: result.storeId,
@@ -164,6 +193,104 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
       }, dependencies.now());
       sendJson(response, 201, result);
     } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  const catalogSyncMatch = /^\/v1\/category-catalogs\/([^/]+)\/sync$/.exec(url.pathname);
+  if (request.method === "POST" && catalogSyncMatch) {
+    const platform = decodeURIComponent(catalogSyncMatch[1]!) as TargetPlatform;
+    const body = await readRequestJson(request).catch(() => ({})) as { storeId?: unknown };
+    try {
+      const catalog = await syncPlatformCategoryCatalog(
+        database,
+        dependencies.dataDir,
+        dependencies.adapters,
+        platform,
+        dependencies.now(),
+        typeof body.storeId === "string" ? { storeId: body.storeId } : {},
+      );
+      recordPublishingOperation(database, "platform_category_catalog_synced", "platform", platform, {
+        categoryCount: catalog.categories.length,
+        truncated: catalog.truncated === true,
+      }, dependencies.now(), catalog.truncated === true ? "failed" : "succeeded");
+      sendJson(response, 200, catalogSummary(catalog));
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  const catalogMatch = /^\/v1\/category-catalogs\/([^/]+)$/.exec(url.pathname);
+  if (request.method === "GET" && catalogMatch) {
+    const platform = decodeURIComponent(catalogMatch[1]!);
+    const catalog = localPlatformCategoryCatalog(database, platform);
+    sendJson(response, 200, {
+      ...catalogSummary(catalog),
+      collection: categoryCollectionProgress(database, platform),
+    });
+    return true;
+  }
+  if (request.method === "POST" && url.pathname === "/v1/category-collections") {
+    try {
+      const body = await readRequestJson(request) as {
+        storeId?: unknown; category?: unknown; refresh?: unknown;
+      };
+      if (typeof body.storeId !== "string" || !body.storeId) {
+        throw new PublishingRequestError("invalid_request", "Choose the store that reads the category fields.", 400);
+      }
+      if (body.category !== undefined && typeof body.category !== "string") {
+        throw new PublishingRequestError("invalid_request", "The category must be a category ID or name.", 400);
+      }
+      const store = database.prepare(`
+        SELECT store_id AS storeId, platform, name FROM target_stores WHERE store_id = ?
+      `).get(body.storeId) as { storeId: string; platform: TargetPlatform; name: string } | undefined;
+      if (!store) {
+        throw new PublishingRequestError("not_found", "The target store does not exist.", 404);
+      }
+      // 先刷新类目树，再按刚读到的末级类目排队读取字段方案。
+      // 浏览器正被其他采集占用时同步会失败，但本地已有类目树，先排队比整体失败有用。
+      const local = localPlatformCategoryCatalog(database, store.platform);
+      let catalog = local;
+      let catalogSyncSkipped: string | undefined;
+      try {
+        catalog = await syncPlatformCategoryCatalog(
+          database, dependencies.dataDir, dependencies.adapters, store.platform, dependencies.now(),
+          { storeId: store.storeId },
+        );
+      } catch (error) {
+        if (!local.categories.length || !(error instanceof PublishingRequestError)) throw error;
+        catalogSyncSkipped = error.code;
+      }
+      const plan = enqueueCategoryCollectionJobs(
+        database,
+        store.platform,
+        {
+          storeId: store.storeId,
+          refresh: body.refresh === true,
+          ...(typeof body.category === "string" && body.category.trim()
+            ? { category: body.category.trim() }
+            : {}),
+        },
+        dependencies.now(),
+      );
+      recordPublishingOperation(database, "platform_category_collection_queued", "target_store", store.storeId, {
+        catalogNodeCount: catalog.categories.length,
+        truncated: catalog.truncated === true,
+        ...(catalogSyncSkipped ? { catalogSyncSkipped } : {}),
+        ...plan,
+      }, dependencies.now(), catalog.truncated === true ? "failed" : "succeeded");
+      sendJson(response, 201, { storeId: store.storeId, name: store.name, platform: store.platform, ...plan,
+        ...(catalogSyncSkipped ? { catalogSyncSkipped } : {}),
+        catalog: catalogSummary(catalog), collection: categoryCollectionProgress(database, store.platform) });
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  if (request.method === "POST" && url.pathname === "/v1/category-collections/cancel") {
+    const body = await readRequestJson(request).catch(() => ({})) as { platform?: unknown };
+    const platform = typeof body.platform === "string" && body.platform
+      ? body.platform
+      : "shein-us-marketplace";
+    const cancelled = cancelCategoryCollectionJobs(database, platform, dependencies.now());
+    recordPublishingOperation(database, "platform_category_collection_cancelled", "platform", platform, {
+      cancelled,
+    }, dependencies.now());
+    sendJson(response, 200, { platform, cancelled });
     return true;
   }
   const modeMatch = /^\/v1\/target-stores\/([^/]+)\/submission-mode$/.exec(url.pathname);

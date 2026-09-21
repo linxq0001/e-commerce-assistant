@@ -14,9 +14,10 @@ migrateLocalService(
     dataDir,
     adapters: unavailablePublishingAdapters(),
     now: () => new Date(),
-    randomInventory: () => 100,
     ai: undefined,
+    categoryAi: undefined,
     collectionService: undefined,
+    storeService: undefined,
   }),
 );
 console.info(

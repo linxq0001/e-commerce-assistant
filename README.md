@@ -1,25 +1,31 @@
 # 电商商品助手
 
-一个统一 Next.js 前端，加上两个可独立部署的 TypeScript/Node.js 微服务。
+一个统一 Next.js 前端，加上五个可独立部署的 TypeScript/Node.js 微服务。
 
 ## 部署单元
 
-- `collection-service`：拥有采集 SQLite、持久任务入口和采集数据目录。
-- `publishing-service`：拥有发布 SQLite、持久任务入口和发布数据目录。
-- `web`：只在 Next.js 服务端调用两个微服务，不保存业务数据，也不向浏览器暴露服务令牌。
+- `collection-service`：拥有采集 PostgreSQL 数据库、持久任务入口和采集数据目录。
+- `selection-service`：拥有选品 PostgreSQL 数据库，编排“采集服务 → 发布服务”的选品发布流程。
+- `publishing-service`：拥有发布 PostgreSQL 数据库、持久任务入口和发布数据目录。
+- `store-service`：拥有目标店铺、店铺连接及其独立数据目录。
+- `settlement-service`：拥有官方订单明细、货代收货台账与订单收益归集口径，按货号只读引用选品服务取得采购价。
+- `web`：只在 Next.js 服务端调用微服务，不保存业务数据，也不向浏览器暴露服务令牌。
 
-两个微服务默认只监听 `127.0.0.1`，不共享数据库、任务队列或可写目录。
+五个微服务默认只监听 `127.0.0.1`，共用一个 PostgreSQL 实例但分别使用 `collection`、`selection`、`publishing`、`store`、`settlement` 五个逻辑数据库，不共享表、任务队列或可写目录。
 
 ## 本地开发
 
-需要 Node.js 24 或更高版本。
+需要 Node.js 24 或更高版本，以及 Docker（只用于运行 PostgreSQL）。
 
 ```bash
-npm install
-npm run dev
+npm install   # 首次或依赖变更后
+./start.sh    # 启动 PostgreSQL 和整套系统，就绪后返回
+./stop.sh     # 停止应用并释放端口；加 --postgres 连数据库一起停止
 ```
 
-根开发命令生成本次进程专用的本地服务令牌，并启动前端、两个 API 和两个 worker。访问 `http://127.0.0.1:3000` 查看服务状态。
+`compose.yaml` 只提供本地 PostgreSQL 实例，应用本身在本机运行：采集依赖本机平台的 CloakBrowser 构建，不要放进容器。`./start.sh` 在后台启动前端、四个 API 和三个 worker，日志写入 `.run/dev.log`，访问 `http://127.0.0.1:3000` 查看服务状态。需要前台运行并直接查看输出时改用 `npm run dev`。
+
+日常启动、停止、重启、状态检查、测试和迁移命令见[系统维护手册](docs/operations.md)。标准开发启动始终使用新版采集数据目录 `data/collection-service-v2`；旧目录不会被自动迁移或读取。
 
 ## 标准命令
 
@@ -30,6 +36,33 @@ npm run lint
 npm run build
 npm run migrate:collection
 npm run migrate:publishing
+npm run migrate:selection
+npm run migrate:store
+npm run migrate:settlement
 ```
 
-单独运行某个服务时，先按 `.env.example` 配置该服务自己的 token、端口和数据目录。
+单独运行某个服务时，先按 `.env.example` 配置该服务自己的 token、端口、数据目录和 `*_DATABASE_URL`。
+
+从旧版 SQLite 首次切换时，先停止应用并启动 PostgreSQL，然后执行一次：
+
+```bash
+npm run migrate:sqlite-to-postgres
+```
+
+导入命令会先校验四个 SQLite 文件，只允许写入空的 PostgreSQL 业务表，并保留原 SQLite 文件作为回退副本。
+
+## 视觉分类模型
+
+图片按颜色分类可使用任意 OpenAI-compatible 视觉接口。在本地 `.env` 配置 `VISION_PROVIDER`、`VISION_API_KEY`、`VISION_BASE_URL` 和 `VISION_MODEL`；更换其中任一项并重启 worker 后，已有平台商品会在后台重新分类一次，打开或刷新页面不会调用模型。
+
+`.env.example` 默认示例是 ModelScope 当前可用的 `Qwen/Qwen3-VL-8B-Instruct`。密钥只写入已忽略的 `.env`，不应写入源码或提交到 Git。旧 `ZHIPU_*` 配置仍可兼容读取，但通用 `VISION_*` 配置的优先级更高。
+
+## 类目与属性识别模型
+
+从 1688 商品识别 SHEIN 末级类目、以及为缺失的必填属性给出候选值，使用同一组 OpenAI-compatible 文本接口。配置 `CATEGORY_AI_API_KEY`、`CATEGORY_AI_BASE_URL`、`CATEGORY_AI_MODEL`（可选 `CATEGORY_AI_PROVIDER`、`CATEGORY_AI_FALLBACK_MODELS`、`CATEGORY_AI_TIMEOUT_MS`）即可单独指定一个更便宜或更强的模型；没有设置的项回退到对应的 `VISION_*`。完全不配置密钥时，类目识别只用规则打分，属性保持人工填写，功能不会报错。
+
+AI 只在平台类目目录和平台枚举选项范围内选择，并把来源、置信度和依据写进草稿；材质、认证、产地、条码等合规事实缺少来源证据时保持空白，由商家在发布确认时填写。
+
+## SHEIN 多店铺连接
+
+在发布调度台填写店铺名称和 SHEIN 店铺唯一 ID。系统会立即打开 SHEIN 登录页，并自动为每家店创建独立的 CloakBrowser persistent profile 和固定 fingerprint；Cookie、LocalStorage、IndexedDB 与 Cache 不会在店铺之间共享。要启用选品记录的自动发布流转，选品 API 与 worker 还需要可访问的 `PUBLISHING_SERVICE_URL`、`PUBLISHING_SERVICE_TOKEN`。

@@ -203,29 +203,6 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
   }
   setOperation(
     paths,
-    "confirmCollectionItemCategory",
-    operation(
-      "confirmCollectionItemCategory",
-      {
-        "202": { description: "Category confirmed and collection requeued." },
-        "400": { description: "Category is unsupported." },
-        "404": { description: "Collection item not found." },
-        "409": {
-          description: "Collection item is not waiting for a category.",
-        },
-      },
-      {
-        parameters: [identifierParameter("itemId")],
-        requestBody: jsonBody({
-          type: "object",
-          required: ["standardCategoryId"],
-          properties: { standardCategoryId: { type: "string" } },
-        }),
-      },
-    ),
-  );
-  setOperation(
-    paths,
     "listSharedProducts",
     operation(
       "listSharedProducts",
@@ -264,95 +241,6 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
   );
   setOperation(
     paths,
-    "exportSnapshotPackage",
-    operation(
-      "exportSnapshotPackage",
-      {
-        "200": binaryResponse("Validated snapshot ZIP package returned."),
-        "404": { description: "Shared product not found." },
-      },
-      { parameters: [identifierParameter("sourceProductId")] },
-    ),
-  );
-  setOperation(
-    paths,
-    "exportHistoricalSnapshotPackage",
-    operation(
-      "exportHistoricalSnapshotPackage",
-      {
-        "200": binaryResponse("Historical snapshot ZIP package returned."),
-        "404": { description: "Snapshot not found." },
-      },
-      { parameters: [identifierParameter("snapshotId")] },
-    ),
-  );
-  setOperation(
-    paths,
-    "createCorrectiveCollection",
-    operation(
-      "createCorrectiveCollection",
-      {
-        "200": { description: "Existing idempotent correction returned." },
-        "202": { description: "Corrective collection queued." },
-        "400": { description: "Correction reason is invalid." },
-        "404": { description: "Shared product not found." },
-        "409": { description: "Correction overlaps or idempotency conflicts." },
-      },
-      {
-        parameters: [
-          identifierParameter("sourceProductId"),
-          idempotencyParameter,
-        ],
-        requestBody: jsonBody({
-          type: "object",
-          required: ["reason"],
-          properties: { reason: { type: "string", minLength: 1 } },
-        }),
-      },
-    ),
-  );
-  setOperation(
-    paths,
-    "listSnapshotHistory",
-    operation(
-      "listSnapshotHistory",
-      {
-        "200": { description: "Snapshot history returned." },
-        "404": { description: "Shared product not found." },
-      },
-      { parameters: [identifierParameter("sourceProductId")] },
-    ),
-  );
-  setOperation(
-    paths,
-    "compareSnapshots",
-    operation(
-      "compareSnapshots",
-      {
-        "200": { description: "Snapshot comparison returned." },
-        "404": { description: "Snapshots do not belong to this product." },
-      },
-      {
-        parameters: [
-          identifierParameter("sourceProductId"),
-          {
-            name: "from",
-            in: "query",
-            required: true,
-            schema: { type: "string" },
-          },
-          {
-            name: "to",
-            in: "query",
-            required: true,
-            schema: { type: "string" },
-          },
-        ],
-      },
-    ),
-  );
-  setOperation(
-    paths,
     "archiveSharedProduct",
     operation(
       "archiveSharedProduct",
@@ -365,11 +253,35 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
   );
   setOperation(
     paths,
+    "deleteSharedProducts",
+    operation(
+      "deleteSharedProducts",
+      {
+        "200": { description: "Shared products physically deleted." },
+        "400": { description: "Delete request is invalid." },
+      },
+      {
+        requestBody: jsonBody({
+          type: "object",
+          required: ["sourceProductIds"],
+          properties: {
+            sourceProductIds: {
+              type: "array",
+              minItems: 1,
+              items: { type: "string" },
+            },
+          },
+        }),
+      },
+    ),
+  );
+  setOperation(
+    paths,
     "getSharedProductAsset",
     operation(
       "getSharedProductAsset",
       {
-        "200": binaryResponse("Original media returned.", "image/*"),
+        "200": binaryResponse("Collected image or video returned.", "*/*"),
         "404": { description: "Original media not found." },
       },
       {

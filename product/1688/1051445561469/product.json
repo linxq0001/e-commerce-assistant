@@ -1,0 +1,209 @@
+{
+  "collectedAt": "2026-08-29T05:44:41.292Z",
+  "persisted": false,
+  "source": {
+    "platform": "1688",
+    "productId": "1051445561469",
+    "url": "https://detail.1688.com/offer/1051445561469.html?kj_agent_plugin=geekbi"
+  },
+  "title": {
+    "language": "zh-CN",
+    "text": "强推！巨温柔！高跟鞋女外穿方头交叉细带露趾细跟仙女凉拖鞋"
+  },
+  "seller": {
+    "companyName": "台州有富鞋业有限公司",
+    "loginId": "台州有富鞋厂",
+    "shopUrl": "https://shop340h11106mt09.1688.com"
+  },
+  "category": {
+    "name": "高跟凉鞋",
+    "platformCategoryId": "201555212"
+  },
+  "wholesalePricing": [
+    {
+      "minimumQuantity": 1,
+      "amount": "19.00",
+      "currency": "CNY"
+    },
+    {
+      "minimumQuantity": 100,
+      "maximumQuantity": 499,
+      "amount": "18.00",
+      "currency": "CNY"
+    },
+    {
+      "minimumQuantity": 500,
+      "amount": "17.50",
+      "currency": "CNY"
+    }
+  ],
+  "attributes": {
+    "鞋面材质": "PU",
+    "鞋底材质": "TPR(牛筋）",
+    "内里材质": "PU",
+    "品牌": "其它",
+    "风格": "休闲风",
+    "鞋头形状": "方头",
+    "产品类别": "人字凉鞋",
+    "产地": "浙江台州",
+    "货源类别": "现货",
+    "最快出货时间": "1天",
+    "最晚发货时间": "4-7天",
+    "货号": "7355",
+    "上市年份季节（上市时间）": "2025年春季",
+    "鞋跟高": "高跟[6-8cm(含)]",
+    "鞋跟款式": "细跟"
+  },
+  "package": {
+    "unitWeightKg": 0.5
+  },
+  "media": {
+    "images": [
+      "https://cbu01.alicdn.com/img/ibank/O1CN01NdTGvM1ZYOvXBuoNi_!!2219692003206-0-cib.jpg",
+      "https://cbu01.alicdn.com/img/ibank/O1CN01a2BpZh1ZYOvXuiqGM_!!2219692003206-0-cib.jpg",
+      "https://cbu01.alicdn.com/img/ibank/O1CN01K37KD01ZYOvYuQpDl_!!2219692003206-0-cib.jpg",
+      "https://cbu01.alicdn.com/img/ibank/O1CN01W8HMyz1ZYOvXOEKDz_!!2219692003206-0-cib.jpg",
+      "https://cbu01.alicdn.com/img/ibank/O1CN01izaF9k1ZYOvSjjRPw_!!2219692003206-0-cib.jpg",
+      "https://cbu01.alicdn.com/img/ibank/O1CN01a2BpZh1ZYOvXuiqGM_!!2219692003206-0-cib.jpg",
+      "https://cbu01.alicdn.com/img/ibank/O1CN01CrFb5S1ZYOvXdAhGj_!!2219692003206-0-cib.jpg",
+      "https://cbu01.alicdn.com/img/ibank/O1CN01W8HMyz1ZYOvXOEKDz_!!2219692003206-0-cib.jpg",
+      "https://cbu01.alicdn.com/img/ibank/O1CN018oM4XU1ZYOvXSz0d8_!!2219692003206-0-cib.jpg",
+      "https://cbu01.alicdn.com/img/ibank/O1CN01Ixxmz31ZYOvX4uRhO_!!2219692003206-0-cib.jpg"
+    ],
+    "video": {
+      "url": "https://cloud.video.taobao.com/play/u/2219692003206/p/2/e/6/t/1/564496695117.mp4",
+      "coverUrl": "https://img.alicdn.com/imgextra/i2/6000000000885/O1CN01vJlfi71IPNesoUaLE_!!6000000000885-0-tbvideo.jpg",
+      "durationSeconds": 11
+    }
+  },
+  "skuDimensions": {
+    "颜色": [
+      "白色",
+      "黑色",
+      "银色",
+      "酒红色",
+      "金色"
+    ],
+    "尺码": [
+      "35",
+      "36",
+      "37",
+      "38",
+      "39",
+      "40",
+      "41",
+      "42"
+    ]
+  },
+  "skuObservations": {
+    "count": 40,
+    "price": {
+      "amount": "19.00",
+      "currency": "CNY"
+    },
+    "stockByColorAndSize": {
+      "白色": {
+        "35": 8885,
+        "36": 8822,
+        "37": 8837,
+        "38": 8773,
+        "39": 8806,
+        "40": 8774,
+        "41": 8884,
+        "42": 8883
+      },
+      "黑色": {
+        "35": 8887,
+        "36": 8877,
+        "37": 8866,
+        "38": 8858,
+        "39": 8861,
+        "40": 8872,
+        "41": 8880,
+        "42": 8886
+      },
+      "银色": {
+        "35": 8887,
+        "36": 8885,
+        "37": 8883,
+        "38": 8878,
+        "39": 8874,
+        "40": 8878,
+        "41": 8886,
+        "42": 8886
+      },
+      "酒红色": {
+        "35": 8887,
+        "36": 8884,
+        "37": 8881,
+        "38": 8881,
+        "39": 8875,
+        "40": 7384,
+        "41": 8885,
+        "42": 8886
+      },
+      "金色": {
+        "35": 8840,
+        "36": 8815,
+        "37": 8767,
+        "38": 8755,
+        "39": 8729,
+        "40": 8730,
+        "41": 8741,
+        "42": 8746
+      }
+    }
+  },
+  "observations": {
+    "monthlyTransactions": "200+",
+    "annualTransactions": "3000+",
+    "displayedSales": "3100+",
+    "shippingFrom": "浙江台州",
+    "note": "本文件是一次只读临时采集结果；未创建采集批次，未写入采集服务数据库、媒体目录或共享商品池。"
+  },
+  "localMedia": {
+    "mainImages": [
+      "product/1688/1051445561469/main/01.jpg",
+      "product/1688/1051445561469/main/02.jpg",
+      "product/1688/1051445561469/main/03.jpg",
+      "product/1688/1051445561469/main/04.jpg",
+      "product/1688/1051445561469/main/05.jpg",
+      "product/1688/1051445561469/main/06.jpg",
+      "product/1688/1051445561469/main/07.jpg",
+      "product/1688/1051445561469/main/08.jpg"
+    ],
+    "skuImages": {
+      "白色": "product/1688/1051445561469/sku/white.jpg",
+      "黑色": "product/1688/1051445561469/sku/black.jpg",
+      "银色": "product/1688/1051445561469/sku/silver.jpg",
+      "酒红色": "product/1688/1051445561469/sku/wine-red.jpg",
+      "金色": "product/1688/1051445561469/sku/gold.jpg"
+    },
+    "detailImages": [
+      "product/1688/1051445561469/detail/01.jpg",
+      "product/1688/1051445561469/detail/02.jpg",
+      "product/1688/1051445561469/detail/03.jpg",
+      "product/1688/1051445561469/detail/04.jpg",
+      "product/1688/1051445561469/detail/05.jpg",
+      "product/1688/1051445561469/detail/06.jpg",
+      "product/1688/1051445561469/detail/07.jpg",
+      "product/1688/1051445561469/detail/08.jpg",
+      "product/1688/1051445561469/detail/09.jpg",
+      "product/1688/1051445561469/detail/10.jpg",
+      "product/1688/1051445561469/detail/11.jpg",
+      "product/1688/1051445561469/detail/12.jpg",
+      "product/1688/1051445561469/detail/13.jpg",
+      "product/1688/1051445561469/detail/14.jpg",
+      "product/1688/1051445561469/detail/15.jpg",
+      "product/1688/1051445561469/detail/16.jpg",
+      "product/1688/1051445561469/detail/17.jpg",
+      "product/1688/1051445561469/detail/18.jpg",
+      "product/1688/1051445561469/detail/19.jpg",
+      "product/1688/1051445561469/detail/20.jpg",
+      "product/1688/1051445561469/detail/21.jpg",
+      "product/1688/1051445561469/detail/22.jpg"
+    ],
+    "video": "product/1688/1051445561469/video/product.mp4",
+    "totalBytes": 17867082
+  }
+}

@@ -6,43 +6,14 @@ export const collectionRoutes = [
   ["getCollectionBatch", "GET", "/v1/collection-batches/{batchId}"],
   ["retryCollectionItem", "POST", "/v1/collection-items/{itemId}/retry"],
   ["cancelCollectionItem", "POST", "/v1/collection-items/{itemId}/cancel"],
-  [
-    "confirmCollectionItemCategory",
-    "POST",
-    "/v1/collection-items/{itemId}/standard-category",
-  ],
   ["listSharedProducts", "GET", "/v1/shared-products"],
   ["getSharedProduct", "GET", "/v1/shared-products/{sourceProductId}"],
-  [
-    "exportSnapshotPackage",
-    "GET",
-    "/v1/shared-products/{sourceProductId}/snapshot-package",
-  ],
-  [
-    "exportHistoricalSnapshotPackage",
-    "GET",
-    "/v1/product-snapshots/{snapshotId}/snapshot-package",
-  ],
-  [
-    "createCorrectiveCollection",
-    "POST",
-    "/v1/shared-products/{sourceProductId}/corrections",
-  ],
-  [
-    "listSnapshotHistory",
-    "GET",
-    "/v1/shared-products/{sourceProductId}/snapshots",
-  ],
-  [
-    "compareSnapshots",
-    "GET",
-    "/v1/shared-products/{sourceProductId}/snapshot-comparison",
-  ],
   [
     "archiveSharedProduct",
     "POST",
     "/v1/shared-products/{sourceProductId}/archive",
   ],
+  ["deleteSharedProducts", "POST", "/v1/shared-products/delete"],
   [
     "getSharedProductAsset",
     "GET",

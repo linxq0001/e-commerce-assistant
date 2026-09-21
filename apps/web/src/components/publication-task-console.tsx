@@ -6,6 +6,7 @@ import type { PublicationTaskSummary } from "@/lib/publication-console-client";
 import {
   formatDate,
   platformLabel,
+  publicationAttemptReasonLabel,
   publicationFailureLabel,
   publicationStepLabel,
   publicationTaskEventLabel,
@@ -255,10 +256,35 @@ function TaskProgressWindow({
         </p>
         {task.platformReason ? (
           <p className="mt-2 border-l-4 border-[#e47a55] bg-[#fff0e7] px-3 py-2 text-xs leading-5 text-[#7b283a]">
-            {task.platformReason}
+            {publicationAttemptReasonLabel(task.platformReason)}
           </p>
         ) : null}
       </div>
+
+      {task.status === "awaiting_connection" ? (
+        <div className="mt-5 rounded-2xl border border-[#cbaeb5] bg-[#fff0e7] p-4">
+          <h3 className="text-sm font-semibold">需要重新登录店铺</h3>
+          <p className="mt-2 text-xs leading-5 text-[#7b283a]">
+            点击后会打开这家店铺的可见浏览器窗口。登录验证成功后，这条任务会自动回到队列并从当前步骤继续，无需再点“继续任务”。
+          </p>
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <form action={`/api/publishing/stores/${encodeURIComponent(task.storeId)}/connect`} method="post">
+              <button
+                type="submit"
+                className="rounded-full bg-[#c24b61] px-4 py-2 text-xs font-semibold text-white"
+              >
+                重新登录并自动继续
+              </button>
+            </form>
+            <Link
+              href="/stores"
+              className="text-xs font-semibold text-[#7b283a] underline underline-offset-4"
+            >
+              打开店铺管理
+            </Link>
+          </div>
+        </div>
+      ) : null}
 
       <div className="mt-5">
         <h3 className="text-sm font-semibold">最近事件</h3>
@@ -270,7 +296,11 @@ function TaskProgressWindow({
                 {event.step ? ` · ${publicationStepLabel(event.step)}` : ""}
               </span>
               <time className="text-[#835c71]">{formatDate(event.occurredAt)}</time>
-              {event.reason ? <span className="text-[#7b283a] sm:col-span-2">{event.reason}</span> : null}
+              {event.reason ? (
+                <span className="text-[#7b283a] sm:col-span-2">
+                  {publicationAttemptReasonLabel(event.reason)}
+                </span>
+              ) : null}
             </li>
           )) : <li className="py-2 text-xs text-[#835c71]">还没有任务事件。</li>}
         </ul>

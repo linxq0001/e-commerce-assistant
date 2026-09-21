@@ -11,11 +11,14 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import { isPostgresDatabase } from "@commerce/service-runtime/service-database";
+import { productMediaDir } from "@commerce/service-runtime";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { pinnedCloakBrowser } from "./browser-session.js";
+import { migrateCollectionStore } from "./collection-store.js";
 
 interface BackupManifest {
-  schemaVersion: "1.0.0";
+  schemaVersion: "2.0.0";
   service: "collection-service";
   createdAt: string;
   files: Array<{ path: string; sha256: string; byteSize: number }>;
@@ -38,27 +41,44 @@ export async function createCollectionBackup(
 ): Promise<Uint8Array> {
   const temporaryDirectory = mkdtempSync(join(tmpdir(), "collection-backup-"));
   const databasePath = join(temporaryDirectory, "database.sqlite");
+  // 备份里带的是商品图片/视频/证据，按媒体根目录读取。
+  const mediaDir = productMediaDir(dataDir);
   try {
-    await backup(database, databasePath);
+    if (isPostgresDatabase(database)) {
+      const snapshot = new DatabaseSync(databasePath);
+      try {
+        migrateCollectionStore(snapshot);
+        for (const table of backupTables) copyTable(database, snapshot, table);
+      } finally {
+        snapshot.close();
+      }
+    } else {
+      await backup(database, databasePath);
+    }
     const files: Record<string, Uint8Array> = {
       "database.sqlite": readFileSync(databasePath),
       "config/non-sensitive.json": strToU8(
         JSON.stringify({
           service: "collection-service",
-          snapshotSchemaVersion: "1.0.0",
+          storageSchemaVersion: 2,
           cloakBrowser: pinnedCloakBrowser,
         }),
       ),
     };
     const assets = database
-      .prepare("SELECT DISTINCT storage_path AS storagePath FROM snapshot_assets ORDER BY storage_path")
+      .prepare(`
+        SELECT storage_path AS storagePath FROM collected_resources
+        UNION
+        SELECT storage_path AS storagePath FROM collected_evidence
+        ORDER BY 1
+      `)
       .all() as Array<{ storagePath: string }>;
     for (const { storagePath } of assets) {
       assertAssetPath(storagePath);
-      files[storagePath] = readFileSync(join(dataDir, storagePath));
+      files[storagePath] = readFileSync(join(mediaDir, storagePath));
     }
     const manifest: BackupManifest = {
-      schemaVersion: "1.0.0",
+      schemaVersion: "2.0.0",
       service: "collection-service",
       createdAt: now.toISOString(),
       files: Object.entries(files).map(([path, body]) => ({
@@ -99,6 +119,7 @@ export function restoreCollectionBackup(
   const files = validateArchive(archive);
   const temporaryDirectory = mkdtempSync(join(tmpdir(), "collection-restore-"));
   const sourceDatabasePath = join(temporaryDirectory, "database.sqlite");
+  const mediaDir = productMediaDir(dataDir);
   const writtenAssets: string[] = [];
   let source: DatabaseSync | undefined;
   try {
@@ -112,17 +133,21 @@ export function restoreCollectionBackup(
     }
     validateBackupTables(source);
     const referencedAssets = source
-      .prepare("SELECT DISTINCT storage_path AS storagePath FROM snapshot_assets")
+      .prepare(`
+        SELECT storage_path AS storagePath FROM collected_resources
+        UNION
+        SELECT storage_path AS storagePath FROM collected_evidence
+      `)
       .all() as Array<{ storagePath: string }>;
     for (const { storagePath } of referencedAssets) {
       assertAssetPath(storagePath);
       const body = files[storagePath];
       if (!body) throw invalidBackup(`The backup is missing ${storagePath}.`);
-      const finalPath = join(dataDir, storagePath);
+      const finalPath = join(mediaDir, storagePath);
       if (!existsSync(finalPath)) {
-        mkdirSync(join(dataDir, "staging"), { recursive: true });
+        mkdirSync(join(mediaDir, "staging"), { recursive: true });
         mkdirSync(dirname(finalPath), { recursive: true });
-        const temporaryPath = join(dataDir, "staging", randomUUID());
+        const temporaryPath = join(mediaDir, "staging", randomUUID());
         writeFileSync(temporaryPath, body);
         renameSync(temporaryPath, finalPath);
         writtenAssets.push(finalPath);
@@ -131,15 +156,7 @@ export function restoreCollectionBackup(
 
     database.exec("BEGIN IMMEDIATE;");
     try {
-      for (const table of [
-        "collection_batches",
-        "source_products",
-        "product_snapshots",
-        "snapshot_assets",
-        "collection_items",
-        "duplicate_hint_decisions",
-        "collection_operations",
-      ]) {
+      for (const table of backupTables) {
         copyTable(source, database, table);
       }
       database.exec(`
@@ -176,7 +193,7 @@ function validateArchive(archive: Uint8Array): Record<string, Uint8Array> {
     throw invalidBackup(error instanceof Error ? error.message : "The ZIP archive is invalid.");
   }
   if (
-    manifest.schemaVersion !== "1.0.0" ||
+    manifest.schemaVersion !== "2.0.0" ||
     manifest.service !== "collection-service" ||
     !Array.isArray(manifest.files)
   ) {
@@ -212,20 +229,22 @@ function validateArchive(archive: Uint8Array): Record<string, Uint8Array> {
 }
 
 function validateBackupTables(database: DatabaseSync) {
-  for (const table of [
-    "collection_batches",
-    "source_products",
-    "product_snapshots",
-    "snapshot_assets",
-    "collection_items",
-    "duplicate_hint_decisions",
-    "collection_operations",
-  ]) {
+  for (const table of backupTables) {
     if (!database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) {
       throw invalidBackup(`The backup database is missing table ${table}.`);
     }
   }
 }
+
+const backupTables = [
+  "collection_batches",
+  "source_products",
+  "collected_resources",
+  "collected_evidence",
+  "collection_items",
+  "duplicate_hint_decisions",
+  "collection_operations",
+] as const;
 
 function copyTable(source: DatabaseSync, destination: DatabaseSync, table: string) {
   const columns = source.prepare(`PRAGMA table_info(${table})`).all() as Array<{
@@ -250,7 +269,9 @@ function copyTable(source: DatabaseSync, destination: DatabaseSync, table: strin
 }
 
 function assertAssetPath(path: string) {
-  if (!/^assets\/[a-f0-9]{2}\/[a-f0-9]{64}$/.test(path)) {
+  const currentLayout = /^resources\/[a-f0-9-]+\/skc\/[A-Za-z0-9._-]+\/(?:images|videos)\/[a-f0-9]{64}\.(?:jpg|png|webp|mp4|webm)$/;
+  const currentEvidenceLayout = /^resources\/[a-f0-9-]+\/evidence\/[a-f0-9]{64}\.(?:html|json|bin)$/;
+  if (!currentLayout.test(path) && !currentEvidenceLayout.test(path)) {
     throw invalidBackup(`Unsafe asset path: ${path}`);
   }
 }

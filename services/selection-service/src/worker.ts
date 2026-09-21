@@ -1,0 +1,26 @@
+import { resolve } from "node:path";
+import { runWorkerProcess } from "@commerce/service-runtime";
+import { createCollectionServiceClient, createPublishingServiceClient } from "./collection-service-client.js";
+import { selectionServiceDefinition } from "./definition.js";
+import { createSelectionWorker } from "./worker-runtime.js";
+
+const collectionToken = process.env.COLLECTION_SERVICE_TOKEN;
+const publishingToken = process.env.PUBLISHING_SERVICE_TOKEN;
+if (!collectionToken || !publishingToken) {
+  throw new Error("COLLECTION_SERVICE_TOKEN and PUBLISHING_SERVICE_TOKEN are required.");
+}
+
+const worker = createSelectionWorker({
+  dataDir: resolve(process.env.SELECTION_DATA_DIR ?? "../../data/selection-service"),
+  collectionService: createCollectionServiceClient({
+    baseUrl: process.env.COLLECTION_SERVICE_URL ?? "http://127.0.0.1:4101",
+    token: collectionToken,
+  }),
+  publishingService: createPublishingServiceClient({
+    baseUrl: process.env.PUBLISHING_SERVICE_URL ?? "http://127.0.0.1:4102",
+    token: publishingToken,
+  }),
+  pollIntervalMs: 500,
+});
+
+await runWorkerProcess(selectionServiceDefinition.serviceName, worker);

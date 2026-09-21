@@ -6,6 +6,11 @@
 
 生成文件、本地凭据、依赖目录和临时文件不应提交到版本控制。本地 issue 资料放在 `.scratch/<feature-slug>/`。
 
+## 技术约束（不得擅自变更）
+
+- 运行数据库固定为 PostgreSQL 18 单实例，四个服务各用 `collection`、`selection`、`publishing`、`store` 四个逻辑库，连接串来自各自的 `*_DATABASE_URL`。用户已确认这一选择（见 `docs/adr/0019-use-postgresql-as-the-only-runtime-database.md`），不得更换数据库产品或回退到 SQLite；确需变更时先取得用户明确同意并新增 ADR。
+- `openServiceDatabase` 在缺少 `*_DATABASE_URL` 时的 SQLite 分支只服务单元测试和一次性历史数据迁移，不是可用的运行库。
+
 ## 构建、测试与开发命令
 
 - `npm run dev`：启动统一前端、两个微服务 API 和各自 worker。

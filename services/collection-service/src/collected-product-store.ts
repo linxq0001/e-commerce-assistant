@@ -1,0 +1,524 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { productMediaDir } from "@commerce/service-runtime";
+import type {
+  CapturedMediaCandidate,
+  CapturedProduct,
+  CapturedVideoCandidate,
+  SourcePlatform,
+} from "./browser-session.js";
+import type { PackageParameters } from "./package-parameters.js";
+import { recordCollectionOperation } from "./operation-log.js";
+
+export class CollectionValidationError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+export interface PersistCollectedProductInput {
+  itemId?: string;
+  platform: SourcePlatform;
+  submittedUrl: string;
+  parserVersion: string;
+  captured: CapturedProduct;
+  now: Date;
+  replaceSourceProductId?: string;
+}
+
+export interface CollectedProduct {
+  source: {
+    platform: SourcePlatform;
+    productId: string;
+    canonicalUrl: string;
+    submittedUrl: string;
+    parserVersion: string;
+    sourceCategory?: NonNullable<CapturedProduct["sourceCategory"]>;
+  };
+  standardCategoryId?: NonNullable<CapturedProduct["standardCategoryId"]>;
+  title: CapturedProduct["title"];
+  attributes: CapturedProduct["attributes"];
+  variants: {
+    axes: CapturedProduct["variants"]["axes"];
+    skus: Array<{
+      sourceSkuId: string;
+      enabled: boolean;
+      selections: CapturedProduct["variants"]["skus"][number]["selections"];
+      imageResourceIds: string[];
+      package?: PackageParameters;
+    }>;
+  };
+  purchasePrice: {
+    money: { amount: string; currency: string };
+    basis: "non_discounted_unit" | "highest_executable_unit";
+    observedAt: string;
+  } | null;
+  package?: PackageParameters;
+  qualityIssues: Array<{
+    code: "original_media_low_resolution";
+    severity: "warning";
+    message: string;
+    resourceId: string;
+  }>;
+  collectedAt: string;
+}
+
+interface StoredResource {
+  resourceId: string;
+  kind: "image" | "video";
+  role: CapturedMediaCandidate["role"] | null;
+  skcId: string | null;
+  sourceUrl: string;
+  resourceRef: string;
+  storagePath: string;
+  mimeType: string;
+  sha256: string;
+  byteSize: number;
+  width: number | null;
+  height: number | null;
+  candidateIndexes: number[];
+}
+
+interface StoredEvidence {
+  evidenceId: string;
+  kind: "html" | "json" | "network-response" | "binary";
+  sourceUrl: string;
+  evidenceRef: string;
+  storagePath: string;
+  mimeType: string;
+  sha256: string;
+  byteSize: number;
+}
+
+export function persistCollectedProduct(
+  database: DatabaseSync,
+  dataDir: string,
+  input: PersistCollectedProductInput,
+): { sourceProductId: string; duplicate: boolean } {
+  validateCapturedProduct(input.captured);
+  const existing = database.prepare(`
+    SELECT source_product_id AS sourceProductId
+    FROM source_products WHERE platform = ? AND platform_product_id = ?
+  `).get(input.platform, input.captured.productId) as
+    | { sourceProductId: string }
+    | undefined;
+  if (existing && !input.replaceSourceProductId) {
+    return { sourceProductId: existing.sourceProductId, duplicate: true };
+  }
+  if (input.replaceSourceProductId && existing?.sourceProductId !== input.replaceSourceProductId) {
+    throw new CollectionValidationError(
+      "corrective_collection_conflict",
+      "The collected product changed before recollection completed.",
+    );
+  }
+
+  const sourceProductId = input.replaceSourceProductId ?? randomUUID();
+  // 商品图片和视频落在媒体根目录；浏览器 Profile 等运行状态仍留在服务数据目录。
+  const mediaDir = productMediaDir(dataDir);
+  const images = selectOriginalImages(input.captured.mediaCandidates).map(
+    ({ media, candidateIndexes }, index) => storeImage(
+      mediaDir, sourceProductId, media, candidateIndexes, index,
+    ),
+  );
+  const videos = selectVideos(input.captured.videoCandidates ?? []).map(
+    (video, index) => storeVideo(mediaDir, sourceProductId, video, index),
+  );
+  const resources = [...images, ...videos];
+  const evidence = storeEvidence(mediaDir, sourceProductId, input.captured);
+  const timestamp = input.now.toISOString();
+  const imageIdByCandidateIndex = new Map<number, string>();
+  for (const image of images) {
+    for (const index of image.candidateIndexes) imageIdByCandidateIndex.set(index, image.resourceId);
+  }
+  const product: CollectedProduct = {
+    source: {
+      platform: input.platform,
+      productId: input.captured.productId,
+      canonicalUrl: input.captured.canonicalUrl,
+      submittedUrl: input.submittedUrl,
+      parserVersion: input.parserVersion,
+      ...(input.captured.sourceCategory ? { sourceCategory: input.captured.sourceCategory } : {}),
+    },
+    ...(input.captured.standardCategoryId
+      ? { standardCategoryId: input.captured.standardCategoryId }
+      : {}),
+    title: input.captured.title,
+    attributes: input.captured.attributes,
+    variants: {
+      axes: input.captured.variants.axes,
+      skus: input.captured.variants.skus.map((sku) => ({
+        sourceSkuId: sku.sourceSkuId,
+        enabled: sku.enabled,
+        selections: sku.selections,
+        ...(sku.package ? { package: sku.package } : {}),
+        imageResourceIds: sku.mediaCandidateIndexes
+          ? [...new Set(sku.mediaCandidateIndexes.flatMap(
+              (index) => imageIdByCandidateIndex.get(index) ?? [],
+            ))]
+          : [],
+      })),
+    },
+    purchasePrice: selectPurchasePrice(input.captured, timestamp),
+    ...(input.captured.package ? { package: input.captured.package } : {}),
+    qualityIssues: images.flatMap((image, index) =>
+      (image.width ?? 0) < 1_000 || (image.height ?? 0) < 1_000
+        ? [{
+            code: "original_media_low_resolution",
+            severity: "warning",
+            message: `Original image ${index + 1} is below target resolution requirements.`,
+            resourceId: image.resourceId,
+          }]
+        : []),
+    collectedAt: timestamp,
+  };
+  const previousPaths = input.replaceSourceProductId
+    ? (database.prepare(`
+        SELECT storage_path AS storagePath FROM collected_resources
+        WHERE source_product_id = ?
+        UNION ALL
+        SELECT storage_path AS storagePath FROM collected_evidence
+        WHERE source_product_id = ?
+      `).all(sourceProductId, sourceProductId) as Array<{ storagePath: string }>).map(({ storagePath }) => storagePath)
+    : [];
+
+  database.exec("BEGIN IMMEDIATE;");
+  try {
+    if (existing) {
+      database.prepare(`
+        UPDATE source_products SET
+          canonical_url = ?, submitted_url = ?, parser_version = ?,
+          source_category_json = ?, standard_category_id = ?,
+          title_language = ?, title_text = ?, attributes_json = ?,
+          variant_axes_json = ?, skus_json = ?, purchase_price_json = ?,
+          package_json = ?, quality_issues_json = ?, collected_at = ?, updated_at = ?
+        WHERE source_product_id = ?
+      `).run(...productValues(product), timestamp, sourceProductId);
+      database.prepare("DELETE FROM collected_resources WHERE source_product_id = ?")
+        .run(sourceProductId);
+      database.prepare("DELETE FROM collected_evidence WHERE source_product_id = ?")
+        .run(sourceProductId);
+    } else {
+      database.prepare(`
+        INSERT INTO source_products (
+          source_product_id, platform, platform_product_id, canonical_url,
+          submitted_url, parser_version, source_category_json,
+          standard_category_id, title_language, title_text, attributes_json,
+          variant_axes_json, skus_json, purchase_price_json,
+          package_json, quality_issues_json, collected_at, archived, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      `).run(
+        sourceProductId, input.platform, input.captured.productId,
+        ...productValues(product), timestamp, timestamp,
+      );
+    }
+    const insertResource = database.prepare(`
+      INSERT INTO collected_resources (
+        source_product_id, resource_id, kind, role, skc_id, source_url,
+        resource_ref, storage_path, mime_type, sha256, byte_size, width, height
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const resource of resources) {
+      insertResource.run(
+        sourceProductId, resource.resourceId, resource.kind, resource.role,
+        resource.skcId, resource.sourceUrl, resource.resourceRef,
+        resource.storagePath, resource.mimeType, resource.sha256,
+        resource.byteSize, resource.width, resource.height,
+      );
+    }
+    database.prepare(`
+      INSERT INTO collected_evidence (
+        source_product_id, evidence_id, kind, source_url, evidence_ref,
+        storage_path, mime_type, sha256, byte_size
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      sourceProductId, evidence.evidenceId, evidence.kind, evidence.sourceUrl,
+      evidence.evidenceRef, evidence.storagePath, evidence.mimeType,
+      evidence.sha256, evidence.byteSize,
+    );
+    if (input.itemId) {
+      database.prepare(`
+        UPDATE collection_items
+        SET platform_product_id = ?, canonical_url = ?, status = 'succeeded',
+          source_product_id = ?, error_code = NULL, error_detail = NULL,
+          updated_at = ? WHERE item_id = ?
+      `).run(
+        input.captured.productId, input.captured.canonicalUrl,
+        sourceProductId, timestamp, input.itemId,
+      );
+    }
+    database.exec("COMMIT;");
+  } catch (error) {
+    database.exec("ROLLBACK;");
+    throw error;
+  }
+
+  const currentPaths = new Set([
+    ...resources.map(({ storagePath }) => storagePath),
+    evidence.storagePath,
+  ]);
+  for (const storagePath of previousPaths) {
+    if (!currentPaths.has(storagePath)) rmSync(join(mediaDir, storagePath), { force: true });
+  }
+  recordCollectionOperation(
+    database,
+    existing ? "product_recollected" : "product_collected",
+    "source_product",
+    sourceProductId,
+    {
+      platform: input.platform,
+      productId: input.captured.productId,
+      imageCount: images.length,
+      videoCount: videos.length,
+    },
+    input.now,
+  );
+  return { sourceProductId, duplicate: false };
+}
+
+function productValues(product: CollectedProduct) {
+  return [
+    product.source.canonicalUrl,
+    product.source.submittedUrl,
+    product.source.parserVersion,
+    product.source.sourceCategory
+      ? JSON.stringify(product.source.sourceCategory)
+      : null,
+    product.standardCategoryId ?? null,
+    product.title.language,
+    product.title.text,
+    JSON.stringify(product.attributes),
+    JSON.stringify(product.variants.axes),
+    JSON.stringify(product.variants.skus),
+    product.purchasePrice ? JSON.stringify(product.purchasePrice) : null,
+    product.package ? JSON.stringify(product.package) : null,
+    JSON.stringify(product.qualityIssues),
+    product.collectedAt,
+  ];
+}
+
+export function readCollectedResource(dataDir: string, storagePath: string): Uint8Array {
+  return readFileSync(join(productMediaDir(dataDir), storagePath));
+}
+
+function validateCapturedProduct(captured: CapturedProduct): void {
+  if (!captured.title.text.trim()) {
+    throw new CollectionValidationError("source_title_missing", "The source title is required.");
+  }
+  if (!captured.variants.skus.some((sku) => sku.enabled && sku.sourceSkuId)) {
+    throw new CollectionValidationError(
+      "sellable_sku_missing",
+      "At least one identifiable sellable source SKU is required.",
+    );
+  }
+  if (!captured.mediaCandidates.some(
+    (media) => media.role === "main" && media.body.byteLength > 0,
+  )) {
+    throw new CollectionValidationError("main_media_missing", "A verifiable main image is required.");
+  }
+}
+
+function selectOriginalImages(candidates: CapturedMediaCandidate[]) {
+  const groups = new Map<string, {
+    media: CapturedMediaCandidate;
+    candidateIndexes: number[];
+  }>();
+  candidates.forEach((candidate, candidateIndex) => {
+    const groupKey = `${candidate.skcId ?? "unassigned"}:${sha256(candidate.body)}`;
+    const existing = groups.get(groupKey);
+    if (!existing) {
+      groups.set(groupKey, { media: candidate, candidateIndexes: [candidateIndex] });
+      return;
+    }
+    existing.candidateIndexes.push(candidateIndex);
+    const candidateIsMain = candidate.role === "main";
+    const existingIsMain = existing.media.role === "main";
+    if ((candidateIsMain && !existingIsMain) ||
+      candidate.width * candidate.height > existing.media.width * existing.media.height) {
+      existing.media = candidate;
+    }
+  });
+  return [...groups.values()].sort((left, right) =>
+    left.media.role === "main" ? -1 : right.media.role === "main" ? 1 : 0,
+  );
+}
+
+function selectVideos(videos: CapturedVideoCandidate[]): CapturedVideoCandidate[] {
+  return [...new Map(videos.map((video) => [
+    `${video.skcId ?? "unassigned"}:${sha256(video.body)}`,
+    video,
+  ])).values()];
+}
+
+function storeImage(
+  mediaDir: string,
+  sourceProductId: string,
+  media: CapturedMediaCandidate,
+  candidateIndexes: number[],
+  index: number,
+): StoredResource {
+  const extension = media.mimeType === "image/png"
+    ? "png"
+    : media.mimeType === "image/webp" ? "webp" : "jpg";
+  return storeResource(mediaDir, sourceProductId, {
+    resourceId: `image-${index + 1}`,
+    kind: "image",
+    role: media.role,
+    skcId: media.skcId ?? null,
+    sourceUrl: media.url,
+    mimeType: media.mimeType,
+    body: media.body,
+    extension,
+    width: media.width,
+    height: media.height,
+    candidateIndexes,
+  });
+}
+
+function storeVideo(
+  mediaDir: string,
+  sourceProductId: string,
+  video: CapturedVideoCandidate,
+  index: number,
+): StoredResource {
+  return storeResource(mediaDir, sourceProductId, {
+    resourceId: `video-${index + 1}`,
+    kind: "video",
+    role: null,
+    skcId: video.skcId ?? null,
+    sourceUrl: video.url,
+    mimeType: video.mimeType,
+    body: video.body,
+    extension: video.mimeType === "video/webm" ? "webm" : "mp4",
+    width: null,
+    height: null,
+    candidateIndexes: [],
+  });
+}
+
+function storeEvidence(
+  mediaDir: string,
+  sourceProductId: string,
+  captured: CapturedProduct,
+): StoredEvidence {
+  const hash = sha256(captured.rawEvidence);
+  const extension = evidenceExtension(captured.rawEvidenceExtension);
+  const evidenceRef = `evidence/${hash}.${extension}`;
+  const storagePath = `resources/${sourceProductId}/${evidenceRef}`;
+  const finalPath = join(mediaDir, storagePath);
+  if (!existsSync(finalPath)) {
+    mkdirSync(dirname(finalPath), { recursive: true });
+    // 暂存目录与最终文件必须同一卷，rename 才是原子的；媒体根目录搬到别的磁盘时也成立。
+    const temporaryPath = join(mediaDir, "staging", randomUUID());
+    mkdirSync(dirname(temporaryPath), { recursive: true });
+    writeFileSync(temporaryPath, captured.rawEvidence);
+    try {
+      renameSync(temporaryPath, finalPath);
+    } catch (error) {
+      rmSync(temporaryPath, { force: true });
+      if (!existsSync(finalPath)) throw error;
+    }
+  }
+  return {
+    evidenceId: "evidence-1",
+    kind: captured.rawEvidenceKind ?? "binary",
+    sourceUrl: captured.canonicalUrl,
+    evidenceRef,
+    storagePath,
+    mimeType: captured.rawEvidenceMimeType ?? "application/octet-stream",
+    sha256: hash,
+    byteSize: captured.rawEvidence.byteLength,
+  };
+}
+
+function evidenceExtension(extension: string | undefined): string {
+  return extension && /^(?:html|json|bin)$/i.test(extension) ? extension.toLowerCase() : "bin";
+}
+
+function storeResource(
+  mediaDir: string,
+  sourceProductId: string,
+  input: {
+    resourceId: string;
+    kind: "image" | "video";
+    role: CapturedMediaCandidate["role"] | null;
+    skcId: string | null;
+    sourceUrl: string;
+    mimeType: string;
+    body: Uint8Array;
+    extension: string;
+    width: number | null;
+    height: number | null;
+    candidateIndexes: number[];
+  },
+): StoredResource {
+  const hash = sha256(input.body);
+  const skc = skcDirectory(input.skcId);
+  const resourceRef = `skc/${skc}/${input.kind === "image" ? "images" : "videos"}/${hash}.${input.extension}`;
+  const storagePath = `resources/${sourceProductId}/${resourceRef}`;
+  const finalPath = join(mediaDir, storagePath);
+  if (!existsSync(finalPath)) {
+    mkdirSync(dirname(finalPath), { recursive: true });
+    const temporaryPath = join(mediaDir, "staging", randomUUID());
+    mkdirSync(dirname(temporaryPath), { recursive: true });
+    writeFileSync(temporaryPath, input.body);
+    try {
+      renameSync(temporaryPath, finalPath);
+    } catch (error) {
+      rmSync(temporaryPath, { force: true });
+      if (!existsSync(finalPath)) throw error;
+    }
+  }
+  return {
+    resourceId: input.resourceId,
+    kind: input.kind,
+    role: input.role,
+    skcId: input.skcId,
+    sourceUrl: input.sourceUrl,
+    resourceRef,
+    storagePath,
+    mimeType: input.mimeType,
+    sha256: hash,
+    byteSize: input.body.byteLength,
+    width: input.width,
+    height: input.height,
+    candidateIndexes: input.candidateIndexes,
+  };
+}
+
+function skcDirectory(skcId: string | null): string {
+  if (!skcId?.trim()) return "unassigned";
+  const safe = skcId.trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  if (safe && safe === skcId.trim() && safe.length <= 80) return safe;
+  return `${safe.slice(0, 60) || "skc"}-${sha256(new TextEncoder().encode(skcId)).slice(0, 10)}`;
+}
+
+function selectPurchasePrice(
+  captured: CapturedProduct,
+  observedAt: string,
+): CollectedProduct["purchasePrice"] {
+  const executable = captured.priceCandidates.filter((candidate) => candidate.executable);
+  const nonDiscounted = executable.filter((candidate) => candidate.discounted === false);
+  const candidates = nonDiscounted.length ? nonDiscounted : executable;
+  if (!candidates.length) return null;
+  const selected = candidates.reduce((highest, candidate) =>
+    Number(candidate.amount) > Number(highest.amount) ? candidate : highest,
+  );
+  return {
+    money: { amount: selected.amount, currency: selected.currency },
+    basis: nonDiscounted.length ? "non_discounted_unit" : "highest_executable_unit",
+    observedAt,
+  };
+}
+
+function sha256(value: Uint8Array): string {
+  return createHash("sha256").update(value).digest("hex");
+}

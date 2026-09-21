@@ -52,6 +52,15 @@ export const navigationGroups: NavigationGroup[] = [
       { href: "/settings", label: "应用设置", shortLabel: "设" },
     ],
   },
+  {
+    label: "结算",
+    items: [{
+      href: "/orders",
+      label: "订单收益",
+      shortLabel: "收",
+      matches: (pathname) => pathname === "/orders" || pathname.startsWith("/orders/"),
+    }],
+  },
 ];
 
 export function isNavigationItemActive(

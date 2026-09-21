@@ -1,6 +1,8 @@
 import { join } from "node:path";
 import { launchPersistentContext } from "cloakbrowser";
 import type { BrowserContext } from "playwright-core";
+import type { PackageParameters } from "./package-parameters.js";
+import type { StandardCategoryId } from "./standard-categories.js";
 
 export const sourcePlatforms = ["1688", "shein", "aliexpress"] as const;
 export type SourcePlatform = (typeof sourcePlatforms)[number];
@@ -21,6 +23,14 @@ export interface CapturedMediaCandidate {
   mimeType: "image/jpeg" | "image/png" | "image/webp";
   body: Uint8Array;
   logicalId?: string;
+  skcId?: string;
+}
+
+export interface CapturedVideoCandidate {
+  url: string;
+  mimeType: "video/mp4" | "video/webm";
+  body: Uint8Array;
+  skcId?: string;
 }
 
 export interface CapturedProduct {
@@ -28,11 +38,7 @@ export interface CapturedProduct {
   canonicalUrl: string;
   title: { language: string; text: string };
   sourceCategory?: { id?: string | null; name: string; path: string[] };
-  standardCategoryId?:
-    | "adult-fashion-jewelry.necklace"
-    | "adult-fashion-jewelry.earring"
-    | "adult-fashion-jewelry.bracelet"
-    | "adult-fashion-jewelry.ring";
+  standardCategoryId?: StandardCategoryId;
   attributes: Array<{
     attributeId?: string | null;
     name: string;
@@ -42,12 +48,14 @@ export interface CapturedProduct {
   variants: {
     axes: Array<{
       code: string;
+      name?: string;
       values: Array<{ valueId: string; label: string }>;
     }>;
     skus: Array<{
       sourceSkuId: string;
       enabled: boolean;
       selections: Array<{ axisCode: string; valueId: string }>;
+      package?: PackageParameters;
       mediaCandidateIndexes?: number[];
     }>;
   };
@@ -57,7 +65,9 @@ export interface CapturedProduct {
     executable: boolean;
     discounted?: boolean;
   }>;
+  package?: PackageParameters;
   mediaCandidates: CapturedMediaCandidate[];
+  videoCandidates?: CapturedVideoCandidate[];
   rawEvidence: Uint8Array;
   rawEvidenceKind?: "html" | "json" | "network-response";
   rawEvidenceMimeType?: string;
@@ -72,7 +82,10 @@ export interface DiscoveredProducts {
 export interface CollectionSourceAdapter {
   readonly platform: SourcePlatform;
   readonly parserVersion?: string;
-  connect(context: BrowserContext): Promise<"connected" | "needs_login">;
+  connect(
+    context: BrowserContext,
+    options?: { waitForLogin?: boolean; recoveryUrl?: string },
+  ): Promise<"connected" | "needs_login">;
   captureProduct(context: BrowserContext, url: string): Promise<CapturedProduct>;
   discoverProducts(
     context: BrowserContext,
@@ -82,7 +95,10 @@ export interface CollectionSourceAdapter {
 }
 
 export class SourceLoginRequiredError extends Error {
-  constructor(readonly platform: SourcePlatform) {
+  constructor(
+    readonly platform: SourcePlatform,
+    readonly recoveryUrl?: string,
+  ) {
     super(`The ${platform} collection connection needs login.`);
   }
 }
@@ -90,15 +106,22 @@ export class SourceLoginRequiredError extends Error {
 export const pinnedCloakBrowser = {
   wrapperVersion: "0.5.8",
   playwrightCoreVersion: "1.62.1",
-  chromiumVersion: "146.0.7680.177.5",
+  chromiumVersion: "145.0.7632.109.2",
 } as const;
+
+const profileFingerprintSeeds: Record<SourcePlatform, string> = {
+  "1688": "168801",
+  shein: "539112",
+  aliexpress: "746203",
+};
 
 export function createCloakBrowserSessionBoundary(): BrowserSessionBoundary {
   return {
-    openPersistentContext: ({ profileDirectory, visible }) =>
+    openPersistentContext: ({ platform, profileDirectory, visible }) =>
       launchPersistentContext({
         userDataDir: profileDirectory,
         headless: !visible,
+        args: [`--fingerprint=${profileFingerprintSeeds[platform]}`],
         browserVersion: pinnedCloakBrowser.chromiumVersion,
         releaseChannel: "stable",
         humanize: true,

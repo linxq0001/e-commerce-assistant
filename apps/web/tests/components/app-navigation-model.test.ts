@@ -18,9 +18,10 @@ describe("app navigation model", () => {
       "/shared-products",
     "/publishing",
     "/publishing/history",
-    "/publishing/drafts",
+      "/publishing/drafts",
       "/stores",
       "/settings",
+      "/orders",
     ]);
   });
 

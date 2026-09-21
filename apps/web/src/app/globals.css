@@ -2,10 +2,24 @@
 
 :root {
   color-scheme: light;
-  --background: #f5f5f4;
-  --foreground: #1c1917;
-  --accent: #b45309;
-  --radius: 0.75rem;
+  --background: #f9f0ed;
+  --foreground: #351b35;
+  --accent: #c24b61;
+  --radius: 1.6rem;
+  --garden-plum: #351b35;
+  --garden-rose: #c24b61;
+  --garden-rose-hover: #a93750;
+  --garden-cream: #fff0e7;
+  --garden-peach: #ffc8b4;
+  --garden-lilac: #efd6d5;
+  --garden-muted: #835c71;
+  --garden-leaf: #b9d59f;
+  --garden-leaf-ink: #244332;
+  --garden-border: #e2cfd0;
+  --garden-border-strong: #cbaeb5;
+  --garden-surface: #fffaf7;
+  --garden-font-display: Iowan_Old_Style, "Songti SC", Songti_SC, serif;
+  --garden-panel-shadow: 0 18px 45px -35px rgb(53 27 53 / 35%);
 }
 
 * {
@@ -17,6 +31,7 @@ html {
 }
 
 body {
+  --garden-font-mono: var(--font-geist-mono, ui-monospace), monospace;
   margin: 0;
   background: var(--background);
   color: var(--foreground);
@@ -30,23 +45,113 @@ a {
 }
 
 ::selection {
-  background: #fcd34d;
-  color: #1c1917;
+  background: var(--garden-peach);
+  color: var(--garden-plum);
 }
 
-@keyframes import-lustre-float {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-12px); }
+/* Keep legacy utility markup on the selection surfaces inside the chosen
+   商品花园 palette until those components are naturally rewritten. */
+.garden-page .bg-stone-100 { background-color: var(--background); }
+.garden-page .bg-stone-200 { background-color: var(--garden-lilac); }
+.garden-page .bg-stone-50 { background-color: #fffaf7; }
+.garden-page .bg-stone-900 { background-color: var(--garden-plum); }
+.garden-page .bg-amber-50 { background-color: var(--garden-cream); }
+.garden-page .bg-amber-700 { background-color: var(--garden-rose); }
+.garden-page .border-stone-200 { border-color: var(--garden-border); }
+.garden-page .border-stone-300 { border-color: #cbaeb5; }
+.garden-page .border-amber-200 { border-color: #f0c3c7; }
+.garden-page .border-amber-400,
+.garden-page .border-amber-500 { border-color: var(--garden-rose); }
+.garden-page .text-stone-950,
+.garden-page .text-stone-900 { color: var(--garden-plum); }
+.garden-page .text-stone-800 { color: #4b2c4b; }
+.garden-page .text-stone-700 { color: #5d3a5a; }
+.garden-page .text-stone-600,
+.garden-page .text-stone-500 { color: var(--garden-muted); }
+.garden-page .text-stone-400 { color: #a28498; }
+.garden-page .text-stone-50 { color: var(--garden-cream); }
+.garden-page .text-amber-950,
+.garden-page .text-amber-900 { color: #7b283a; }
+.garden-page .text-amber-800,
+.garden-page .text-amber-700 { color: #9a3d58; }
+.garden-page .hover\:bg-stone-100:hover { background-color: var(--garden-cream); }
+.garden-page .hover\:bg-stone-800:hover { background-color: #4b2c4b; }
+.garden-page .hover\:bg-amber-50:hover { background-color: var(--garden-cream); }
+.garden-page .hover\:bg-amber-800:hover { background-color: var(--garden-rose-hover); }
+.garden-page .hover\:border-amber-500:hover { border-color: var(--garden-rose); }
+.garden-page .focus\:border-amber-600:focus { border-color: var(--garden-rose); }
+.garden-page .focus\:ring-amber-200:focus { --tw-ring-color: rgb(255 200 180 / 0.65); }
+.garden-page .accent-amber-700 { accent-color: var(--garden-rose); }
+.garden-page .decoration-amber-300 { text-decoration-color: var(--garden-peach); }
+.selection-table-scroll {
+  scrollbar-color: #cbaeb5 #fffaf7;
+  scrollbar-gutter: stable;
+}
+.selection-editor-drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  margin: 0;
+  width: 440px;
+  max-width: 100vw;
+  height: 100dvh;
+  max-height: 100dvh;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid #e2cfd0;
+  background: #fffaf7;
+  color: #351b35;
+}
+.selection-editor-drawer[open] { display: flex; flex-direction: column; }
+.selection-editor-drawer::backdrop { background: rgb(53 27 53 / 12%); }
+.selection-editor-drawer > header,
+.selection-editor-drawer > footer { flex-shrink: 0; }
+.selection-editor-content { flex: 1; min-height: 0; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 20px; }
+.selection-editor-content > section { border: 0; border-radius: 0; padding: 0; background: transparent; }
+.selection-editor-content > section + section { padding-top: 16px; border-top: 1px solid #e2cfd0; }
+.selection-editor-content section { overflow-wrap: anywhere; }
+.selection-editor-content .selected-product-pricing-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.selection-editor-content details > div { grid-template-columns: minmax(0, 1fr); }
+.selection-editor-content input[type="number"] {
+  height: 36px;
+  min-height: 36px;
+  min-width: 0;
+  line-height: 1.25;
+  appearance: textfield;
+}
+.selection-editor-content input[type="number"]::-webkit-inner-spin-button,
+.selection-editor-content input[type="number"]::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+.garden-page .rounded-xl { border-radius: 1.6rem; }
+.garden-page .rounded-lg { border-radius: 1.25rem; }
+.garden-page h1,
+.garden-heading {
+  font-family: var(--garden-font-display);
+  letter-spacing: -0.05em;
 }
 
-@keyframes import-lustre-petal {
-  0% { transform: rotate(45deg) scale(0.9); opacity: 0; }
-  100% { transform: rotate(45deg) scale(1); opacity: 1; }
+.garden-caption {
+  font-family: var(--garden-font-mono);
+  font-size: 0.75rem;
+  line-height: 1.5;
 }
 
-.import-lustre-orb { animation: import-lustre-float 7s ease-in-out infinite; }
-.import-lustre-petal { animation: import-lustre-petal 700ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
-
-@media (prefers-reduced-motion: reduce) {
-  .import-lustre-orb, .import-lustre-petal { animation: none; }
+.garden-store-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(48rem, calc(100vw - 2rem));
+  max-width: none;
+  max-height: calc(100dvh - 2rem);
+  padding: 0;
+  border: 1px solid var(--garden-border);
+  border-radius: var(--radius);
+  background: var(--garden-surface);
+  color: var(--garden-plum);
+  box-shadow: var(--garden-panel-shadow);
 }
+.garden-store-dialog[open] { display: flex; flex-direction: column; }
+.garden-store-dialog > header,
+.garden-store-dialog footer { flex-shrink: 0; }
+.garden-store-dialog::backdrop { background: rgb(53 27 53 / 40%); }

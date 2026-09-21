@@ -38,12 +38,17 @@ describe("publication history", () => {
     expect(listed.items.slice(1).map((item) => item.historyId))
       .toEqual([attempts[1]!.attemptId, attempts[0]!.attemptId]);
     expect(listed.items.find((item) => item.storeId === first.storeId)).toMatchObject({
+      sourceProductId: "collected-product-history-a",
+      imageResourceRef: "skc/default/images/classic-necklace.jpg",
       productCode: "source-history-a",
       title: "Classic necklace",
       platform: "aliexpress-global",
       storeName: "store-history-a",
       result: "published",
       platformProductId: "p-1",
+      failureReason: null,
+      startedAt: expect.any(String),
+      finishedAt: expect.any(String),
     });
     expect(listed.items.find((item) => item.storeId === secondStore)).toMatchObject({
       storeName: "store-history-b",
@@ -289,13 +294,18 @@ async function completePublication(
 
 interface HistoryItem {
   historyId: string;
+  sourceProductId: string;
+  imageResourceRef: string | null;
   productCode: string | null;
   title: string | null;
   platform: string;
   storeId: string;
   storeName: string;
   result: string;
+  failureReason: string | null;
   platformProductId: string | null;
+  startedAt: string;
+  finishedAt: string | null;
   submittedAt: string | null;
   lastSyncedAt: string | null;
   deletable: boolean;

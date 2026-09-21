@@ -4,16 +4,28 @@ const collectionServiceFetch = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/collection-service-client", () => ({ collectionServiceFetch }));
 
 import { GET as downloadBackup } from "../../src/app/api/collection/backups/route.js";
-import { POST as createBatch } from "../../src/app/api/collection/batches/route.js";
+import { GET as listBatches, POST as createBatch } from "../../src/app/api/collection/batches/route.js";
 import { POST as cancelItem } from "../../src/app/api/collection/items/[itemId]/cancel/route.js";
-import { POST as confirmCategory } from "../../src/app/api/collection/items/[itemId]/standard-category/route.js";
 import { POST as decideHint } from "../../src/app/api/collection/duplicate-hints/[hintId]/route.js";
 import { POST as restoreBackup } from "../../src/app/api/collection/restores/route.js";
-import { POST as createCorrection } from "../../src/app/api/collection/shared-products/[sourceProductId]/corrections/route.js";
+import { POST as deleteSharedProducts } from "../../src/app/api/collection/shared-products/delete/route.js";
 
 beforeEach(() => collectionServiceFetch.mockReset());
 
 describe("collection web route handlers", () => {
+  test("proxies bounded batch progress requests to the collection service", async () => {
+    collectionServiceFetch.mockResolvedValue(new Response(JSON.stringify({ items: [] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    }));
+
+    const response = await listBatches(new Request("http://web.local/api/collection/batches?limit=999"));
+
+    expect(collectionServiceFetch).toHaveBeenCalledWith("/v1/collection-batches?limit=100");
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ items: [] });
+  });
+
   test("converts the multiline batch form and supplies an idempotency key", async () => {
     collectionServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
     const form = new FormData();
@@ -98,16 +110,45 @@ describe("collection web route handlers", () => {
     expect(response.headers.get("location")).toContain("notice=");
   });
 
+  test("deletes the selected shared products and returns to the filtered pool", async () => {
+    collectionServiceFetch.mockResolvedValue(new Response(
+      JSON.stringify({ deleted: ["product-1", "product-2"], missing: [] }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    ));
+    const form = new FormData();
+    form.append("sourceProductId", "product-1");
+    form.append("sourceProductId", "product-1");
+    form.append("sourceProductId", "product-2");
+    form.set("returnSearch", "platform=1688&page=2");
+
+    const response = await deleteSharedProducts(new Request(
+      "http://web.local/api/collection/shared-products/delete",
+      { method: "POST", body: form },
+    ));
+
+    expect(collectionServiceFetch).toHaveBeenCalledWith("/v1/shared-products/delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sourceProductIds: ["product-1", "product-2"] }),
+    });
+    expect(response.status).toBe(303);
+    expect(decodeURIComponent(response.headers.get("location")!.replaceAll("+", " ")))
+      .toContain("/shared-products?platform=1688&page=2&notice=已删除 2 件商品");
+  });
+
+  test("rejects a shared product deletion without a selection", async () => {
+    const response = await deleteSharedProducts(new Request(
+      "http://web.local/api/collection/shared-products/delete",
+      { method: "POST", body: new FormData() },
+    ));
+
+    expect(collectionServiceFetch).not.toHaveBeenCalled();
+    expect(response.status).toBe(303);
+    expect(decodeURIComponent(response.headers.get("location")!.replaceAll("+", " ")))
+      .toContain("error=请选择要删除的商品。");
+  });
+
   test.each([
-    {
-      name: "category confirmation",
-      handler: confirmCategory,
-      field: "standardCategoryId",
-      value: "adult-fashion-jewelry.necklace",
-      path: "/v1/collection-items/item-1/standard-category",
-      params: { itemId: "item-1" },
-      body: { standardCategoryId: "adult-fashion-jewelry.necklace" },
-    },
     {
       name: "duplicate decision",
       handler: decideHint,
@@ -131,7 +172,7 @@ describe("collection web route handlers", () => {
 
     await handler(
       new Request(`http://web.local${path}`, { method: "POST", body: form }),
-      { params: Promise.resolve(params as { itemId: string } & { hintId: string }) },
+      { params: Promise.resolve(params as { hintId: string }) },
     );
 
     expect(collectionServiceFetch).toHaveBeenCalledWith(path, {
@@ -141,29 +182,4 @@ describe("collection web route handlers", () => {
     });
   });
 
-  test("maps a correction reason and supplies a unique idempotency key", async () => {
-    collectionServiceFetch.mockResolvedValue(new Response("{}", { status: 202 }));
-    const form = new FormData();
-    form.set("reason", "Parser selected an outdated title");
-
-    await createCorrection(
-      new Request("http://web.local/api/collection/shared-products/product-1/corrections", {
-        method: "POST",
-        body: form,
-      }),
-      { params: Promise.resolve({ sourceProductId: "product-1" }) },
-    );
-
-    expect(collectionServiceFetch).toHaveBeenCalledWith(
-      "/v1/shared-products/product-1/corrections",
-      expect.objectContaining({
-        method: "POST",
-        headers: expect.objectContaining({
-          "content-type": "application/json",
-          "idempotency-key": expect.any(String),
-        }),
-        body: JSON.stringify({ reason: "Parser selected an outdated title" }),
-      }),
-    );
-  });
 });
