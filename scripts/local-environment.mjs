@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-// 四个服务各自的 PostgreSQL 逻辑库。服务在缺少连接串时会静默回落到
+// 各服务使用独立 PostgreSQL 逻辑库。服务在缺少连接串时会静默回落到
 // data/ 下的历史 SQLite 文件（停留在 2026-09-10 迁移前的数据），
 // 所以启动脚本必须要求这些变量显式存在。
 const databaseUrlVariables = [
@@ -10,6 +10,7 @@ const databaseUrlVariables = [
   "PUBLISHING_SERVICE_DATABASE_URL",
   "STORE_SERVICE_DATABASE_URL",
   "SETTLEMENT_SERVICE_DATABASE_URL",
+  "MAINTENANCE_SERVICE_DATABASE_URL",
 ];
 
 export function loadLocalEnvEnvironment() {

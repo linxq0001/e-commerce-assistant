@@ -50,6 +50,7 @@ export const navigationGroups: NavigationGroup[] = [
           pathname === "/publishing/drafts" || pathname === "/publishing/platform-products" || isPlatformProductEditPage(pathname, search),
       },
       { href: "/stores", label: "店铺管理", shortLabel: "店" },
+      { href: "/maintenance/cn46", label: "补齐 CN46", shortLabel: "码" },
       { href: "/settings", label: "应用设置", shortLabel: "设" },
     ],
   },

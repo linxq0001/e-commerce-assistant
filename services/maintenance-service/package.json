@@ -1,0 +1,16 @@
+{
+  "name": "@commerce/maintenance-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "node dist/main.js",
+    "build": "tsup --config tsup.config.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "migrate": "tsx src/migrate.ts"
+  },
+  "dependencies": {
+    "@commerce/service-runtime": "*"
+  }
+}

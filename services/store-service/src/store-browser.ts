@@ -130,6 +130,73 @@ export interface PlatformPublicationObservation {
   identity?: BrowserExecutionIdentity;
 }
 
+export interface OnlineProductSummary {
+  spu: string;
+  itemCode: string;
+  title?: string;
+}
+
+export interface OnlineProductList {
+  expectedCount: number;
+  scannedAt: string;
+  items: OnlineProductSummary[];
+}
+
+export interface PackageValue {
+  weightGrams: number;
+  dimensionsCm: { length: number; width: number; height: number };
+  unit: "cm";
+}
+
+export interface OnlineProductSnapshot {
+  spu: string;
+  itemCode: string;
+  productStatus: "online" | "reviewing" | "offline";
+  sizes: string[];
+  colors: Array<{
+    color: string;
+    skc: string;
+    status: "online" | "offline";
+    cn32?: {
+      price?: string;
+      package?: Partial<PackageValue> & {
+        dimensionsCm?: Partial<PackageValue["dimensionsCm"]>;
+      };
+      warehouses?: Array<{ name: string; inventory: number }>;
+    };
+  }>;
+}
+
+export interface Cn46BackfillPlan {
+  spu: string;
+  itemCode: string;
+  sourceSize: "CN32";
+  targetSize: "CN46";
+  colors: Array<{
+    color: string;
+    skc: string;
+    price: string;
+    package: PackageValue;
+    warehouse: { name: string; inventory: 1 };
+  }>;
+}
+
+export interface Cn46Verification {
+  productStatus: "online" | "reviewing" | "offline";
+  colors: Array<{
+    color: string;
+    skc?: string;
+    price?: string;
+    package?: Array<string | number | undefined>;
+    warehouse?: { name: string; inventory?: string | number };
+  }>;
+}
+
+export type MaintenanceSubmissionResult = (
+  | { state: "succeeded" | "reviewing"; reason?: string }
+  | { state: "failed" | "result_unknown"; reason: string }
+) & { verification?: Cn46Verification };
+
 export const sheinSellerLoginUrl = "https://sso.geiwohuo.com/#/login";
 const sheinSellerHomeUrl = "https://www.geiwohuo.com/#/oversea-home";
 
@@ -160,6 +227,14 @@ export interface ManagedStoreBrowser {
     categoryLabel?: string;
   }): Promise<StorePlatformRuleSet>;
   readCategories?(input: StoreBrowserInput): Promise<StoreCategoryCatalog>;
+  listOnlineProducts?(input: StoreBrowserInput): Promise<OnlineProductList>;
+  readOnlineProduct?(input: StoreBrowserInput & {
+    spu: string;
+    itemCode: string;
+  }): Promise<OnlineProductSnapshot>;
+  submitCn46Backfill?(input: StoreBrowserInput & {
+    plan: Cn46BackfillPlan;
+  }): Promise<MaintenanceSubmissionResult>;
   fillAndVerify?(input: StoreBrowserInput & {
     attemptId: string;
     categoryId: string;

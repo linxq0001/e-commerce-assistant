@@ -16,11 +16,13 @@ const environment = {
   SELECTION_SERVICE_TOKEN: secret("SELECTION_SERVICE_TOKEN"),
   STORE_SERVICE_TOKEN: secret("STORE_SERVICE_TOKEN"),
   SETTLEMENT_SERVICE_TOKEN: secret("SETTLEMENT_SERVICE_TOKEN"),
+  MAINTENANCE_SERVICE_TOKEN: secret("MAINTENANCE_SERVICE_TOKEN"),
   COLLECTION_SERVICE_URL: process.env.COLLECTION_SERVICE_URL ?? "http://127.0.0.1:4101",
   PUBLISHING_SERVICE_URL: process.env.PUBLISHING_SERVICE_URL ?? "http://127.0.0.1:4102",
   SELECTION_SERVICE_URL: process.env.SELECTION_SERVICE_URL ?? "http://127.0.0.1:4103",
   STORE_SERVICE_URL: process.env.STORE_SERVICE_URL ?? "http://127.0.0.1:4104",
   SETTLEMENT_SERVICE_URL: process.env.SETTLEMENT_SERVICE_URL ?? "http://127.0.0.1:4105",
+  MAINTENANCE_SERVICE_URL: process.env.MAINTENANCE_SERVICE_URL ?? "http://127.0.0.1:4106",
   COLLECTION_DATA_DIR: resolve(
     process.env.COLLECTION_DATA_DIR ?? localEnvironment.COLLECTION_DATA_DIR ?? "data/collection-service-v2",
   ),
@@ -30,6 +32,7 @@ const environment = {
   SELECTION_DATA_DIR: resolve(process.env.SELECTION_DATA_DIR ?? "data/selection-service"),
   STORE_DATA_DIR: resolve(process.env.STORE_DATA_DIR ?? "data/store-service"),
   SETTLEMENT_DATA_DIR: resolve(process.env.SETTLEMENT_DATA_DIR ?? "data/settlement-service"),
+  MAINTENANCE_DATA_DIR: resolve(process.env.MAINTENANCE_DATA_DIR ?? "data/maintenance-service"),
 };
 
 requireDatabaseUrls(environment);
@@ -43,6 +46,7 @@ const commands = [
   ["services/publishing-service/dist/main.js"],
   ["services/publishing-service/dist/worker.js"],
   ["services/settlement-service/dist/main.js"],
+  ["services/maintenance-service/dist/main.js"],
   [
     "node_modules/next/dist/bin/next",
     "start",

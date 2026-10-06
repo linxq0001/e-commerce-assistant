@@ -3,6 +3,7 @@ import { sendJson, sendProblem, type LocalServiceExtension } from "@commerce/ser
 import type {
   BrowserActionResult,
   BrowserProvider,
+  Cn46BackfillPlan,
   StoreAdapter,
   StoreAdapters,
 } from "./store-browser.js";
@@ -103,6 +104,9 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
       paths["/v1/stores/{storeId}/browser-bindings/ziniao"] = { put: { operationId: "bindZiniaoStore", responses: { "200": { description: "Ziniao binding saved" } } } };
       paths["/v1/stores/{storeId}/rules"] = { post: { operationId: "readStoreRules", responses: { "200": { description: "Platform rules" } } } };
       paths["/v1/stores/{storeId}/category-catalog"] = { post: { operationId: "readStoreCategoryCatalog", responses: { "200": { description: "Platform category catalog" } } } };
+      paths["/v1/stores/{storeId}/maintenance/online-products"] = { post: { operationId: "listOnlineProducts", responses: { "200": { description: "Online products" } } } };
+      paths["/v1/stores/{storeId}/maintenance/online-products/{spu}"] = { post: { operationId: "readOnlineProduct", responses: { "200": { description: "Online product state" } } } };
+      paths["/v1/stores/{storeId}/maintenance/online-products/{spu}/cn46"] = { post: { operationId: "submitCn46Backfill", responses: { "200": { description: "CN46 maintenance result" } } } };
       paths["/v1/stores/{storeId}/publication-form"] = { post: { operationId: "fillStorePublicationForm", responses: { "200": { description: "Form result" } } } };
       paths["/v1/stores/{storeId}/publication-steps/{step}"] = { post: { operationId: "runStorePublicationStep", responses: { "200": { description: "Publication step result" } } } };
       paths["/v1/stores/{storeId}/publication-submit"] = { post: { operationId: "submitStorePublication", responses: { "200": { description: "Submission result" } } } };
@@ -343,6 +347,44 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           if (!adapter.readCategories) throw unsupportedBrowserAction();
           sendJson(response, 200, await lanes.run(store.storeId, () => adapter.readCategories!(input)));
+          return true;
+        }
+        const onlineProducts = /^\/v1\/stores\/([^/]+)\/maintenance\/online-products$/.exec(url.pathname);
+        if (request.method === "POST" && onlineProducts) {
+          const store = await getStore(database, decodeURIComponent(onlineProducts[1]!));
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
+          if (!adapter.listOnlineProducts) throw unsupportedBrowserAction();
+          sendJson(response, 200, await lanes.run(
+            store.storeId,
+            () => adapter.listOnlineProducts!(input),
+          ));
+          return true;
+        }
+        const onlineProduct = /^\/v1\/stores\/([^/]+)\/maintenance\/online-products\/([^/]+)$/.exec(url.pathname);
+        if (request.method === "POST" && onlineProduct) {
+          const store = await getStore(database, decodeURIComponent(onlineProduct[1]!));
+          const spu = nonEmptyRouteValue(onlineProduct[2], "SPU");
+          const body = await readJson(request) as { itemCode?: unknown };
+          const itemCode = nonEmptyString(body.itemCode, "Item code");
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
+          if (!adapter.readOnlineProduct) throw unsupportedBrowserAction();
+          sendJson(response, 200, await lanes.run(
+            store.storeId,
+            () => adapter.readOnlineProduct!({ ...input, spu, itemCode }),
+          ));
+          return true;
+        }
+        const cn46Backfill = /^\/v1\/stores\/([^/]+)\/maintenance\/online-products\/([^/]+)\/cn46$/.exec(url.pathname);
+        if (request.method === "POST" && cn46Backfill) {
+          const store = await getStore(database, decodeURIComponent(cn46Backfill[1]!));
+          const spu = nonEmptyRouteValue(cn46Backfill[2], "SPU");
+          const plan = parseCn46BackfillPlan(await readJson(request), spu);
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
+          if (!adapter.submitCn46Backfill) throw unsupportedBrowserAction();
+          sendJson(response, 200, await lanes.run(
+            store.storeId,
+            () => adapter.submitCn46Backfill!({ ...input, plan }),
+          ));
           return true;
         }
         const publicationStep = /^\/v1\/stores\/([^/]+)\/publication-steps\/([^/]+)$/.exec(url.pathname);
@@ -677,4 +719,73 @@ function problem(
     retryable,
     ...details,
   };
+}
+
+function nonEmptyRouteValue(value: string | undefined, label: string): string {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(value ?? "");
+  } catch {
+    throw new StoreRequestError("invalid_request", `${label} is invalid.`, 400);
+  }
+  return nonEmptyString(decoded, label);
+}
+
+function nonEmptyString(value: unknown, label: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new StoreRequestError("invalid_request", `${label} is required.`, 400);
+  }
+  return value.trim();
+}
+
+function parseCn46BackfillPlan(value: unknown, routeSpu: string): Cn46BackfillPlan {
+  const plan = value as Partial<Cn46BackfillPlan> | null;
+  if (!plan || typeof plan !== "object" || nonEmptyString(plan.spu, "SPU") !== routeSpu ||
+    plan.sourceSize !== "CN32" || plan.targetSize !== "CN46" || !Array.isArray(plan.colors) ||
+    plan.colors.length === 0) {
+    throw new StoreRequestError(
+      "invalid_request",
+      "Provide a matching SPU and a non-empty CN32 to CN46 maintenance plan.",
+      400,
+    );
+  }
+  const itemCode = nonEmptyString(plan.itemCode, "Item code");
+  const colors = plan.colors.map((candidate) => {
+    const color = candidate as Cn46BackfillPlan["colors"][number];
+    if (!color || typeof color !== "object" || typeof color.price !== "string" || !color.price.trim() ||
+      color.package?.unit !== "cm" || !positiveNumber(color.package.weightGrams) ||
+      !positiveNumber(color.package.dimensionsCm?.length) ||
+      !positiveNumber(color.package.dimensionsCm?.width) ||
+      !positiveNumber(color.package.dimensionsCm?.height) ||
+      color.warehouse?.inventory !== 1) {
+      throw new StoreRequestError(
+        "invalid_request",
+        "Every CN46 color needs a price, positive package measurements, and inventory 1.",
+        400,
+      );
+    }
+    return {
+      color: nonEmptyString(color.color, "Color"),
+      skc: nonEmptyString(color.skc, "SKC"),
+      price: color.price.trim(),
+      package: {
+        weightGrams: color.package.weightGrams,
+        dimensionsCm: {
+          length: color.package.dimensionsCm.length,
+          width: color.package.dimensionsCm.width,
+          height: color.package.dimensionsCm.height,
+        },
+        unit: "cm" as const,
+      },
+      warehouse: {
+        name: nonEmptyString(color.warehouse.name, "Warehouse"),
+        inventory: 1 as const,
+      },
+    };
+  });
+  return { spu: routeSpu, itemCode, sourceSize: "CN32", targetSize: "CN46", colors };
+}
+
+function positiveNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
 }

@@ -6,9 +6,13 @@ import {
   commandTimeoutDefaultMs,
   createZiniaoCommandRunner,
   createZiniaoStoreAdapter,
+  listOnlineProductsScript,
+  prepareCn46BackfillScript,
   readAttributeTemplatesScript,
   readCategoryCatalogScript,
+  readOnlineProductScript,
   readRulesScript,
+  verifyCn46BackfillScript,
   ziniaoCliTimeoutDefaultMs,
   type ZiniaoCommandRunner,
 } from "../src/ziniao-browser.js";
@@ -56,6 +60,214 @@ async function stubCli(script: string[]): Promise<string> {
 }
 
 describe("Ziniao store browser adapter", () => {
+  test("builds syntactically valid CN46 maintenance scripts around stable product identities", () => {
+    const plan = {
+      spu: "SPU-1",
+      itemCode: "ITEM-1",
+      sourceSize: "CN32" as const,
+      targetSize: "CN46" as const,
+      colors: [{
+        color: "黑色",
+        skc: "SKC-1",
+        price: "18.20",
+        package: {
+          weightGrams: 420,
+          dimensionsCm: { length: 30, width: 18, height: 11 },
+          unit: "cm" as const,
+        },
+        warehouse: { name: "西仓", inventory: 1 as const },
+      }],
+    };
+    const list = listOnlineProductsScript();
+    const read = readOnlineProductScript(plan.spu, plan.itemCode);
+    const prepare = prepareCn46BackfillScript(plan);
+    const verify = verifyCn46BackfillScript(plan);
+
+    for (const script of [list, read, prepare, verify]) {
+      expect(() => new Function(script)).not.toThrow();
+    }
+    expect(list).toContain("main.shein-components_layout_layoutContent-3i46e");
+    expect(list).toContain("products.size === expectedCount");
+    expect(read).toContain("编辑库存");
+    expect(read).toContain("scrollHeight > candidate.clientHeight");
+    expect(read).toContain("await scanRows(supplierRoot");
+    expect(read).toContain("await scanRows(packageRoot");
+    expect(prepare).toContain("cn46cn46");
+    expect(prepare).toContain("中国码单码");
+    expect(verify).toContain("target.warehouse.name");
+    expect(prepare).not.toContain("脚长");
+    expect(prepare).not.toContain("鞋内长");
+  });
+
+  test("runs CN46 maintenance against the bound target and maps the review receipt", async () => {
+    const plan = {
+      spu: "SPU-1",
+      itemCode: "ITEM-1",
+      sourceSize: "CN32" as const,
+      targetSize: "CN46" as const,
+      colors: [{
+        color: "黑色", skc: "SKC-1", price: "18.20",
+        package: {
+          weightGrams: 420,
+          dimensionsCm: { length: 30, width: 18, height: 11 },
+          unit: "cm" as const,
+        },
+        warehouse: { name: "西仓", inventory: 1 as const },
+      }],
+    };
+    const scripts: string[] = [];
+    const run = vi.fn(async (args: string[]) => {
+      const script = String(args[args.indexOf("--script") + 1] ?? "");
+      if (script) scripts.push(script);
+      if (args[0] === "store") return { ok: true, data: { reused: false } };
+      if (args[1] === "visit" || args[1] === "input" || args[1] === "click") {
+        return { ok: true, data: { targetId: "target-1" } };
+      }
+      if (script.includes("capturedCn32")) return pageResult(maintenanceSource(plan));
+      if (script.includes("const plan =") && script.includes("cn46cn46")) {
+        return pageResult({ ok: true, missing: [] });
+      }
+      if (script.includes("data-commerce-assistant-cn46-stock-input")) {
+        return pageResult({ ok: true, inputMarked: true, confirmMarked: true });
+      }
+      if (script.includes("const mismatches = []")) {
+        return pageResult({ ok: true, mismatches: [], ...maintenanceVerification(plan) });
+      }
+      if (script.includes("data-commerce-assistant-cn46-submit")) return pageResult({ ready: true });
+      if (script.includes("document.body?.innerText")) {
+        return pageResult({
+          url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo",
+          bodyText: "GS10001 提交成功，等待审核中",
+        });
+      }
+      return pageResult({
+        url: "https://sellerhub.shein.com/#/spmp/commoditiesInfo",
+        bodyText: "GS10001",
+      });
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0 });
+
+    await expect(adapter.submitCn46Backfill!({
+      ...connectInput,
+      plan,
+    })).resolves.toMatchObject({ state: "reviewing", reason: "提交成功，等待审核中" });
+    expect(run.mock.calls.some(([args]) => args[0] === "page" && args[1] === "input"
+      && args.includes("[data-commerce-assistant-cn46-stock-input]") && args.includes("1"))).toBe(true);
+    expect(run.mock.calls.some(([args]) => args[0] === "page" && args[1] === "click"
+      && args.includes("[data-commerce-assistant-cn46-submit]") && args.includes("--wait-nav"))).toBe(true);
+    expect(scripts.some((script) => script.includes("SPU-1") && script.includes("ITEM-1"))).toBe(true);
+  });
+
+  test("reopens and verifies an effective CN46 change before reporting success", async () => {
+    const plan = {
+      spu: "SPU-1", itemCode: "ITEM-1", sourceSize: "CN32" as const, targetSize: "CN46" as const,
+      colors: [{
+        color: "黑色", skc: "SKC-1", price: "18.20",
+        package: { weightGrams: 420, dimensionsCm: { length: 30, width: 18, height: 11 }, unit: "cm" as const },
+        warehouse: { name: "西仓", inventory: 1 as const },
+      }],
+    };
+    let verified = 0;
+    const calls: string[][] = [];
+    const run = vi.fn(async (args: string[]) => {
+      calls.push(args);
+      const script = String(args[args.indexOf("--script") + 1] ?? "");
+      if (args[0] === "store") return { ok: true, data: { reused: false } };
+      if (args[1] === "visit" || args[1] === "input" || args[1] === "click") return { ok: true, data: { targetId: "target-1" } };
+      if (script.includes("capturedCn32")) return pageResult(maintenanceSource(plan));
+      if (script.includes("const plan =") && script.includes("cn46cn46")) return pageResult({ ok: true });
+      if (script.includes("data-commerce-assistant-cn46-stock-input")) return pageResult({ ok: true, inputMarked: true, confirmMarked: true });
+      if (script.includes("const mismatches = []")) {
+        verified += 1;
+        return pageResult({ ok: true, mismatches: [], ...maintenanceVerification(plan) });
+      }
+      if (script.includes("data-commerce-assistant-cn46-submit")) return pageResult({ ready: true });
+      if (script.includes("document.body?.innerText")) {
+        return pageResult({ url: "https://sellerhub.shein.com/success", bodyText: "GS10001 修改成功" });
+      }
+      return pageResult({ url: "https://sellerhub.shein.com/editor", bodyText: "GS10001" });
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0 });
+
+    await expect(adapter.submitCn46Backfill!({ ...connectInput, plan })).resolves.toMatchObject({
+      state: "succeeded",
+      reason: "平台确认修改成功。",
+    });
+    expect(verified).toBe(2);
+    expect(calls.filter((args) => args[0] === "page" && args[1] === "visit")).toHaveLength(2);
+  });
+
+  test("reports an unknown result when receipt reading fails after the submit click", async () => {
+    const plan = {
+      spu: "SPU-1", itemCode: "ITEM-1", sourceSize: "CN32" as const, targetSize: "CN46" as const,
+      colors: [{
+        color: "黑色", skc: "SKC-1", price: "18.20",
+        package: { weightGrams: 420, dimensionsCm: { length: 30, width: 18, height: 11 }, unit: "cm" as const },
+        warehouse: { name: "西仓", inventory: 1 as const },
+      }],
+    };
+    let submitted = false;
+    const run = vi.fn(async (args: string[]) => {
+      const script = String(args[args.indexOf("--script") + 1] ?? "");
+      if (args[0] === "store") return { ok: true, data: { reused: false } };
+      if (args[1] === "visit" || args[1] === "input") return { ok: true, data: { targetId: "target-1" } };
+      if (args[1] === "click") {
+        if (args.includes("[data-commerce-assistant-cn46-submit]")) submitted = true;
+        return { ok: true, data: { targetId: "target-1" } };
+      }
+      if (script.includes("capturedCn32")) return pageResult(maintenanceSource(plan));
+      if (script.includes("const plan =") && script.includes("cn46cn46")) return pageResult({ ok: true });
+      if (script.includes("data-commerce-assistant-cn46-stock-input")) {
+        return pageResult({ ok: true, inputMarked: true, confirmMarked: true });
+      }
+      if (script.includes("const mismatches = []")) {
+        return pageResult({ ok: true, mismatches: [], ...maintenanceVerification(plan) });
+      }
+      if (script.includes("data-commerce-assistant-cn46-submit")) return pageResult({ ready: true });
+      if (submitted && script.includes("bodyText:document.body?.innerText")) {
+        throw new Error("receipt connection lost");
+      }
+      return pageResult({ url: "https://sellerhub.shein.com/editor", bodyText: "GS10001" });
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0 });
+
+    await expect(adapter.submitCn46Backfill!({ ...connectInput, plan })).resolves.toEqual({
+      state: "result_unknown",
+      reason: "receipt connection lost",
+    });
+  });
+
+  test("stops before writing when the final CN32 source check no longer matches the plan", async () => {
+    const plan = {
+      spu: "SPU-1", itemCode: "ITEM-1", sourceSize: "CN32" as const, targetSize: "CN46" as const,
+      colors: [{
+        color: "黑色", skc: "SKC-1", price: "18.20",
+        package: { weightGrams: 420, dimensionsCm: { length: 30, width: 18, height: 11 }, unit: "cm" as const },
+        warehouse: { name: "西仓", inventory: 1 as const },
+      }],
+    };
+    const scripts: string[] = [];
+    const run = vi.fn(async (args: string[]) => {
+      const script = String(args[args.indexOf("--script") + 1] ?? "");
+      if (script) scripts.push(script);
+      if (args[0] === "store") return { ok: true, data: { reused: false } };
+      if (args[1] === "visit") return { ok: true, data: { targetId: "target-1" } };
+      if (script.includes("capturedCn32")) {
+        const source = maintenanceSource(plan);
+        source.colors[0]!.cn32.price = "19.30";
+        return pageResult(source);
+      }
+      return pageResult({ url: "https://sellerhub.shein.com/editor", bodyText: "GS10001" });
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0 });
+
+    await expect(adapter.submitCn46Backfill!({ ...connectInput, plan })).resolves.toEqual({
+      state: "failed",
+      reason: "提交前源数据不一致：黑色:售价",
+    });
+    expect(scripts.some((script) => script.includes("cn46cn46"))).toBe(false);
+  });
+
   test("reads the rendered category tree without inventing categories", () => {
     const script = readCategoryCatalogScript();
 
@@ -1926,6 +2138,58 @@ describe("Ziniao store browser adapter", () => {
  * 一个按脚本内容回答的紫鸟 runner：每个店铺的页面读取都会回报自己的 targetId，
  * 用来验证目标绑定会一路带下去，并且不会串到另一家店铺。
  */
+function maintenanceSource(plan: {
+  spu: string;
+  itemCode: string;
+  colors: ReadonlyArray<{
+    color: string;
+    skc: string;
+    price: string;
+    package: {
+      weightGrams: number;
+      dimensionsCm: { length: number; width: number; height: number };
+      unit: "cm";
+    };
+    warehouse: { name: string };
+  }>;
+}) {
+  return {
+    ok: true,
+    spu: plan.spu,
+    itemCode: plan.itemCode,
+    productStatus: "online",
+    sizes: ["CN32"],
+    colors: plan.colors.map((color) => ({
+      color: color.color,
+      skc: color.skc,
+      status: "online",
+      cn32: {
+        price: color.price,
+        package: color.package,
+        warehouses: [{ name: color.warehouse.name, inventory: 5 }],
+      },
+    })),
+  };
+}
+
+function maintenanceVerification(plan: Parameters<typeof maintenanceSource>[0]) {
+  return {
+    productStatus: "online",
+    observed: plan.colors.map((color) => ({
+      color: color.color,
+      skc: color.skc,
+      price: color.price,
+      package: [
+        color.package.weightGrams,
+        color.package.dimensionsCm.length,
+        color.package.dimensionsCm.width,
+        color.package.dimensionsCm.height,
+      ],
+      warehouse: { name: color.warehouse.name, inventory: "1" },
+    })),
+  };
+}
+
 function targetAwareRunner(
   stores: Record<string, { targetId: string; platformStoreId: string }>,
   options: {

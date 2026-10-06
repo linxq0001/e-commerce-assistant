@@ -5,6 +5,10 @@ import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import type {
   BrowserActionResult,
+  Cn46BackfillPlan,
+  MaintenanceSubmissionResult,
+  OnlineProductList,
+  OnlineProductSnapshot,
   PlatformPublicationObservation,
   StoreAdapter,
   StoreBrowserInput,
@@ -41,6 +45,7 @@ const execFileAsync = promisify(execFile);
 const sheinSellerLoginUrl = "https://sso.geiwohuo.com/#/login";
 const sheinSellerHomeUrl = "https://www.geiwohuo.com/#/oversea-home";
 const sheinPublishingUrl = `https://sellerhub.shein.com/${sheinPublishingHash}`;
+const sheinOnlineProductsUrl = "https://sellerhub.shein.com/#/spmp/commdities/list";
 /** 发布范围规则读取的解析器版本；规格轴改由属性模板接口提供后递增。 */
 const SHEIN_PUBLICATION_PARSER_VERSION = "shein-women-shoes-ziniao-6";
 
@@ -740,6 +745,136 @@ export function createZiniaoStoreAdapter(
         );
       }
       return normalizeCategoryCatalog(parsed, SHEIN_CATEGORY_CATALOG_PARSER_VERSION);
+    },
+    listOnlineProducts: async (input) => {
+      const externalStoreId = await openMaintenancePage(
+        runner, ownedSessions, input, sheinOnlineProductsUrl, identityWaitMs, pollIntervalMs,
+      );
+      const parsed = readJsonResult(await runPageAction(() => runner.run([
+        "page", "exec", "--store-id", externalStoreId,
+        "--script", listOnlineProductsScript(), "--timeout", "180000",
+      ]), "list-online-products"));
+      if (!parsed || parsed.ok !== true || !Array.isArray(parsed.items) ||
+        typeof parsed.expectedCount !== "number" || typeof parsed.scannedAt !== "string") {
+        throw new StoreRequestError(
+          "platform_product_list_unrecognized",
+          String(parsed?.reason ?? "The SHEIN online product list could not be read completely."),
+          409,
+        );
+      }
+      return parsed as unknown as OnlineProductList;
+    },
+    readOnlineProduct: async (input) => {
+      const externalStoreId = await openMaintenancePage(
+        runner, ownedSessions, input, maintenanceEditUrl(input.spu), identityWaitMs, pollIntervalMs,
+      );
+      const parsed = readJsonResult(await runPageAction(() => runner.run([
+        "page", "exec", "--store-id", externalStoreId,
+        "--script", readOnlineProductScript(input.spu, input.itemCode), "--timeout", "180000",
+      ]), "read-online-product"));
+      if (!parsed || parsed.ok !== true || !Array.isArray(parsed.sizes) || !Array.isArray(parsed.colors)) {
+        throw new StoreRequestError(
+          "platform_product_unrecognized",
+          String(parsed?.reason ?? "The SHEIN online product state could not be read."),
+          409,
+        );
+      }
+      return parsed as unknown as OnlineProductSnapshot;
+    },
+    submitCn46Backfill: async (input) => {
+      const externalStoreId = await openMaintenancePage(
+        runner, ownedSessions, input, maintenanceEditUrl(input.plan.spu), identityWaitMs, pollIntervalMs,
+      );
+      const source = readJsonResult(await runPageAction(() => runner.run([
+        "page", "exec", "--store-id", externalStoreId,
+        "--script", readOnlineProductScript(input.plan.spu, input.plan.itemCode), "--timeout", "180000",
+      ]), "recheck-cn46-source"));
+      if (!source || source.ok !== true || !Array.isArray(source.sizes) || !Array.isArray(source.colors)) {
+        return maintenanceFailure(source, "提交前无法重新读取全部 CN32 源数据。");
+      }
+      const sourceMismatches = maintenanceSourceMismatches(source as unknown as OnlineProductSnapshot, input.plan);
+      if (sourceMismatches.length) {
+        return { state: "failed", reason: `提交前源数据不一致：${sourceMismatches.join("、")}` };
+      }
+      const prepared = readJsonResult(await runPageAction(() => runner.run([
+        "page", "exec", "--store-id", externalStoreId,
+        "--script", prepareCn46BackfillScript(input.plan), "--timeout", "180000",
+      ]), "prepare-cn46-backfill"));
+      if (!prepared || prepared.ok !== true) {
+        return maintenanceFailure(prepared, "SHEIN could not prepare every CN46 row.");
+      }
+      for (const color of input.plan.colors) {
+        const marked = readJsonResult(await runner.run([
+          "page", "exec", "--store-id", externalStoreId,
+          "--script", markCn46StockControlScript(color.color, color.warehouse.name),
+        ]));
+        if (marked?.ok !== true || marked.inputMarked !== true || marked.confirmMarked !== true) {
+          return { state: "failed", reason: `${color.color} 的 CN46 库存仓无法定位。` };
+        }
+        await runner.run([
+          "page", "input", "--store-id", externalStoreId,
+          "--selector", "[data-commerce-assistant-cn46-stock-input]",
+          "--text", "1", "--clear",
+        ]);
+        await runner.run([
+          "page", "click", "--store-id", externalStoreId,
+          "--selector", "[data-commerce-assistant-cn46-stock-confirm]",
+        ]);
+      }
+      const verified = readJsonResult(await runner.run([
+        "page", "exec", "--store-id", externalStoreId,
+        "--script", verifyCn46BackfillScript(input.plan), "--timeout", "180000",
+      ]));
+      if (verified?.ok !== true || verified.productStatus !== "online") {
+        return maintenanceFailure(verified, "CN46 页面回读与计划不一致，未提交。");
+      }
+      const preparedVerification = cn46Verification(verified);
+      const ready = readJsonResult(await runner.run([
+        "page", "exec", "--store-id", externalStoreId,
+        "--script", markCn46SubmitScript(),
+      ]));
+      if (ready?.ready !== true) {
+        return { state: "failed", reason: "未找到可用的发布商品按钮。" };
+      }
+      try {
+        await runner.run([
+          "page", "click", "--store-id", externalStoreId,
+          "--selector", "[data-commerce-assistant-cn46-submit]", "--wait-nav",
+        ]);
+      } catch (error) {
+        return {
+          state: "result_unknown",
+          reason: error instanceof Error ? error.message : "点击发布后无法确认平台结果。",
+        };
+      }
+      try {
+        const receipt = readMaintenanceSubmission(await runner.run([
+          "page", "exec", "--store-id", externalStoreId,
+          "--script", "JSON.stringify({url:location.href,bodyText:document.body?.innerText||''})",
+        ]));
+        if (receipt.state !== "succeeded") {
+          return { ...receipt, ...(preparedVerification ? { verification: preparedVerification } : {}) };
+        }
+        await runner.run([
+          "page", "visit", "--store-id", externalStoreId,
+          "--url", maintenanceEditUrl(input.plan.spu),
+          "--wait-until", "domcontentloaded", "--timeout", "30000",
+        ]);
+        await rediscoverStoreTarget(runner, externalStoreId, input.platformStoreId);
+        const postSubmit = readJsonResult(await runner.run([
+          "page", "exec", "--store-id", externalStoreId,
+          "--script", verifyCn46BackfillScript(input.plan), "--timeout", "180000",
+        ]));
+        const finalVerification = cn46Verification(postSubmit);
+        return postSubmit?.ok === true && postSubmit.productStatus === "online" && finalVerification
+          ? { ...receipt, verification: finalVerification }
+          : maintenanceFailure(postSubmit, "CN46 已提交，但平台生效后的字段回读不一致。");
+      } catch (error) {
+        return {
+          state: "result_unknown",
+          reason: error instanceof Error ? error.message : "提交后无法确认平台结果。",
+        };
+      }
     },
     runPublicationStep: async (input) => {
       try {
@@ -1443,6 +1578,32 @@ async function openRulesSession(
   ]);
   await rediscoverStoreTarget(runner, session.externalStoreId, input.platformStoreId);
   return session.externalStoreId;
+}
+
+async function openMaintenancePage(
+  runner: ZiniaoCommandRunner,
+  ownedSessions: Map<string, ZiniaoSessionMode>,
+  input: StoreBrowserInput,
+  url: string,
+  identityWaitMs: number,
+  pollIntervalMs: number,
+): Promise<string> {
+  const session = await openManagedSession(
+    runner, ownedSessions, input, sheinSellerHomeUrl, identityWaitMs, pollIntervalMs,
+  );
+  if (!session.ok) {
+    throw new StoreRequestError("store_connection_required", session.result.reason, 409);
+  }
+  await runner.run([
+    "page", "visit", "--store-id", session.externalStoreId,
+    "--url", url, "--wait-until", "domcontentloaded", "--timeout", "30000",
+  ]);
+  await rediscoverStoreTarget(runner, session.externalStoreId, input.platformStoreId);
+  return session.externalStoreId;
+}
+
+function maintenanceEditUrl(spu: string): string {
+  return `https://sellerhub.shein.com/#/spmp/commoditiesInfo?mode=edit&spu_name=${encodeURIComponent(spu)}&last_page=page_commodities_list`;
 }
 
 async function rediscoverStoreTarget(
@@ -3647,6 +3808,507 @@ function readMediaSlotCountsScript(): string {
     });
     return JSON.stringify({ state: 'read', rows });
   })()`;
+}
+
+const cn46VirtualTableScanner = `
+    const scanRows = async (root, visit) => {
+      const candidates = [root, ...root.querySelectorAll('*')];
+      const scroller = candidates
+        .filter((candidate) => candidate.scrollHeight > candidate.clientHeight + 4)
+        .sort((left, right) => (right.scrollHeight - right.clientHeight) - (left.scrollHeight - left.clientHeight))[0];
+      if (scroller) { scroller.scrollTop = 0; await wait(150); }
+      let lastColor = '';
+      let stagnant = 0;
+      for (let step = 0; step < 400; step += 1) {
+        for (const row of root.querySelectorAll('tbody tr')) {
+          const texts = [...row.children].map((cell) => String(cell.innerText || '').replace(/\\s+/g, ' ').trim());
+          const sizeIndex = texts.findIndex((text) => /^CN\\s*\\d+/i.test(text));
+          const color = texts.slice(0, Math.max(sizeIndex, 0)).find((text) => text && !/^CN/i.test(text));
+          if (color) lastColor = color;
+          const keepGoing = await visit({
+            row,
+            color: lastColor,
+            size: sizeIndex >= 0 ? texts[sizeIndex].replace(/\\s/g, '') : '',
+          });
+          if (keepGoing === false) return true;
+        }
+        if (!scroller) return true;
+        const maximum = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        if (scroller.scrollTop >= maximum - 2) return true;
+        const before = scroller.scrollTop;
+        scroller.scrollTop = Math.min(maximum, before + Math.max(200, Math.floor(scroller.clientHeight * 0.8)));
+        await wait(200);
+        if (scroller.scrollTop <= before) stagnant += 1; else stagnant = 0;
+        if (stagnant >= 3) return false;
+      }
+      return false;
+    };`;
+
+export function listOnlineProductsScript(): string {
+  return `(async () => {
+    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+    const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
+    const bodyText = () => document.body?.innerText || '';
+    const online = [...document.querySelectorAll('button,li,span,div')]
+      .find((element) => normalize(element.textContent) === '已上架' && ![...element.children]
+        .some((child) => normalize(child.textContent) === '已上架'));
+    if (online) { online.click(); await wait(900); }
+    const countMatch = /共\\s*(\\d+)\\s*条/.exec(bodyText());
+    const expectedCount = countMatch ? Number(countMatch[1]) : NaN;
+    if (!Number.isFinite(expectedCount)) {
+      return JSON.stringify({ ok: false, reason: 'online-product-count-missing' });
+    }
+    const products = new Map();
+    const readRows = () => {
+      const candidates = [...document.querySelectorAll('tr,[class*="commodity"],[class*="product"],[class*="listItem"],[class*="list_item"]')]
+        .filter((element) => /SPU\\s*[：:]/.test(element.innerText || '') && /货号\\s*[：:]/.test(element.innerText || ''));
+      for (const candidate of candidates) {
+        const text = normalize(candidate.innerText);
+        const spu = /SPU\\s*[：:]\\s*([^\\s]+)/.exec(text)?.[1];
+        const itemCode = /货号\\s*[：:]\\s*([^\\s]+)/.exec(text)?.[1];
+        if (!spu || !itemCode) continue;
+        const title = text.replace(/SPU\\s*[：:]\\s*[^\\s]+/, '').replace(/货号\\s*[：:]\\s*[^\\s]+/, '').trim();
+        products.set(spu, { spu, itemCode, ...(title ? { title: title.slice(0, 300) } : {}) });
+      }
+    };
+    const container = document.querySelector('main.shein-components_layout_layoutContent-3i46e')
+      || document.scrollingElement;
+    let stagnant = 0;
+    for (let step = 0; step < 400 && products.size < expectedCount && stagnant < 6; step += 1) {
+      const before = products.size;
+      readRows();
+      if (products.size === before) stagnant += 1; else stagnant = 0;
+      if (container) container.scrollTop = Math.min(container.scrollHeight, container.scrollTop + 600);
+      await wait(500);
+    }
+    readRows();
+    return JSON.stringify({
+      ok: products.size === expectedCount,
+      expectedCount,
+      scannedAt: new Date().toISOString(),
+      items: [...products.values()],
+      ...(products.size === expectedCount ? {} : { reason: 'online-product-list-incomplete:' + products.size + '/' + expectedCount }),
+    });
+  })()`;
+}
+
+export function readOnlineProductScript(spu: string, itemCode: string): string {
+  return `(async () => {
+    const expected = ${JSON.stringify({ spu, itemCode })};
+    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+    const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
+    const valueOf = (input) => input ? String(input.value || '').trim() : undefined;
+    const numberOf = (value) => { const number = Number(value); return Number.isFinite(number) ? number : undefined; };
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      if (document.querySelector('.supplier_info') && document.querySelector('.package_info tbody tr')) break;
+      await wait(400);
+    }
+    const bodyText = document.body?.innerText || '';
+    const observedSpu = /SPU\\s*[：:]\\s*([^\\s]+)/.exec(bodyText)?.[1]
+      || new URL(location.href).hash.match(/[?&]spu_name=([^&]+)/)?.[1];
+    const supplierCode = document.querySelector('input[name="supplier_code"]');
+    const observedItemCode = valueOf(supplierCode) || /货号\\s*[：:]\\s*([^\\s]+)/.exec(bodyText)?.[1];
+    if (decodeURIComponent(observedSpu || '') !== expected.spu || observedItemCode !== expected.itemCode) {
+      return JSON.stringify({ ok: false, reason: 'product-identity-mismatch', observedSpu, observedItemCode });
+    }
+    ${cn46VirtualTableScanner}
+    const supplierRoot = document.querySelector('.supplier_info');
+    const packageRoot = document.querySelector('.package_info');
+    if (!supplierRoot || !packageRoot) {
+      return JSON.stringify({ ok: false, reason: 'product-table-missing' });
+    }
+    const specGroups = [...document.querySelectorAll('.spmp_style__specValues--xvosvt9D')];
+    const expectedColors = specGroups.length > 1
+      ? [...specGroups[0].querySelectorAll('.spmp_style__specValueItem--mHIth8aj')]
+        .map((element) => normalize(element.innerText))
+        .filter((value) => value && !/新增|添加|add/i.test(value))
+      : [];
+    const packageByKey = new Map();
+    const packageComplete = await scanRows(packageRoot, async ({ row, color, size }) => {
+      if (!color || !size) return;
+      const weight = row.querySelector('input[placeholder*="重量"],[data-field-path*="weight"] input');
+      const length = row.querySelector('input[placeholder^="长"],input[placeholder*="最长边"]');
+      const width = row.querySelector('input[placeholder^="宽"],input[placeholder*="次长边"]');
+      const height = row.querySelector('input[placeholder^="高"],input[placeholder*="最短边"]');
+      const unit = [...row.querySelectorAll('.so-select,select')]
+        .map((element) => normalize(element.value || element.innerText)).find((text) => /^cm$/i.test(text));
+      packageByKey.set(color + '\u0000' + size, {
+        weightGrams: numberOf(valueOf(weight)),
+        dimensionsCm: { length: numberOf(valueOf(length)), width: numberOf(valueOf(width)), height: numberOf(valueOf(height)) },
+        unit: unit && unit.toLowerCase(),
+      });
+    });
+    const colorsByKey = new Map();
+    const capturedCn32 = new Set();
+    const sizes = new Set();
+    const supplierComplete = await scanRows(supplierRoot, async (identity) => {
+      if (identity.size) sizes.add(identity.size);
+      if (!identity.color) return;
+      const row = identity.row;
+      const key = normalize(identity.color).toLowerCase();
+      const rowText = normalize(row.innerText);
+      const skc = valueOf(row.querySelector('[data-field-path*="skc"] input,[data-field-path*="supplier_skc"] input'))
+        || normalize(row.querySelector('[data-field-path*="skc"]')?.innerText);
+      const color = colorsByKey.get(key) || {
+        color: identity.color,
+        skc: skc || '',
+        status: /下架|停售|禁用/.test(rowText) ? 'offline' : 'online',
+      };
+      if (!color.skc && skc) color.skc = skc;
+      colorsByKey.set(key, color);
+      if (identity.size !== 'CN32' || capturedCn32.has(key)) return;
+      capturedCn32.add(key);
+      const price = valueOf(row.querySelector('[data-field-path*="supplier_price"] input'))
+        || valueOf([...row.querySelectorAll('input')].find((input) => /^\\d+(?:\\.\\d+)?$/.test(input.value || '')));
+      const button = [...row.querySelectorAll('button,a,span')]
+        .find((element) => normalize(element.textContent).includes('编辑库存'));
+      const warehouses = [];
+      if (button) {
+        button.click();
+        for (let attempt = 0; attempt < 15; attempt += 1) {
+          if (document.querySelector('.so-modal-show,.so-modal-panel')) break;
+          await wait(200);
+        }
+        const modal = document.querySelector('.so-modal-show,.so-modal-panel');
+        if (modal) {
+          for (const warehouseRow of modal.querySelectorAll('tbody tr,[class*="warehouse"]')) {
+            const input = warehouseRow.querySelector('input');
+            const name = normalize(warehouseRow.innerText).replace(/\\b-?\\d+(?:\\.\\d+)?\\b/g, '').trim();
+            const inventory = numberOf(valueOf(input));
+            if (name && inventory !== undefined) warehouses.push({ name, inventory });
+          }
+          const close = [...modal.querySelectorAll('button')].find((element) => /^(取消|关闭)$/.test(normalize(element.textContent)))
+            || modal.querySelector('.so-modal-close,[aria-label="Close"]');
+          if (close) close.click();
+          await wait(200);
+        }
+      }
+      color.cn32 = {
+        price,
+        package: packageByKey.get(identity.color + '\u0000CN32'),
+        warehouses,
+      };
+    });
+    if (!packageComplete || !supplierComplete) {
+      return JSON.stringify({ ok: false, reason: 'product-virtual-table-incomplete' });
+    }
+    const missingColors = expectedColors.filter((color) => !colorsByKey.has(normalize(color).toLowerCase()));
+    if (missingColors.length) {
+      return JSON.stringify({ ok: false, reason: 'product-colors-incomplete', missingColors });
+    }
+    const colors = [...colorsByKey.values()].map((color) => ({
+      color: color.color,
+      skc: color.skc,
+      status: color.status,
+      ...(color.cn32 ? {
+        cn32: color.cn32,
+      } : {}),
+    }));
+    const productStatus = /审核中|等待审核|待审核/.test(bodyText)
+      ? 'reviewing' : /已下架|下架中/.test(bodyText) ? 'offline' : 'online';
+    return JSON.stringify({ ok: true, spu: expected.spu, itemCode: expected.itemCode, productStatus, sizes: [...sizes], colors });
+  })()`;
+}
+
+export function prepareCn46BackfillScript(plan: Cn46BackfillPlan): string {
+  return `(async () => {
+    const plan = ${JSON.stringify(plan)};
+    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '').toLowerCase();
+    const setValue = (input, value) => {
+      if (!input) return false;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, String(value));
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    };
+    const bodyText = document.body?.innerText || '';
+    const pageSpu = /SPU\\s*[：:]\\s*([^\\s]+)/.exec(bodyText)?.[1]
+      || decodeURIComponent(new URL(location.href).hash.match(/[?&]spu_name=([^&]+)/)?.[1] || '');
+    const pageItemCode = document.querySelector('input[name="supplier_code"]')?.value
+      || /货号\\s*[：:]\\s*([^\\s]+)/.exec(bodyText)?.[1];
+    if (pageSpu !== plan.spu || String(pageItemCode || '').trim() !== plan.itemCode) {
+      return JSON.stringify({ ok: false, reason: 'product-identity-mismatch' });
+    }
+    const currentSizes = [...document.querySelectorAll('.spmp_style__specValues--xvosvt9D:last-child .spmp_style__specValueItem--mHIth8aj')]
+      .map((element) => normalize(element.innerText));
+    if (currentSizes.some((size) => size.includes('cn46'))) {
+      return JSON.stringify({ ok: false, reason: 'cn46-already-present' });
+    }
+    const sizeGroup = document.querySelector('.spmp_style__specValues--xvosvt9D:last-child');
+    const addSize = sizeGroup?.querySelector('.spmp_style__specValueItem--mHIth8aj:last-child .so-select-inner');
+    if (!addSize) return JSON.stringify({ ok: false, reason: 'size-control-missing' });
+    addSize.click();
+    await wait(500);
+    const group = [...document.querySelectorAll('.so-list.so-hidable-show li')]
+      .find((element) => element.getAttribute('title') === '中国码单码' || normalize(element.textContent) === normalize('中国码单码'));
+    if (!group) return JSON.stringify({ ok: false, reason: 'cn-size-group-missing' });
+    group.click();
+    await wait(500);
+    const cn46 = [...document.querySelectorAll('.so-list.so-hidable-show label.so-select-option')]
+      .find((element) => normalize(element.innerText) === 'cn46cn46');
+    if (!cn46) return JSON.stringify({ ok: false, reason: 'cn46-option-missing' });
+    cn46.click();
+    await wait(600);
+    ${cn46VirtualTableScanner}
+    const missing = [];
+    const supplierWritten = new Set();
+    const packageWritten = new Set();
+    const supplierRoot = document.querySelector('.supplier_info');
+    const packageRoot = document.querySelector('.package_info');
+    if (!supplierRoot || !packageRoot) return JSON.stringify({ ok: false, reason: 'product-table-missing' });
+    const supplierComplete = await scanRows(supplierRoot, async ({ row, color, size }) => {
+      if (size !== 'CN46') return;
+      const target = plan.colors.find((candidate) => normalize(candidate.color) === normalize(color));
+      if (!target) return;
+      if (setValue(row.querySelector('[data-field-path*="supplier_price"] input'), target.price)) {
+        supplierWritten.add(normalize(target.color));
+      } else missing.push(target.color + ':price-write');
+    });
+    const packageComplete = await scanRows(packageRoot, async ({ row, color, size }) => {
+      if (size !== 'CN46') return;
+      const target = plan.colors.find((candidate) => normalize(candidate.color) === normalize(color));
+      if (!target) return;
+      const written = [
+        setValue(row.querySelector('input[placeholder*="重量"],[data-field-path*="weight"] input'), target.package.weightGrams),
+        setValue(row.querySelector('input[placeholder^="长"],input[placeholder*="最长边"]'), target.package.dimensionsCm.length),
+        setValue(row.querySelector('input[placeholder^="宽"],input[placeholder*="次长边"]'), target.package.dimensionsCm.width),
+        setValue(row.querySelector('input[placeholder^="高"],input[placeholder*="最短边"]'), target.package.dimensionsCm.height),
+      ];
+      if (written.every(Boolean)) packageWritten.add(normalize(target.color));
+      else missing.push(target.color + ':package-write');
+    });
+    if (!supplierComplete || !packageComplete) missing.push('virtual-table-incomplete');
+    for (const target of plan.colors) {
+      const key = normalize(target.color);
+      if (!supplierWritten.has(key) || !packageWritten.has(key)) missing.push(target.color + ':cn46-row');
+    }
+    await wait(500);
+    return JSON.stringify({ ok: missing.length === 0, missing: [...new Set(missing)] });
+  })()`;
+}
+
+function markCn46StockControlScript(color: string, warehouse: string): string {
+  return `(async () => {
+    const expected = ${JSON.stringify({ color, warehouse })};
+    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '').toLowerCase();
+    document.querySelectorAll('[data-commerce-assistant-cn46-stock-input],[data-commerce-assistant-cn46-stock-confirm]')
+      .forEach((element) => {
+        element.removeAttribute('data-commerce-assistant-cn46-stock-input');
+        element.removeAttribute('data-commerce-assistant-cn46-stock-confirm');
+      });
+    const root = document.querySelector('.supplier_info');
+    if (!root) return JSON.stringify({ ok: false, reason: 'supplier-table-missing' });
+    ${cn46VirtualTableScanner}
+    let edit = null;
+    await scanRows(root, async ({ row, color, size }) => {
+      if (normalize(color) === normalize(expected.color) && size === 'CN46') {
+        edit = [...row.querySelectorAll('button,a,span')]
+          .find((element) => String(element.textContent || '').includes('编辑库存')) || null;
+        if (edit) return false;
+      }
+    });
+    if (!edit) return JSON.stringify({ ok: false, reason: 'stock-button-missing' });
+    edit.click();
+    let modal = null;
+    for (let attempt = 0; attempt < 15 && !modal; attempt += 1) {
+      await wait(200);
+      modal = document.querySelector('.so-modal-show,.so-modal-panel');
+    }
+    if (!modal) return JSON.stringify({ ok: false, reason: 'stock-modal-missing' });
+    const warehouseRow = [...modal.querySelectorAll('tbody tr,[class*="warehouse"]')]
+      .find((row) => normalize(row.innerText).includes(normalize(expected.warehouse)));
+    const input = warehouseRow?.querySelector('input');
+    const confirm = [...modal.querySelectorAll('button')]
+      .find((button) => String(button.textContent || '').trim() === '确定' && !button.disabled);
+    if (input) input.setAttribute('data-commerce-assistant-cn46-stock-input', 'true');
+    if (confirm) confirm.setAttribute('data-commerce-assistant-cn46-stock-confirm', 'true');
+    return JSON.stringify({ ok: !!input && !!confirm, inputMarked: !!input, confirmMarked: !!confirm });
+  })()`;
+}
+
+export function verifyCn46BackfillScript(plan: Cn46BackfillPlan): string {
+  return `(async () => {
+    const plan = ${JSON.stringify(plan)};
+    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '').toLowerCase();
+    const numberMatches = (value, expected) => Number(value) === Number(expected);
+    ${cn46VirtualTableScanner}
+    const mismatches = [];
+    const supplierRoot = document.querySelector('.supplier_info');
+    const packageRoot = document.querySelector('.package_info');
+    if (!supplierRoot || !packageRoot) return JSON.stringify({ ok: false, mismatches: ['product-table-missing'] });
+    const supplierValues = new Map();
+    const packageValues = new Map();
+    const supplierComplete = await scanRows(supplierRoot, async ({ row, color, size }) => {
+      if (size !== 'CN46') return;
+      const target = plan.colors.find((candidate) => normalize(candidate.color) === normalize(color));
+      if (!target) return;
+      const edit = [...row.querySelectorAll('button,a,span')]
+        .find((element) => String(element.textContent || '').includes('编辑库存'));
+      let warehouseInventory;
+      if (edit) {
+        edit.click();
+        let modal = null;
+        for (let attempt = 0; attempt < 15 && !modal; attempt += 1) {
+          await wait(200);
+          modal = document.querySelector('.so-modal-show,.so-modal-panel');
+        }
+        if (modal) {
+          const warehouseRow = [...modal.querySelectorAll('tbody tr,[class*="warehouse"]')]
+            .find((candidate) => normalize(candidate.innerText).includes(normalize(target.warehouse.name)));
+          warehouseInventory = warehouseRow?.querySelector('input')?.value;
+          const close = [...modal.querySelectorAll('button')]
+            .find((element) => /^(取消|关闭)$/.test(String(element.textContent || '').trim()))
+            || modal.querySelector('.so-modal-close,[aria-label="Close"]');
+          if (close) close.click();
+          await wait(200);
+        }
+      }
+      supplierValues.set(normalize(color), {
+        price: row.querySelector('[data-field-path*="supplier_price"] input')?.value,
+        skc: row.querySelector('[data-field-path*="skc"] input,[data-field-path*="supplier_skc"] input')?.value
+          || row.querySelector('[data-field-path*="skc"]')?.innerText,
+        warehouseInventory,
+      });
+    });
+    const packageComplete = await scanRows(packageRoot, ({ row, color, size }) => {
+      if (size !== 'CN46') return;
+      packageValues.set(normalize(color), [
+        row.querySelector('input[placeholder*="重量"],[data-field-path*="weight"] input')?.value,
+        row.querySelector('input[placeholder^="长"],input[placeholder*="最长边"]')?.value,
+        row.querySelector('input[placeholder^="宽"],input[placeholder*="次长边"]')?.value,
+        row.querySelector('input[placeholder^="高"],input[placeholder*="最短边"]')?.value,
+      ]);
+    });
+    if (!supplierComplete || !packageComplete) mismatches.push('virtual-table-incomplete');
+    for (const target of plan.colors) {
+      const supplier = supplierValues.get(normalize(target.color));
+      const values = packageValues.get(normalize(target.color));
+      if (!supplier || !values) { mismatches.push(target.color + ':row'); continue; }
+      const expected = [target.package.weightGrams, target.package.dimensionsCm.length, target.package.dimensionsCm.width, target.package.dimensionsCm.height];
+      if (String(supplier.price || '').trim() !== target.price) mismatches.push(target.color + ':price');
+      if (String(supplier.skc || '').trim() !== target.skc) mismatches.push(target.color + ':skc');
+      if (Number(supplier.warehouseInventory) !== 1) mismatches.push(target.color + ':stock');
+      values.forEach((value, index) => { if (!numberMatches(value, expected[index])) mismatches.push(target.color + ':package:' + index); });
+    }
+    const bodyText = document.body?.innerText || '';
+    const productStatus = /审核中|等待审核|待审核/.test(bodyText)
+      ? 'reviewing' : /已下架|下架中/.test(bodyText) ? 'offline' : 'online';
+    const observed = plan.colors.map((target) => ({
+      color: target.color,
+      skc: supplierValues.get(normalize(target.color))?.skc,
+      price: supplierValues.get(normalize(target.color))?.price,
+      package: packageValues.get(normalize(target.color)),
+      warehouse: { name: target.warehouse.name, inventory: supplierValues.get(normalize(target.color))?.warehouseInventory },
+    }));
+    return JSON.stringify({
+      ok: mismatches.length === 0,
+      mismatches: [...new Set(mismatches)],
+      productStatus,
+      observed,
+    });
+  })()`;
+}
+
+function markCn46SubmitScript(): string {
+  return `(() => {
+    document.querySelectorAll('[data-commerce-assistant-cn46-submit]')
+      .forEach((element) => element.removeAttribute('data-commerce-assistant-cn46-submit'));
+    const button = document.querySelector('button[data-apmclick="商品发布页面-发布助手-发布商品"]')
+      || [...document.querySelectorAll('button')].find((element) => (element.textContent || '').trim() === '发布商品');
+    if (!button || button.disabled) return JSON.stringify({ ready: false });
+    button.setAttribute('data-commerce-assistant-cn46-submit', 'true');
+    return JSON.stringify({ ready: true });
+  })()`;
+}
+
+function maintenanceFailure(
+  result: Record<string, unknown> | undefined,
+  fallback: string,
+): MaintenanceSubmissionResult {
+  const reason = stringValue(result?.reason) ?? (Array.isArray(result?.mismatches)
+    ? (result.mismatches as unknown[]).map(String).join(", ")
+    : fallback);
+  return { state: "failed", reason };
+}
+
+function maintenanceSourceMismatches(
+  source: OnlineProductSnapshot,
+  plan: Cn46BackfillPlan,
+): string[] {
+  const mismatches: string[] = [];
+  if (source.spu !== plan.spu || source.itemCode !== plan.itemCode) mismatches.push("商品身份");
+  if (source.productStatus !== "online") mismatches.push("商品状态");
+  if (source.sizes.includes("CN46")) mismatches.push("CN46 已存在");
+  const colors = source.colors.filter((color) => color.status === "online");
+  if (colors.length !== plan.colors.length) mismatches.push("已上架颜色数量");
+  for (const target of plan.colors) {
+    const color = colors.find((candidate) => candidate.color === target.color);
+    if (!color) {
+      mismatches.push(`${target.color}:颜色`);
+      continue;
+    }
+    if (color.skc !== target.skc) mismatches.push(`${target.color}:SKC`);
+    if (color.cn32?.price !== target.price) mismatches.push(`${target.color}:售价`);
+    const pkg = color.cn32?.package;
+    if (pkg?.weightGrams !== target.package.weightGrams ||
+      pkg.dimensionsCm?.length !== target.package.dimensionsCm.length ||
+      pkg.dimensionsCm?.width !== target.package.dimensionsCm.width ||
+      pkg.dimensionsCm?.height !== target.package.dimensionsCm.height ||
+      pkg.unit !== target.package.unit) {
+      mismatches.push(`${target.color}:包装`);
+    }
+    const warehouse = color.cn32?.warehouses?.reduce((best, candidate) =>
+      candidate.inventory > best.inventory ? candidate : best, color.cn32.warehouses[0]!);
+    if (!warehouse || warehouse.name !== target.warehouse.name) mismatches.push(`${target.color}:仓库`);
+  }
+  return mismatches;
+}
+
+function cn46Verification(
+  result: Record<string, unknown> | undefined,
+): NonNullable<MaintenanceSubmissionResult["verification"]> | undefined {
+  if (!result || !["online", "reviewing", "offline"].includes(String(result.productStatus)) ||
+    !Array.isArray(result.observed)) return undefined;
+  return {
+    productStatus: result.productStatus as "online" | "reviewing" | "offline",
+    colors: result.observed.map((value) => {
+      const color = record(value);
+      const warehouse = record(color.warehouse);
+      return {
+        color: String(color.color ?? ""),
+        ...(typeof color.skc === "string" ? { skc: color.skc } : {}),
+        ...(typeof color.price === "string" ? { price: color.price } : {}),
+        ...(Array.isArray(color.package) ? { package: color.package as Array<string | number | undefined> } : {}),
+        ...(typeof warehouse.name === "string" ? {
+          warehouse: {
+            name: warehouse.name,
+            ...(typeof warehouse.inventory === "string" || typeof warehouse.inventory === "number"
+              ? { inventory: warehouse.inventory }
+              : {}),
+          },
+        } : {}),
+      };
+    }),
+  };
+}
+
+function readMaintenanceSubmission(value: unknown): MaintenanceSubmissionResult {
+  const page = readJsonResult(value);
+  const bodyText = stringValue(page?.bodyText) ?? "";
+  if (/提交成功[，,]?等待审核|审核中|待审核|处理中/.test(bodyText)) {
+    return { state: "reviewing", reason: "提交成功，等待审核中" };
+  }
+  if (/已上架|销售中|修改成功|变更成功/.test(bodyText)) {
+    return { state: "succeeded", reason: "平台确认修改成功。" };
+  }
+  if (/提交失败|校验失败|发布失败|已拒绝/.test(bodyText)) {
+    return { state: "failed", reason: bodyText.slice(0, 300) };
+  }
+  return { state: "result_unknown", reason: "SHEIN did not expose a verifiable CN46 submission result." };
 }
 
 function prepareSubmitScript(): string {

@@ -21,6 +21,7 @@ describe("app navigation model", () => {
     "/publishing/history",
       "/publishing/drafts",
       "/stores",
+      "/maintenance/cn46",
       "/settings",
       "/orders",
     ]);
