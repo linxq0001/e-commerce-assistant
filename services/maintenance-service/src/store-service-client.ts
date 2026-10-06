@@ -52,15 +52,22 @@ export function createStoreMaintenanceGateway(connection: StoreServiceConnection
   return {
     async listStores() {
       const body = await call<{ items: Array<MaintenanceStore & {
-        browserBindings?: { ziniao?: unknown };
+        browserBindings?: { ziniao?: { externalStoreName?: unknown } };
       }> }>("/v1/stores");
-      return body.items.map((store) => ({
-        storeId: store.storeId,
-        name: store.name,
-        platform: store.platform,
-        ...(store.browserBindings?.ziniao ? { browserProvider: "ziniao" as const } : {}),
-        ...(store.connectionStatus ? { connectionStatus: store.connectionStatus } : {}),
-      }));
+      return body.items.map((store) => {
+        const ziniao = store.browserBindings?.ziniao;
+        const externalStoreName = typeof ziniao?.externalStoreName === "string"
+          ? ziniao.externalStoreName.trim()
+          : "";
+        return {
+          storeId: store.storeId,
+          name: store.name,
+          platform: store.platform,
+          ...(ziniao ? { browserProvider: "ziniao" as const } : {}),
+          ...(externalStoreName ? { browserStoreName: externalStoreName } : {}),
+          ...(store.connectionStatus ? { connectionStatus: store.connectionStatus } : {}),
+        };
+      });
     },
     listOnlineProducts(storeId) {
       return call<OnlineProductList>(`/v1/stores/${encodeURIComponent(storeId)}/maintenance/online-products`, { method: "POST" });

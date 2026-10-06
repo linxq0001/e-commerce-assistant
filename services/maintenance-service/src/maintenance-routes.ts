@@ -9,7 +9,11 @@ import {
   listResumableTaskIds,
   migrateMaintenance,
 } from "./maintenance-store.js";
-import { defaultCn46StoreOrder, type StoreMaintenanceGateway } from "./maintenance-types.js";
+import {
+  defaultCn46StoreOrder,
+  type MaintenanceStore,
+  type StoreMaintenanceGateway,
+} from "./maintenance-types.js";
 
 export interface MaintenanceRouteDependencies {
   gateway: StoreMaintenanceGateway;
@@ -55,7 +59,7 @@ export function createMaintenanceServiceExtension(
           if (!idempotencyKey) throw new MaintenanceRequestError("idempotency_key_required", "缺少幂等键。", 400);
           const available = await dependencies.gateway.listStores();
           const stores = storeNames.map((name) => {
-            const store = available.find((candidate) => candidate.name === name);
+            const store = resolveStore(available, name);
             if (!store) throw new MaintenanceRequestError("store_not_found", `找不到目标店铺 ${name}。`, 404);
             if (store.platform !== "shein-us-marketplace") {
               throw new MaintenanceRequestError("unsupported_store", `${name} 不是 SHEIN US 店铺。`, 409);
@@ -63,7 +67,7 @@ export function createMaintenanceServiceExtension(
             if (store.browserProvider !== "ziniao") {
               throw new MaintenanceRequestError("ziniao_binding_required", `${name} 尚未绑定紫鸟。`, 409);
             }
-            return store;
+            return { ...store, name };
           });
           const created = createTask(database, idempotencyKey, stores, dependencies.now());
           const task = getTask(database, created.taskId)!;
@@ -91,6 +95,27 @@ export function createMaintenanceServiceExtension(
       return false;
     },
   };
+}
+
+function resolveStore(available: MaintenanceStore[], requestedName: string): MaintenanceStore | undefined {
+  const requestedKey = cn46StoreKey(requestedName);
+  const matches = available.filter((store) => [store.name, store.browserStoreName]
+    .filter((alias): alias is string => typeof alias === "string")
+    .some((alias) => alias.trim() === requestedName
+      || (requestedKey !== undefined && cn46StoreKey(alias) === requestedKey)));
+  if (matches.length > 1) {
+    throw new MaintenanceRequestError(
+      "ambiguous_store",
+      `目标店铺 ${requestedName} 对应多个店铺，请检查店铺名称和紫鸟绑定。`,
+      409,
+    );
+  }
+  return matches[0];
+}
+
+function cn46StoreKey(value: string): string | undefined {
+  const match = /^(?:女)?鞋-?0*([1-5])$/.exec(value.trim().replaceAll(" ", ""));
+  return match ? `shoe-${match[1]}` : undefined;
 }
 
 function parseStoreNames(value: unknown): string[] {

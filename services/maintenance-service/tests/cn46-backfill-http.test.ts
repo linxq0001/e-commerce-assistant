@@ -13,14 +13,103 @@ import type {
   OnlineProductSnapshot,
 } from "../src/maintenance-types.js";
 import { MaintenanceRequestError } from "../src/maintenance-errors.js";
+import { createStoreMaintenanceGateway } from "../src/store-service-client.js";
 
 const resources: Array<{ close: () => Promise<void> }> = [];
 
 afterEach(async () => {
   await Promise.all(resources.splice(0).map((resource) => resource.close()));
+  vi.unstubAllGlobals();
 });
 
 describe("CN46 backfill HTTP API", () => {
+  test("resolves the configured short store names from the real store and Ziniao names", async () => {
+    const stores = [
+      store("store-05", "女鞋-005", "鞋05"),
+      store("store-04", "女鞋-004", "鞋04"),
+      store("store-03", "女鞋-003", "鞋03"),
+      store("store-02", "女鞋-002", "女鞋-002"),
+      store("store-01", "女鞋-001", "女鞋-001"),
+    ];
+    const gateway = {
+      listStores: vi.fn(async () => stores),
+      listOnlineProducts: vi.fn(async (storeId: string) => {
+        void storeId;
+        return {
+          expectedCount: 0,
+          scannedAt: "2026-10-06T02:00:00.000Z",
+          items: [],
+        };
+      }),
+      readOnlineProduct: vi.fn(),
+      submitCn46Backfill: vi.fn(),
+    } satisfies StoreMaintenanceGateway;
+    const harness = await startService(gateway);
+
+    const created = await request(harness.baseUrl, "/v1/cn46-backfills", {
+      method: "POST",
+      headers: { "idempotency-key": "real-store-names" },
+      body: JSON.stringify({ storeNames: ["鞋05", "鞋04", "鞋03", "鞋02", "鞋01"] }),
+    });
+
+    expect(created.status).toBe(202);
+    const taskId = (await created.json() as { task: { taskId: string } }).task.taskId;
+    await waitForTask(harness.baseUrl, taskId);
+    expect(gateway.listOnlineProducts.mock.calls.map(([storeId]) => storeId)).toEqual([
+      "store-05", "store-04", "store-03", "store-02", "store-01",
+    ]);
+  });
+
+  test("rejects an ambiguous short store name", async () => {
+    const gateway = {
+      listStores: vi.fn(async () => [
+        store("store-05-a", "女鞋-005", "鞋05"),
+        store("store-05-b", "鞋05", "另一个店铺"),
+      ]),
+      listOnlineProducts: vi.fn(),
+      readOnlineProduct: vi.fn(),
+      submitCn46Backfill: vi.fn(),
+    } satisfies StoreMaintenanceGateway;
+    const harness = await startService(gateway);
+
+    const response = await request(harness.baseUrl, "/v1/cn46-backfills", {
+      method: "POST",
+      headers: { "idempotency-key": "ambiguous-store-name" },
+      body: JSON.stringify({ storeNames: ["鞋05"] }),
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "ambiguous_store" });
+    expect(gateway.listOnlineProducts).not.toHaveBeenCalled();
+  });
+
+  test("reads the Ziniao store name from the store service", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      items: [{
+        storeId: "store-05",
+        name: "女鞋-005",
+        platform: "shein-us-marketplace",
+        connectionStatus: "connected",
+        browserBindings: {
+          ziniao: { externalStoreId: "27901406274756", externalStoreName: "鞋05" },
+        },
+      }],
+    }), { status: 200, headers: { "content-type": "application/json" } })));
+    const gateway = createStoreMaintenanceGateway({
+      baseUrl: "http://store-service.test",
+      token: "store-secret",
+    });
+
+    await expect(gateway.listStores()).resolves.toEqual([{
+      storeId: "store-05",
+      name: "女鞋-005",
+      browserStoreName: "鞋05",
+      platform: "shein-us-marketplace",
+      browserProvider: "ziniao",
+      connectionStatus: "connected",
+    }]);
+  });
+
   test("processes stores in order and reports reviewing, skipped, and successful products", async () => {
     const submitted: unknown[] = [];
     const gateway = gatewayFixture({
@@ -401,6 +490,17 @@ function color(
 
 function warehouse(name: string, inventory: number) {
   return { name, inventory };
+}
+
+function store(storeId: string, name: string, browserStoreName: string) {
+  return {
+    storeId,
+    name,
+    browserStoreName,
+    platform: "shein-us-marketplace",
+    browserProvider: "ziniao" as const,
+    connectionStatus: "connected" as const,
+  };
 }
 
 async function startService(gateway: StoreMaintenanceGateway) {

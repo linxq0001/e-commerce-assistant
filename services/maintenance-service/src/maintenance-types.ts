@@ -3,6 +3,7 @@ export const defaultCn46StoreOrder = ["鞋05", "鞋04", "鞋03", "鞋02", "鞋01
 export interface MaintenanceStore {
   storeId: string;
   name: string;
+  browserStoreName?: string;
   platform: string;
   browserProvider?: "cloak" | "ziniao";
   connectionStatus?: string;
