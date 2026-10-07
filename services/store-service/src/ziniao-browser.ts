@@ -852,8 +852,7 @@ export function createZiniaoStoreAdapter(
         if (group?.marked !== true) return maintenanceFailure(group, "未找到中国码单码分组。");
         const targetId = runner.targetOf(externalStoreId);
         if (!targetId) return { state: "failed", reason: "紫鸟页面目标已失效。" };
-        const sizeSelection = await runner.run([
-          "automation", "run", "--steps", JSON.stringify([
+        const sizeSelectionSteps = JSON.stringify([
             {
               type: "click_element",
               storeId: externalStoreId,
@@ -873,8 +872,14 @@ export function createZiniaoStoreAdapter(
               targetId,
               selector: '.so-list.so-hidable-show label.so-select-option:has(span[title="CN46 CN46"]) label.so-checkinput-checkbox-container',
             },
-          ]),
-        ]) as { data?: { executed?: boolean; failedAt?: number } };
+          ]);
+        let sizeSelection: { data?: { executed?: boolean; failedAt?: number } } = {};
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          sizeSelection = await runner.run([
+            "automation", "run", "--steps", sizeSelectionSteps,
+          ]) as { data?: { executed?: boolean; failedAt?: number } };
+          if (sizeSelection.data?.executed === true) break;
+        }
         if (sizeSelection.data?.executed !== true) {
           return {
             state: "failed",

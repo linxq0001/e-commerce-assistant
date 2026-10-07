@@ -629,13 +629,15 @@ describe("Ziniao store browser adapter", () => {
     };
     const scripts: string[] = [];
     let sizeAdded = false;
+    let sizeSelectionAttempts = 0;
     const run = vi.fn(async (args: string[]) => {
       const script = String(args[args.indexOf("--script") + 1] ?? "");
       if (script) scripts.push(script);
       if (args[0] === "store") return { ok: true, data: { reused: false } };
       if (args[0] === "automation") {
-        sizeAdded = true;
-        return { ok: true, data: { executed: true } };
+        sizeSelectionAttempts += 1;
+        sizeAdded = sizeSelectionAttempts > 1;
+        return { ok: true, data: { executed: sizeAdded, failedAt: sizeAdded ? undefined : 2 } };
       }
       if (args[1] === "click") {
         throw new Error("ELEMENT_NOT_INTERACTABLE after native mouse event");
@@ -703,6 +705,7 @@ describe("Ziniao store browser adapter", () => {
     expect(sizeSelectionSteps).toContain('"type":"wait_for_element"');
     expect(sizeSelectionSteps).toContain('label.so-checkinput-checkbox-container');
     expect(sizeSelectionSteps).toContain('"targetId":"target-1"');
+    expect(sizeSelectionAttempts).toBe(2);
     expect(scripts.some((script) => script.includes("label === 'cn46'")
       && script.includes("label === 'cn46cn46'"))).toBe(true);
     expect(scripts.some((script) => script.includes('contenteditable="true"')
