@@ -679,7 +679,9 @@ describe("Ziniao store browser adapter", () => {
       && args.includes("[data-commerce-assistant-cn46-supply-price]") && args.includes("18.20"))).toBe(true);
     expect(scripts.some((script) => script.includes('const action = "all-colors"'))).toBe(true);
     expect(run.mock.calls.some(([args]) => args.includes("[data-commerce-assistant-cn46-supply-color]"))).toBe(false);
-    expect(scripts.some((script) => script.includes("mode: 'all-colors-cn46'"))).toBe(true);
+    expect(scripts.some((script) => script.includes("const verifyOnly = false")
+      && script.includes("const sizeState = JSON.parse"))).toBe(true);
+    expect(scripts.some((script) => script.includes("mode: 'all-colors-cn46'"))).toBe(false);
     const stockInput = run.mock.calls.findIndex(([args]) => args[0] === "page" && args[1] === "exec"
       && String(args[args.indexOf("--script") + 1] ?? "").includes("stock-modal-still-open"));
     const submit = run.mock.calls.findIndex(([args]) => args[0] === "page" && args[1] === "click"

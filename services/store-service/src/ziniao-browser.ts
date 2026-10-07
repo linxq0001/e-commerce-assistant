@@ -1003,19 +1003,9 @@ export function createZiniaoStoreAdapter(
         await clickAndVerify("[data-commerce-assistant-cn46-supply-apply]");
       }
 
-      const fillAllPackages = new Set(input.plan.colors.map((color) => JSON.stringify(color.package))).size === 1;
-      if (fillAllPackages) {
-        const packageBatch = readJsonResult(await runner.run([
-          "page", "exec", "--store-id", externalStoreId,
-          "--script", fillCn46PackageBatchScript(input.plan.colors[0]!.package), "--timeout", "30000",
-        ]));
-        if (packageBatch?.ok !== true) {
-          return maintenanceFailure(packageBatch, "CN46 包装批量填写失败。");
-        }
-      }
       const prepared = readJsonResult(await runPageAction(() => runner.run([
         "page", "exec", "--store-id", externalStoreId,
-        "--script", prepareCn46BackfillScript(input.plan, fillAllPackages), "--timeout", "180000",
+        "--script", prepareCn46BackfillScript(input.plan), "--timeout", "180000",
       ]), "prepare-cn46-backfill"));
       if (!prepared || prepared.ok !== true) {
         return maintenanceFailure(prepared, "CN46 包装数据未完整填写。");
@@ -4701,74 +4691,6 @@ function markCn46SupplyBatchScript(action: string, color: string): string {
     if (price) price.setAttribute('data-commerce-assistant-cn46-supply-price', 'true');
     if (apply) apply.setAttribute('data-commerce-assistant-cn46-supply-apply', 'true');
     return JSON.stringify({ ok: !!price && !!apply, priceMarked: !!price, applyMarked: !!apply });
-  })()`;
-}
-
-function fillCn46PackageBatchScript(plan: Cn46BackfillPlan["colors"][number]["package"]): string {
-  return `(async () => {
-    const plan = ${JSON.stringify(plan)};
-    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '').toLowerCase();
-    const root = document.querySelector('.package_info');
-    if (!root) return JSON.stringify({ ok: false, reason: 'package-table-missing' });
-    const apply = [...root.querySelectorAll('button')]
-      .find((button) => String(button.textContent || '').trim() === '批量填写' && !button.disabled);
-    if (!apply) return JSON.stringify({ ok: false, reason: 'package-batch-apply-missing' });
-    let block = apply.parentElement;
-    while (block && block !== root && block.querySelectorAll('input').length < 4) block = block.parentElement;
-    if (!block) return JSON.stringify({ ok: false, reason: 'package-batch-form-missing' });
-    const selects = [...block.querySelectorAll('.so-select-inner')]
-      .filter((element) => element.getBoundingClientRect().width > 0);
-    const colorSelect = selects[0];
-    const sizeSelect = selects[1];
-    const colorValue = normalize(colorSelect?.querySelector('.so-select-input[title]')?.getAttribute('title'));
-    const colorText = normalize(colorSelect?.innerText);
-    if (colorValue || (colorText && !/^(请选择|请选择颜色|颜色|全部)$/.test(colorText))) {
-      return JSON.stringify({ ok: false, reason: 'package-color-filter-not-empty', observed: colorValue || colorText });
-    }
-    if (!sizeSelect) return JSON.stringify({ ok: false, reason: 'package-size-filter-missing' });
-    if (normalize(sizeSelect.innerText) !== 'cn46') {
-      sizeSelect.click();
-      await wait(150);
-      const option = [...document.querySelectorAll('.so-list .so-select-option')]
-        .find((element) => (element.offsetWidth || element.offsetHeight)
-          && normalize(element.getAttribute('title') || element.innerText) === 'cn46');
-      if (!option) return JSON.stringify({ ok: false, reason: 'package-cn46-option-missing' });
-      option.click();
-      await wait(150);
-    }
-    if (normalize(sizeSelect.innerText) !== 'cn46') {
-      return JSON.stringify({ ok: false, reason: 'package-cn46-filter-not-applied' });
-    }
-    const setValue = (input, value) => {
-      if (!input) return false;
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(input, String(value));
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    };
-    const byPlaceholder = (prefix) => [...block.querySelectorAll('input')]
-      .find((input) => (input.placeholder || '').replace(/\\s+/g, '').startsWith(prefix));
-    const inputs = [byPlaceholder('重量'), byPlaceholder('长'), byPlaceholder('宽'), byPlaceholder('高')];
-    const expected = [plan.weightGrams, plan.dimensionsCm.length, plan.dimensionsCm.width, plan.dimensionsCm.height];
-    if (!inputs.every((input, index) => setValue(input, expected[index]))) {
-      return JSON.stringify({ ok: false, reason: 'package-batch-input-missing' });
-    }
-    const unit = selects.find((select, index) => index > 1 && /单位|cm/i.test(select.innerText || ''));
-    if (unit && normalize(unit.innerText) !== 'cm') {
-      unit.click();
-      await wait(100);
-      const centimeters = [...document.querySelectorAll('.so-select-option')]
-        .find((option) => (option.offsetWidth || option.offsetHeight)
-          && normalize(option.textContent) === 'cm');
-      if (!centimeters) return JSON.stringify({ ok: false, reason: 'package-cm-option-missing' });
-      centimeters.click();
-      await wait(100);
-    }
-    apply.click();
-    await wait(800);
-    return JSON.stringify({ ok: true, mode: 'all-colors-cn46' });
   })()`;
 }
 
