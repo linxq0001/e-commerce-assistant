@@ -852,7 +852,7 @@ export function createZiniaoStoreAdapter(
         if (group?.marked !== true) return maintenanceFailure(group, "未找到中国码单码分组。");
         const targetId = runner.targetOf(externalStoreId);
         if (!targetId) return { state: "failed", reason: "紫鸟页面目标已失效。" };
-        await runner.run([
+        const sizeSelection = await runner.run([
           "automation", "run", "--steps", JSON.stringify([
             {
               type: "click_element",
@@ -861,13 +861,26 @@ export function createZiniaoStoreAdapter(
               selector: '.so-list.so-hidable-show li[title="中国码单码"]',
             },
             {
+              type: "wait_for_element",
+              storeId: externalStoreId,
+              targetId,
+              selector: '.so-list.so-hidable-show label.so-select-option:has(span[title="CN46 CN46"]) label.so-checkinput-checkbox-container',
+              timeout: 3_000,
+            },
+            {
               type: "click_element",
               storeId: externalStoreId,
               targetId,
               selector: '.so-list.so-hidable-show label.so-select-option:has(span[title="CN46 CN46"]) label.so-checkinput-checkbox-container',
             },
           ]),
-        ]);
+        ]) as { data?: { executed?: boolean; failedAt?: number } };
+        if (sizeSelection.data?.executed !== true) {
+          return {
+            state: "failed",
+            reason: `CN46 连续点击未完成（步骤 ${sizeSelection.data?.failedAt ?? "未知"}）。`,
+          };
+        }
         const option = readJsonResult(await runner.run([
           "page", "exec", "--store-id", externalStoreId,
           "--script", markCn46SizeOptionScript(), "--timeout", "30000",

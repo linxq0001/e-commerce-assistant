@@ -700,6 +700,7 @@ describe("Ziniao store browser adapter", () => {
     const sizeSelection = run.mock.calls.find(([args]) => args[0] === "automation")?.[0];
     const sizeSelectionSteps = String(sizeSelection?.[sizeSelection.indexOf("--steps") + 1] ?? "");
     expect(sizeSelectionSteps).toContain('.so-list.so-hidable-show li[title=\\"中国码单码\\"]');
+    expect(sizeSelectionSteps).toContain('"type":"wait_for_element"');
     expect(sizeSelectionSteps).toContain('label.so-checkinput-checkbox-container');
     expect(sizeSelectionSteps).toContain('"targetId":"target-1"');
     expect(scripts.some((script) => script.includes("label === 'cn46'")
@@ -814,6 +815,7 @@ describe("Ziniao store browser adapter", () => {
       calls.push(args);
       const script = String(args[args.indexOf("--script") + 1] ?? "");
       if (args[0] === "store") return { ok: true, data: { reused: false } };
+      if (args[0] === "automation") return { ok: true, data: { executed: true } };
       if (args[1] === "visit" || args[1] === "input" || args[1] === "click") return { ok: true, data: { targetId: "target-1" } };
       if (script.includes("/spmp/product/get_product_detail") && script.includes("query_merchant_warehouse")) {
         return pageResult(maintenanceSource(plan));
@@ -875,6 +877,7 @@ describe("Ziniao store browser adapter", () => {
     const run = vi.fn(async (args: string[]) => {
       const script = String(args[args.indexOf("--script") + 1] ?? "");
       if (args[0] === "store") return { ok: true, data: { reused: false } };
+      if (args[0] === "automation") return { ok: true, data: { executed: true } };
       if (args[1] === "visit" || args[1] === "input") return { ok: true, data: { targetId: "target-1" } };
       if (args[1] === "click") {
         if (args.includes("[data-commerce-assistant-cn46-submit]")) submitted = true;
