@@ -633,10 +633,11 @@ describe("Ziniao store browser adapter", () => {
       const script = String(args[args.indexOf("--script") + 1] ?? "");
       if (script) scripts.push(script);
       if (args[0] === "store") return { ok: true, data: { reused: false } };
+      if (args[0] === "automation") {
+        sizeAdded = true;
+        return { ok: true, data: { executed: true } };
+      }
       if (args[1] === "click") {
-        if (args.includes('label.so-select-option:has(span[title="CN46 CN46"]) label.so-checkinput-checkbox-container')) {
-          sizeAdded = true;
-        }
         throw new Error("ELEMENT_NOT_INTERACTABLE after native mouse event");
       }
       if (args[1] === "visit" || args[1] === "input" || args[1] === "click") {
@@ -694,9 +695,11 @@ describe("Ziniao store browser adapter", () => {
     expect(scripts.some((script) => script.includes("label.so-checkinput-checkbox-container")
       && script.includes("checkbox.checked === true"))).toBe(true);
     expect(scripts.some((script) => script.includes("checkbox.click()"))).toBe(false);
-    expect(run.mock.calls.some(([args]) => args[0] === "page" && args[1] === "click"
-      && args.includes('label.so-select-option:has(span[title="CN46 CN46"]) label.so-checkinput-checkbox-container')))
-      .toBe(true);
+    const sizeSelection = run.mock.calls.find(([args]) => args[0] === "automation")?.[0];
+    const sizeSelectionSteps = String(sizeSelection?.[sizeSelection.indexOf("--steps") + 1] ?? "");
+    expect(sizeSelectionSteps).toContain('.so-list.so-hidable-show li[title=\\"中国码单码\\"]');
+    expect(sizeSelectionSteps).toContain('label.so-checkinput-checkbox-container');
+    expect(sizeSelectionSteps).toContain('"targetId":"target-1"');
     expect(scripts.some((script) => script.includes("label === 'cn46'")
       && script.includes("label === 'cn46cn46'"))).toBe(true);
     expect(scripts.some((script) => script.includes('contenteditable="true"')
@@ -706,8 +709,7 @@ describe("Ziniao store browser adapter", () => {
       && String(args[args.indexOf("--script") + 1] ?? "").includes("filtered: true"));
     const clearedSizeFilter = run.mock.calls.findIndex(([args]) => args[0] === "page" && args[1] === "exec"
       && String(args[args.indexOf("--script") + 1] ?? "").includes("cleared: editable.textContent === ''"));
-    const sizeGroup = run.mock.calls.findIndex(([args]) => args[0] === "page" && args[1] === "click"
-      && args.includes('li[title="中国码单码"]'));
+    const sizeGroup = run.mock.calls.findIndex(([args]) => args[0] === "automation");
     expect(sizeFilter).toBeGreaterThan(-1);
     expect(clearedSizeFilter).toBeGreaterThan(sizeFilter);
     expect(sizeGroup).toBeGreaterThan(clearedSizeFilter);
