@@ -851,11 +851,18 @@ export function createZiniaoStoreAdapter(
         ]));
         if (group?.marked !== true) return maintenanceFailure(group, "未找到中国码单码分组。");
         await clickAndVerify("[data-commerce-assistant-cn46-size-group]");
-        const option = readJsonResult(await runner.run([
+        let option = readJsonResult(await runner.run([
           "page", "exec", "--store-id", externalStoreId,
           "--script", markCn46SizeOptionScript(), "--timeout", "30000",
         ]));
         if (option?.marked !== true) return maintenanceFailure(option, "未找到 CN46 选项。");
+        if (option?.selected !== true) {
+          await clickAndVerify("[data-commerce-assistant-cn46-size-option]");
+          option = readJsonResult(await runner.run([
+            "page", "exec", "--store-id", externalStoreId,
+            "--script", markCn46SizeOptionScript(), "--timeout", "30000",
+          ]));
+        }
         if (option?.selected !== true) return maintenanceFailure(option, "CN46 选项未成功勾选。");
         const outside = readJsonResult(await runner.run([
           "page", "exec", "--store-id", externalStoreId,

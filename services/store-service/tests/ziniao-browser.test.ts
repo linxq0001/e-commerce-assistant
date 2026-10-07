@@ -596,7 +596,6 @@ describe("Ziniao store browser adapter", () => {
         return pageResult({ ok: true, missing: [] });
       }
       if (script.includes("input[type=\"checkbox\"]")) {
-        if (script.includes("checkbox.click()")) sizeAdded = true;
         return pageResult({ ok: true, marked: true, selected: sizeAdded });
       }
       if (script.includes("added: true, sizes")) {
