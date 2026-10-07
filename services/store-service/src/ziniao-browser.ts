@@ -850,14 +850,14 @@ export function createZiniaoStoreAdapter(
           "--script", markCn46SizeGroupScript(), "--timeout", "30000",
         ]));
         if (group?.marked !== true) return maintenanceFailure(group, "未找到中国码单码分组。");
-        await clickAndVerify("[data-commerce-assistant-cn46-size-group]");
+        await clickAndVerify('li[title="中国码单码"]');
         let option = readJsonResult(await runner.run([
           "page", "exec", "--store-id", externalStoreId,
           "--script", markCn46SizeOptionScript(), "--timeout", "30000",
         ]));
         if (option?.marked !== true) return maintenanceFailure(option, "未找到 CN46 选项。");
         if (option?.selected !== true) {
-          await clickAndVerify("[data-commerce-assistant-cn46-size-option]");
+          await clickAndVerify('label.so-select-option:has(span[title="CN46 CN46"]) label.so-checkinput-checkbox-container');
           option = readJsonResult(await runner.run([
             "page", "exec", "--store-id", externalStoreId,
             "--script", markCn46SizeOptionScript(), "--timeout", "30000",
@@ -4511,7 +4511,6 @@ function markCn46SizeGroupScript(): string {
         .find((element) => element.getAttribute('title') === '中国码单码'
           || normalize(element.textContent) === normalize('中国码单码'));
       if (group) {
-        group.setAttribute('data-commerce-assistant-cn46-size-group', 'true');
         return JSON.stringify({ ok: true, marked: true });
       }
       await wait(200);
@@ -4583,7 +4582,6 @@ function markCn46SizeOptionScript(): string {
       const checkboxLabel = checkbox?.closest('label.so-checkinput-checkbox-container');
       if (checkbox && checkboxLabel) {
         marked = true;
-        checkboxLabel.setAttribute('data-commerce-assistant-cn46-size-option', 'true');
         return JSON.stringify({ ok: true, marked: true, selected: checkbox.checked === true });
       }
       await wait(200);

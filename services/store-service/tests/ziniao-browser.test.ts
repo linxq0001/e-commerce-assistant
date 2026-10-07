@@ -634,7 +634,9 @@ describe("Ziniao store browser adapter", () => {
       if (script) scripts.push(script);
       if (args[0] === "store") return { ok: true, data: { reused: false } };
       if (args[1] === "click") {
-        if (args.includes("[data-commerce-assistant-cn46-size-option]")) sizeAdded = true;
+        if (args.includes('label.so-select-option:has(span[title="CN46 CN46"]) label.so-checkinput-checkbox-container')) {
+          sizeAdded = true;
+        }
         throw new Error("ELEMENT_NOT_INTERACTABLE after native mouse event");
       }
       if (args[1] === "visit" || args[1] === "input" || args[1] === "click") {
@@ -689,11 +691,12 @@ describe("Ziniao store browser adapter", () => {
       && args.includes("[data-commerce-assistant-cn46-size-picker]"))).toBe(true);
     expect(scripts.some((script) => script.includes('input[type="checkbox"]')
       && script.includes("checkbox.checked === true"))).toBe(true);
-    expect(scripts.some((script) => script.includes("checkboxLabel.setAttribute")
-      && script.includes("data-commerce-assistant-cn46-size-option"))).toBe(true);
+    expect(scripts.some((script) => script.includes("label.so-checkinput-checkbox-container")
+      && script.includes("checkbox.checked === true"))).toBe(true);
     expect(scripts.some((script) => script.includes("checkbox.click()"))).toBe(false);
     expect(run.mock.calls.some(([args]) => args[0] === "page" && args[1] === "click"
-      && args.includes("[data-commerce-assistant-cn46-size-option]"))).toBe(true);
+      && args.includes('label.so-select-option:has(span[title="CN46 CN46"]) label.so-checkinput-checkbox-container')))
+      .toBe(true);
     expect(scripts.some((script) => script.includes("label === 'cn46'")
       && script.includes("label === 'cn46cn46'"))).toBe(true);
     expect(scripts.some((script) => script.includes('contenteditable="true"')
@@ -704,7 +707,7 @@ describe("Ziniao store browser adapter", () => {
     const clearedSizeFilter = run.mock.calls.findIndex(([args]) => args[0] === "page" && args[1] === "exec"
       && String(args[args.indexOf("--script") + 1] ?? "").includes("cleared: editable.textContent === ''"));
     const sizeGroup = run.mock.calls.findIndex(([args]) => args[0] === "page" && args[1] === "click"
-      && args.includes("[data-commerce-assistant-cn46-size-group]"));
+      && args.includes('li[title="中国码单码"]'));
     expect(sizeFilter).toBeGreaterThan(-1);
     expect(clearedSizeFilter).toBeGreaterThan(sizeFilter);
     expect(sizeGroup).toBeGreaterThan(clearedSizeFilter);
@@ -2916,8 +2919,8 @@ function cn46EditFlowResult(
   }
   if (script.includes("filtered: true")) return { ok: true, filtered: true };
   if (script.includes("cleared: editable.textContent === ''")) return { ok: true, cleared: true };
-  if (script.includes("data-commerce-assistant-cn46-size-group")) return { ok: true, marked: true };
-  if (script.includes("data-commerce-assistant-cn46-size-option")) {
+  if (script.includes("cn-size-group-missing")) return { ok: true, marked: true };
+  if (script.includes("cn46-option-missing")) {
     return { ok: true, marked: true, selected: true };
   }
   if (script.includes("data-commerce-assistant-cn46-size-outside")) return { ok: true, marked: true };
