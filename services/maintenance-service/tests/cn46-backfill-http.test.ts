@@ -1,4 +1,5 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -10,9 +11,22 @@ import {
 import type {
   Cn46BackfillPlan,
   MaintenanceSubmissionResult,
+  OnlineColorSnapshot,
   OnlineProductSnapshot,
 } from "../src/maintenance-types.js";
 import { MaintenanceRequestError } from "../src/maintenance-errors.js";
+import {
+  createTask,
+  listPendingProducts,
+  migrateMaintenance,
+  recordStoreScan,
+  requestTaskStop,
+  setStoreStatus,
+  setTaskStatus,
+  stopUnattendedTasks,
+  taskStatus,
+  type TaskStatus,
+} from "../src/maintenance-store.js";
 import { createStoreMaintenanceGateway } from "../src/store-service-client.js";
 
 const resources: Array<{ close: () => Promise<void> }> = [];
@@ -23,6 +37,100 @@ afterEach(async () => {
 });
 
 describe("CN46 backfill HTTP API", () => {
+  test("stops unfinished tasks on service startup instead of resuming browser work", () => {
+    const database = new DatabaseSync(":memory:");
+    try {
+      migrateMaintenance(database);
+      const store05 = store("store-05", "鞋05", "鞋05");
+      const task = createTask(database, "startup-unattended", [store05], new Date());
+      recordStoreScan(database, task.taskId, store05.storeId, {
+        expectedCount: 1,
+        scannedAt: "2026-10-07T00:00:00.000Z",
+        items: [product("SPU-STARTUP", "ITEM-STARTUP")],
+      }, new Date());
+
+      stopUnattendedTasks(database, new Date());
+
+      expect(taskStatus(database, task.taskId)).toBe("stopped");
+      expect(listPendingProducts(database, task.taskId, store05.storeId)).toEqual([]);
+    } finally {
+      database.close();
+    }
+  });
+
+  test("stopping a task also stops legacy active tasks for the same store", () => {
+    const database = new DatabaseSync(":memory:");
+    try {
+      migrateMaintenance(database);
+      const store05 = store("store-05", "鞋05", "鞋05");
+      const store04 = store("store-04", "鞋04", "鞋04");
+      const first = createTask(database, "stop-overlap-first", [store05], new Date());
+      const legacy = createTask(database, "stop-overlap-legacy", [store04], new Date());
+      database.prepare(`
+        INSERT INTO maintenance_task_stores (task_id, store_id, name, store_order, status)
+        VALUES (?, ?, ?, 1, 'queued')
+      `).run(legacy.taskId, store05.storeId, store05.name);
+
+      expect(requestTaskStop(database, first.taskId, new Date())).toBe("stop_requested");
+      expect(taskStatus(database, first.taskId)).toBe("stop_requested");
+      expect(taskStatus(database, legacy.taskId)).toBe("stop_requested");
+    } finally {
+      database.close();
+    }
+  });
+
+  test("allows different stores to run while reusing an active task for the same store", () => {
+    const database = new DatabaseSync(":memory:");
+    try {
+      migrateMaintenance(database);
+      const store05 = store("store-05", "鞋05", "鞋05");
+      const store04 = store("store-04", "鞋04", "鞋04");
+
+      const first = createTask(database, "store-lock-first", [store05], new Date());
+      const sameStore = createTask(database, "store-lock-same", [store05], new Date());
+      const otherStore = createTask(database, "store-lock-other", [store04], new Date());
+
+      expect(sameStore.taskId).toBe(first.taskId);
+      expect(otherStore.taskId).not.toBe(first.taskId);
+
+      setStoreStatus(database, first.taskId, store05.storeId, "completed");
+      const nextSameStore = createTask(database, "store-lock-next", [store05], new Date());
+      expect(nextSameStore.taskId).not.toBe(first.taskId);
+    } finally {
+      database.close();
+    }
+  });
+
+  test.each<TaskStatus>(["completed", "failed", "stopped"])(
+    "ignores stale queued products left by a %s task",
+    (terminalStatus) => {
+      const database = new DatabaseSync(":memory:");
+      try {
+        migrateMaintenance(database);
+        const maintenanceStore = store("store-05", "鞋05", "鞋05");
+        const first = createTask(database, `stale-${terminalStatus}-first`, [maintenanceStore], new Date());
+        recordStoreScan(database, first.taskId, maintenanceStore.storeId, {
+          expectedCount: 1,
+          scannedAt: "2026-10-06T02:00:00.000Z",
+          items: [product("SPU-STALE", "ITEM-STALE")],
+        }, new Date());
+        setTaskStatus(database, first.taskId, terminalStatus, new Date());
+
+        const second = createTask(database, `stale-${terminalStatus}-second`, [maintenanceStore], new Date());
+        recordStoreScan(database, second.taskId, maintenanceStore.storeId, {
+          expectedCount: 1,
+          scannedAt: "2026-10-06T02:01:00.000Z",
+          items: [product("SPU-STALE", "ITEM-STALE")],
+        }, new Date());
+
+        expect(listPendingProducts(database, second.taskId, maintenanceStore.storeId))
+          .toEqual([expect.objectContaining({ spu: "SPU-STALE", status: "queued" })]);
+      } finally {
+        database.close();
+      }
+    },
+  );
+
   test("resolves the configured short store names from the real store and Ziniao names", async () => {
     const stores = [
       store("store-05", "女鞋-005", "鞋05"),
@@ -171,28 +279,38 @@ describe("CN46 backfill HTTP API", () => {
       targetSize: "CN46",
       colors: [
         {
-          color: "黑色", skc: "SKC-BLACK", price: "18.20",
+          color: "黑色", skc: "SKC-BLACK", price: "99",
           package: { weightGrams: 420, dimensionsCm: { length: 30, width: 18, height: 11 }, unit: "cm" },
           warehouse: { name: "西仓", inventory: 1 },
         },
         {
-          color: "白色", skc: "SKC-WHITE", price: "19.30",
+          color: "白色", skc: "SKC-WHITE", price: "99",
           package: { weightGrams: 500, dimensionsCm: { length: 25, width: 15, height: 10 }, unit: "cm" },
           warehouse: { name: "东仓", inventory: 1 },
         },
       ],
     });
     expect(submitted[1]).toMatchObject({
+      spu: "SPU-04-A",
+      itemCode: "ITEM-04-A",
+      colors: [expect.objectContaining({ color: "红色", skc: "SKC-MISSING", price: "99" })],
+    });
+    expect(submitted[2]).toMatchObject({
       spu: "SPU-03-A",
       itemCode: "ITEM-03-A",
-      colors: [expect.objectContaining({ color: "银色", skc: "SKC-SILVER", warehouse: { name: "西仓", inventory: 1 } })],
+      colors: [expect.objectContaining({
+        color: "银色",
+        skc: "SKC-SILVER",
+        price: "99",
+        warehouse: { name: "西仓", inventory: 1 },
+      })],
     });
     expect(task).toMatchObject({
       status: "completed",
-      totals: { succeeded: 1, reviewing: 1, skipped: 2, failed: 0, resultUnknown: 0 },
+      totals: { succeeded: 2, reviewing: 1, skipped: 1, failed: 0, resultUnknown: 0 },
       stores: [
         { name: "鞋05", order: 0, status: "completed", totals: { reviewing: 1, skipped: 1 } },
-        { name: "鞋04", order: 1, status: "completed", totals: { skipped: 1 } },
+        { name: "鞋04", order: 1, status: "completed", totals: { succeeded: 1 } },
         { name: "鞋03", order: 2, status: "completed" },
         { name: "鞋02", order: 3, status: "completed" },
         { name: "鞋01", order: 4, status: "completed" },
@@ -201,7 +319,7 @@ describe("CN46 backfill HTTP API", () => {
     expect(task.products).toEqual(expect.arrayContaining([
       expect.objectContaining({ spu: "SPU-05-A", status: "reviewing" }),
       expect.objectContaining({ spu: "SPU-05-B", status: "skipped", reasonCode: "cn46_already_present" }),
-      expect.objectContaining({ spu: "SPU-04-A", status: "skipped", reasonCode: "cn32_price_missing" }),
+      expect.objectContaining({ spu: "SPU-04-A", status: "succeeded" }),
       expect.objectContaining({
         spu: "SPU-03-A",
         status: "succeeded",
@@ -209,6 +327,48 @@ describe("CN46 backfill HTTP API", () => {
         verification: expect.objectContaining({ productStatus: "online" }),
       }),
     ]));
+  });
+
+  test("halts the task after a product page failure instead of opening the next product", async () => {
+    const submit = vi.fn(async () => ({ state: "failed" as const, reason: "cn46-option-missing" }));
+    const gateway = gatewayFixture({
+      products: {
+        "鞋05": [product("SPU-FAIL-1", "ITEM-FAIL-1"), product("SPU-FAIL-2", "ITEM-FAIL-2")],
+      },
+      snapshots: {
+        "SPU-FAIL-1": snapshot("SPU-FAIL-1", "ITEM-FAIL-1", [color("黑色", "SKC-FAIL-1")]),
+        "SPU-FAIL-2": snapshot("SPU-FAIL-2", "ITEM-FAIL-2", [color("白色", "SKC-FAIL-2")]),
+      },
+      submit,
+    });
+    const harness = await startService(gateway);
+    const created = await request(harness.baseUrl, "/v1/cn46-backfills", {
+      method: "POST",
+      headers: { "idempotency-key": "halt-after-page-failure" },
+      body: JSON.stringify({ storeNames: ["鞋05"] }),
+    });
+    const taskId = (await created.json() as { task: { taskId: string } }).task.taskId;
+    const task = await waitForTask(harness.baseUrl, taskId);
+
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(gateway.readOnlineProduct).toHaveBeenCalledTimes(2);
+    expect(task).toMatchObject({
+      status: "failed",
+      stores: [expect.objectContaining({ status: "failed" })],
+      products: [
+        expect.objectContaining({
+          spu: "SPU-FAIL-1",
+          status: "failed",
+          reasonCode: "platform_submission_failed",
+          reason: "cn46-option-missing",
+        }),
+        expect.objectContaining({
+          spu: "SPU-FAIL-2",
+          status: "stopped",
+          reasonCode: "task_halted_after_product_failure",
+        }),
+      ],
+    });
   });
 
   test("reuses an idempotent task and never retries an unknown submission result", async () => {
@@ -313,7 +473,7 @@ describe("CN46 backfill HTTP API", () => {
     expect(submit).toHaveBeenCalledTimes(1);
   });
 
-  test("does not submit the same store and SPU from overlapping tasks", async () => {
+  test("reuses the active task when another request uses a different idempotency key", async () => {
     let finishFirstSubmission!: (result: MaintenanceSubmissionResult) => void;
     const firstSubmission = new Promise<MaintenanceSubmissionResult>((resolve) => {
       finishFirstSubmission = resolve;
@@ -339,17 +499,7 @@ describe("CN46 backfill HTTP API", () => {
     const firstTaskId = await create("overlap-first");
     await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
     const secondTaskId = await create("overlap-second");
-    const secondTask = await waitForTask(harness.baseUrl, secondTaskId);
-
-    expect(secondTask).toMatchObject({
-      status: "completed",
-      totals: { resultUnknown: 1 },
-      products: [expect.objectContaining({
-        spu: "SPU-OVERLAP",
-        status: "result_unknown",
-        reasonCode: "prior_submission_result_unknown",
-      })],
-    });
+    expect(secondTaskId).toBe(firstTaskId);
     expect(submit).toHaveBeenCalledTimes(1);
 
     finishFirstSubmission({ state: "reviewing", reason: "提交成功，等待审核中" });
@@ -357,8 +507,53 @@ describe("CN46 backfill HTTP API", () => {
     expect(firstTask).toMatchObject({ totals: { reviewing: 1 } });
   });
 
-  test("waits for a disconnected store and resumes the unfinished product once", async () => {
-    let disconnected = true;
+  test("stops after an in-flight submission finishes and never starts the next product", async () => {
+    let finishSubmission!: (result: MaintenanceSubmissionResult) => void;
+    const inFlight = new Promise<MaintenanceSubmissionResult>((resolve) => {
+      finishSubmission = resolve;
+    });
+    const submit = vi.fn(async () => inFlight);
+    const gateway = gatewayFixture({
+      products: {
+        "鞋05": [product("SPU-STOP-1", "ITEM-STOP-1"), product("SPU-STOP-2", "ITEM-STOP-2")],
+      },
+      snapshots: {
+        "SPU-STOP-1": snapshot("SPU-STOP-1", "ITEM-STOP-1", [color("黑色", "SKC-STOP-1")]),
+        "SPU-STOP-2": snapshot("SPU-STOP-2", "ITEM-STOP-2", [color("银色", "SKC-STOP-2")]),
+      },
+      submit,
+    });
+    const harness = await startService(gateway);
+    const created = await request(harness.baseUrl, "/v1/cn46-backfills", {
+      method: "POST",
+      headers: { "idempotency-key": "stop-running-task" },
+      body: JSON.stringify({ storeNames: ["鞋05"] }),
+    });
+    const taskId = (await created.json() as { task: { taskId: string } }).task.taskId;
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+
+    const stopping = await request(harness.baseUrl, `/v1/cn46-backfills/${taskId}/stop`, { method: "POST" });
+    expect(stopping.status).toBe(200);
+    expect(await stopping.json()).toMatchObject({ task: { status: "stop_requested" } });
+
+    finishSubmission({ state: "succeeded", reason: "平台确认修改成功。" });
+    const stopped = await waitForTask(harness.baseUrl, taskId);
+    expect(stopped).toMatchObject({
+      status: "stopped",
+      totals: { succeeded: 1, stopped: 1, pending: 0 },
+      products: [
+        expect.objectContaining({ spu: "SPU-STOP-1", status: "succeeded" }),
+        expect.objectContaining({ spu: "SPU-STOP-2", status: "stopped", reasonCode: "task_stopped" }),
+      ],
+    });
+    expect(submit).toHaveBeenCalledTimes(1);
+
+    const repeated = await request(harness.baseUrl, `/v1/cn46-backfills/${taskId}/stop`, { method: "POST" });
+    expect(await repeated.json()).toMatchObject({ task: { status: "stopped" } });
+  });
+
+  test("waits for an explicit resume after the store disconnects", async () => {
+    let allowResume = false;
     const submitted = vi.fn(async () => ({ state: "reviewing" as const }));
     const gateway = gatewayFixture({
       products: { "鞋05": [product("SPU-RESUME", "ITEM-RESUME")] },
@@ -366,8 +561,7 @@ describe("CN46 backfill HTTP API", () => {
       submit: submitted,
     });
     gateway.readOnlineProduct.mockImplementation(async (_storeId, item) => {
-      if (disconnected) {
-        disconnected = false;
+      if (!allowResume) {
         throw new MaintenanceRequestError(
           "store_connection_required",
           "请恢复鞋05的紫鸟连接。",
@@ -390,6 +584,19 @@ describe("CN46 backfill HTTP API", () => {
       const current = (await response.json() as { task: { status: string } }).task;
       expect(current.status).toBe("waiting_connection");
     });
+    expect(gateway.readOnlineProduct).toHaveBeenCalledTimes(1);
+
+    await request(harness.baseUrl, `/v1/cn46-backfills/${taskId}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(gateway.readOnlineProduct).toHaveBeenCalledTimes(1);
+
+    allowResume = true;
+    const resumed = await request(harness.baseUrl, "/v1/cn46-backfills", {
+      method: "POST",
+      headers: { "idempotency-key": "resume-task-explicit" },
+      body: JSON.stringify({ storeNames: ["鞋05"] }),
+    });
+    expect((await resumed.json() as { task: { taskId: string } }).task.taskId).toBe(taskId);
     const completed = await waitForTask(harness.baseUrl, taskId);
 
     expect(completed).toMatchObject({
@@ -419,6 +626,99 @@ describe("CN46 backfill HTTP API", () => {
     expect(task).toMatchObject({
       totals: { skipped: 1 },
       products: [expect.objectContaining({ status: "skipped", reasonCode: "skc_missing" })],
+    });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  test("copies package data from the first complete existing size while keeping the CN32 warehouse", async () => {
+    const submit = vi.fn(async () => ({ state: "succeeded" as const }));
+    const source = color("黑色", "SKC-OTHER-SIZE", "16.50", [warehouse("西仓", 4)]);
+    source.cn32!.package = {
+      dimensionsCm: {},
+      unit: "cm" as const,
+    };
+    source.sizePackages = [
+      { size: "CN32", package: source.cn32!.package },
+      {
+        size: "CN36",
+        package: {
+          weightGrams: 630,
+          dimensionsCm: { length: 29, width: 17, height: 12 },
+          unit: "cm" as const,
+        },
+      },
+      {
+        size: "CN37",
+        package: {
+          weightGrams: 710,
+          dimensionsCm: { length: 32, width: 20, height: 14 },
+          unit: "cm" as const,
+        },
+      },
+    ];
+    const gateway = gatewayFixture({
+      products: { "鞋05": [product("SPU-OTHER-SIZE", "ITEM-OTHER-SIZE")] },
+      snapshots: {
+        "SPU-OTHER-SIZE": snapshot("SPU-OTHER-SIZE", "ITEM-OTHER-SIZE", [source]),
+      },
+      submit,
+    });
+    const harness = await startService(gateway);
+    const created = await request(harness.baseUrl, "/v1/cn46-backfills", {
+      method: "POST",
+      headers: { "idempotency-key": "package-from-other-size" },
+      body: JSON.stringify({ storeNames: ["鞋05"] }),
+    });
+    const taskId = (await created.json() as { task: { taskId: string } }).task.taskId;
+    await waitForTask(harness.baseUrl, taskId);
+
+    expect(submit).toHaveBeenCalledWith("store-05", expect.objectContaining({
+      colors: [expect.objectContaining({
+        price: "99",
+        package: {
+          weightGrams: 630,
+          dimensionsCm: { length: 29, width: 17, height: 12 },
+          unit: "cm",
+        },
+        warehouse: { name: "西仓", inventory: 1 },
+      })],
+    }));
+  });
+
+  test("skips the whole product when no existing size has complete package data", async () => {
+    const submit = vi.fn(async () => ({ state: "succeeded" as const }));
+    const source = color("黑色", "SKC-NO-PACKAGE");
+    source.sizePackages = [{
+      size: "CN36",
+      package: {
+        weightGrams: 500,
+        dimensionsCm: { length: 25, width: 15 },
+        unit: "cm" as const,
+      },
+    }];
+    delete source.cn32!.package;
+    const gateway = gatewayFixture({
+      products: { "鞋05": [product("SPU-NO-PACKAGE", "ITEM-NO-PACKAGE")] },
+      snapshots: {
+        "SPU-NO-PACKAGE": snapshot("SPU-NO-PACKAGE", "ITEM-NO-PACKAGE", [source]),
+      },
+      submit,
+    });
+    const harness = await startService(gateway);
+    const created = await request(harness.baseUrl, "/v1/cn46-backfills", {
+      method: "POST",
+      headers: { "idempotency-key": "no-complete-package-size" },
+      body: JSON.stringify({ storeNames: ["鞋05"] }),
+    });
+    const taskId = (await created.json() as { task: { taskId: string } }).task.taskId;
+    const task = await waitForTask(harness.baseUrl, taskId);
+
+    expect(task).toMatchObject({
+      totals: { skipped: 1 },
+      products: [expect.objectContaining({
+        status: "skipped",
+        reasonCode: "package_source_missing",
+      })],
     });
     expect(submit).not.toHaveBeenCalled();
   });
@@ -467,7 +767,7 @@ function color(
   price = "16.50",
   warehouses = [warehouse("西仓", 1)],
   packageValue = { weightGrams: 500, length: 25, width: 15, height: 10 },
-) {
+): OnlineColorSnapshot {
   return {
     color: name,
     skc,
@@ -524,7 +824,7 @@ async function waitForTask(baseUrl: string, taskId: string) {
   for (let attempt = 0; attempt < 50; attempt += 1) {
     const response = await request(baseUrl, `/v1/cn46-backfills/${taskId}`);
     const task = (await response.json() as { task: { status: string } }).task;
-    if (task.status === "completed") return task as Record<string, unknown>;
+    if (["completed", "failed", "stopped"].includes(task.status)) return task as Record<string, unknown>;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error("CN46 backfill task did not finish.");

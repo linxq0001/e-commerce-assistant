@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 
 const stores = ["鞋05", "鞋04", "鞋03", "鞋02", "鞋01"];
-const terminalStatuses = new Set(["completed", "failed"]);
+const terminalStatuses = new Set(["completed", "failed", "stopped"]);
 
 interface Totals {
   total: number;
@@ -12,10 +12,11 @@ interface Totals {
   skipped: number;
   failed: number;
   resultUnknown: number;
+  stopped: number;
   pending: number;
 }
 
-interface BackfillTask {
+export interface BackfillTask {
   taskId: string;
   status: string;
   createdAt: string;
@@ -81,10 +82,50 @@ interface BackfillTask {
   }>;
 }
 
-export function Cn46BackfillConsole() {
+type BackfillFetch = (input: string, init?: RequestInit) => Promise<Pick<Response, "ok" | "json">>;
+
+export async function createCn46BackfillTask(
+  request: BackfillFetch,
+  idempotencyKey: string,
+): Promise<BackfillTask> {
+  const response = await request("/api/maintenance/cn46-backfills", {
+    method: "POST",
+    headers: { "content-type": "application/json", "idempotency-key": idempotencyKey },
+    body: JSON.stringify({ storeNames: stores }),
+  });
+  const body = await response.json() as { task?: BackfillTask; detail?: string };
+  if (!response.ok || !body.task) throw new Error(body.detail || "无法启动补码任务。");
+  return body.task;
+}
+
+export async function readCn46BackfillTask(
+  request: BackfillFetch,
+  taskId: string,
+): Promise<BackfillTask> {
+  const response = await request(`/api/maintenance/cn46-backfills/${encodeURIComponent(taskId)}`);
+  const body = await response.json() as { task?: BackfillTask; detail?: string };
+  if (!response.ok || !body.task) throw new Error(body.detail || "无法读取任务进度。");
+  return body.task;
+}
+
+export async function stopCn46BackfillTask(
+  request: BackfillFetch,
+  taskId: string,
+): Promise<BackfillTask> {
+  const response = await request(
+    `/api/maintenance/cn46-backfills/${encodeURIComponent(taskId)}/stop`,
+    { method: "POST" },
+  );
+  const body = await response.json() as { task?: BackfillTask; detail?: string };
+  if (!response.ok || !body.task) throw new Error(body.detail || "无法停止任务。");
+  return body.task;
+}
+
+export function Cn46BackfillConsole({ initialTask = null }: { initialTask?: BackfillTask | null } = {}) {
   const [confirmed, setConfirmed] = useState(false);
   const [starting, setStarting] = useState(false);
-  const [task, setTask] = useState<BackfillTask | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const [task, setTask] = useState<BackfillTask | null>(initialTask);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -93,12 +134,10 @@ export function Cn46BackfillConsole() {
     let timeout: number | undefined;
     const poll = async () => {
       try {
-        const response = await fetch(`/api/maintenance/cn46-backfills/${encodeURIComponent(task.taskId)}`);
-        const body = await response.json() as { task?: BackfillTask; detail?: string };
-        if (!response.ok || !body.task) throw new Error(body.detail || "无法读取任务进度。");
+        const nextTask = await readCn46BackfillTask(fetch, task.taskId);
         if (!cancelled) {
-          setTask(body.task);
-          if (!terminalStatuses.has(body.task.status)) timeout = window.setTimeout(poll, 2_000);
+          setTask(nextTask);
+          if (!terminalStatuses.has(nextTask.status)) timeout = window.setTimeout(poll, 2_000);
         }
       } catch (cause) {
         if (!cancelled) setError(cause instanceof Error ? cause.message : "无法读取任务进度。");
@@ -116,16 +155,35 @@ export function Cn46BackfillConsole() {
     setStarting(true);
     setError("");
     try {
-      const response = await fetch("/api/maintenance/cn46-backfills", {
-        method: "POST",
-        headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
-        body: JSON.stringify({ storeNames: stores }),
-      });
-      const body = await response.json() as { task?: BackfillTask; detail?: string };
-      if (!response.ok || !body.task) throw new Error(body.detail || "无法启动补码任务。");
-      setTask(body.task);
+      setTask(await createCn46BackfillTask(fetch, crypto.randomUUID()));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "无法启动补码任务。");
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  async function stop() {
+    if (!task || terminalStatuses.has(task.status) || stopping) return;
+    setStopping(true);
+    setError("");
+    try {
+      setTask(await stopCn46BackfillTask(fetch, task.taskId));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "无法停止任务。");
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  async function resume() {
+    if (!task || task.status !== "waiting_connection" || starting) return;
+    setStarting(true);
+    setError("");
+    try {
+      setTask(await createCn46BackfillTask(fetch, crypto.randomUUID()));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "无法继续补码任务。");
     } finally {
       setStarting(false);
     }
@@ -175,7 +233,13 @@ export function Cn46BackfillConsole() {
         </section>
 
         {error ? <p role="alert" className="mt-4 rounded-md border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-800">{error}</p> : null}
-        {task ? <TaskReport task={task} /> : null}
+        {task ? <TaskReport
+          task={task}
+          starting={starting}
+          stopping={stopping}
+          onResume={() => void resume()}
+          onStop={() => void stop()}
+        /> : null}
       </div>
     </main>
   );
@@ -185,15 +249,35 @@ function Rule({ label, value }: { label: string; value: string }) {
   return <div className="flex gap-3"><dt className="w-12 shrink-0 text-[var(--garden-muted)]">{label}</dt><dd>{value}</dd></div>;
 }
 
-function TaskReport({ task }: { task: BackfillTask }) {
+function TaskReport({ task, starting, stopping, onResume, onStop }: {
+  task: BackfillTask;
+  starting: boolean;
+  stopping: boolean;
+  onResume: () => void;
+  onStop: () => void;
+}) {
+  const canStop = !terminalStatuses.has(task.status) && task.status !== "stop_requested";
   return (
     <section className="mt-7">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div><p className="garden-caption text-[var(--garden-muted)]">任务状态</p><h2 className="mt-1 text-2xl font-semibold">{taskStatusLabel(task.status)}</h2></div>
-        <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm tabular-nums text-[var(--garden-muted)]">
+        <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-2 text-sm tabular-nums text-[var(--garden-muted)]">
           <span>成功 {task.totals.succeeded}</span><span>审核中 {task.totals.reviewing}</span>
           <span>跳过 {task.totals.skipped}</span><span>失败 {task.totals.failed}</span>
-          <span>结果未知 {task.totals.resultUnknown}</span><span>待处理 {task.totals.pending}</span>
+          <span>已停止 {task.totals.stopped}</span><span>结果未知 {task.totals.resultUnknown}</span>
+          <span>待处理 {task.totals.pending}</span>
+          {task.status === "waiting_connection" ? <button
+            type="button"
+            disabled={starting}
+            onClick={onResume}
+            className="min-h-9 rounded-md border border-[var(--garden-border-strong)] px-3 font-medium disabled:cursor-not-allowed disabled:opacity-45"
+          >{starting ? "正在继续…" : "继续任务"}</button> : null}
+          {!terminalStatuses.has(task.status) ? <button
+            type="button"
+            disabled={!canStop || stopping}
+            onClick={onStop}
+            className="min-h-9 rounded-md border border-rose-300 px-3 font-medium text-rose-700 disabled:cursor-not-allowed disabled:opacity-45"
+          >{stopping || task.status === "stop_requested" ? "正在停止…" : "停止任务"}</button> : null}
         </div>
       </div>
       <div className="mt-5 space-y-6">
@@ -292,5 +376,5 @@ function Status({ status }: { status: string }) {
 }
 
 function taskStatusLabel(status: string): string {
-  return ({ queued: "排队中", running: "执行中", completed: "已完成", waiting_connection: "等待连接", succeeded: "成功", reviewing: "审核中", skipped: "跳过", failed: "失败", result_unknown: "结果未知" } as Record<string, string>)[status] ?? status;
+  return ({ queued: "排队中", running: "执行中", completed: "已完成", waiting_connection: "等待连接", stop_requested: "正在停止", stopped: "已停止", succeeded: "成功", reviewing: "审核中", skipped: "跳过", failed: "失败", result_unknown: "结果未知" } as Record<string, string>)[status] ?? status;
 }

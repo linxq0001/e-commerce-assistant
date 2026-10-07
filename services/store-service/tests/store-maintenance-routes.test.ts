@@ -48,6 +48,11 @@ describe("store maintenance routes", () => {
     expect(firstList.status).toBe(200);
     expect(secondList.status).toBe(200);
     expect(maximumActive).toBe(1);
+    expect(listOnlineProducts).toHaveBeenCalledWith(expect.objectContaining({
+      storeId,
+      externalStoreId: "zn-1",
+      visible: true,
+    }));
 
     const detail = await request(
       baseUrl,
@@ -58,6 +63,7 @@ describe("store maintenance routes", () => {
     expect(readOnlineProduct).toHaveBeenCalledWith(expect.objectContaining({
       storeId,
       externalStoreId: "zn-1",
+      visible: true,
       spu: "SPU-1",
       itemCode: "ITEM-1",
     }));
@@ -70,7 +76,10 @@ describe("store maintenance routes", () => {
     );
     expect(submitted.status).toBe(200);
     expect(await submitted.json()).toEqual({ state: "reviewing", reason: "提交成功，等待审核中" });
-    expect(submitCn46Backfill).toHaveBeenCalledWith(expect.objectContaining({ plan }));
+    expect(submitCn46Backfill).toHaveBeenCalledWith(expect.objectContaining({
+      visible: true,
+      plan,
+    }));
   });
 
   test("rejects a maintenance plan whose product identity does not match the route", async () => {

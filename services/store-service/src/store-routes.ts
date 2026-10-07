@@ -7,6 +7,7 @@ import type {
   StoreAdapter,
   StoreAdapters,
 } from "./store-browser.js";
+import { requireBrowserAction, runStorePublicationStep } from "./store-browser-actions.js";
 import { createStoreLaneQueue } from "./store-lanes.js";
 import {
   createStore, deleteStore, getActiveBrowserProvider, getBrowserSettings,
@@ -333,8 +334,8 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             throw new StoreRequestError("invalid_request", "Category label must be a string.", 400);
           }
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
-          if (!adapter.readRules) throw unsupportedBrowserAction();
-          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.readRules!({
+          requireBrowserAction(adapter, "readRules");
+          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.readRules({
             ...input, categoryId: body.categoryId as string,
             ...(body.scope ? { scope: body.scope as "publication" | "catalog" } : {}),
             ...(body.categoryLabel ? { categoryLabel: body.categoryLabel as string } : {}),
@@ -345,18 +346,18 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         if (request.method === "POST" && categoryCatalog) {
           const store = await getStore(database, decodeURIComponent(categoryCatalog[1]!));
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
-          if (!adapter.readCategories) throw unsupportedBrowserAction();
-          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.readCategories!(input)));
+          requireBrowserAction(adapter, "readCategories");
+          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.readCategories(input)));
           return true;
         }
         const onlineProducts = /^\/v1\/stores\/([^/]+)\/maintenance\/online-products$/.exec(url.pathname);
         if (request.method === "POST" && onlineProducts) {
           const store = await getStore(database, decodeURIComponent(onlineProducts[1]!));
-          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
-          if (!adapter.listOnlineProducts) throw unsupportedBrowserAction();
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, true);
+          requireBrowserAction(adapter, "listOnlineProducts");
           sendJson(response, 200, await lanes.run(
             store.storeId,
-            () => adapter.listOnlineProducts!(input),
+            () => adapter.listOnlineProducts(input),
           ));
           return true;
         }
@@ -366,11 +367,11 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           const spu = nonEmptyRouteValue(onlineProduct[2], "SPU");
           const body = await readJson(request) as { itemCode?: unknown };
           const itemCode = nonEmptyString(body.itemCode, "Item code");
-          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
-          if (!adapter.readOnlineProduct) throw unsupportedBrowserAction();
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, true);
+          requireBrowserAction(adapter, "readOnlineProduct");
           sendJson(response, 200, await lanes.run(
             store.storeId,
-            () => adapter.readOnlineProduct!({ ...input, spu, itemCode }),
+            () => adapter.readOnlineProduct({ ...input, spu, itemCode }),
           ));
           return true;
         }
@@ -379,11 +380,11 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           const store = await getStore(database, decodeURIComponent(cn46Backfill[1]!));
           const spu = nonEmptyRouteValue(cn46Backfill[2], "SPU");
           const plan = parseCn46BackfillPlan(await readJson(request), spu);
-          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
-          if (!adapter.submitCn46Backfill) throw unsupportedBrowserAction();
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, true);
+          requireBrowserAction(adapter, "submitCn46Backfill");
           sendJson(response, 200, await lanes.run(
             store.storeId,
-            () => adapter.submitCn46Backfill!({ ...input, plan }),
+            () => adapter.submitCn46Backfill({ ...input, plan }),
           ));
           return true;
         }
@@ -421,71 +422,12 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           };
           let result: BrowserActionResult;
           try {
-            if (step === "automatic_submission") {
-              if (!adapter.submit) throw unsupportedBrowserAction();
-              const observation = await lanes.run(store.storeId, () => adapter.submit!({
-                ...input,
-                attemptId: body.attemptId as string,
-                revisionId: body.revisionId as string,
-                productCode: body.productCode as string,
-              }));
-              result = observation.state === "result_unknown" || observation.state === "not_found"
-                ? { state: "result_unknown", verified: false, reason: observation.reason ?? "The submission result is unknown." }
-                : {
-                  state: observation.state,
-                  verified: true,
-                  ...(observation.platformProductId ? { platformProductId: observation.platformProductId } : {}),
-                  ...(observation.reason ? { reason: observation.reason } : {}),
-                  ...(observation.identity ? { identity: observation.identity } : {}),
-                };
-            } else if (step === "status_sync") {
-              if (!adapter.syncStatus) throw unsupportedBrowserAction();
-              const content = body.content as {
-                title?: { value?: unknown };
-                skus?: Array<{ enabled?: unknown; storeSku?: unknown }>;
-              };
-              const title = typeof content?.title?.value === "string" ? content.title.value : "";
-              const storeSkus = Array.isArray(content?.skus)
-                ? content.skus.flatMap((sku) => sku.enabled === true && typeof sku.storeSku === "string"
-                  ? [sku.storeSku]
-                  : [])
-                : [];
-              const observation = await lanes.run(store.storeId, () => adapter.syncStatus!({
-                ...input,
-                attemptId: body.attemptId as string,
-                revisionId: body.revisionId as string,
-                productCode: body.productCode as string,
-                ...(typeof (body as { platformProductId?: unknown }).platformProductId === "string"
-                  ? { platformProductId: (body as { platformProductId: string }).platformProductId }
-                  : {}),
-                storeSkus,
-                title,
-                ...(typeof (body as { submittedAt?: unknown }).submittedAt === "string"
-                  ? { submittedAt: (body as { submittedAt: string }).submittedAt }
-                  : {}),
-              }));
-              result = observation.state === "result_unknown"
-                ? { state: "result_unknown", verified: false, reason: observation.reason ?? "The status result is unknown." }
-                : {
-                  state: observation.state,
-                  verified: true,
-                  ...(observation.platformProductId ? { platformProductId: observation.platformProductId } : {}),
-                  ...(observation.reason ? { reason: observation.reason } : {}),
-                  ...(observation.identity ? { identity: observation.identity } : {}),
-                };
-            } else {
-              if (!adapter.runPublicationStep) throw unsupportedBrowserAction();
-              result = await lanes.run(store.storeId, () => adapter.runPublicationStep!({
-                ...input,
-                attemptId: body.attemptId as string,
-                step,
-                categoryId: body.categoryId as string,
-                content: body.content,
-                submissionMode: body.submissionMode as "manual" | "automatic",
-                revisionId: body.revisionId as string,
-                productCode: body.productCode as string,
-              }));
-            }
+            result = await runStorePublicationStep(
+              lanes, adapter, input, step, body as {
+                attemptId: string; categoryId: string; content: unknown;
+                submissionMode: "manual" | "automatic"; revisionId: string; productCode: string;
+              }, identity,
+            );
           } catch (error) {
             if (!(error instanceof StoreRequestError)) throw error;
             if (error.code === "store_connection_required") {
@@ -508,7 +450,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           if (result.state === "connection_required") {
             setStoreConnectionStatus(database, store.storeId, "needs_login");
           }
-          sendJson(response, 200, withExecutionIdentity(result, identity));
+          sendJson(response, 200, result);
           return true;
         }
         const form = /^\/v1\/stores\/([^/]+)\/publication-form$/.exec(url.pathname);
@@ -525,8 +467,8 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           const { adapter, input } = await resolveBrowserAction(
             dependencies, database, store, body.submissionMode === "manual",
           );
-          if (!adapter.fillAndVerify) throw unsupportedBrowserAction();
-          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.fillAndVerify!({
+          requireBrowserAction(adapter, "fillAndVerify");
+          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.fillAndVerify({
             ...input,
             attemptId: body.attemptId as string,
             categoryId: body.categoryId as string,
@@ -545,8 +487,8 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             throw new StoreRequestError("invalid_request", "Publication attempt ID is required.", 400);
           }
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
-          if (!adapter.submit) throw unsupportedBrowserAction();
-          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.submit!({
+          requireBrowserAction(adapter, "submit");
+          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.submit({
             ...input, attemptId: body.attemptId as string,
           })));
           return true;
@@ -563,8 +505,8 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           const storeSkus = body.storeSkus.filter((sku): sku is string => typeof sku === "string");
           const title = body.title;
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
-          if (!adapter.syncStatus) throw unsupportedBrowserAction();
-          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.syncStatus!({
+          requireBrowserAction(adapter, "syncStatus");
+          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.syncStatus({
             ...input,
             ...(typeof body.platformProductId === "string" ? { platformProductId: body.platformProductId } : {}),
             storeSkus,
@@ -577,8 +519,8 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         if (request.method === "POST" && authorization) {
           const store = await getStore(database, decodeURIComponent(authorization[1]!));
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
-          if (!adapter.confirmAuthorization) throw unsupportedBrowserAction();
-          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.confirmAuthorization!({
+          requireBrowserAction(adapter, "confirmAuthorization");
+          sendJson(response, 200, await lanes.run(store.storeId, () => adapter.confirmAuthorization({
             ...input, challengeId: decodeURIComponent(authorization[2]!),
           })));
           return true;
@@ -603,43 +545,6 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         ));
         return true;
       }
-    },
-  };
-}
-
-function withExecutionIdentity(
-  result: BrowserActionResult,
-  expected: BrowserExecutionIdentity,
-): BrowserActionResult {
-  const observed = result.identity;
-  const targetId = ("binding" in result ? result.binding?.targetId : undefined)
-    ?? observed?.targetId
-    ?? ("expectedIdentity" in result ? result.expectedIdentity?.targetId : undefined)
-    ?? ("observedIdentity" in result ? result.observedIdentity?.targetId : undefined);
-  if (observed) {
-    const differs = observed.storeId !== expected.storeId ||
-      observed.attemptId !== expected.attemptId ||
-      observed.step !== expected.step ||
-      observed.externalStoreId !== expected.externalStoreId ||
-      observed.platformStoreId !== expected.platformStoreId ||
-      observed.revisionId !== expected.revisionId ||
-      observed.productCode !== expected.productCode;
-    if (differs) {
-      return {
-        state: "identity_mismatch",
-        verified: false,
-        reason: "The browser adapter returned a different publication execution identity.",
-        identity: { ...expected, ...(targetId ? { targetId } : {}) },
-        expectedIdentity: { ...expected, ...(targetId ? { targetId } : {}) },
-        observedIdentity: observed,
-      };
-    }
-  }
-  return {
-    ...result,
-    identity: {
-      ...expected,
-      ...(targetId ? { targetId } : {}),
     },
   };
 }
@@ -685,14 +590,6 @@ async function resolveBrowserAction(
       } : {}),
     },
   };
-}
-
-function unsupportedBrowserAction() {
-  return new StoreRequestError(
-    "browser_action_unavailable",
-    "The active browser provider does not support this publishing action.",
-    409,
-  );
 }
 
 async function readJson(request: AsyncIterable<Buffer | string>): Promise<unknown> {

@@ -94,7 +94,6 @@ export function createBoundPageRunner(commands: ZiniaoPageCommandRunner): BoundP
           );
         }
         if (!targetId && discovered) targets.set(externalStoreId, discovered);
-        if (args[1] === "visit") targets.delete(externalStoreId);
       }
       return response;
     },

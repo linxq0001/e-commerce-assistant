@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { MaintenanceStore, OnlineProductList } from "./maintenance-types.js";
 
-export type TaskStatus = "queued" | "running" | "completed" | "waiting_connection" | "failed";
-export type ProductStatus = "queued" | "running" | "succeeded" | "reviewing" | "skipped" | "failed" | "result_unknown";
+export type TaskStatus = "queued" | "running" | "completed" | "waiting_connection" | "failed"
+  | "stop_requested" | "stopped";
+export type ProductStatus = "queued" | "running" | "succeeded" | "reviewing" | "skipped" | "failed"
+  | "result_unknown" | "stopped";
 
 interface TaskRow {
   taskId: string;
@@ -107,6 +109,19 @@ export function createTask(
     SELECT task_id AS taskId FROM maintenance_tasks WHERE idempotency_key = ?
   `).get(idempotencyKey) as { taskId: string } | undefined;
   if (existing) return { taskId: existing.taskId, idempotent: true };
+  const storeIds = [...new Set(stores.map((store) => store.storeId))];
+  const active = database.prepare(`
+    SELECT task.task_id AS taskId
+    FROM maintenance_tasks AS task
+    JOIN maintenance_task_stores AS store ON store.task_id = task.task_id
+    WHERE task.status IN ('queued', 'running', 'waiting_connection', 'stop_requested')
+      AND store.status NOT IN ('completed', 'failed', 'stopped')
+      AND store.store_id IN (${storeIds.map(() => "?").join(", ")})
+    ORDER BY task.created_at, task.rowid
+    LIMIT 1
+  `).get(...storeIds) as { taskId: string } | undefined;
+  // 同一店铺同时存在第二个任务只会重复扫描并制造整批跳过记录；不同店铺互不阻塞。
+  if (active) return { taskId: active.taskId, idempotent: true };
   const taskId = randomUUID();
   const timestamp = now.toISOString();
   database.exec("BEGIN");
@@ -134,12 +149,76 @@ export function setTaskStatus(database: DatabaseSync, taskId: string, status: Ta
     .run(status, now.toISOString(), taskId);
 }
 
+export function taskStatus(database: DatabaseSync, taskId: string): TaskStatus | undefined {
+  return (database.prepare(`SELECT status FROM maintenance_tasks WHERE task_id = ?`)
+    .get(taskId) as { status: TaskStatus } | undefined)?.status;
+}
+
+export function requestTaskStop(database: DatabaseSync, taskId: string, now: Date): TaskStatus | undefined {
+  const status = taskStatus(database, taskId);
+  if (!status || ["completed", "failed", "stopped"].includes(status)) return status;
+  database.prepare(`
+    UPDATE maintenance_tasks
+    SET status = 'stop_requested', updated_at = ?
+    WHERE status IN ('queued', 'running', 'waiting_connection', 'stop_requested')
+      AND EXISTS (
+        SELECT 1
+        FROM maintenance_task_stores AS requested_store
+        JOIN maintenance_task_stores AS candidate_store
+          ON candidate_store.store_id = requested_store.store_id
+        WHERE requested_store.task_id = ?
+          AND candidate_store.task_id = maintenance_tasks.task_id
+      )
+  `).run(now.toISOString(), taskId);
+  return "stop_requested";
+}
+
+export function listStopRequestedTaskIds(database: DatabaseSync): string[] {
+  return (database.prepare(`
+    SELECT task_id AS taskId FROM maintenance_tasks
+    WHERE status = 'stop_requested'
+    ORDER BY created_at, rowid
+  `).all() as unknown as Array<{ taskId: string }>).map((row) => row.taskId);
+}
+
+export function finalizeTaskStop(database: DatabaseSync, taskId: string, now: Date): void {
+  const timestamp = now.toISOString();
+  database.exec("BEGIN");
+  try {
+    database.prepare(`
+      UPDATE maintenance_task_products
+      SET status = 'stopped', reason_code = 'task_stopped', reason = '任务已由用户停止。', updated_at = ?
+      WHERE task_id = ? AND status IN ('queued', 'running')
+    `).run(timestamp, taskId);
+    database.prepare(`
+      UPDATE maintenance_task_stores
+      SET status = 'stopped', reason = COALESCE(reason, '任务已由用户停止。')
+      WHERE task_id = ? AND status NOT IN ('completed', 'failed')
+    `).run(taskId);
+    database.prepare(`
+      UPDATE maintenance_tasks SET status = 'stopped', updated_at = ? WHERE task_id = ?
+    `).run(timestamp, taskId);
+    database.exec("COMMIT");
+  } catch (error) {
+    database.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 export function listResumableTaskIds(database: DatabaseSync): string[] {
   return (database.prepare(`
     SELECT task_id AS taskId FROM maintenance_tasks
     WHERE status IN ('queued', 'running', 'waiting_connection')
     ORDER BY created_at
   `).all() as unknown as Array<{ taskId: string }>).map((row) => row.taskId);
+}
+
+export function stopUnattendedTasks(database: DatabaseSync, now: Date): void {
+  const taskIds = new Set([
+    ...listResumableTaskIds(database),
+    ...listStopRequestedTaskIds(database),
+  ]);
+  for (const taskId of taskIds) finalizeTaskStop(database, taskId, now);
 }
 
 export function listTaskStores(database: DatabaseSync, taskId: string): StoreRow[] {
@@ -173,10 +252,18 @@ export function recordStoreScan(
         title = excluded.title
     `);
     const findPrior = database.prepare(`
-      SELECT status, reason FROM maintenance_task_products
-      WHERE task_id <> ? AND store_id = ? AND spu = ?
-        AND status IN ('queued', 'running', 'reviewing', 'result_unknown')
-      ORDER BY updated_at DESC
+      SELECT product.status, product.reason
+      FROM maintenance_task_products AS product
+      JOIN maintenance_tasks AS task ON task.task_id = product.task_id
+      WHERE product.task_id <> ? AND product.store_id = ? AND product.spu = ?
+        AND (
+          product.status IN ('reviewing', 'result_unknown')
+          OR (
+            product.status IN ('queued', 'running')
+            AND task.status IN ('queued', 'running', 'waiting_connection', 'stop_requested')
+          )
+        )
+      ORDER BY product.updated_at DESC
       LIMIT 1
     `);
     for (const product of list.items) {
@@ -346,6 +433,7 @@ function totals(products: Array<{ status: ProductStatus }>) {
     skipped: products.filter((item) => item.status === "skipped").length,
     failed: products.filter((item) => item.status === "failed").length,
     resultUnknown: products.filter((item) => item.status === "result_unknown").length,
+    stopped: products.filter((item) => item.status === "stopped").length,
     pending: products.filter((item) => item.status === "queued" || item.status === "running").length,
   };
 }

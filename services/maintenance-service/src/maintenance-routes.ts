@@ -5,9 +5,12 @@ import { runCn46BackfillTask } from "./cn46-backfill.js";
 import { MaintenanceRequestError } from "./maintenance-errors.js";
 import {
   createTask,
+  finalizeTaskStop,
   getTask,
-  listResumableTaskIds,
+  listStopRequestedTaskIds,
   migrateMaintenance,
+  requestTaskStop,
+  stopUnattendedTasks,
 } from "./maintenance-store.js";
 import {
   defaultCn46StoreOrder,
@@ -37,7 +40,7 @@ export function createMaintenanceServiceExtension(
   return {
     migrateDatabase(database) {
       migrateMaintenance(database);
-      for (const taskId of listResumableTaskIds(database)) schedule(database, taskId);
+      stopUnattendedTasks(database, dependencies.now());
     },
     extendOpenApi(document) {
       const paths = document.paths as Record<string, unknown>;
@@ -47,6 +50,9 @@ export function createMaintenanceServiceExtension(
       };
       paths["/v1/cn46-backfills/{taskId}"] = {
         get: { operationId: "getCn46Backfill", responses: { "200": { description: "CN46 backfill task" } } },
+      };
+      paths["/v1/cn46-backfills/{taskId}/stop"] = {
+        post: { operationId: "stopCn46Backfill", responses: { "200": { description: "CN46 backfill stopped" } } },
       };
     },
     handleRequest: async (request, response, database) => {
@@ -71,12 +77,31 @@ export function createMaintenanceServiceExtension(
           });
           const created = createTask(database, idempotencyKey, stores, dependencies.now());
           const task = getTask(database, created.taskId)!;
-          if (!created.idempotent || !["completed", "failed"].includes(task.status)) {
+          if (!created.idempotent || ["queued", "running", "waiting_connection"].includes(task.status)) {
             schedule(database, created.taskId);
           }
           sendJson(response, created.idempotent ? 200 : 202, { task });
         } catch (error) {
           sendMaintenanceError(response, error);
+        }
+        return true;
+      }
+
+      const stop = /^\/v1\/cn46-backfills\/([^/]+)\/stop$/.exec(url.pathname);
+      if (request.method === "POST" && stop) {
+        const taskId = decodeURIComponent(stop[1]!);
+        const status = requestTaskStop(database, taskId, dependencies.now());
+        if (!status) {
+          sendMaintenanceError(response, new MaintenanceRequestError("task_not_found", "找不到补码任务。", 404));
+        } else {
+          if (status === "stop_requested") {
+            for (const stoppingTaskId of listStopRequestedTaskIds(database)) {
+              if (!active.has(stoppingTaskId)) {
+                finalizeTaskStop(database, stoppingTaskId, dependencies.now());
+              }
+            }
+          }
+          sendJson(response, 200, { task: getTask(database, taskId)! });
         }
         return true;
       }
@@ -87,7 +112,6 @@ export function createMaintenanceServiceExtension(
         if (!task) {
           sendMaintenanceError(response, new MaintenanceRequestError("task_not_found", "找不到补码任务。", 404));
         } else {
-          if (task.status === "waiting_connection") schedule(database, task.taskId);
           sendJson(response, 200, { task });
         }
         return true;

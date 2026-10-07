@@ -36,9 +36,15 @@ export interface OnlineColorSnapshot {
   color: string;
   skc: string;
   status: "online" | "offline";
+  sizePackages?: Array<{
+    size: string;
+    package?: Omit<Partial<PackageValue>, "dimensionsCm"> & {
+      dimensionsCm?: Partial<PackageValue["dimensionsCm"]>;
+    };
+  }>;
   cn32?: {
     price?: string;
-    package?: Partial<PackageValue> & {
+    package?: Omit<Partial<PackageValue>, "dimensionsCm"> & {
       dimensionsCm?: Partial<PackageValue["dimensionsCm"]>;
     };
     warehouses?: WarehouseInventory[];

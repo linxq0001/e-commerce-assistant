@@ -1,11 +1,13 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
+  finalizeTaskStop,
   listPendingProducts,
   listTaskStores,
   recordStoreScan,
   setProductStatus,
   setStoreStatus,
   setTaskStatus,
+  taskStatus,
 } from "./maintenance-store.js";
 import { MaintenanceRequestError } from "./maintenance-errors.js";
 import type {
@@ -13,8 +15,11 @@ import type {
   MaintenanceSubmissionResult,
   OnlineColorSnapshot,
   OnlineProductSnapshot,
+  PackageValue,
   StoreMaintenanceGateway,
 } from "./maintenance-types.js";
+
+const cn46BackfillPrice = "99";
 
 export async function runCn46BackfillTask(input: {
   database: DatabaseSync;
@@ -23,12 +28,18 @@ export async function runCn46BackfillTask(input: {
   now: () => Date;
 }): Promise<void> {
   const { database, taskId, gateway, now } = input;
+  if (taskStatus(database, taskId) === "stop_requested") {
+    finalizeTaskStop(database, taskId, now());
+    return;
+  }
   setTaskStatus(database, taskId, "running", now());
   try {
     for (const store of listTaskStores(database, taskId)) {
+      if (stopIfRequested(database, taskId, now)) return;
       if (store.status === "completed") continue;
       try {
         const list = await gateway.listOnlineProducts(store.storeId);
+        if (stopIfRequested(database, taskId, now)) return;
         const unique = new Map(list.items.map((product) => [product.spu, product]));
         if (list.expectedCount !== unique.size) {
           setStoreStatus(
@@ -39,10 +50,33 @@ export async function runCn46BackfillTask(input: {
         }
         recordStoreScan(database, taskId, store.storeId, { ...list, items: [...unique.values()] }, now());
         for (const product of listPendingProducts(database, taskId, store.storeId)) {
-          await processProduct({ database, taskId, storeId: store.storeId, product, gateway, now });
+          const halt = await processProduct({ database, taskId, storeId: store.storeId, product, gateway, now });
+          if (stopIfRequested(database, taskId, now)) return;
+          if (halt) {
+            const reason = `商品 ${product.itemCode} 页面操作失败，任务已停止，未继续处理下一件商品。`;
+            for (const pending of listPendingProducts(database, taskId, store.storeId)) {
+              setProductStatus(database, pending, "stopped", now(), {
+                reasonCode: "task_halted_after_product_failure",
+                reason,
+              });
+            }
+            for (const taskStore of listTaskStores(database, taskId)) {
+              if (["completed", "failed", "stopped"].includes(taskStore.status)) continue;
+              setStoreStatus(
+                database,
+                taskId,
+                taskStore.storeId,
+                taskStore.storeId === store.storeId ? "failed" : "stopped",
+                reason,
+              );
+            }
+            setTaskStatus(database, taskId, "failed", now());
+            return;
+          }
         }
         setStoreStatus(database, taskId, store.storeId, "completed");
       } catch (error) {
+        if (stopIfRequested(database, taskId, now)) return;
         if (error instanceof MaintenanceRequestError && error.retryable) {
           setStoreStatus(database, taskId, store.storeId, "waiting_connection", error.message);
           setTaskStatus(database, taskId, "waiting_connection", now());
@@ -56,6 +90,7 @@ export async function runCn46BackfillTask(input: {
     }
     setTaskStatus(database, taskId, "completed", now());
   } catch (error) {
+    if (stopIfRequested(database, taskId, now)) return;
     setTaskStatus(database, taskId, "failed", now());
     throw error;
   }
@@ -68,11 +103,12 @@ async function processProduct(input: {
   product: { taskId: string; storeId: string; spu: string; itemCode: string };
   gateway: StoreMaintenanceGateway;
   now: () => Date;
-}) {
+}): Promise<boolean> {
   const { database, storeId, product, gateway, now } = input;
   setProductStatus(database, product, "running", now());
   try {
     const initial = await gateway.readOnlineProduct(storeId, product);
+    if (stopProductIfRequested(database, product, now)) return false;
     const initialPlan = planFrom(initial, product);
     if (!initialPlan.ok) {
       setProductStatus(database, product, initialPlan.status, now(), {
@@ -80,10 +116,11 @@ async function processProduct(input: {
         reason: initialPlan.reason,
         source: initial,
       });
-      return;
+      return false;
     }
 
     const current = await gateway.readOnlineProduct(storeId, product);
+    if (stopProductIfRequested(database, product, now)) return false;
     const currentPlan = planFrom(current, product);
     if (!currentPlan.ok) {
       setProductStatus(database, product, currentPlan.status, now(), {
@@ -91,7 +128,7 @@ async function processProduct(input: {
         reason: currentPlan.reason,
         source: current,
       });
-      return;
+      return false;
     }
     if (JSON.stringify(initialPlan.plan) !== JSON.stringify(currentPlan.plan)) {
       setProductStatus(database, product, "failed", now(), {
@@ -99,7 +136,7 @@ async function processProduct(input: {
         reason: "提交前 CN32 数据发生变化，请重新核对。",
         source: current,
       });
-      return;
+      return false;
     }
 
     const submissionDetail = {
@@ -126,7 +163,7 @@ async function processProduct(input: {
         target: currentPlan.plan,
         reason: error instanceof Error ? error.message : "提交后无法确认平台结果。",
       });
-      return;
+      return false;
     }
     const detail = {
       ...(result.reason ? { reason: result.reason } : {}),
@@ -154,14 +191,36 @@ async function processProduct(input: {
       setProductStatus(database, product, "failed", now(), {
         ...detail, reasonCode: "platform_submission_failed",
       });
+      return true;
     }
+    return false;
   } catch (error) {
     if (error instanceof MaintenanceRequestError && error.retryable) throw error;
     setProductStatus(database, product, "failed", now(), {
       reasonCode: "browser_action_failed",
       reason: error instanceof Error ? error.message : "店铺页面操作失败。",
     });
+    return true;
   }
+}
+
+function stopProductIfRequested(
+  database: DatabaseSync,
+  product: { taskId: string; storeId: string; spu: string },
+  now: () => Date,
+): boolean {
+  if (taskStatus(database, product.taskId) !== "stop_requested") return false;
+  setProductStatus(database, product, "stopped", now(), {
+    reasonCode: "task_stopped",
+    reason: "任务已由用户停止，商品尚未提交。",
+  });
+  return true;
+}
+
+function stopIfRequested(database: DatabaseSync, taskId: string, now: () => Date): boolean {
+  if (taskStatus(database, taskId) !== "stop_requested") return false;
+  finalizeTaskStop(database, taskId, now());
+  return true;
 }
 
 async function recordUnknownSubmission(input: {
@@ -257,23 +316,15 @@ function colorPlan(color: OnlineColorSnapshot): ColorPlanResult {
   if (!color.skc.trim()) {
     return skipped("skc_missing", `${color.color} 缺少 SKC。`);
   }
-  const source = color.cn32;
-  if (!source?.price?.trim()) {
-    return skipped("cn32_price_missing", `${color.color} 缺少 CN32 售价。`);
+  const pkg = firstCompletePackage(color);
+  if (!pkg) {
+    return skipped(
+      "package_source_missing",
+      `${color.color} 没有任一已有尺码具备完整的含包装重量和长宽高。`,
+    );
   }
-  const pkg = source.package;
-  const dimensions = pkg?.dimensionsCm;
-  if (!positive(pkg?.weightGrams)) {
-    return skipped("cn32_package_weight_missing", `${color.color} 缺少 CN32 含包装重量。`);
-  }
-  if (!positive(dimensions?.length) || !positive(dimensions?.width) || !positive(dimensions?.height)) {
-    return skipped("cn32_package_dimensions_missing", `${color.color} 缺少 CN32 含包装长宽高。`);
-  }
-  if (pkg?.unit !== "cm") {
-    return skipped("cn32_package_unit_missing", `${color.color} 缺少 CN32 包装尺寸单位。`);
-  }
-  const warehouse = source.warehouses?.reduce((best, candidate) =>
-    candidate.inventory > best.inventory ? candidate : best, source.warehouses[0]!);
+  const warehouse = color.cn32?.warehouses?.reduce((best, candidate) =>
+    candidate.inventory > best.inventory ? candidate : best, color.cn32!.warehouses![0]!);
   if (!warehouse || !Number.isFinite(warehouse.inventory)) {
     return skipped("cn32_warehouse_missing", `${color.color} 无法确定 CN32 库存仓。`);
   }
@@ -282,19 +333,41 @@ function colorPlan(color: OnlineColorSnapshot): ColorPlanResult {
     plan: {
       color: color.color,
       skc: color.skc,
-      price: source.price,
+      price: cn46BackfillPrice,
       package: {
-        weightGrams: pkg.weightGrams!,
+        weightGrams: pkg.weightGrams,
         dimensionsCm: {
-          length: dimensions.length!,
-          width: dimensions.width!,
-          height: dimensions.height!,
+          length: pkg.dimensionsCm.length,
+          width: pkg.dimensionsCm.width,
+          height: pkg.dimensionsCm.height,
         },
         unit: "cm",
       },
       warehouse: { name: warehouse.name, inventory: 1 },
     },
   };
+}
+
+function firstCompletePackage(color: OnlineColorSnapshot): PackageValue | undefined {
+  const packages = color.sizePackages?.length
+    ? color.sizePackages.map((candidate) => candidate.package)
+    : [color.cn32?.package];
+  for (const pkg of packages) {
+    const dimensions = pkg?.dimensionsCm;
+    if (positive(pkg?.weightGrams) && positive(dimensions?.length) && positive(dimensions?.width) &&
+      positive(dimensions?.height) && pkg?.unit === "cm") {
+      return {
+        weightGrams: pkg.weightGrams,
+        dimensionsCm: {
+          length: dimensions.length,
+          width: dimensions.width,
+          height: dimensions.height,
+        },
+        unit: "cm",
+      };
+    }
+  }
+  return undefined;
 }
 
 function positive(value: unknown): value is number {

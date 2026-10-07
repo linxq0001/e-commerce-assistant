@@ -16,6 +16,7 @@ import {
   ziniaoCliTimeoutDefaultMs,
   type ZiniaoCommandRunner,
 } from "../src/ziniao-browser.js";
+import { browserTargetIdentityScript, createBoundPageRunner } from "../src/ziniao-bound-page-runner.js";
 import { StoreRequestError } from "../src/stores.js";
 
 const temporaryDirectories: string[] = [];
@@ -60,6 +61,40 @@ async function stubCli(script: string[]): Promise<string> {
 }
 
 describe("Ziniao store browser adapter", () => {
+  test("keeps the target returned by page visit when another store tab is also open", async () => {
+    const calls: string[][] = [];
+    const commands = {
+      run: vi.fn(async (args: string[]) => {
+        calls.push(args);
+        const targetId = args.includes("--target-id")
+          ? args[args.indexOf("--target-id") + 1]
+          : calls.length === 1 ? "target-editor" : "target-list";
+        return {
+          ok: true,
+          data: {
+            targetId,
+            result: JSON.stringify({ url: "https://sellerhub.shein.com/", bodyText: "GS10001" }),
+          },
+        };
+      }),
+    };
+    const runner = createBoundPageRunner(commands);
+
+    await runner.run([
+      "page", "exec", "--store-id", "store-1", "--script", browserTargetIdentityScript(),
+    ]);
+    await runner.run([
+      "page", "visit", "--store-id", "store-1", "--url", "https://sellerhub.shein.com/#/spmp/commdities/list",
+    ]);
+    await runner.run([
+      "page", "exec", "--store-id", "store-1", "--script", browserTargetIdentityScript(),
+    ]);
+
+    expect(calls[1]).toContain("target-editor");
+    expect(calls[2]).toContain("target-editor");
+    expect(calls[2]).not.toContain("target-list");
+  });
+
   test("builds syntactically valid CN46 maintenance scripts around stable product identities", () => {
     const plan = {
       spu: "SPU-1",
@@ -88,15 +123,441 @@ describe("Ziniao store browser adapter", () => {
     }
     expect(list).toContain("main.shein-components_layout_layoutContent-3i46e");
     expect(list).toContain("products.size === expectedCount");
-    expect(read).toContain("编辑库存");
-    expect(read).toContain("scrollHeight > candidate.clientHeight");
-    expect(read).toContain("await scanRows(supplierRoot");
-    expect(read).toContain("await scanRows(packageRoot");
-    expect(prepare).toContain("cn46cn46");
-    expect(prepare).toContain("中国码单码");
+    expect(list).toContain("onlineCountMatch");
+    expect(read).toContain("/spmp/product/get_product_detail");
+    expect(read).toContain("/spmp/inventory/query_merchant_warehouse");
+    expect(read).toContain("\\/commoditiesInfo\\/edit\\/");
+    expect(read).not.toContain("\u0000");
+    expect(read).toContain("请选择或自定义");
+    expect(prepare).toContain(".package_info");
+    expect(prepare).toContain("JSON.parse(await");
+    expect(prepare).toContain("bottomStable");
+    expect(prepare).toContain("sizeUnit");
+    expect(prepare).not.toContain(".supplier_info");
+    expect(verify).toContain("/spmp/product/inventory/query");
+    expect(verify).toContain("/spmp/product/get_product_detail");
     expect(verify).toContain("target.warehouse.name");
     expect(prepare).not.toContain("脚长");
     expect(prepare).not.toContain("鞋内长");
+  });
+
+  test("dispatches scroll events so every color in the virtual package table is filled", async () => {
+    const plan = {
+      spu: "SPU-1",
+      itemCode: "ITEM-1",
+      sourceSize: "CN32" as const,
+      targetSize: "CN46" as const,
+      colors: [
+        cn46Color("黑色", "SKC-BLACK"),
+        cn46Color("银色", "SKC-SILVER"),
+      ],
+    };
+    class FakeInput {
+      private currentValue = "";
+      get value() { return this.currentValue; }
+      set value(value: string) { this.currentValue = value; }
+      dispatchEvent() { return true; }
+    }
+    class FakeEvent {
+      constructor(readonly type: string) {}
+    }
+    const input = () => new FakeInput();
+    const row = (color: string, skc: string) => {
+      const inputs = [input(), input(), input(), input()];
+      return {
+        innerText: `${color} SKC: ${skc} CN46`,
+        children: [
+          { innerText: `${color} SKC: ${skc}` },
+          { innerText: "CN46" },
+        ],
+        querySelector: (selector: string) => {
+          if (selector.includes("weight")) return inputs[0];
+          if (selector.includes('placeholder^="长"')) return inputs[1];
+          if (selector.includes('placeholder^="宽"')) return inputs[2];
+          if (selector.includes('placeholder^="高"')) return inputs[3];
+          if (selector.includes("sizeUnit")) return { innerText: "cm" };
+          return null;
+        },
+      };
+    };
+    let rows = [row("黑色", "SKC-BLACK")];
+    const scroller = {
+      scrollHeight: 1_000,
+      clientHeight: 500,
+      scrollTop: 0,
+      getAttribute: (name: string) => name === "data-soui-role" ? "scroll" : null,
+      dispatchEvent: (event: FakeEvent) => {
+        if (event.type === "scroll" && scroller.scrollTop > 0) {
+          rows = [row("银色", "SKC-SILVER")];
+        }
+        return true;
+      },
+    };
+    const root = {
+      scrollHeight: 0,
+      clientHeight: 0,
+      querySelectorAll: (selector: string) => selector === "*" ? [scroller] : rows,
+    };
+    const sizeGroup = {
+      querySelectorAll: () => [{
+        querySelector: () => ({ getAttribute: () => "CN46" }),
+      }],
+    };
+    vi.stubGlobal("HTMLInputElement", FakeInput);
+    vi.stubGlobal("Event", FakeEvent);
+    vi.stubGlobal("document", {
+      querySelector: (selector: string) => selector === ".package_info" ? root : null,
+      querySelectorAll: (selector: string) => selector.includes("specValues") ? [sizeGroup] : [],
+    });
+
+    try {
+      const result = await new Function(`return ${prepareCn46BackfillScript(plan)}`)();
+      expect(JSON.parse(result)).toEqual({ ok: true, missing: [] });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("reads every online product after the product list renders more rows on scroll", async () => {
+    const product = (spu: string, itemCode: string) => ({
+      children: [],
+      innerText: `Product ${spu}\nSPU： ${spu}\n货号： ${itemCode}`,
+      textContent: `Product ${spu} SPU： ${spu} 货号： ${itemCode}`,
+    });
+    let rendered = [product("SPU-1", "ITEM-1")];
+    const scroller = {
+      scrollHeight: 2_000,
+      clientHeight: 500,
+      scrollTop: 0,
+      dispatchEvent: () => {
+        rendered = [product("SPU-1", "ITEM-1"), product("SPU-2", "ITEM-2")];
+        return true;
+      },
+    };
+    vi.stubGlobal("Event", class { constructor(readonly type: string) {} });
+    vi.stubGlobal("document", {
+      body: { innerText: "已上架2 共2条" },
+      scrollingElement: scroller,
+      querySelector: (selector: string) => selector.includes("LAYOUT_CONTENT") ? scroller : null,
+      querySelectorAll: (selector: string) => selector === "#LAYOUT_CONTENT *" ? rendered : [],
+    });
+
+    try {
+      const result = await new Function(`return ${listOnlineProductsScript()}`)();
+      expect(JSON.parse(result)).toMatchObject({
+        ok: true,
+        expectedCount: 2,
+        items: [
+          { spu: "SPU-1", itemCode: "ITEM-1" },
+          { spu: "SPU-2", itemCode: "ITEM-2" },
+        ],
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("selects the largest page size and follows pagination until every online product is read", async () => {
+    const product = (spu: string, itemCode: string) => ({
+      children: [],
+      innerText: `SPU： ${spu}\n货号： ${itemCode}`,
+      textContent: `SPU： ${spu} 货号： ${itemCode}`,
+    });
+    let page = 0;
+    let pageSizeOpen = false;
+    let largestPageSizeSelected = false;
+    let nextClicks = 0;
+    const pages = [
+      [product("SPU-1", "ITEM-1"), product("SPU-2", "ITEM-2")],
+      [product("SPU-3", "ITEM-3")],
+    ];
+    const pageSize = {
+      textContent: "20 条/页",
+      click: () => { pageSizeOpen = true; },
+    };
+    const option = (size: number) => ({
+      textContent: `${size} 条/页`, offsetWidth: 100, offsetHeight: 30,
+      click: () => { if (size === 100) largestPageSizeSelected = true; pageSizeOpen = false; },
+    });
+    const next = {
+      textContent: "下一页",
+      className: "pagination-next",
+      get disabled() { return page >= pages.length - 1; },
+      getAttribute: () => null,
+      click: () => { page += 1; nextClicks += 1; },
+    };
+    const container = {
+      scrollHeight: 500,
+      clientHeight: 500,
+      scrollTop: 0,
+      dispatchEvent: () => true,
+    };
+    vi.stubGlobal("Event", class { constructor(readonly type: string) {} });
+    vi.stubGlobal("document", {
+      body: { innerText: "已上架 3 共 3 条" },
+      scrollingElement: container,
+      querySelector: (selector: string) => selector.includes("LAYOUT_CONTENT") ? container : null,
+      querySelectorAll: (selector: string) => {
+        if (selector === "#LAYOUT_CONTENT *") return pages[page];
+        if (selector === '.so-select-inner,[class*="select"]') return [pageSize];
+        if (selector === '.so-select-option,[role="option"]') return pageSizeOpen ? [option(50), option(100)] : [];
+        if (selector === 'button,[role="button"],li') return [next];
+        if (selector === "button,li,span,div") return [next];
+        return [];
+      },
+    });
+
+    try {
+      const result = await new Function(`return ${listOnlineProductsScript()}`)();
+      expect(JSON.parse(result)).toMatchObject({
+        ok: true,
+        expectedCount: 3,
+        items: [
+          { spu: "SPU-1", itemCode: "ITEM-1" },
+          { spu: "SPU-2", itemCode: "ITEM-2" },
+          { spu: "SPU-3", itemCode: "ITEM-3" },
+        ],
+      });
+      expect(largestPageSizeSelected).toBe(true);
+      expect(nextClicks).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("reads released CN32 source data from SHEIN detail APIs without treating the add-color control as a color", async () => {
+    const item = (innerText: string) => ({ innerText });
+    const groups = [
+      { querySelectorAll: () => [item("黑色"), item("银色"), item("请选择或自定义")] },
+      { querySelectorAll: () => [item("CN32"), item("CN36"), item("请选择")] },
+    ];
+    vi.stubGlobal("document", {
+      body: { innerText: "商品审核已通过" },
+      querySelectorAll: (selector: string) => selector.includes("specValues") ? groups : [],
+      querySelector: (selector: string) => selector === 'input[name="supplier_code"]'
+        ? { value: "ITEM-1" } : null,
+    });
+    vi.stubGlobal("location", {
+      href: "https://sellerhub.shein.com/#/spmp/commoditiesInfo/edit/SPU-1?last_page=page_commodities_list",
+    });
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => ({
+      ok: true,
+      status: 200,
+      json: async () => path.includes("query_merchant_warehouse") ? {
+        code: "0",
+        info: { data: [
+          { warehouse_code: "WEST", warehouse_name: "西仓" },
+          { warehouse_code: "EAST", warehouse_name: "东仓" },
+        ] },
+      } : {
+        code: "0",
+        info: {
+          spu_name: "SPU-1",
+          supplier_code: "ITEM-1",
+          is_publish: true,
+          on_way_document: false,
+          sale_attribute_sort_list: [
+            { in_order_attribute_value_id_list: [101, 102] },
+            { in_order_attribute_value_id_list: [32, 36] },
+          ],
+          skc_list: [
+            releasedSkc(2, "SKC-SILVER", "19.00", [
+              { merchant_warehouse_code: "EAST", inventory_num: 8 },
+              { merchant_warehouse_code: "WEST", inventory_num: 8 },
+            ]),
+            releasedSkc(1, "SKC-BLACK", "18.20", [
+              { merchant_warehouse_code: "WEST", inventory_num: 5 },
+            ]),
+          ],
+        },
+      },
+    })));
+
+    try {
+      const raw = await new Function(`return ${readOnlineProductScript("SPU-1", "ITEM-1")}`)();
+      expect(JSON.parse(raw)).toEqual({
+        ok: true,
+        spu: "SPU-1",
+        itemCode: "ITEM-1",
+        productStatus: "online",
+        sizes: ["CN32", "CN36"],
+        colors: [
+          {
+            color: "黑色", skc: "SKC-BLACK", status: "online",
+            sizePackages: [
+              { size: "CN32", package: { weightGrams: 420, dimensionsCm: { length: 30, width: 18, height: 11 }, unit: "cm" } },
+              { size: "CN36", package: { weightGrams: 460, dimensionsCm: { length: 31, width: 19, height: 12 }, unit: "cm" } },
+            ],
+            cn32: {
+              price: "18.20",
+              package: { weightGrams: 420, dimensionsCm: { length: 30, width: 18, height: 11 }, unit: "cm" },
+              warehouses: [{ name: "西仓", inventory: 5 }],
+            },
+          },
+          {
+            color: "银色", skc: "SKC-SILVER", status: "online",
+            sizePackages: [
+              { size: "CN32", package: { weightGrams: 420, dimensionsCm: { length: 30, width: 18, height: 11 }, unit: "cm" } },
+              { size: "CN36", package: { weightGrams: 460, dimensionsCm: { length: 31, width: 19, height: 12 }, unit: "cm" } },
+            ],
+            cn32: {
+              price: "19.00",
+              package: { weightGrams: 420, dimensionsCm: { length: 30, width: 18, height: 11 }, unit: "cm" },
+              warehouses: [{ name: "西仓", inventory: 8 }, { name: "东仓", inventory: 8 }],
+            },
+          },
+        ],
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("reads the size axis for a product with one color and one existing size", async () => {
+    const item = (innerText: string) => ({ innerText });
+    const groups = [
+      { querySelectorAll: () => [item("黑色"), item("请选择或自定义")] },
+      { querySelectorAll: () => [item("CN32"), item("请选择")] },
+    ];
+    vi.stubGlobal("document", {
+      body: { innerText: "商品审核已通过" },
+      querySelectorAll: (selector: string) => selector.includes("specValues") ? groups : [],
+      querySelector: (selector: string) => selector === 'input[name="supplier_code"]'
+        ? { value: "ITEM-ONE" } : null,
+    });
+    vi.stubGlobal("location", {
+      href: "https://sellerhub.shein.com/#/spmp/commoditiesInfo/edit/SPU-ONE?last_page=page_commodities_list",
+    });
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => ({
+      ok: true,
+      status: 200,
+      json: async () => path.includes("query_merchant_warehouse") ? {
+        code: "0",
+        info: { data: [{ warehouse_code: "WEST", warehouse_name: "西仓" }] },
+      } : {
+        code: "0",
+        info: {
+          spu_name: "SPU-ONE",
+          supplier_code: "ITEM-ONE",
+          is_publish: true,
+          on_way_document: false,
+          sale_attribute_sort_list: [
+            { in_order_attribute_value_id_list: [101] },
+            { in_order_attribute_value_id_list: [32] },
+          ],
+          skc_list: [{
+            sort: 1,
+            skc_name: "SKC-ONE",
+            sku_list: [{
+              mall_state: 1,
+              sale_attribute_list: [{ attribute_value_id: 101 }, { attribute_value_id: 32 }],
+              cost_info: { cost_price: "18.20" },
+              weight: "420",
+              length: "30",
+              width: "18",
+              height: "11",
+              length_unit: "cm",
+              stock_info_list: [{ merchant_warehouse_code: "WEST", inventory_num: 5 }],
+            }],
+          }],
+        },
+      },
+    })));
+
+    try {
+      const raw = await new Function(`return ${readOnlineProductScript("SPU-ONE", "ITEM-ONE")}`)();
+      expect(JSON.parse(raw)).toMatchObject({
+        ok: true,
+        colors: [{
+          color: "黑色",
+          skc: "SKC-ONE",
+          status: "online",
+          sizePackages: [{
+            size: "CN32",
+            package: {
+              weightGrams: 420,
+              dimensionsCm: { length: 30, width: 18, height: 11 },
+              unit: "cm",
+            },
+          }],
+        }],
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("verifies persisted CN46 price, package data, warehouse inventory, and product status from SHEIN APIs", async () => {
+    const plan = {
+      spu: "SPU-1",
+      itemCode: "ITEM-1",
+      sourceSize: "CN32" as const,
+      targetSize: "CN46" as const,
+      colors: [{
+        color: "黑色", skc: "SKC-1", price: "18.20",
+        package: {
+          weightGrams: 420,
+          dimensionsCm: { length: 30, width: 18, height: 11 },
+          unit: "cm" as const,
+        },
+        warehouse: { name: "西仓", inventory: 1 as const },
+      }],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => ({
+      ok: true,
+      status: 200,
+      json: async () => path.includes("inventory/query") ? {
+        code: "0",
+        info: {
+          skc_info: [{
+            skc_name: "SKC-1",
+            sku_info: [{
+              sku_code: "SKU-46",
+              sale_name_info: [{ sale_name: "CN46" }],
+              inventory_info: [{ merchant_warehouse_name: "西仓", inventory_quantity: 1 }],
+            }],
+          }],
+        },
+      } : {
+        code: "0",
+        info: {
+          is_publish: true,
+          on_way_document: false,
+          skc_list: [{
+            skc_name: "SKC-1",
+            sku_list: [{
+              sku_code: "SKU-46",
+              cost_info: { cost_price: "18.20" },
+              weight: "420",
+              length: "30",
+              width: "18",
+              height: "11",
+              length_unit: "cm",
+            }],
+          }],
+        },
+      },
+    })));
+
+    try {
+      const raw = await new Function(`return ${verifyCn46BackfillScript(plan)}`)();
+      expect(JSON.parse(raw)).toMatchObject({
+        ok: true,
+        cn46Ready: true,
+        stockReady: true,
+        productStatus: "online",
+        mismatches: [],
+        observed: [{
+          color: "黑色",
+          skc: "SKC-1",
+          price: "18.20",
+          package: ["420", "30", "18", "11", "cm"],
+          warehouse: { name: "西仓", inventory: 1 },
+        }],
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   test("runs CN46 maintenance against the bound target and maps the review receipt", async () => {
@@ -116,23 +577,33 @@ describe("Ziniao store browser adapter", () => {
       }],
     };
     const scripts: string[] = [];
+    let sizeAdded = false;
     const run = vi.fn(async (args: string[]) => {
       const script = String(args[args.indexOf("--script") + 1] ?? "");
       if (script) scripts.push(script);
       if (args[0] === "store") return { ok: true, data: { reused: false } };
+      if (args[1] === "click") {
+        if (args.includes("[data-commerce-assistant-cn46-size-option]")) sizeAdded = true;
+        throw new Error("ELEMENT_NOT_INTERACTABLE after native mouse event");
+      }
       if (args[1] === "visit" || args[1] === "input" || args[1] === "click") {
         return { ok: true, data: { targetId: "target-1" } };
       }
-      if (script.includes("capturedCn32")) return pageResult(maintenanceSource(plan));
-      if (script.includes("const plan =") && script.includes("cn46cn46")) {
+      if (script.includes("/spmp/product/get_product_detail") && script.includes("query_merchant_warehouse")) {
+        return pageResult(maintenanceSource(plan));
+      }
+      if (script.includes("const values = new Map") && script.includes("stock-modal-still-open")) {
         return pageResult({ ok: true, missing: [] });
       }
-      if (script.includes("data-commerce-assistant-cn46-stock-input")) {
-        return pageResult({ ok: true, inputMarked: true, confirmMarked: true });
+      if (script.includes("input[type=\"checkbox\"]")) {
+        if (script.includes("checkbox.click()")) sizeAdded = true;
+        return pageResult({ ok: true, marked: true, selected: sizeAdded });
       }
-      if (script.includes("const mismatches = []")) {
-        return pageResult({ ok: true, mismatches: [], ...maintenanceVerification(plan) });
+      if (script.includes("added: true, sizes")) {
+        return pageResult({ ok: true, added: sizeAdded, sizes: sizeAdded ? ["cn32", "cn46"] : ["cn32"] });
       }
+      const editResult = cn46EditFlowResult(script, plan);
+      if (editResult) return pageResult(editResult);
       if (script.includes("data-commerce-assistant-cn46-submit")) return pageResult({ ready: true });
       if (script.includes("document.body?.innerText")) {
         return pageResult({
@@ -152,20 +623,130 @@ describe("Ziniao store browser adapter", () => {
       plan,
     })).resolves.toMatchObject({ state: "reviewing", reason: "提交成功，等待审核中" });
     expect(run.mock.calls.some(([args]) => args[0] === "page" && args[1] === "input"
-      && args.includes("[data-commerce-assistant-cn46-stock-input]") && args.includes("1"))).toBe(true);
+      && args.includes("[data-commerce-assistant-cn46-supply-price]") && args.includes("18.20"))).toBe(true);
+    expect(scripts.some((script) => script.includes('const action = "all-colors"'))).toBe(true);
+    expect(run.mock.calls.some(([args]) => args.includes("[data-commerce-assistant-cn46-supply-color]"))).toBe(false);
+    expect(scripts.some((script) => script.includes("mode: 'all-colors-cn46'"))).toBe(true);
+    const stockInput = run.mock.calls.findIndex(([args]) => args[0] === "page" && args[1] === "exec"
+      && String(args[args.indexOf("--script") + 1] ?? "").includes("stock-modal-still-open"));
+    const submit = run.mock.calls.findIndex(([args]) => args[0] === "page" && args[1] === "click"
+      && args.includes("[data-commerce-assistant-cn46-submit]"));
+    expect(stockInput).toBeGreaterThan(-1);
+    expect(submit).toBeGreaterThan(stockInput);
+    expect(run.mock.calls.some(([args]) => args[0] === "page" && args[1] === "click"
+      && args.includes("[data-commerce-assistant-cn46-popover-close]"))).toBe(true);
+    expect(run.mock.calls.some(([args]) => args[0] === "page" && args[1] === "click"
+      && args.includes("[data-commerce-assistant-cn46-size-picker]"))).toBe(true);
+    expect(scripts.some((script) => script.includes('input[type="checkbox"]')
+      && script.includes("checkbox.checked === true"))).toBe(true);
+    expect(scripts.some((script) => script.includes('input[type="checkbox"]')
+      && script.includes("checkbox.click()"))).toBe(true);
+    expect(scripts.some((script) => script.includes("label === 'cn46'")
+      && script.includes("label === 'cn46cn46'"))).toBe(true);
+    expect(scripts.some((script) => script.includes('contenteditable="true"')
+      && script.includes("const keyword = 'CN46'")
+      && script.includes("InputEvent('input'"))).toBe(true);
+    const sizeFilter = run.mock.calls.findIndex(([args]) => args[0] === "page" && args[1] === "exec"
+      && String(args[args.indexOf("--script") + 1] ?? "").includes("filtered: true"));
+    const clearedSizeFilter = run.mock.calls.findIndex(([args]) => args[0] === "page" && args[1] === "exec"
+      && String(args[args.indexOf("--script") + 1] ?? "").includes("cleared: editable.textContent === ''"));
+    const sizeGroup = run.mock.calls.findIndex(([args]) => args[0] === "page" && args[1] === "click"
+      && args.includes("[data-commerce-assistant-cn46-size-group]"));
+    expect(sizeFilter).toBeGreaterThan(-1);
+    expect(clearedSizeFilter).toBeGreaterThan(sizeFilter);
+    expect(sizeGroup).toBeGreaterThan(clearedSizeFilter);
+    expect(scripts.filter((script) => script.includes("const keyword = 'CN46'")
+      && script.includes("InputEvent('input'"))).toHaveLength(1);
+    expect(scripts.some((script) => script.includes("sizeGroup?.closest('ul')")
+      && script.includes("groupList?.contains(element)"))).toBe(true);
+    expect(scripts.some((script) => script.includes("getAttribute('title') || element.innerText"))).toBe(true);
     expect(run.mock.calls.some(([args]) => args[0] === "page" && args[1] === "click"
       && args.includes("[data-commerce-assistant-cn46-submit]") && args.includes("--wait-nav"))).toBe(true);
+    expect(run.mock.calls.some(([args]) => args[0] === "page" && args[1] === "visit"
+      && args.includes("https://sellerhub.shein.com/#/spmp/commoditiesInfo/edit/SPU-1?last_page=page_commodities_list")))
+      .toBe(true);
     expect(scripts.some((script) => script.includes("SPU-1") && script.includes("ITEM-1"))).toBe(true);
+    expect(scripts.some((script) => script.includes(".so-list .so-select-option")
+      && script.includes("offsetWidth"))).toBe(true);
+    for (const script of scripts) expect(() => new Function(script)).not.toThrow();
+  });
+
+  test("reuses the bound store page between CN46 product reads without reopening the seller home", async () => {
+    const plan = {
+      spu: "SPU-1", itemCode: "ITEM-1", sourceSize: "CN32" as const, targetSize: "CN46" as const,
+      colors: [cn46Color("黑色", "SKC-1")],
+    };
+    const calls: string[][] = [];
+    let opened = false;
+    const run = vi.fn(async (args: string[]) => {
+      calls.push(args);
+      const script = String(args[args.indexOf("--script") + 1] ?? "");
+      if (args[0] === "store") {
+        opened = true;
+        return { ok: true, data: { reused: false } };
+      }
+      if (args[1] === "visit") return pageResult({ navigated: true });
+      if (script.includes("/spmp/product/get_product_detail")) {
+        return pageResult(maintenanceSource(plan));
+      }
+      if (!opened) throw new Error("No running store window");
+      return pageResult({ url: "https://sellerhub.shein.com/editor", bodyText: "GS10001" });
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0 });
+
+    await adapter.readOnlineProduct!({ ...connectInput, spu: plan.spu, itemCode: plan.itemCode });
+    await adapter.readOnlineProduct!({ ...connectInput, spu: plan.spu, itemCode: plan.itemCode });
+
+    const opens = calls.filter((args) => args[0] === "store" && args[1] === "open");
+    expect(opens).toHaveLength(1);
+    expect(calls.filter((args) => args[0] === "page" && args[1] === "visit"
+      && args.includes("https://sellerhub.shein.com/#/spmp/commoditiesInfo/edit/SPU-1?last_page=page_commodities_list")))
+      .toHaveLength(2);
+  });
+
+  test("navigates an already-open blank store window before checking the maintenance login", async () => {
+    const calls: string[][] = [];
+    let navigated = false;
+    const run = vi.fn(async (args: string[]) => {
+      calls.push(args);
+      const script = String(args[args.indexOf("--script") + 1] ?? "");
+      if (args[0] === "store") return { ok: true, data: { reused: true } };
+      if (args[1] === "visit") {
+        navigated = true;
+        return { ok: true, data: { targetId: "target-1" } };
+      }
+      if (script.includes("revisionId: document.documentElement.dataset")) {
+        return pageResult(navigated
+          ? { url: "https://sellerhub.shein.com/#/spmp/commdities/list", bodyText: "GS10001" }
+          : { url: "about:blank", bodyText: "" });
+      }
+      if (script.includes("products.size === expectedCount")) {
+        return pageResult({
+          ok: true,
+          expectedCount: 0,
+          scannedAt: "2026-10-07T00:00:00.000Z",
+          items: [],
+        });
+      }
+      return pageResult({});
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0 });
+
+    await expect(adapter.listOnlineProducts!(connectInput)).resolves.toMatchObject({
+      expectedCount: 0,
+      items: [],
+    });
+    expect(calls.some((args) => args[0] === "page" && args[1] === "visit"
+      && args.includes("https://sellerhub.shein.com/#/spmp/commdities/list"))).toBe(true);
   });
 
   test("reopens and verifies an effective CN46 change before reporting success", async () => {
     const plan = {
       spu: "SPU-1", itemCode: "ITEM-1", sourceSize: "CN32" as const, targetSize: "CN46" as const,
-      colors: [{
-        color: "黑色", skc: "SKC-1", price: "18.20",
-        package: { weightGrams: 420, dimensionsCm: { length: 30, width: 18, height: 11 }, unit: "cm" as const },
-        warehouse: { name: "西仓", inventory: 1 as const },
-      }],
+      colors: [
+        cn46Color("黑色", "SKC-1"),
+        { ...cn46Color("银色", "SKC-2"), price: "19.30" },
+      ],
     };
     let verified = 0;
     const calls: string[][] = [];
@@ -174,13 +755,30 @@ describe("Ziniao store browser adapter", () => {
       const script = String(args[args.indexOf("--script") + 1] ?? "");
       if (args[0] === "store") return { ok: true, data: { reused: false } };
       if (args[1] === "visit" || args[1] === "input" || args[1] === "click") return { ok: true, data: { targetId: "target-1" } };
-      if (script.includes("capturedCn32")) return pageResult(maintenanceSource(plan));
-      if (script.includes("const plan =") && script.includes("cn46cn46")) return pageResult({ ok: true });
-      if (script.includes("data-commerce-assistant-cn46-stock-input")) return pageResult({ ok: true, inputMarked: true, confirmMarked: true });
-      if (script.includes("const mismatches = []")) {
-        verified += 1;
-        return pageResult({ ok: true, mismatches: [], ...maintenanceVerification(plan) });
+      if (script.includes("/spmp/product/get_product_detail") && script.includes("query_merchant_warehouse")) {
+        return pageResult(maintenanceSource(plan));
       }
+      if (script.includes("const mismatches = []") && script.includes("/spmp/product/inventory/query")) {
+        verified += 1;
+        if (verified === 1) {
+          return pageResult({
+            ok: false,
+            cn46Ready: true,
+            stockReady: false,
+            mismatches: ["黑色:stock"],
+            ...maintenanceVerification(plan),
+          });
+        }
+        return pageResult({
+          ok: true,
+          cn46Ready: true,
+          stockReady: true,
+          mismatches: [],
+          ...maintenanceVerification(plan),
+        });
+      }
+      const editResult = cn46EditFlowResult(script, plan);
+      if (editResult) return pageResult(editResult);
       if (script.includes("data-commerce-assistant-cn46-submit")) return pageResult({ ready: true });
       if (script.includes("document.body?.innerText")) {
         return pageResult({ url: "https://sellerhub.shein.com/success", bodyText: "GS10001 修改成功" });
@@ -194,6 +792,13 @@ describe("Ziniao store browser adapter", () => {
       reason: "平台确认修改成功。",
     });
     expect(verified).toBe(2);
+    expect(calls.some((args) => String(args[args.indexOf("--script") + 1] ?? "")
+      .includes("/spmp/product/inventory/update"))).toBe(true);
+    expect(calls.some((args) => String(args[args.indexOf("--script") + 1] ?? "")
+      .includes('const action = "color"'))).toBe(true);
+    expect(calls.filter((args) => args[0] === "page" && args[1] === "input"
+      && args.includes("[data-commerce-assistant-cn46-supply-price]")
+      && (args.includes("18.20") || args.includes("19.30")))).toHaveLength(2);
     expect(calls.filter((args) => args[0] === "page" && args[1] === "visit")).toHaveLength(2);
   });
 
@@ -215,14 +820,11 @@ describe("Ziniao store browser adapter", () => {
         if (args.includes("[data-commerce-assistant-cn46-submit]")) submitted = true;
         return { ok: true, data: { targetId: "target-1" } };
       }
-      if (script.includes("capturedCn32")) return pageResult(maintenanceSource(plan));
-      if (script.includes("const plan =") && script.includes("cn46cn46")) return pageResult({ ok: true });
-      if (script.includes("data-commerce-assistant-cn46-stock-input")) {
-        return pageResult({ ok: true, inputMarked: true, confirmMarked: true });
+      if (script.includes("/spmp/product/get_product_detail") && script.includes("query_merchant_warehouse")) {
+        return pageResult(maintenanceSource(plan));
       }
-      if (script.includes("const mismatches = []")) {
-        return pageResult({ ok: true, mismatches: [], ...maintenanceVerification(plan) });
-      }
+      const editResult = cn46EditFlowResult(script, plan);
+      if (editResult) return pageResult(editResult);
       if (script.includes("data-commerce-assistant-cn46-submit")) return pageResult({ ready: true });
       if (submitted && script.includes("bodyText:document.body?.innerText")) {
         throw new Error("receipt connection lost");
@@ -237,7 +839,7 @@ describe("Ziniao store browser adapter", () => {
     });
   });
 
-  test("stops before writing when the final CN32 source check no longer matches the plan", async () => {
+  test("stops before writing when the final package source check no longer matches the plan", async () => {
     const plan = {
       spu: "SPU-1", itemCode: "ITEM-1", sourceSize: "CN32" as const, targetSize: "CN46" as const,
       colors: [{
@@ -252,9 +854,12 @@ describe("Ziniao store browser adapter", () => {
       if (script) scripts.push(script);
       if (args[0] === "store") return { ok: true, data: { reused: false } };
       if (args[1] === "visit") return { ok: true, data: { targetId: "target-1" } };
-      if (script.includes("capturedCn32")) {
+      if (script.includes("/spmp/product/get_product_detail") && script.includes("query_merchant_warehouse")) {
         const source = maintenanceSource(plan);
-        source.colors[0]!.cn32.price = "19.30";
+        source.colors[0]!.cn32.package = {
+          ...source.colors[0]!.cn32.package,
+          weightGrams: 430,
+        };
         return pageResult(source);
       }
       return pageResult({ url: "https://sellerhub.shein.com/editor", bodyText: "GS10001" });
@@ -263,9 +868,9 @@ describe("Ziniao store browser adapter", () => {
 
     await expect(adapter.submitCn46Backfill!({ ...connectInput, plan })).resolves.toEqual({
       state: "failed",
-      reason: "提交前源数据不一致：黑色:售价",
+      reason: "提交前源数据不一致：黑色:包装",
     });
-    expect(scripts.some((script) => script.includes("cn46cn46"))).toBe(false);
+    expect(scripts.some((script) => script.includes("data-commerce-assistant-cn46-size-picker"))).toBe(false);
   });
 
   test("reads the rendered category tree without inventing categories", () => {
@@ -2138,6 +2743,59 @@ describe("Ziniao store browser adapter", () => {
  * 一个按脚本内容回答的紫鸟 runner：每个店铺的页面读取都会回报自己的 targetId，
  * 用来验证目标绑定会一路带下去，并且不会串到另一家店铺。
  */
+function releasedSkc(
+  sort: number,
+  skcName: string,
+  price: string,
+  stockInfoList: Array<{ merchant_warehouse_code: string; inventory_num: number }>,
+) {
+  return {
+    sort,
+    skc_name: skcName,
+    sku_list: [{
+      mall_state: sort === 1 ? 0 : 1,
+      sale_attribute_list: [
+        { attribute_value_id: 100 + sort },
+        { attribute_value_id: 32 },
+      ],
+      cost_info: { cost_price: price },
+      weight: "420",
+      length: "30",
+      width: "18",
+      height: "11",
+      length_unit: "cm",
+      stock_info_list: stockInfoList,
+    }, {
+      mall_state: 1,
+      sale_attribute_list: [
+        { attribute_value_id: 100 + sort },
+        { attribute_value_id: 36 },
+      ],
+      cost_info: { cost_price: price },
+      weight: "460",
+      length: "31",
+      width: "19",
+      height: "12",
+      length_unit: "cm",
+      stock_info_list: [],
+    }],
+  };
+}
+
+function cn46Color(color: string, skc: string) {
+  return {
+    color,
+    skc,
+    price: "18.20",
+    package: {
+      weightGrams: 420,
+      dimensionsCm: { length: 30, width: 18, height: 11 },
+      unit: "cm" as const,
+    },
+    warehouse: { name: "西仓", inventory: 1 as const },
+  };
+}
+
 function maintenanceSource(plan: {
   spu: string;
   itemCode: string;
@@ -2172,9 +2830,12 @@ function maintenanceSource(plan: {
   };
 }
 
-function maintenanceVerification(plan: Parameters<typeof maintenanceSource>[0]) {
+function maintenanceVerification(
+  plan: Parameters<typeof maintenanceSource>[0],
+  productStatus: "online" | "reviewing" = "online",
+) {
   return {
-    productStatus: "online",
+    productStatus,
     observed: plan.colors.map((color) => ({
       color: color.color,
       skc: color.skc,
@@ -2188,6 +2849,49 @@ function maintenanceVerification(plan: Parameters<typeof maintenanceSource>[0]) 
       warehouse: { name: color.warehouse.name, inventory: "1" },
     })),
   };
+}
+
+function cn46EditFlowResult(
+  script: string,
+  plan: Parameters<typeof maintenanceSource>[0],
+): Record<string, unknown> | undefined {
+  if (script.includes("data-commerce-assistant-cn46-popover-close")) {
+    return { ok: true, marked: true };
+  }
+  if (script.includes("data-commerce-assistant-cn46-size-picker") && script.includes("alreadyAdded")) {
+    return { ok: true, marked: true };
+  }
+  if (script.includes("filtered: true")) return { ok: true, filtered: true };
+  if (script.includes("cleared: editable.textContent === ''")) return { ok: true, cleared: true };
+  if (script.includes("data-commerce-assistant-cn46-size-group")) return { ok: true, marked: true };
+  if (script.includes("data-commerce-assistant-cn46-size-option")) {
+    return { ok: true, marked: true, selected: true };
+  }
+  if (script.includes("data-commerce-assistant-cn46-size-outside")) return { ok: true, marked: true };
+  if (script.includes("added: true, sizes")) return { ok: true, added: true, sizes: ["cn32", "cn46"] };
+  if (script.includes('const action = "expand"')) return { ok: true, expanded: true };
+  if (script.includes('const action = "all-colors"')) return { ok: true, selected: true };
+  if (script.includes('const action = "color"')) return { ok: true, marked: true, selected: true };
+  if (script.includes('const action = "size"')) return { ok: true, marked: true, selected: true };
+  if (script.includes('const action = "fill"')) {
+    return { ok: true, priceMarked: true, applyMarked: true };
+  }
+  if (script.includes("mode: 'all-colors-cn46'")) return { ok: true, mode: "all-colors-cn46" };
+  if (script.includes("const sizeState = JSON.parse")) return { ok: true, missing: [] };
+  if (script.includes("const values = new Map") && script.includes("stock-modal-still-open")) {
+    return { ok: true, missing: [] };
+  }
+  if (script.includes("const mismatches = []") && script.includes("/spmp/product/inventory/query")) {
+    return {
+      ok: true,
+      cn46Ready: true,
+      stockReady: true,
+      mismatches: [],
+      ...maintenanceVerification(plan),
+    };
+  }
+  if (script.includes("/spmp/product/inventory/update")) return { ok: true };
+  return undefined;
 }
 
 function targetAwareRunner(
