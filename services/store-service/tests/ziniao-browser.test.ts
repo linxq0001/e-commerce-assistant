@@ -325,6 +325,57 @@ describe("Ziniao store browser adapter", () => {
     }
   });
 
+  test("reads every online product from the SHEIN list API even when the API caps each response", async () => {
+    const products = Array.from({ length: 49 }, (_, index) => ({
+      spu_name: `SPU-${index + 1}`,
+      product_name_multi: `Product ${index + 1}`,
+      skc_info_list: [{ supplier_code: `ITEM-${index + 1}` }],
+    }));
+    const requests: Array<{ page: number; body: Record<string, unknown> }> = [];
+    vi.stubGlobal("document", {
+      body: { innerText: "已上架 49 共 49 条" },
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      scrollingElement: null,
+    });
+    vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+      const page = Number(new URL(path, "https://sellerhub.shein.com").searchParams.get("page_num"));
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      requests.push({ page, body });
+      const offset = (page - 1) * 30;
+      return {
+        ok: true,
+        json: async () => ({
+          code: "0",
+          info: { data: products.slice(offset, offset + 30), meta: { count: products.length } },
+        }),
+      };
+    }));
+
+    try {
+      const result = await new Function(`return ${listOnlineProductsScript()}`)();
+      expect(JSON.parse(result)).toMatchObject({
+        ok: true,
+        expectedCount: 49,
+        items: [
+          { spu: "SPU-1", itemCode: "ITEM-1", title: "Product 1" },
+          ...Array.from({ length: 47 }, (_, index) => ({
+            spu: `SPU-${index + 2}`,
+            itemCode: `ITEM-${index + 2}`,
+            title: `Product ${index + 2}`,
+          })),
+          { spu: "SPU-49", itemCode: "ITEM-49", title: "Product 49" },
+        ],
+      });
+      expect(requests).toEqual([
+        { page: 1, body: expect.objectContaining({ shelf_type: "ON_SHELF" }) },
+        { page: 2, body: expect.objectContaining({ shelf_type: "ON_SHELF" }) },
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   test("reads released CN32 source data from SHEIN detail APIs without treating the add-color control as a color", async () => {
     const item = (innerText: string) => ({ innerText });
     const groups = [

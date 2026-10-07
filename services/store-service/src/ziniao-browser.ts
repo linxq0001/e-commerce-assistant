@@ -4144,6 +4144,59 @@ export function listOnlineProductsScript(): string {
       .find((element) => normalize(element.textContent) === '已上架' && ![...element.children]
         .some((child) => normalize(child.textContent) === '已上架'));
     if (online) { online.click(); await wait(900); }
+    try {
+      const apiProducts = new Map();
+      let apiExpectedCount;
+      const body = {
+        language: 'en',
+        only_recommend_resell: false,
+        only_spmb_copy_product: false,
+        search_abandon_product: false,
+        search_illegal: false,
+        search_less_inventory: false,
+        shelf_type: 'ON_SHELF',
+        sort_type: 1,
+        query_category_misplace: false,
+        has_activity_skc: false,
+        query_standard_confirm: false,
+        query_visual_review_passed: false,
+      };
+      for (let page = 1; page <= 200; page += 1) {
+        const response = await fetch('/spmp-api-prefix/spmp/product/list?page_num=' + page + '&page_size=100', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        if (!response.ok) throw new Error('product-list:' + response.status);
+        const payload = await response.json();
+        if (String(payload?.code) !== '0') throw new Error('product-list-response');
+        const rows = Array.isArray(payload?.info?.data) ? payload.info.data : [];
+        const count = Number(payload?.info?.meta?.count);
+        if (Number.isFinite(count)) apiExpectedCount = count;
+        for (const row of rows) {
+          const spu = String(row?.spu_name || '').trim();
+          const skcs = Array.isArray(row?.skc_info_list) ? row.skc_info_list : [];
+          const itemCode = String(row?.supplier_code || skcs
+            .find((skc) => String(skc?.supplier_code || '').trim())?.supplier_code || '').trim();
+          if (!spu || !itemCode) continue;
+          const title = String(row?.product_name_multi || row?.product_name_en || row?.product_name_ch || '').trim();
+          apiProducts.set(spu, { spu, itemCode, ...(title ? { title: title.slice(0, 300) } : {}) });
+        }
+        if (Number.isFinite(apiExpectedCount) && apiProducts.size >= apiExpectedCount) break;
+        if (rows.length === 0) break;
+      }
+      if (Number.isFinite(apiExpectedCount) && apiProducts.size === apiExpectedCount) {
+        return JSON.stringify({
+          ok: true,
+          expectedCount: apiExpectedCount,
+          scannedAt: new Date().toISOString(),
+          items: [...apiProducts.values()],
+        });
+      }
+    } catch {
+      // Older seller pages can lack this API shape; retain the rendered-list fallback below.
+    }
     const countMatch = /共\\s*(\\d+)\\s*条/.exec(bodyText());
     const onlineCountMatch = /已上架\\s*(\\d+)/.exec(bodyText());
     const expectedCount = Number(countMatch?.[1] || onlineCountMatch?.[1]);
