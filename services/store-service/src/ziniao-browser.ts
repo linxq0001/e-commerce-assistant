@@ -4580,11 +4580,10 @@ function markCn46SizeOptionScript(): string {
           return label === 'cn46' || label === 'cn46cn46';
         });
       const checkbox = option?.querySelector('label input[type="checkbox"]');
-      if (checkbox) {
+      const checkboxLabel = checkbox?.closest('label.so-checkinput-checkbox-container');
+      if (checkbox && checkboxLabel) {
         marked = true;
-        checkbox.setAttribute('data-commerce-assistant-cn46-size-option', 'true');
-        if (checkbox.checked !== true) checkbox.click();
-        await wait(100);
+        checkboxLabel.setAttribute('data-commerce-assistant-cn46-size-option', 'true');
         return JSON.stringify({ ok: true, marked: true, selected: checkbox.checked === true });
       }
       await wait(200);

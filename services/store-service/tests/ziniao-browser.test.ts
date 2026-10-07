@@ -689,8 +689,11 @@ describe("Ziniao store browser adapter", () => {
       && args.includes("[data-commerce-assistant-cn46-size-picker]"))).toBe(true);
     expect(scripts.some((script) => script.includes('input[type="checkbox"]')
       && script.includes("checkbox.checked === true"))).toBe(true);
-    expect(scripts.some((script) => script.includes('input[type="checkbox"]')
-      && script.includes("checkbox.click()"))).toBe(true);
+    expect(scripts.some((script) => script.includes("checkboxLabel.setAttribute")
+      && script.includes("data-commerce-assistant-cn46-size-option"))).toBe(true);
+    expect(scripts.some((script) => script.includes("checkbox.click()"))).toBe(false);
+    expect(run.mock.calls.some(([args]) => args[0] === "page" && args[1] === "click"
+      && args.includes("[data-commerce-assistant-cn46-size-option]"))).toBe(true);
     expect(scripts.some((script) => script.includes("label === 'cn46'")
       && script.includes("label === 'cn46cn46'"))).toBe(true);
     expect(scripts.some((script) => script.includes('contenteditable="true"')
