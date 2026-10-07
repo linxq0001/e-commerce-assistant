@@ -4733,7 +4733,7 @@ export function prepareCn46BackfillScript(plan: Cn46BackfillPlan, verifyOnly = f
     const root = document.querySelector('.package_info');
     if (!root) return JSON.stringify({ ok: false, reason: 'package-table-missing' });
     const values = new Map();
-    const complete = await scanRows(root, async ({ row, color, skc, size }) => {
+    await scanRows(root, async ({ row, color, skc, size }) => {
       if (size !== 'CN46') return;
       const target = plan.colors.find((candidate) => skc && candidate.skc === skc)
         || plan.colors.find((candidate) => normalize(candidate.color) === normalize(color));
@@ -4764,7 +4764,6 @@ export function prepareCn46BackfillScript(plan: Cn46BackfillPlan, verifyOnly = f
       });
     });
     const missing = [];
-    if (!complete) missing.push('virtual-table-incomplete');
     for (const target of plan.colors) {
       const observed = values.get(normalize(target.color));
       const expected = [target.package.weightGrams, target.package.dimensionsCm.length,

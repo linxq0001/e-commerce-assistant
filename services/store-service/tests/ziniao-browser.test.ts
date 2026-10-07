@@ -218,6 +218,72 @@ describe("Ziniao store browser adapter", () => {
     }
   });
 
+  test("accepts complete CN46 package values when the virtual table cannot confirm its bottom", async () => {
+    const plan = {
+      spu: "SPU-1",
+      itemCode: "ITEM-1",
+      sourceSize: "CN32" as const,
+      targetSize: "CN46" as const,
+      colors: [cn46Color("黑色", "SKC-BLACK")],
+    };
+    class FakeInput {
+      private currentValue = "";
+      get value() { return this.currentValue; }
+      set value(value: string) { this.currentValue = value; }
+      dispatchEvent() { return true; }
+    }
+    class FakeEvent {
+      constructor(readonly type: string) {}
+    }
+    const inputs = [new FakeInput(), new FakeInput(), new FakeInput(), new FakeInput()];
+    const row = {
+      innerText: "黑色 SKC: SKC-BLACK CN46",
+      children: [
+        { innerText: "黑色 SKC: SKC-BLACK" },
+        { innerText: "CN46" },
+      ],
+      querySelector: (selector: string) => {
+        if (selector.includes("weight")) return inputs[0];
+        if (selector.includes('placeholder^="长"')) return inputs[1];
+        if (selector.includes('placeholder^="宽"')) return inputs[2];
+        if (selector.includes('placeholder^="高"')) return inputs[3];
+        if (selector.includes("sizeUnit")) return { innerText: "cm" };
+        return null;
+      },
+    };
+    const scroller = {
+      scrollHeight: 1_000,
+      clientHeight: 500,
+      get scrollTop() { return 0; },
+      set scrollTop(_value: number) {},
+      getAttribute: (name: string) => name === "data-soui-role" ? "scroll" : null,
+      dispatchEvent: () => true,
+    };
+    const root = {
+      scrollHeight: 0,
+      clientHeight: 0,
+      querySelectorAll: (selector: string) => selector === "*" ? [scroller] : [row],
+    };
+    const sizeGroup = {
+      querySelectorAll: () => [{
+        querySelector: () => ({ getAttribute: () => "CN46" }),
+      }],
+    };
+    vi.stubGlobal("HTMLInputElement", FakeInput);
+    vi.stubGlobal("Event", FakeEvent);
+    vi.stubGlobal("document", {
+      querySelector: (selector: string) => selector === ".package_info" ? root : null,
+      querySelectorAll: (selector: string) => selector.includes("specValues") ? [sizeGroup] : [],
+    });
+
+    try {
+      const result = await new Function(`return ${prepareCn46BackfillScript(plan)}`)();
+      expect(JSON.parse(result)).toEqual({ ok: true, missing: [] });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   test("reads every online product after the product list renders more rows on scroll", async () => {
     const product = (spu: string, itemCode: string) => ({
       children: [],
