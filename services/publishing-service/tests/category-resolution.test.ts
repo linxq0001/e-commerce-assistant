@@ -200,9 +200,204 @@ describe("platform category resolution", () => {
     expect(ranked.selectedCategoryId).toBe(ambiguities.candidates[1]!.categoryId);
     expect(ranked.evidence).toContain("ai-ranked");
   });
+
+  test("ranks home slippers ahead of work shoes, boots, and shoe accessories for fluffy slipper listings", async () => {
+    const slipperCatalog = {
+      parserVersion: "shein-category-catalog-test",
+      categories: [
+        {
+          id: "5454", label: "女士运动凉鞋/拖鞋", leaf: true,
+          path: [{ label: "运动&户外" }, { label: "运动户外鞋" }, { label: "女士运动户外鞋" }, { id: "5454", label: "女士运动凉鞋/拖鞋" }],
+        },
+        {
+          id: "7107", label: "女士户外运动凉鞋和拖鞋", leaf: true,
+          path: [{ label: "鞋子" }, { label: "女士鞋子" }, { label: "女士户外运动鞋靴" }, { id: "7107", label: "女士户外运动凉鞋和拖鞋" }],
+        },
+        {
+          id: "6207", label: "女士工作与功能鞋", leaf: true,
+          path: [{ label: "鞋子" }, { label: "女士鞋子" }, { label: "女士工作安全鞋" }, { id: "6207", label: "女士工作与功能鞋" }],
+        },
+        {
+          id: "12305", label: "女士鞋饰配饰", leaf: true,
+          path: [{ label: "服饰装饰品" }, { label: "女士配饰" }, { id: "12305", label: "女士鞋饰配饰" }],
+        },
+        {
+          id: "12671", label: "女士硬壳登山靴", leaf: true,
+          path: [{ label: "鞋子" }, { label: "女士鞋子" }, { label: "女士户外运动鞋靴" }, { id: "12671", label: "女士硬壳登山靴" }],
+        },
+        {
+          id: "2855", label: "女士平底凉鞋", leaf: true,
+          path: [{ label: "鞋子" }, { label: "女士鞋子" }, { label: "女士凉鞋" }, { id: "2855", label: "女士平底凉鞋" }],
+        },
+        {
+          id: "6172", label: "女士加肥宽楦拖鞋", leaf: true,
+          path: [{ label: "鞋子" }, { label: "加肥宽楦" }, { label: "女士加肥宽楦鞋" }, { id: "6172", label: "女士加肥宽楦拖鞋" }],
+        },
+        {
+          id: "1927", label: "女士家居拖鞋", leaf: true,
+          path: [{ label: "鞋子" }, { label: "女士鞋子" }, { label: "女士拖鞋" }, { id: "1927", label: "女士家居拖鞋" }],
+        },
+      ],
+    };
+    const evidence = {
+      title: "居家鞋毛毛拖鞋大码柔软舒适外穿凉拖夏季沙滩凉鞋防滑2026新款",
+      standardCategoryId: "women-shoes",
+      sourceAttributeNames: ["功能", "鞋底材质", "拖鞋种类"],
+      sourceAttributeValues: ["拖鞋种类=套趾拖鞋", "功能=防滑"],
+    };
+
+    const scopedIds = scopeCatalogForStandardCategory(slipperCatalog.categories, "women-shoes")
+      .map((category) => category.id);
+    expect(scopedIds).not.toContain("6172");
+    expect(scopedIds).not.toContain("12305");
+
+    const resolution = resolvePlatformCategory(slipperCatalog, evidence);
+    expect(resolution.candidates.map((candidate) => candidate.categoryId)).not.toContain("12305");
+    expect(resolution.candidates.map((candidate) => candidate.categoryId)).not.toContain("6172");
+    expect(resolution.selectedCategoryId).toBe("1927");
+    expect(resolution.confidence).toBe("high");
+    expect(resolution.candidates[0]?.categoryId).toBe("1927");
+
+    const sportsResolution = resolvePlatformCategory(slipperCatalog, {
+      title: "夏季女式户外运动涉水凉鞋防滑登山凉拖",
+      standardCategoryId: "women-shoes",
+    });
+    expect(["5454", "7107"]).toContain(sportsResolution.candidates[0]?.categoryId);
+
+    const aiRanked = await resolvePlatformCategoryWithAi(slipperCatalog, evidence, {
+      rankCategories: async ({ candidates }) => {
+        expect(candidates.some((candidate) => candidate.categoryId === "1927")).toBe(true);
+        return [{ categoryId: "1927", confidence: 0.92, reason: "商品为居家毛毛拖鞋，匹配女士家居拖鞋" }];
+      },
+    });
+    expect(aiRanked.selectedCategoryId).toBe("1927");
+    expect(aiRanked.confidence).toBe("high");
+  });
+
+  test("does not boost home slippers for non-footwear loungewear titles", () => {
+    const mixedCatalog = {
+      categories: [
+        {
+          id: "1927", label: "女士家居拖鞋", leaf: true,
+          path: [{ label: "鞋子" }, { label: "女士鞋子" }, { label: "女士拖鞋" }, { id: "1927", label: "女士家居拖鞋" }],
+        },
+        {
+          id: "4421", label: "女士家居服套装", leaf: true,
+          path: [{ label: "女士服装" }, { label: "女士家居服" }, { id: "4421", label: "女士家居服套装" }],
+        },
+      ],
+    };
+    const resolution = resolvePlatformCategory(mixedCatalog, {
+      title: "保暖居家服套装女",
+    });
+    expect(resolution.candidates.map((candidate) => candidate.categoryId)).not.toContain("1927");
+    expect(resolution.selectedCategoryId).not.toBe("1927");
+  });
+
+  test("invokes AI with the full scoped family pool even when rules reach high confidence", async () => {
+    const expandedCatalog = {
+      categories: [
+        {
+          id: "1883", label: "女士凉鞋", leaf: true,
+          path: [{ label: "鞋子" }, { label: "女士鞋子" }, { id: "1883", label: "女士凉鞋" }],
+        },
+        {
+          id: "1928", label: "女士穆勒鞋", leaf: true,
+          path: [{ label: "鞋子" }, { label: "女士鞋子" }, { id: "1928", label: "女士穆勒鞋" }],
+        },
+      ],
+    };
+    const evidence = {
+      title: "2026新款夏季外穿沙滩凉鞋女鞋",
+      standardCategoryId: "women-shoes.sandals",
+      imagePaths: ["/tmp/mule-main.jpg"],
+    };
+    // 纯规则会被标题与上游标准类目误导成 high 置信度的凉鞋，且穆勒鞋未进规则候选。
+    const ruleOnly = resolvePlatformCategory(expandedCatalog, evidence);
+    expect(ruleOnly.confidence).toBe("high");
+    expect(ruleOnly.selectedCategoryId).toBe("1883");
+    expect(ruleOnly.candidates.map((candidate) => candidate.categoryId)).not.toContain("1928");
+
+    const aiResult = await resolvePlatformCategoryWithAi(expandedCatalog, evidence, {
+      rankCategories: async ({ candidates }) => {
+        expect(candidates.map((candidate) => candidate.categoryId)).toContain("1928");
+        return [
+          { categoryId: "1928", confidence: 0.91, reason: "实拍图为包头露跟穆勒鞋" },
+          { categoryId: "1883", confidence: 0.25, reason: "标题虽写凉鞋但与实拍不符" },
+        ];
+      },
+    });
+    expect(aiResult.selectedCategoryId).toBe("1928");
+    expect(aiResult.confidence).toBe("high");
+    expect(aiResult.evidence).toContain("ai-ranked");
+    expect(aiResult.evidence).toContain("vision-images:1");
+  });
+
+  test("downgrades close AI scores to medium and records ai-failed on provider errors", async () => {
+    const close = await resolvePlatformCategoryWithAi(catalog, {
+      title: "Women shoes",
+      standardCategoryId: "women-shoes",
+    }, {
+      rankCategories: async () => [
+        { categoryId: "1881", confidence: 0.86, reason: "像乐福鞋" },
+        { categoryId: "1882", confidence: 0.78, reason: "也像平底单鞋" },
+      ],
+    });
+    expect(close.selectedCategoryId).toBe("1881");
+    expect(close.confidence).toBe("medium");
+
+    const failed = await resolvePlatformCategoryWithAi(catalog, {
+      title: "Women loafers",
+      standardCategoryId: "women-shoes.loafers",
+      sourceCategoryPath: ["女鞋", "乐福鞋"],
+    }, {
+      rankCategories: async () => { throw new Error("provider timeout"); },
+    });
+    expect(failed.selectedCategoryId).toBe("1881");
+    expect(failed.evidence).toContain("ai-failed");
+  });
 });
 
 describe("category resolution HTTP workflow", () => {
+  test("local-only identification never reads the platform when the catalog is missing", async () => {
+    const harness = await startService({
+      rankCategories: async () => [],
+      chooseFieldValues: async () => [],
+    });
+    const claimed = await request(harness.baseUrl, "/v1/platform-drafts/claims", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "local-only-claim" },
+      body: JSON.stringify({ sourceProductIds: ["1688-shoe-product"], platform: "shein-us-marketplace" }),
+    });
+    const draftId = (await claimed.json() as { items: Array<{ draftId: string }> }).items[0]!.draftId;
+
+    const local = await request(harness.baseUrl, `/v1/platform-drafts/${draftId}/category-resolution`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ localOnly: true, rerun: true }),
+    });
+    expect(local.status).toBe(409);
+    expect(await local.json()).toMatchObject({ code: "category_catalog_not_cached" });
+    expect(harness.categoryReads()).toBe(0);
+
+    const refreshed = await request(harness.baseUrl, `/v1/platform-drafts/${draftId}/category-resolution`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ refreshCatalog: true, rerun: true }),
+    });
+    expect(refreshed.status).toBe(200);
+    expect(harness.categoryReads()).toBe(1);
+
+    const rerun = await request(harness.baseUrl, `/v1/platform-drafts/${draftId}/category-resolution`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ localOnly: true, rerun: true }),
+    });
+    expect(rerun.status).toBe(200);
+    expect(harness.categoryReads()).toBe(1);
+    expect(harness.ruleReads()).toBe(1);
+  });
+
   test("identifies the SHEIN leaf category for a claimed 1688 shoe draft", async () => {
     const harness = await startService();
     const claimed = await request(harness.baseUrl, "/v1/platform-drafts/claims", {
@@ -278,6 +473,10 @@ describe("category resolution HTTP workflow", () => {
 
   test("resolves the category automatically in the worker without a manual step", async () => {
     const harness = await startService();
+    const synced = await request(harness.baseUrl, "/v1/category-catalogs/shein-us-marketplace/sync", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}),
+    });
+    expect(synced.status).toBe(200);
     const claimed = await request(harness.baseUrl, "/v1/platform-drafts/claims", {
       method: "POST",
       headers: { "content-type": "application/json", "idempotency-key": "worker-claim" },
@@ -285,19 +484,46 @@ describe("category resolution HTTP workflow", () => {
     });
     const draftId = (await claimed.json() as { items: Array<{ draftId: string }> }).items[0]!.draftId;
 
-    const worker = createPublishingWorker({
+    const worker = await createPublishingWorker({
       dataDir: harness.dataDir,
       adapters: harness.adapters,
       collectionService: harness.collectionService,
+      now: () => new Date(Date.now() + 8 * 24 * 60 * 60 * 1000),
     });
     await worker.runUntilIdle();
-    worker.close();
+    await worker.close();
 
     const draft = await (await request(harness.baseUrl, `/v1/platform-drafts/${draftId}`)).json() as {
       content: { categoryId: string; categoryResolution: { confidence: string } };
     };
     expect(draft.content.categoryId).toBe("1881");
     expect(draft.content.categoryResolution.confidence).toBe("high");
+    expect(harness.categoryReads()).toBe(1);
+  });
+
+  test("does not open the platform for background identification without a local catalog", async () => {
+    const harness = await startService();
+    const claimed = await request(harness.baseUrl, "/v1/platform-drafts/claims", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "worker-no-catalog" },
+      body: JSON.stringify({ sourceProductIds: ["1688-shoe-product"], platform: "shein-us-marketplace" }),
+    });
+    const draftId = (await claimed.json() as { items: Array<{ draftId: string }> }).items[0]!.draftId;
+
+    const worker = await createPublishingWorker({
+      dataDir: harness.dataDir,
+      adapters: harness.adapters,
+      collectionService: harness.collectionService,
+    });
+    await worker.runUntilIdle();
+    await worker.close();
+
+    const draft = await (await request(harness.baseUrl, `/v1/platform-drafts/${draftId}`)).json() as {
+      content: { categoryId: string };
+    };
+    expect(draft.content.categoryId).toBe("");
+    expect(harness.categoryReads()).toBe(0);
+    expect(harness.ruleReads()).toBe(0);
   });
 
   test("drops a stale resolution when the merchant picks another category", async () => {
@@ -377,19 +603,27 @@ describe("category resolution HTTP workflow", () => {
       content: { categoryId: string };
     };
     expect(draft.content.categoryId).toBe("1883");
+
+    const forced = await request(harness.baseUrl, `/v1/platform-drafts/${draftId}/category-resolution`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ rerun: true, force: true }),
+    });
+    expect(await forced.json()).toMatchObject({
+      changed: true,
+      localCategoryCount: 3,
+      resolution: { selectedCategoryId: "1881" },
+    });
   });
 
-  test("fills missing required option fields with evidence-bound AI candidates", async () => {
+  test("fills missing required and ordinary shoe option fields with evidence-bound AI candidates", async () => {
     const harness = await startService({
       rankCategories: async () => [],
       chooseFieldValues: async ({ fields }) => {
-        const occasion = fields.find((field) => field.id === "128")!;
-        return [{
-          fieldId: "128",
-          optionId: occasion.options[0]!.optionId,
+        return fields.map((field) => ({
+          fieldId: field.id,
+          optionId: field.options[0]!.optionId,
           confidence: 0.9,
           reason: "标题与来源参数指向休闲场景",
-        }];
+        }));
       },
     });
     const claimed = await request(harness.baseUrl, "/v1/platform-drafts/claims", {
@@ -399,6 +633,11 @@ describe("category resolution HTTP workflow", () => {
     });
     const draftId = (await claimed.json() as { items: Array<{ draftId: string }> }).items[0]!.draftId;
 
+    const saved = await request(harness.baseUrl, `/v1/platform-drafts/${draftId}/revisions`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dynamicFields: { "101": { value: "formal", source: "manual" } } }),
+    });
+    expect(saved.ok).toBe(true);
     await request(harness.baseUrl, `/v1/platform-drafts/${draftId}/category-resolution`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}),
     });
@@ -406,6 +645,9 @@ describe("category resolution HTTP workflow", () => {
     const draft = await (await request(harness.baseUrl, `/v1/platform-drafts/${draftId}`)).json() as {
       content: { dynamicFields: Record<string, { value: unknown; source: string; confidence?: string; reason?: string }> };
     };
+    expect(draft.content.dynamicFields["101"]).toMatchObject({ value: "formal", source: "manual" });
+    expect(draft.content.dynamicFields["25"]).toMatchObject({ value: "zip", source: "ai_suggestion" });
+    expect(draft.content.dynamicFields["1002357"]).toBeUndefined();
     expect(draft.content.dynamicFields["128"]).toEqual({
       value: "casual",
       source: "ai_suggestion",
@@ -473,27 +715,73 @@ describe("category resolution AI boundary", () => {
       { fieldId: "128", optionId: "casual", confidence: 0.8, reason: "标题提到日常通勤" },
     ]);
   });
+
+  test("sends multimodal image_url parts, strips think blocks, and uses apparel persona for women apparel", async () => {
+    let capturedBody: { messages?: Array<{ content?: unknown }> } | undefined;
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body)) as { messages?: Array<{ content?: unknown }> };
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: "<think>分析实拍图：{not json}</think>\n{\"items\":[{\"categoryId\":\"2001\",\"confidence\":0.93,\"reason\":\"实拍为法式连衣裙\"}]}" } }],
+      }), { status: 200 });
+    });
+    const boundary = createPlatformDraftAi({
+      provider: "modelscope",
+      baseUrl: "https://example.test/v1",
+      apiKey: "key",
+      model: "Qwen/Qwen3-VL-8B-Instruct",
+      timeoutMs: 1_000,
+      maxAttempts: 1,
+    }, fetchImpl as unknown as typeof fetch, {
+      encodeImage: async (path) => `data:image/jpeg;base64,encoded:${path}`,
+    })!;
+
+    const ranked = await boundary.rankCategories({
+      evidence: {
+        title: "法式碎花长裙",
+        standardCategoryId: "women-apparel.dresses",
+        imagePaths: ["/tmp/dress-1.jpg", "/tmp/dress-2.jpg"],
+        visualBrief: { productPositioning: "floral midi sundress" },
+      },
+      candidates: [{ categoryId: "2001", label: "连衣裙", path: ["女士服装", "连衣裙"], score: 6, reason: "" }],
+    });
+
+    expect(ranked).toEqual([{ categoryId: "2001", confidence: 0.93, reason: "实拍为法式连衣裙" }]);
+    const content = capturedBody?.messages?.[0]?.content as Array<{ type: string; text?: string; image_url?: { url: string } }>;
+    expect(Array.isArray(content)).toBe(true);
+    expect(content[0]?.type).toBe("text");
+    expect(content[0]?.text).toContain("SHEIN US 女装类目审核专家");
+    expect(content[0]?.text).toContain("floral midi sundress");
+    expect(content[1]?.image_url?.url).toBe("data:image/jpeg;base64,encoded:/tmp/dress-1.jpg");
+    expect(content[2]?.image_url?.url).toBe("data:image/jpeg;base64,encoded:/tmp/dress-2.jpg");
+  });
 });
 
 async function startService(categoryAi?: PlatformDraftAiBoundary) {
   const dataDir = await mkdtemp(join(tmpdir(), "publishing-category-resolution-"));
   const collection = await startCollectionFixture((resource) => resources.push(resource));
   let categoryReads = 0;
+  let ruleReads = 0;
   const adapter = (platform: PublishingPlatformAdapter["platform"]): PublishingPlatformAdapter => ({
     platform,
     connect: vi.fn(async () => "connected" as const),
-    readRules: vi.fn(async ({ categoryId }) => ({
-      parserVersion: `${platform}-fixture`,
-      categories: [{ id: categoryId, label: categoryId }],
-      fields: [
-        { id: "brand", required: true, options: ["no-brand"] },
-        {
-          id: "128", label: "场合", labelEn: "Occasion", control: "select" as const,
-          required: true, options: ["casual", "party"],
-          optionLabels: { casual: "休闲 / Casual", party: "派对 / Party" },
-        },
-      ],
-    })),
+    readRules: vi.fn(async ({ categoryId }) => {
+      ruleReads += 1;
+      return {
+        parserVersion: `${platform}-fixture`,
+        categories: [{ id: categoryId, label: categoryId }],
+        fields: [
+          { id: "101", label: "风格", required: false, requirement: "optional" as const, options: ["casual", "formal"] },
+          { id: "25", label: "闭合方式", required: false, requirement: "optional" as const, options: ["zip"] },
+          { id: "1002357", label: "帮面缝制国", required: false, requirement: "optional" as const, options: ["cn"] },
+          { id: "brand", required: true, options: ["no-brand"] },
+          {
+            id: "128", label: "场合", labelEn: "Occasion", control: "select" as const,
+            required: true, options: ["casual", "party"],
+            optionLabels: { casual: "休闲 / Casual", party: "派对 / Party" },
+          },
+        ],
+      };
+    }),
     readCategoryCatalog: vi.fn(async () => {
       categoryReads += 1;
       return catalog;
@@ -506,7 +794,7 @@ async function startService(categoryAi?: PlatformDraftAiBoundary) {
     "aliexpress-global": adapter("aliexpress-global"),
     "shein-us-marketplace": adapter("shein-us-marketplace"),
   };
-  const service = createPublishingService({
+  const service = await createPublishingService({
     dataDir,
     token: "publishing-secret",
     adapters,
@@ -515,7 +803,7 @@ async function startService(categoryAi?: PlatformDraftAiBoundary) {
   });
   const baseUrl = await listen(service.server);
   resources.push({ close: async () => {
-    await close(service.server); service.close();
+    await close(service.server); await service.close();
     await rm(dataDir, { recursive: true, force: true });
   } });
   await request(baseUrl, "/v1/target-stores", {
@@ -533,6 +821,7 @@ async function startService(categoryAi?: PlatformDraftAiBoundary) {
     collectionService,
     adapters,
     categoryReads: () => categoryReads,
+    ruleReads: () => ruleReads,
   };
 }
 

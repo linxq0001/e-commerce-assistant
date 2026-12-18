@@ -97,6 +97,15 @@ export interface BrowserActionResult {
   expectedIdentity?: Partial<BrowserExecutionIdentity>;
   observedIdentity?: Partial<BrowserExecutionIdentity>;
   platformProductId?: string;
+  mediaUpload?: import("@commerce/publishing-contracts").MediaUploadProgress;
+  firstListingPads?: import("@commerce/publishing-contracts").FirstListingPad[];
+  firstListingGalleries?: import("@commerce/publishing-contracts").FirstListingTarget["galleries"];
+}
+
+export interface PlatformCategorySuggestion {
+  categoryId: string;
+  order?: number;
+  vote?: number;
 }
 
 export interface PublishingPlatformAdapter {
@@ -115,6 +124,7 @@ export interface PublishingPlatformAdapter {
     categoryId: string;
     /** catalog 只用于采集类目字段方案，不限制在已支持的发布类目范围内。 */
     scope?: "publication" | "catalog";
+    apiOnly?: boolean;
     /** 采集时提供本地类目树里的类目名称。 */
     categoryLabel?: string;
     maxPages: 2;
@@ -125,6 +135,12 @@ export interface PublishingPlatformAdapter {
     profileDirectory: string;
     maxPages: 2;
   }): Promise<PlatformCategoryCatalog>;
+  suggestCategories?(input: {
+    storeId: string;
+    url?: string;
+    imagePath?: string;
+    productInfo?: string;
+  }): Promise<PlatformCategorySuggestion[]>;
   fillAndVerify(input: {
     attemptId?: string;
     storeId: string;
@@ -140,6 +156,9 @@ export interface PublishingPlatformAdapter {
     submissionMode?: "manual" | "automatic";
   }): Promise<BrowserActionResult>;
   runPublicationStep?(input: {
+    reviewBatch?: { id: string; spus: string[] };
+    openApiTarget?: string;
+    mediaReceipts?: Record<string, string>;
     attemptId: string;
     step: PublicationStep;
     storeId: string;

@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
-import { addSqliteColumnIfMissing } from "@commerce/service-runtime";
+import {
+  addAsyncColumnIfMissing,
+  type AsyncDatabaseQueryable,
+  type AsyncServiceDatabase,
+} from "@commerce/service-runtime";
 import { normalizeSourceUrl } from "./collection-url.js";
 import {
   defaultForwarderId,
@@ -18,12 +21,37 @@ import type {
   CollectionServiceClient,
   PublishingServiceClient,
 } from "./collection-service-client.js";
+import {
+  DEFAULT_FLOOR_PROFIT_RATE,
+  LEGACY_PRESET_65_10_PLAN_NAME,
+  PRESET_65_10_COST_PLUS_MIGRATION_SEED_KEY,
+  PRESET_65_10_DISCOUNT_RATE,
+  PRESET_65_10_PLAN_NAME,
+  PRESET_65_10_PLAN_SEED_KEY,
+  PRESET_65_10_PROFIT_RATE,
+  PRESET_65_10_RENAME_SEED_KEY,
+  PRESET_75_10_DISCOUNT_RATE,
+  PRESET_75_10_PLAN_NAME,
+  PRESET_75_10_PLAN_SEED_KEY,
+  PRESET_75_10_PROFIT_RATE,
+  activatePricingPlan,
+  calculateQuoteUsdForProfitRate,
+  deletePricingPlan,
+  hasPricingPlanSeed,
+  insertPricingPlan,
+  migratePricingPlans,
+  readPricingPlans,
+  recordPricingPlanSeed,
+  updatePricingPlan,
+} from "./product-selection-pricing-plans.js";
 import { SelectionRequestError } from "./selection-errors.js";
+import { migrateAutoSelection } from "./auto-selection-store.js";
+import { migrateRadarSchema } from "./radar/radar-schema.js";
 
 export type ProductSelectionCategory = "women_apparel" | "women_shoes";
 
 const originalProductDiscountRates: Record<ProductSelectionCategory, number> = {
-  women_apparel: 0.6,
+  women_apparel: 0.8,
   women_shoes: 0.8,
 };
 
@@ -31,7 +59,7 @@ const maximumBackupSupplierProductUrlCount = 10;
 
 /** 跨货代共用、不进档案的全局常量。 */
 export const globalSelectionParameters = {
-  exchangeRateCnyPerUsd: 6.8,
+  exchangeRateCnyPerUsd: 6.6,
   shippingSubsidyThresholdUsd: 29,
   targetShippingSubsidyThresholdCny: 150,
   shippingSubsidyCny: 21,
@@ -41,7 +69,9 @@ export const globalSelectionParameters = {
   maximumWeightKg: 0.8,
   minimumCompetitorMargin: 0.2,
   targetGrossMargin: 0.4,
+  effectiveDiscountRate: 1,
   marketingDiscountRate: 0.5,
+  ppCodeInternationalFreightCnyPerKg: 72,
 } as const;
 
 /** 无货代档案时（纯函数调用）退回的默认报价。 */
@@ -90,12 +120,20 @@ export interface ProductSelectionEvaluation {
     targetShippingSubsidyCny: number;
     targetProductRevenueCny: number;
     suggestedSalePriceUsd: number;
+    unsubsidizedSuggestedSalePriceUsd: number;
     suggestedListPriceCny: number;
     suggestedListPriceUsd: number;
     targetGrossProfitCny: number;
     targetGrossMargin: number;
     competitorProfitCny: number;
     competitorMargin: number;
+    ppCodeTotalCostCny: number;
+    ppCodeShippingSubsidyCny: number;
+    ppCodeBreakEvenPriceUsd: number;
+    ppCodeHalfPriceUsd: number;
+    ppCodeHalfPriceRevenueCny: number;
+    ppCodeHalfPriceProfitCny: number;
+    ppCodePriceUsd: number;
   };
   recommendation: {
     recommended: boolean;
@@ -134,6 +172,15 @@ export interface ProductSelectionMarketingPricing {
   grossMargin: number;
 }
 
+export interface ProductSelectionForwarderSettings {
+  forwarderId: string;
+  supplierPriceCny: number;
+  shippingCostCny: number;
+  weightKg: number;
+  quoteUsd: number | null;
+  marketingDiscountRate: number | null;
+}
+
 interface ProductSelectionRow {
   selectionId: string;
   category: ProductSelectionCategory;
@@ -165,8 +212,8 @@ interface ProductSelectionRow {
   updatedAt: string;
 }
 
-export function migrateProductSelections(database: DatabaseSync, now: Date = new Date()): void {
-  database.exec(`
+export async function migrateProductSelections(database: AsyncServiceDatabase, now: Date = new Date()): Promise<void> {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS product_selections (
       selection_id TEXT PRIMARY KEY,
       category TEXT NOT NULL,
@@ -197,81 +244,430 @@ export function migrateProductSelections(database: DatabaseSync, now: Date = new
       publish_error_detail TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
-    ) STRICT;
+    );
     CREATE INDEX IF NOT EXISTS product_selections_created_idx
       ON product_selections(created_at DESC);
   `);
-  migrateForwarders(database, now);
-  addSqliteColumnIfMissing(database, "product_selections", "product_code", "TEXT NOT NULL DEFAULT ''");
-  addSqliteColumnIfMissing(database, "product_selections", "shipping_cost_cny", "REAL NOT NULL DEFAULT 0");
-  addSqliteColumnIfMissing(database, "product_selections", "forwarder_id", "TEXT");
-  addSqliteColumnIfMissing(database, "product_selections", "publish_status", "TEXT NOT NULL DEFAULT 'not_started'");
-  addSqliteColumnIfMissing(database, "product_selections", "publishing_store_id", "TEXT");
-  addSqliteColumnIfMissing(database, "product_selections", "publishing_store_ids_json", "TEXT");
-  addSqliteColumnIfMissing(database, "product_selections", "publishing_platform", "TEXT");
-  addSqliteColumnIfMissing(database, "product_selections", "publishing_draft_id", "TEXT");
-  addSqliteColumnIfMissing(database, "product_selections", "source_product_id", "TEXT");
-  addSqliteColumnIfMissing(database, "product_selections", "publishing_result_json", "TEXT");
-  addSqliteColumnIfMissing(database, "product_selections", "publish_error_detail", "TEXT");
-  addSqliteColumnIfMissing(database, "product_selections", "pricing_quote_usd", "REAL");
-  addSqliteColumnIfMissing(database, "product_selections", "pricing_discount_rate", "REAL");
-  addSqliteColumnIfMissing(database, "product_selections", "backup_supplier_product_urls_json", "TEXT");
-  const missingCodes = database.prepare(`
-    SELECT selection_id AS selectionId, supplier_product_url AS supplierProductUrl
+  await migrateForwarders(database, now);
+  const hadShippingCost = Boolean(await database.queryOne(`
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema()
+      AND table_name = 'product_selections'
+      AND column_name = 'shipping_cost_cny'
+  `));
+  await database.exec(`
+    CREATE TABLE IF NOT EXISTS product_selection_forwarder_settings (
+      selection_id TEXT NOT NULL REFERENCES product_selections(selection_id) ON DELETE CASCADE,
+      forwarder_id TEXT NOT NULL REFERENCES forwarders(forwarder_id),
+      supplier_price_cny REAL NOT NULL,
+      shipping_cost_cny REAL NOT NULL DEFAULT 0,
+      weight_kg REAL NOT NULL,
+      pricing_quote_usd REAL,
+      pricing_discount_rate REAL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (selection_id, forwarder_id)
+    );
+  `);
+  await addAsyncColumnIfMissing(database, "product_selections", "product_code", "TEXT NOT NULL DEFAULT ''");
+  await addAsyncColumnIfMissing(database, "product_selections", "shipping_cost_cny", "REAL NOT NULL DEFAULT 0");
+  await addAsyncColumnIfMissing(database, "product_selections", "forwarder_id", "TEXT");
+  await addAsyncColumnIfMissing(database, "product_selections", "publish_status", "TEXT NOT NULL DEFAULT 'not_started'");
+  await addAsyncColumnIfMissing(database, "product_selections", "publishing_store_id", "TEXT");
+  await addAsyncColumnIfMissing(database, "product_selections", "publishing_store_ids_json", "TEXT");
+  await addAsyncColumnIfMissing(database, "product_selections", "publishing_platform", "TEXT");
+  await addAsyncColumnIfMissing(database, "product_selections", "publishing_draft_id", "TEXT");
+  await addAsyncColumnIfMissing(database, "product_selections", "source_product_id", "TEXT");
+  await addAsyncColumnIfMissing(database, "product_selections", "publishing_result_json", "TEXT");
+  await addAsyncColumnIfMissing(database, "product_selections", "publish_error_detail", "TEXT");
+  await addAsyncColumnIfMissing(database, "product_selections", "pricing_quote_usd", "REAL");
+  await addAsyncColumnIfMissing(database, "product_selections", "pricing_discount_rate", "REAL");
+  await addAsyncColumnIfMissing(database, "product_selections", "backup_supplier_product_urls_json", "TEXT");
+  if (!hadShippingCost) {
+    await database.execute("UPDATE product_selection_forwarder_settings SET shipping_cost_cny = 0");
+  }
+  const missingCodes = await database.query<{ selectionId: string; supplierProductUrl: string }>(`
+    SELECT selection_id AS "selectionId", supplier_product_url AS "supplierProductUrl"
     FROM product_selections WHERE product_code = ''
-  `).all() as Array<{ selectionId: string; supplierProductUrl: string }>;
-  const updateCode = database.prepare(
-    "UPDATE product_selections SET product_code = ? WHERE selection_id = ?",
-  );
+  `);
   for (const row of missingCodes) {
     const productId = normalizeSourceUrl(row.supplierProductUrl, "detail")?.productId;
-    updateCode.run(productId ?? row.selectionId, row.selectionId);
+    await database.execute(
+      "UPDATE product_selections SET product_code = $1 WHERE selection_id = $2",
+      [productId ?? row.selectionId, row.selectionId],
+    );
   }
-  recalculateStoredSelections(database);
+  await migratePricingPlans(database);
+  await migrateAutoSelection(database);
+  await migrateRadarSchema(database, now);
+  await database.transaction(async (tx) => {
+    await backfillForwarderSettings(tx);
+    await recalculateStoredSelections(tx);
+    await backfillPresetPricingPlans(tx, now);
+  });
+}
+
+async function backfillForwarderSettings(database: AsyncDatabaseQueryable): Promise<void> {
+  const directory = await readForwarderDirectory(database);
+  const rows = await database.query<{
+    selectionId: string;
+    supplierPriceCny: number;
+    shippingCostCny: number;
+    weightKg: number;
+    quoteUsd: number | null;
+    marketingDiscountRate: number | null;
+    forwarderId: string | null;
+    createdAt: string;
+    updatedAt: string;
+  }>(`
+    SELECT selection_id AS "selectionId", supplier_price_cny AS "supplierPriceCny",
+      shipping_cost_cny AS "shippingCostCny", weight_kg AS "weightKg",
+      pricing_quote_usd AS "quoteUsd", pricing_discount_rate AS "marketingDiscountRate",
+      forwarder_id AS "forwarderId", created_at AS "createdAt", updated_at AS "updatedAt"
+    FROM product_selections
+  `);
+  const insertSql = `
+    INSERT INTO product_selection_forwarder_settings (
+      selection_id, forwarder_id, supplier_price_cny, shipping_cost_cny, weight_kg,
+      pricing_quote_usd, pricing_discount_rate, created_at, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    ON CONFLICT(selection_id, forwarder_id) DO NOTHING
+  `;
+  for (const row of rows) {
+    const forwarder = resolveEffectiveForwarder(directory, row.forwarderId);
+    if (!forwarder) continue;
+    await database.execute(insertSql, [
+      row.selectionId,
+      forwarder.forwarderId,
+      row.supplierPriceCny,
+      row.shippingCostCny,
+      row.weightKg,
+      row.quoteUsd,
+      row.marketingDiscountRate,
+      row.createdAt,
+      row.updatedAt,
+    ]);
+  }
+}
+
+async function readForwarderSettings(database: AsyncDatabaseQueryable, selectionId: string): Promise<ProductSelectionForwarderSettings[]> {
+  return await database.query<ProductSelectionForwarderSettings & Record<string, unknown>>(
+    `
+      SELECT settings.forwarder_id AS "forwarderId",
+        settings.supplier_price_cny AS "supplierPriceCny",
+        settings.shipping_cost_cny AS "shippingCostCny",
+        settings.weight_kg AS "weightKg",
+        settings.pricing_quote_usd AS "quoteUsd",
+        settings.pricing_discount_rate AS "marketingDiscountRate"
+      FROM product_selection_forwarder_settings settings
+      JOIN forwarders ON forwarders.forwarder_id = settings.forwarder_id
+      WHERE settings.selection_id = $1
+      ORDER BY forwarders.created_at, forwarders.forwarder_id
+    `,
+    [selectionId],
+  );
+}
+
+async function writeForwarderSettings(
+  database: AsyncDatabaseQueryable,
+  selectionId: string,
+  forwarderId: string,
+  settings: Omit<ProductSelectionForwarderSettings, "forwarderId">,
+  now: Date,
+): Promise<void> {
+  const timestamp = now.toISOString();
+  await database.execute(
+    `
+      INSERT INTO product_selection_forwarder_settings (
+        selection_id, forwarder_id, supplier_price_cny, shipping_cost_cny, weight_kg,
+        pricing_quote_usd, pricing_discount_rate, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      ON CONFLICT(selection_id, forwarder_id) DO UPDATE SET
+        supplier_price_cny = excluded.supplier_price_cny,
+        shipping_cost_cny = excluded.shipping_cost_cny,
+        weight_kg = excluded.weight_kg,
+        pricing_quote_usd = excluded.pricing_quote_usd,
+        pricing_discount_rate = excluded.pricing_discount_rate,
+        updated_at = excluded.updated_at
+    `,
+    [
+      selectionId,
+      forwarderId,
+      settings.supplierPriceCny,
+      settings.shippingCostCny,
+      settings.weightKg,
+      settings.quoteUsd,
+      settings.marketingDiscountRate,
+      timestamp,
+      timestamp,
+    ],
+  );
 }
 
 /**
  * 货代报价、启用状态或主货代变更后，在同一个请求里重算受影响的选品记录，
  * 这样列表筛选和分页语义仍然只依赖落库的结果。
  */
-export function recalculateStoredSelections(database: DatabaseSync): void {
-  const rows = database.prepare(`
-    SELECT selection_id AS selectionId, category, product_code AS productCode,
-      supplier_product_url AS supplierProductUrl, supplier_price_cny AS supplierPriceCny,
-      shipping_cost_cny AS shippingCostCny, weight_kg AS weightKg,
-      competitor_product_url AS competitorProductUrl,
-      competitor_price_usd AS competitorPriceUsd, pricing_quote_usd AS pricingQuoteUsd,
-      pricing_discount_rate AS pricingDiscountRate, forwarder_id AS forwarderId
-    FROM product_selections
-  `).all() as Array<{
-    selectionId: string;
-    category: ProductSelectionCategory;
-    productCode: string;
-    supplierProductUrl: string;
-    supplierPriceCny: number;
-    shippingCostCny: number;
-    weightKg: number;
-    competitorProductUrl: string;
-    competitorPriceUsd: number;
-    pricingQuoteUsd: number | null;
-    pricingDiscountRate: number | null;
-    forwarderId: string | null;
-  }>;
-  const directory = readForwarderDirectory(database);
-  const update = database.prepare(`
-    UPDATE product_selections
-    SET parameters_json = ?, calculations_json = ?, recommendation_json = ?
-    WHERE selection_id = ?
-  `);
-  for (const row of rows) {
-    const baseEvaluation = evaluateWithForwarder(comparisonInput(row), resolveEffectiveForwarder(directory, row.forwarderId));
-    update.run(
-      JSON.stringify(baseEvaluation.parameters),
-      JSON.stringify(baseEvaluation.calculations),
-      JSON.stringify(baseEvaluation.recommendation),
-      row.selectionId,
-    );
+export async function recalculateStoredSelections(database: AsyncDatabaseQueryable): Promise<void> {
+  const rows = await database.query<{ selectionId: string }>(
+    'SELECT selection_id AS "selectionId" FROM product_selections ORDER BY selection_id',
+  );
+  const directory = await readForwarderDirectory(database);
+  for (const { selectionId } of rows) {
+    const row = await lockSelection(database, selectionId);
+    if (!row) continue;
+    const forwarder = resolveEffectiveForwarder(directory, row.forwarderId);
+    if (!forwarder) continue;
+    const settings = await readForwarderSettings(database, selectionId);
+    let activeSettings = settings.find((item) => item.forwarderId === forwarder.forwarderId);
+    if (!activeSettings) {
+      activeSettings = {
+        forwarderId: forwarder.forwarderId,
+        supplierPriceCny: row.supplierPriceCny,
+        shippingCostCny: row.shippingCostCny,
+        weightKg: row.weightKg,
+        quoteUsd: row.pricingQuoteUsd,
+        marketingDiscountRate: row.pricingDiscountRate,
+      };
+      await writeForwarderSettings(database, selectionId, forwarder.forwarderId, activeSettings, new Date(row.updatedAt));
+      settings.push(activeSettings);
+    }
+
+    const plans = await readPricingPlans(database, selectionId);
+    for (const setting of settings) {
+      if (plans.some((plan) => plan.forwarderId === setting.forwarderId && plan.isCurrent)) continue;
+      const profile = directory.items.find((candidate) => candidate.forwarderId === setting.forwarderId);
+      const evaluation = evaluateWithForwarder({ ...comparisonInput(row), ...setting }, profile);
+      const plan = await createInitialPricingPlans(database, selectionId, evaluation, setting);
+      plans.push({ ...plan, forwarderId: setting.forwarderId });
+      await mirrorForwarderPricing(database, selectionId, setting.forwarderId, plan.quoteUsd, plan.discountRate);
+    }
+
+    const evaluation = evaluateWithForwarder({ ...comparisonInput(row), ...activeSettings }, forwarder);
+    const activePlan = plans.find((plan) => plan.forwarderId === forwarder.forwarderId && plan.isCurrent)!;
+    await database.execute(`
+      UPDATE product_selections
+      SET supplier_price_cny = $1, shipping_cost_cny = $2, weight_kg = $3,
+        pricing_quote_usd = $4, pricing_discount_rate = $5,
+        parameters_json = $6, calculations_json = $7, recommendation_json = $8
+      WHERE selection_id = $9
+    `, [
+      activeSettings.supplierPriceCny, activeSettings.shippingCostCny, activeSettings.weightKg,
+      activePlan.quoteUsd, activePlan.discountRate, JSON.stringify(evaluation.parameters),
+      JSON.stringify(evaluation.calculations), JSON.stringify(evaluation.recommendation), selectionId,
+    ]);
   }
+}
+
+async function lockSelection(database: AsyncDatabaseQueryable, selectionId: string) {
+  // Serialize plan, cost and forwarder changes for this selection.
+  await database.execute("UPDATE product_selections SET updated_at = updated_at WHERE selection_id = $1", [selectionId]);
+  return await readSelectionRow(database, selectionId);
+}
+
+async function createDefaultPricingPlan(
+  database: AsyncDatabaseQueryable,
+  selectionId: string,
+  evaluation: ProductSelectionEvaluation,
+  settings?: Pick<ProductSelectionForwarderSettings, "quoteUsd" | "marketingDiscountRate">,
+) {
+  const discountRate = settings?.marketingDiscountRate ?? evaluation.parameters.marketingDiscountRate;
+  const defaultQuoteUsd = calculateQuoteUsdForProfitRate(
+    evaluation.calculations.totalCostCny,
+    evaluation.parameters.exchangeRateCnyPerUsd,
+    discountRate,
+    DEFAULT_FLOOR_PROFIT_RATE,
+  );
+  return await insertPricingPlan(database, selectionId, evaluation.forwarder.forwarderId, {
+    name: "默认方案",
+    quoteUsd: settings?.quoteUsd ?? defaultQuoteUsd,
+    discountRate,
+    isCurrent: true,
+  });
+}
+
+async function ensurePresetPricingPlans(
+  database: AsyncDatabaseQueryable,
+  selectionId: string,
+  evaluation: ProductSelectionEvaluation,
+  existingPlans?: Array<{ forwarderId: string; name: string }>,
+) {
+  const forwarderId = evaluation.forwarder.forwarderId;
+  const forwarderPlans = existingPlans
+    ? existingPlans.filter((plan) => plan.forwarderId === forwarderId)
+    : (await readPricingPlans(database, selectionId)).filter((plan) => plan.forwarderId === forwarderId);
+  const createdPlans = [];
+
+  if (!await hasPricingPlanSeed(database, selectionId, forwarderId, PRESET_65_10_PLAN_SEED_KEY)) {
+    await recordPricingPlanSeed(database, selectionId, forwarderId, PRESET_65_10_PLAN_SEED_KEY);
+    await recordPricingPlanSeed(database, selectionId, forwarderId, PRESET_65_10_COST_PLUS_MIGRATION_SEED_KEY);
+    await recordPricingPlanSeed(database, selectionId, forwarderId, PRESET_65_10_RENAME_SEED_KEY);
+    if (!forwarderPlans.some((plan) => plan.name === PRESET_65_10_PLAN_NAME || plan.name === LEGACY_PRESET_65_10_PLAN_NAME)) {
+      const quoteUsd = calculateQuoteUsdForProfitRate(
+        evaluation.calculations.totalCostCny,
+        evaluation.parameters.exchangeRateCnyPerUsd,
+        PRESET_65_10_DISCOUNT_RATE,
+        PRESET_65_10_PROFIT_RATE,
+      );
+      createdPlans.push(await insertPricingPlan(database, selectionId, forwarderId, {
+        name: PRESET_65_10_PLAN_NAME,
+        quoteUsd,
+        discountRate: PRESET_65_10_DISCOUNT_RATE,
+        isCurrent: false,
+      }));
+    }
+  }
+
+  if (!await hasPricingPlanSeed(database, selectionId, forwarderId, PRESET_75_10_PLAN_SEED_KEY)) {
+    await recordPricingPlanSeed(database, selectionId, forwarderId, PRESET_75_10_PLAN_SEED_KEY);
+    if (!forwarderPlans.some((plan) => plan.name === PRESET_75_10_PLAN_NAME)) {
+      const quoteUsd = calculateQuoteUsdForProfitRate(
+        evaluation.calculations.totalCostCny,
+        evaluation.parameters.exchangeRateCnyPerUsd,
+        PRESET_75_10_DISCOUNT_RATE,
+        PRESET_75_10_PROFIT_RATE,
+      );
+      createdPlans.push(await insertPricingPlan(database, selectionId, forwarderId, {
+        name: PRESET_75_10_PLAN_NAME,
+        quoteUsd,
+        discountRate: PRESET_75_10_DISCOUNT_RATE,
+        isCurrent: false,
+      }));
+    }
+  }
+
+  return createdPlans;
+}
+
+async function createInitialPricingPlans(
+  database: AsyncDatabaseQueryable,
+  selectionId: string,
+  evaluation: ProductSelectionEvaluation,
+  settings?: Pick<ProductSelectionForwarderSettings, "quoteUsd" | "marketingDiscountRate">,
+) {
+  const defaultPlan = await createDefaultPricingPlan(database, selectionId, evaluation, settings);
+  await ensurePresetPricingPlans(database, selectionId, evaluation, [
+    { ...defaultPlan, forwarderId: evaluation.forwarder.forwarderId },
+  ]);
+  return defaultPlan;
+}
+
+async function backfillPresetPricingPlans(database: AsyncDatabaseQueryable, now: Date): Promise<void> {
+  const rows = await database.query<{ selectionId: string }>(
+    'SELECT selection_id AS "selectionId" FROM product_selections ORDER BY selection_id',
+  );
+  const directory = await readForwarderDirectory(database);
+  for (const { selectionId } of rows) {
+    const row = await lockSelection(database, selectionId);
+    if (!row) continue;
+    const settings = await readForwarderSettings(database, selectionId);
+    const plans = await readPricingPlans(database, selectionId);
+    for (const setting of settings) {
+      const profile = directory.items.find((candidate) => candidate.forwarderId === setting.forwarderId);
+      const evaluation = evaluateWithForwarder({ ...comparisonInput(row), ...setting }, profile);
+      if (!await hasPricingPlanSeed(database, selectionId, setting.forwarderId, PRESET_65_10_PLAN_SEED_KEY)) {
+        const created = await ensurePresetPricingPlans(database, selectionId, evaluation, plans);
+        for (const plan of created) plans.push({ ...plan, forwarderId: setting.forwarderId });
+        continue;
+      }
+      const forwarderPlans = plans.filter((plan) => plan.forwarderId === setting.forwarderId);
+      if (!await hasPricingPlanSeed(database, selectionId, setting.forwarderId, PRESET_65_10_COST_PLUS_MIGRATION_SEED_KEY)) {
+        await recordPricingPlanSeed(database, selectionId, setting.forwarderId, PRESET_65_10_COST_PLUS_MIGRATION_SEED_KEY);
+        const target = forwarderPlans.find(
+          (plan) => plan.name === PRESET_65_10_PLAN_NAME || plan.name === LEGACY_PRESET_65_10_PLAN_NAME,
+        );
+        if (target) {
+          const nextQuoteUsd = calculateQuoteUsdForProfitRate(
+            evaluation.calculations.totalCostCny,
+            evaluation.parameters.exchangeRateCnyPerUsd,
+            PRESET_65_10_DISCOUNT_RATE,
+            PRESET_65_10_PROFIT_RATE,
+          );
+          const nextName = target.name === LEGACY_PRESET_65_10_PLAN_NAME
+            && !forwarderPlans.some((plan) => plan.name === PRESET_65_10_PLAN_NAME)
+            ? PRESET_65_10_PLAN_NAME
+            : target.name;
+          await updatePricingPlan(database, target.planId, {
+            name: nextName,
+            quoteUsd: nextQuoteUsd,
+            discountRate: PRESET_65_10_DISCOUNT_RATE,
+          });
+          target.name = nextName;
+          target.quoteUsd = nextQuoteUsd;
+          target.discountRate = PRESET_65_10_DISCOUNT_RATE;
+          if (target.isCurrent) {
+            await mirrorForwarderPricing(database, selectionId, setting.forwarderId, nextQuoteUsd, PRESET_65_10_DISCOUNT_RATE);
+            if (resolveEffectiveForwarder(directory, row.forwarderId)?.forwarderId === setting.forwarderId) {
+              await mirrorSelectionPricing(database, selectionId, nextQuoteUsd, PRESET_65_10_DISCOUNT_RATE, now);
+            }
+          }
+        }
+      }
+      if (!await hasPricingPlanSeed(database, selectionId, setting.forwarderId, PRESET_65_10_RENAME_SEED_KEY)) {
+        await recordPricingPlanSeed(database, selectionId, setting.forwarderId, PRESET_65_10_RENAME_SEED_KEY);
+        const legacyTarget = forwarderPlans.find((plan) => plan.name === LEGACY_PRESET_65_10_PLAN_NAME);
+        if (legacyTarget && !forwarderPlans.some((plan) => plan.name === PRESET_65_10_PLAN_NAME)) {
+          await updatePricingPlan(database, legacyTarget.planId, {
+            name: PRESET_65_10_PLAN_NAME,
+            quoteUsd: legacyTarget.quoteUsd,
+            discountRate: legacyTarget.discountRate,
+          });
+          legacyTarget.name = PRESET_65_10_PLAN_NAME;
+        }
+      }
+      if (!await hasPricingPlanSeed(database, selectionId, setting.forwarderId, PRESET_75_10_PLAN_SEED_KEY)) {
+        await recordPricingPlanSeed(database, selectionId, setting.forwarderId, PRESET_75_10_PLAN_SEED_KEY);
+        const nextQuoteUsd = calculateQuoteUsdForProfitRate(
+          evaluation.calculations.totalCostCny,
+          evaluation.parameters.exchangeRateCnyPerUsd,
+          PRESET_75_10_DISCOUNT_RATE,
+          PRESET_75_10_PROFIT_RATE,
+        );
+        const existing75 = forwarderPlans.find((plan) => plan.name === PRESET_75_10_PLAN_NAME);
+        if (existing75) {
+          await updatePricingPlan(database, existing75.planId, {
+            name: existing75.name,
+            quoteUsd: nextQuoteUsd,
+            discountRate: PRESET_75_10_DISCOUNT_RATE,
+          });
+          existing75.quoteUsd = nextQuoteUsd;
+          existing75.discountRate = PRESET_75_10_DISCOUNT_RATE;
+          if (existing75.isCurrent) {
+            await mirrorForwarderPricing(database, selectionId, setting.forwarderId, nextQuoteUsd, PRESET_75_10_DISCOUNT_RATE);
+            if (resolveEffectiveForwarder(directory, row.forwarderId)?.forwarderId === setting.forwarderId) {
+              await mirrorSelectionPricing(database, selectionId, nextQuoteUsd, PRESET_75_10_DISCOUNT_RATE, now);
+            }
+          }
+        } else {
+          const created75 = await insertPricingPlan(database, selectionId, setting.forwarderId, {
+            name: PRESET_75_10_PLAN_NAME,
+            quoteUsd: nextQuoteUsd,
+            discountRate: PRESET_75_10_DISCOUNT_RATE,
+            isCurrent: false,
+          });
+          plans.push({ ...created75, forwarderId: setting.forwarderId });
+        }
+      }
+    }
+  }
+}
+
+async function mirrorForwarderPricing(
+  database: AsyncDatabaseQueryable, selectionId: string, forwarderId: string, quoteUsd: number, discountRate: number,
+) {
+  await database.execute(`
+    UPDATE product_selection_forwarder_settings SET pricing_quote_usd = $1, pricing_discount_rate = $2
+    WHERE selection_id = $3 AND forwarder_id = $4
+  `, [quoteUsd, discountRate, selectionId, forwarderId]);
+}
+
+async function mirrorSelectionPricing(
+  database: AsyncDatabaseQueryable, selectionId: string, quoteUsd: number, discountRate: number, now: Date,
+) {
+  await database.execute(`
+    UPDATE product_selections SET pricing_quote_usd = $1, pricing_discount_rate = $2, updated_at = $3
+    WHERE selection_id = $4
+  `, [quoteUsd, discountRate, now.toISOString(), selectionId]);
 }
 
 export function evaluateProductSelection(body: unknown): ProductSelectionEvaluation {
@@ -284,22 +680,22 @@ export function evaluateWithForwarder(body: unknown, forwarder: ForwarderRecord 
 }
 
 /** 预览请求的货代：缺省用主货代，显式指定必须是启用的货代。 */
-export function requestForwarder(database: DatabaseSync, body: unknown): ForwarderRecord | null {
+export async function requestForwarder(database: AsyncServiceDatabase, body: unknown): Promise<ForwarderRecord | null> {
   const values = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {};
-  return effectiveForwarder(database, nextForwarderId(database, values, null));
+  return await effectiveForwarder(database, await nextForwarderId(database, values, null));
 }
 
 /** 在评估结果上补齐各货代对比表。 */
-export function withForwarderComparison(
-  database: DatabaseSync,
+export async function withForwarderComparison(
+  database: AsyncServiceDatabase,
   evaluation: ProductSelectionEvaluation,
-): ProductSelectionEvaluation {
+): Promise<ProductSelectionEvaluation> {
   return {
     ...evaluation,
     forwarderComparison: buildComparison(
       evaluation.input,
       evaluation.forwarder.forwarderId,
-      readForwarderDirectory(database),
+      await readForwarderDirectory(database),
     ),
   };
 }
@@ -332,14 +728,24 @@ function evaluateProductSelectionWithForwarder(
     ? parameters.shippingSubsidyCny
     : 0;
   const targetProductRevenueCny = targetRevenueCny - targetShippingSubsidyCny;
-  // 成品评估使用原始产品折扣；营销折扣只用于入选后的人工调价。
-  const productOriginalPriceCny = targetProductRevenueCny / parameters.discountRate;
+  // 系统建议价只使用原始产品折扣与固定有效折扣；营销折扣只用于入选后的人工调价。
+  const productOriginalPriceCny = targetProductRevenueCny
+    / (parameters.discountRate * parameters.effectiveDiscountRate);
   const requotedPriceUsd = productOriginalPriceCny / parameters.exchangeRateCnyPerUsd;
   const suggestedListPriceCny = productOriginalPriceCny;
   const suggestedListPriceUsd = requotedPriceUsd;
   const suggestedSalePriceUsd = requotedPriceUsd;
+  const unsubsidizedSuggestedSalePriceUsd = targetRevenueCny
+    / (parameters.discountRate * parameters.effectiveDiscountRate)
+    / parameters.exchangeRateCnyPerUsd;
   const competitorProfitCny = competitorRevenueCny - totalCostCny;
   const competitorMargin = competitorProfitCny / competitorRevenueCny;
+  const ppCodePricing = calculatePpCodePricing(
+    input,
+    parameters,
+    parameters.marketingDiscountRate,
+    suggestedSalePriceUsd,
+  );
   const failedChecks: ProductSelectionEvaluation["recommendation"]["failedChecks"] = [];
   if (input.supplierPriceCny > purchaseLimitCny) failedChecks.push("purchase_price");
   if (input.weightKg < parameters.minimumWeightKg || input.weightKg > parameters.maximumWeightKg) failedChecks.push("weight");
@@ -359,113 +765,267 @@ function evaluateProductSelectionWithForwarder(
       targetShippingSubsidyCny,
       targetProductRevenueCny: round(targetProductRevenueCny),
       suggestedSalePriceUsd: round(suggestedSalePriceUsd),
+      unsubsidizedSuggestedSalePriceUsd: round(unsubsidizedSuggestedSalePriceUsd),
       suggestedListPriceCny: round(suggestedListPriceCny),
       suggestedListPriceUsd: round(suggestedListPriceUsd),
       targetGrossProfitCny: round(targetRevenueCny - totalCostCny),
       targetGrossMargin: parameters.targetGrossMargin,
       competitorProfitCny: round(competitorProfitCny),
       competitorMargin: round(competitorMargin),
+      ...ppCodePricing,
     },
     recommendation: { recommended: failedChecks.length === 0, failedChecks },
   };
 }
 
-export function saveSelectedProduct(database: DatabaseSync, body: unknown, idempotencyKey: string, now: Date) {
+function calculatePpCodePricing(
+  input: ProductSelectionInput,
+  parameters: ProductSelectionParameters,
+  marketingDiscountRate: number,
+  mainProductPriceUsd: number,
+) {
+  const internationalFreightCny = input.weightKg * parameters.ppCodeInternationalFreightCnyPerKg;
+  const totalCostCny = input.supplierPriceCny + input.shippingCostCny + internationalFreightCny
+    + parameters.packingFeeCny + parameters.operationFeeCny + parameters.lastMileFeeCny;
+  const shippingSubsidyCny = totalCostCny - parameters.shippingSubsidyCny < parameters.targetShippingSubsidyThresholdCny
+    ? parameters.shippingSubsidyCny
+    : 0;
+  const productRevenueCny = totalCostCny - shippingSubsidyCny;
+  const breakEvenPriceUsd = ceilToCents(
+    productRevenueCny / (
+      parameters.exchangeRateCnyPerUsd
+      * marketingDiscountRate
+    ),
+  );
+  const halfPriceUsd = roundToCents(mainProductPriceUsd * 0.5);
+  const halfPriceProductRevenueCny = halfPriceUsd * parameters.exchangeRateCnyPerUsd * marketingDiscountRate;
+  const halfPriceShippingSubsidyCny = halfPriceProductRevenueCny < parameters.targetShippingSubsidyThresholdCny
+    ? parameters.shippingSubsidyCny
+    : 0;
+  const halfPriceRevenueCny = halfPriceProductRevenueCny + halfPriceShippingSubsidyCny;
+  const halfPriceProfitCny = halfPriceRevenueCny - totalCostCny;
+  return {
+    ppCodeTotalCostCny: round(totalCostCny),
+    ppCodeShippingSubsidyCny: shippingSubsidyCny,
+    ppCodeBreakEvenPriceUsd: breakEvenPriceUsd,
+    ppCodeHalfPriceUsd: halfPriceUsd,
+    ppCodeHalfPriceRevenueCny: round(halfPriceRevenueCny),
+    ppCodeHalfPriceProfitCny: round(halfPriceProfitCny),
+    ppCodePriceUsd: halfPriceProfitCny >= 0 ? halfPriceUsd : breakEvenPriceUsd,
+  };
+}
+
+export async function saveSelectedProduct(database: AsyncServiceDatabase, body: unknown, idempotencyKey: string, now: Date) {
   if (!idempotencyKey.trim()) throw new SelectionRequestError("invalid_request", "Provide an idempotency key.", 400);
   const values = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {};
-  const forwarderId = nextForwarderId(database, values, null);
-  const evaluation = evaluateWithForwarder(body, effectiveForwarder(database, forwarderId));
+  const forwarderId = await nextForwarderId(database, values, null);
+  const evaluation = evaluateWithForwarder(body, await effectiveForwarder(database, forwarderId));
   requireSelectionLinks(evaluation.input);
   const requestSha256 = sha256(JSON.stringify(evaluation.input));
-  const existing = database.prepare(`
-    SELECT selection_id AS selectionId, request_sha256 AS requestSha256
-    FROM product_selections WHERE idempotency_key = ?
-  `).get(idempotencyKey) as { selectionId: string; requestSha256: string } | undefined;
+  const existing = await database.queryOne<{ selectionId: string; requestSha256: string }>(
+    `
+      SELECT selection_id AS "selectionId", request_sha256 AS "requestSha256"
+      FROM product_selections WHERE idempotency_key = $1
+    `,
+    [idempotencyKey],
+  );
   if (existing) {
     if (existing.requestSha256 !== requestSha256) throw new SelectionRequestError("idempotency_key_reused", "This idempotency key was used for a different product selection.", 409);
-    return { item: mapRow(readSelectionRow(database, existing.selectionId)!, readForwarderDirectory(database)), idempotent: true };
+    const [row, directory] = await Promise.all([readSelectionRow(database, existing.selectionId), readForwarderDirectory(database)]);
+    return { item: await mapRow(database, row!, directory), idempotent: true };
   }
   const selectionId = randomUUID();
   const timestamp = now.toISOString();
-  database.prepare(`
-    INSERT INTO product_selections (
-      selection_id, category, product_code, supplier_product_url, supplier_price_cny, shipping_cost_cny,
-      weight_kg, competitor_product_url, competitor_price_usd, parameters_json, calculations_json,
-      recommendation_json, decision, forwarder_id, idempotency_key, request_sha256, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'selected', ?, ?, ?, ?, ?)
-  `).run(
-    selectionId, evaluation.input.category, evaluation.input.productCode, evaluation.input.supplierProductUrl,
-    evaluation.input.supplierPriceCny, evaluation.input.shippingCostCny, evaluation.input.weightKg,
-    evaluation.input.competitorProductUrl, evaluation.input.competitorPriceUsd,
-    JSON.stringify(evaluation.parameters), JSON.stringify(evaluation.calculations),
-    JSON.stringify(evaluation.recommendation), forwarderId, idempotencyKey, requestSha256, timestamp, timestamp,
-  );
-  return { item: mapRow(readSelectionRow(database, selectionId)!, readForwarderDirectory(database)), idempotent: false };
+  await database.transaction(async (tx) => {
+    await tx.execute(
+      `
+        INSERT INTO product_selections (
+          selection_id, category, product_code, supplier_product_url, supplier_price_cny, shipping_cost_cny,
+          weight_kg, competitor_product_url, competitor_price_usd, parameters_json, calculations_json,
+          recommendation_json, decision, forwarder_id, idempotency_key, request_sha256, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'selected', $13, $14, $15, $16, $17)
+      `,
+      [
+        selectionId, evaluation.input.category, evaluation.input.productCode, evaluation.input.supplierProductUrl,
+        evaluation.input.supplierPriceCny, evaluation.input.shippingCostCny, evaluation.input.weightKg,
+        evaluation.input.competitorProductUrl, evaluation.input.competitorPriceUsd,
+        JSON.stringify(evaluation.parameters), JSON.stringify(evaluation.calculations),
+        JSON.stringify(evaluation.recommendation), forwarderId, idempotencyKey, requestSha256, timestamp, timestamp,
+      ],
+    );
+    await writeForwarderSettings(tx, selectionId, evaluation.forwarder.forwarderId, {
+      supplierPriceCny: evaluation.input.supplierPriceCny,
+      shippingCostCny: evaluation.input.shippingCostCny,
+      weightKg: evaluation.input.weightKg,
+      quoteUsd: null,
+      marketingDiscountRate: null,
+    }, now);
+    const plan = await createInitialPricingPlans(tx, selectionId, evaluation);
+    await mirrorForwarderPricing(tx, selectionId, evaluation.forwarder.forwarderId, plan.quoteUsd, plan.discountRate);
+    await mirrorSelectionPricing(tx, selectionId, plan.quoteUsd, plan.discountRate, now);
+  });
+  const [row, directory] = await Promise.all([readSelectionRow(database, selectionId), readForwarderDirectory(database)]);
+  return { item: await mapRow(database, row!, directory), idempotent: false };
 }
 
-export function updateSelectedProduct(
-  database: DatabaseSync,
+export async function updateSelectedProduct(
+  database: AsyncServiceDatabase,
   selectionId: string,
   body: unknown,
   now: Date,
 ) {
-  const selection = readSelectionRow(database, selectionId);
-  if (!selection) {
-    throw new SelectionRequestError("not_found", "The product selection does not exist.", 404);
-  }
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new SelectionRequestError("invalid_request", "Provide product selection changes.", 400);
   }
   const values = body as Record<string, unknown>;
-  const forwarderId = nextForwarderId(database, values, selection.forwarderId);
-  const baseEvaluation = evaluateWithForwarder({
-    category: selection.category,
-    productCode: selection.productCode,
-    supplierProductUrl: selection.supplierProductUrl,
-    supplierPriceCny: positiveNumber(values.supplierPriceCny, "supplier price"),
-    shippingCostCny: Object.hasOwn(values, "shippingCostCny")
-      ? nonNegativeNumber(values.shippingCostCny, "shipping cost")
-      : selection.shippingCostCny,
-    weightKg: positiveNumber(values.weightKg, "weight"),
-    competitorProductUrl: Object.hasOwn(values, "competitorProductUrl")
-      ? values.competitorProductUrl
-      : selection.competitorProductUrl,
-    competitorPriceUsd: selection.competitorPriceUsd,
-  }, effectiveForwarder(database, forwarderId));
-  const quoteUsd = positiveNumber(values.suggestedSalePriceUsd, "SHEIN quote");
-  const marketingDiscountRate = rate(values.marketingDiscountRate, "marketing discount rate");
-  database.prepare(`
-    UPDATE product_selections
-    SET supplier_price_cny = ?, shipping_cost_cny = ?, weight_kg = ?, competitor_product_url = ?,
-      forwarder_id = ?,
-      pricing_quote_usd = ?, pricing_discount_rate = ?,
-      parameters_json = ?, calculations_json = ?,
-      recommendation_json = ?, updated_at = ?
-    WHERE selection_id = ?
-  `).run(
-    baseEvaluation.input.supplierPriceCny,
-    baseEvaluation.input.shippingCostCny,
-    baseEvaluation.input.weightKg,
-    baseEvaluation.input.competitorProductUrl,
-    forwarderId,
-    quoteUsd,
-    marketingDiscountRate,
-    JSON.stringify(baseEvaluation.parameters),
-    JSON.stringify(baseEvaluation.calculations),
-    JSON.stringify(baseEvaluation.recommendation),
-    now.toISOString(),
-    selectionId,
-  );
-  return mapRow(readSelectionRow(database, selectionId)!, readForwarderDirectory(database));
+  await database.transaction(async (tx) => {
+    const selection = await lockSelection(tx, selectionId);
+    if (!selection) throw new SelectionRequestError("not_found", "The product selection does not exist.", 404);
+    const forwarderId = await nextForwarderId(tx, values, selection.forwarderId);
+    const forwarder = await effectiveForwarder(tx, forwarderId);
+    if (!forwarder) throw new SelectionRequestError("invalid_request", "Choose an enabled forwarder.", 400);
+    const baseEvaluation = evaluateWithForwarder({
+      category: selection.category,
+      productCode: selection.productCode,
+      supplierProductUrl: selection.supplierProductUrl,
+      supplierPriceCny: positiveNumber(values.supplierPriceCny, "supplier price"),
+      shippingCostCny: Object.hasOwn(values, "shippingCostCny")
+        ? nonNegativeNumber(values.shippingCostCny, "shipping cost")
+        : selection.shippingCostCny,
+      weightKg: positiveNumber(values.weightKg, "weight"),
+      competitorProductUrl: Object.hasOwn(values, "competitorProductUrl")
+        ? values.competitorProductUrl
+        : selection.competitorProductUrl,
+      competitorPriceUsd: selection.competitorPriceUsd,
+    }, forwarder);
+    const current = (await readPricingPlans(tx, selectionId))
+      .find((plan) => plan.forwarderId === forwarder.forwarderId && plan.isCurrent);
+    // Legacy callers can still submit pricing with the cost update.
+    const hasPricing = Object.hasOwn(values, "suggestedSalePriceUsd") || Object.hasOwn(values, "marketingDiscountRate");
+    const legacyPricing = hasPricing ? {
+      quoteUsd: positiveNumber(values.suggestedSalePriceUsd, "SHEIN quote"),
+      discountRate: rate(values.marketingDiscountRate, "marketing discount rate"),
+    } : undefined;
+    const pricing = legacyPricing ?? current;
+    await writeForwarderSettings(tx, selectionId, forwarder.forwarderId, {
+      supplierPriceCny: baseEvaluation.input.supplierPriceCny,
+      shippingCostCny: baseEvaluation.input.shippingCostCny,
+      weightKg: baseEvaluation.input.weightKg,
+      quoteUsd: pricing?.quoteUsd ?? null,
+      marketingDiscountRate: pricing?.discountRate ?? null,
+    }, now);
+    if (current && legacyPricing) await updatePricingPlan(tx, current.planId, { ...current, ...legacyPricing });
+    const plan = (current && pricing) || await createInitialPricingPlans(tx, selectionId, baseEvaluation, {
+      quoteUsd: pricing?.quoteUsd ?? null,
+      marketingDiscountRate: pricing?.discountRate ?? null,
+    });
+    await mirrorForwarderPricing(tx, selectionId, forwarder.forwarderId, plan.quoteUsd, plan.discountRate);
+    await tx.execute(
+      `
+        UPDATE product_selections
+        SET supplier_price_cny = $1, shipping_cost_cny = $2, weight_kg = $3, competitor_product_url = $4,
+          forwarder_id = $5,
+          pricing_quote_usd = $6, pricing_discount_rate = $7,
+          parameters_json = $8, calculations_json = $9,
+          recommendation_json = $10, updated_at = $11
+        WHERE selection_id = $12
+      `,
+      [
+        baseEvaluation.input.supplierPriceCny,
+        baseEvaluation.input.shippingCostCny,
+        baseEvaluation.input.weightKg,
+        baseEvaluation.input.competitorProductUrl,
+        forwarderId,
+        plan.quoteUsd,
+        plan.discountRate,
+        JSON.stringify(baseEvaluation.parameters),
+        JSON.stringify(baseEvaluation.calculations),
+        JSON.stringify(baseEvaluation.recommendation),
+        now.toISOString(),
+        selectionId,
+      ],
+    );
+  });
+  const [row, directory] = await Promise.all([readSelectionRow(database, selectionId), readForwarderDirectory(database)]);
+  return await mapRow(database, row!, directory);
 }
 
-export function updateProductSelectionBackupLinks(
-  database: DatabaseSync,
+export async function listProductSelectionPricingPlans(
+  database: AsyncServiceDatabase, selectionId: string, forwarderId: string,
+) {
+  if (!await readSelectionRow(database, selectionId)) {
+    throw new SelectionRequestError("not_found", "The product selection does not exist.", 404);
+  }
+  return { plans: (await readPricingPlans(database, selectionId)).filter((plan) => plan.forwarderId === forwarderId) };
+}
+
+export async function changeProductSelectionPricingPlans(
+  database: AsyncServiceDatabase, selectionId: string, forwarderId: string, body: unknown, now: Date,
+) {
+  const values = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {};
+  const action = values.action;
+  if (action !== "create" && action !== "update" && action !== "delete" && action !== "activate") {
+    throw new SelectionRequestError("invalid_request", "请选择有效的方案操作。", 400);
+  }
+  return await database.transaction(async (tx) => {
+    const selection = await lockSelection(tx, selectionId);
+    if (!selection) throw new SelectionRequestError("not_found", "The product selection does not exist.", 404);
+    const plans = (await readPricingPlans(tx, selectionId)).filter((plan) => plan.forwarderId === forwarderId);
+    const current = plans.find((plan) => plan.isCurrent);
+    if (!current) throw new SelectionRequestError("invalid_request", "请先保存该货代的商品调整。", 409);
+    const target = plans.find((plan) => plan.planId === values.planId);
+    if (action !== "create" && !target) throw new SelectionRequestError("not_found", "找不到该定价方案。", 404);
+
+    let planId = target?.planId;
+    let newCurrent;
+    if (action === "create" || action === "update") {
+      const name = typeof values.name === "string" ? values.name.trim() : "";
+      if (!name) throw new SelectionRequestError("invalid_request", "请输入方案名称。", 400);
+      if (plans.some((plan) => plan.name === name && (action === "create" || plan.planId !== target?.planId))) {
+        throw new SelectionRequestError("invalid_request", "同一货代已有同名方案。", 409);
+      }
+      const pricing = {
+        name,
+        quoteUsd: positiveNumber(values.quoteUsd, "SHEIN quote"),
+        discountRate: rate(values.discountRate, "marketing discount rate"),
+      };
+      if (action === "create") {
+        const created = await insertPricingPlan(tx, selectionId, forwarderId, { ...pricing, isCurrent: false });
+        planId = created.planId;
+      } else {
+        await updatePricingPlan(tx, target!.planId, pricing);
+        if (target!.isCurrent) newCurrent = pricing;
+      }
+    } else if (action === "delete") {
+      await deletePricingPlan(tx, target!);
+      planId = current.planId;
+    } else {
+      await activatePricingPlan(tx, current, target!);
+      newCurrent = target;
+    }
+
+    const directory = await readForwarderDirectory(tx);
+    if (newCurrent) {
+      await mirrorForwarderPricing(tx, selectionId, forwarderId, newCurrent.quoteUsd, newCurrent.discountRate);
+      if (resolveEffectiveForwarder(directory, selection.forwarderId)?.forwarderId === forwarderId) {
+        await mirrorSelectionPricing(tx, selectionId, newCurrent.quoteUsd, newCurrent.discountRate, now);
+      }
+    }
+    return {
+      planId,
+      plans: (await readPricingPlans(tx, selectionId)).filter((plan) => plan.forwarderId === forwarderId),
+      item: await mapRow(tx, (await readSelectionRow(tx, selectionId))!, directory),
+    };
+  });
+}
+
+export async function updateProductSelectionBackupLinks(
+  database: AsyncServiceDatabase,
   selectionId: string,
   body: unknown,
   now: Date,
 ) {
-  const selection = readSelectionRow(database, selectionId);
+  const selection = await readSelectionRow(database, selectionId);
   if (!selection) {
     throw new SelectionRequestError("not_found", "The product selection does not exist.", 404);
   }
@@ -476,16 +1036,20 @@ export function updateProductSelectionBackupLinks(
     (body as Record<string, unknown>).backupSupplierProductUrls,
     selection.supplierProductUrl,
   );
-  database.prepare(`
-    UPDATE product_selections
-    SET backup_supplier_product_urls_json = ?, updated_at = ?
-    WHERE selection_id = ?
-  `).run(
-    backupSupplierProductUrls.length ? JSON.stringify(backupSupplierProductUrls) : null,
-    now.toISOString(),
-    selectionId,
+  await database.execute(
+    `
+      UPDATE product_selections
+      SET backup_supplier_product_urls_json = $1, updated_at = $2
+      WHERE selection_id = $3
+    `,
+    [
+      backupSupplierProductUrls.length ? JSON.stringify(backupSupplierProductUrls) : null,
+      now.toISOString(),
+      selectionId,
+    ],
   );
-  return mapRow(readSelectionRow(database, selectionId)!, readForwarderDirectory(database));
+  const [row, directory] = await Promise.all([readSelectionRow(database, selectionId), readForwarderDirectory(database)]);
+  return await mapRow(database, row!, directory);
 }
 
 function parseBackupSupplierProductUrls(value: unknown, primarySupplierProductUrl: string): string[] {
@@ -519,11 +1083,12 @@ function calculateMarketingPricing(
   const parameters = evaluation.parameters;
   const productOriginalPriceCny = quoteUsd * parameters.exchangeRateCnyPerUsd;
   const productRevenueCny = productOriginalPriceCny * marketingDiscountRate;
-  const shippingSubsidyCny = productRevenueCny < parameters.targetShippingSubsidyThresholdCny
-    ? parameters.shippingSubsidyCny
+  const shippingSubsidyCny = 0;
+  const totalRevenueCny = productRevenueCny;
+  const grossProfitCny = productRevenueCny - evaluation.calculations.totalCostCny;
+  const grossMargin = evaluation.calculations.totalCostCny > 0
+    ? round(grossProfitCny / evaluation.calculations.totalCostCny)
     : 0;
-  const totalRevenueCny = productRevenueCny + shippingSubsidyCny;
-  const grossProfitCny = totalRevenueCny - evaluation.calculations.totalCostCny;
   return {
     quoteUsd: round(quoteUsd),
     discountRate: marketingDiscountRate,
@@ -532,7 +1097,7 @@ function calculateMarketingPricing(
     shippingSubsidyCny,
     totalRevenueCny: round(totalRevenueCny),
     grossProfitCny: round(grossProfitCny),
-    grossMargin: round(grossProfitCny / totalRevenueCny),
+    grossMargin,
   };
 }
 
@@ -540,15 +1105,18 @@ export interface ProductSelectionListFilters {
   limit?: number;
   offset?: number;
   productCode?: string;
+  exactProductCode?: string;
+  decision?: string;
+  publishingDraftId?: string;
   category?: ProductSelectionCategory;
   recommended?: boolean;
   createdDate?: string;
 }
 
-export function listSelectedSupplierProductIds(database: DatabaseSync): string[] {
-  const rows = database.prepare(`
-    SELECT supplier_product_url AS supplierProductUrl, product_code AS productCode FROM product_selections
-  `).all() as Array<{ supplierProductUrl: string; productCode: string }>;
+export async function listSelectedSupplierProductIds(database: AsyncServiceDatabase): Promise<string[]> {
+  const rows = await database.query<{ supplierProductUrl: string; productCode: string }>(`
+    SELECT supplier_product_url AS "supplierProductUrl", product_code AS "productCode" FROM product_selections
+  `);
   const productIds = new Set<string>();
   for (const row of rows) {
     const productId = /\/offer\/(\d+)\.html/i.exec(row.supplierProductUrl)?.[1] ?? row.productCode.trim();
@@ -558,7 +1126,7 @@ export function listSelectedSupplierProductIds(database: DatabaseSync): string[]
 }
 
 export async function listProductSelections(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   options: ProductSelectionListFilters = {},
   collectionService?: CollectionServiceClient,
 ) {
@@ -568,53 +1136,76 @@ export async function listProductSelections(
   const filterParameters: Array<string | number> = [];
   const productCode = options.productCode?.trim() ?? "";
   if (productCode) {
-    conditions.push("product_code LIKE ? ESCAPE '\\'");
     filterParameters.push(`%${escapeLike(productCode)}%`);
+    conditions.push(`LOWER(product_code) LIKE LOWER($${filterParameters.length}) ESCAPE '\\'`);
+  }
+  const exactProductCode = options.exactProductCode?.trim() ?? "";
+  if (exactProductCode) {
+    filterParameters.push(exactProductCode);
+    conditions.push(`product_code = $${filterParameters.length}`);
+  }
+  const decision = options.decision?.trim() ?? "";
+  if (decision) {
+    filterParameters.push(decision);
+    conditions.push(`decision = $${filterParameters.length}`);
+  }
+  if (options.publishingDraftId) {
+    filterParameters.push(options.publishingDraftId);
+    conditions.push(`publishing_draft_id = $${filterParameters.length}`);
   }
   if (options.category) {
-    conditions.push("category = ?");
     filterParameters.push(options.category);
+    conditions.push(`category = $${filterParameters.length}`);
   }
   if (options.recommended !== undefined) {
-    conditions.push("json_extract(recommendation_json, '$.recommended') = ?");
-    filterParameters.push(options.recommended ? 1 : 0);
+    filterParameters.push(options.recommended ? "true" : "false");
+    conditions.push(`(recommendation_json::jsonb ->> 'recommended') = $${filterParameters.length}`);
   }
   if (options.createdDate) {
-    conditions.push("substr(created_at, 1, 10) = ?");
     filterParameters.push(options.createdDate);
+    conditions.push(`substr(created_at, 1, 10) = $${filterParameters.length}`);
   }
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-  const total = Number(((await database.prepare(`SELECT COUNT(*) AS total FROM product_selections ${where}`).get(...filterParameters)) as { total: number }).total);
-  const directory = readForwarderDirectory(database);
-  const rows = await database.prepare(`
-    SELECT selection_id AS selectionId, category, product_code AS productCode,
-      supplier_product_url AS supplierProductUrl, supplier_price_cny AS supplierPriceCny,
-      shipping_cost_cny AS shippingCostCny, weight_kg AS weightKg,
-      competitor_product_url AS competitorProductUrl, competitor_price_usd AS competitorPriceUsd,
-      backup_supplier_product_urls_json AS backupSupplierProductUrlsJson,
-      pricing_quote_usd AS pricingQuoteUsd, pricing_discount_rate AS pricingDiscountRate,
-      parameters_json AS parametersJson, calculations_json AS calculationsJson,
-      recommendation_json AS recommendationJson, decision, collection_batch_id AS collectionBatchId,
-      forwarder_id AS forwarderId,
-      publish_status AS publishStatus, publishing_store_id AS publishingStoreId,
-      publishing_store_ids_json AS publishingStoreIdsJson, publishing_platform AS publishingPlatform,
-      publishing_draft_id AS publishingDraftId,
-      source_product_id AS sourceProductId, publishing_result_json AS publishingResultJson,
-      publish_error_detail AS publishErrorDetail,
-      created_at AS createdAt, updated_at AS updatedAt
-    FROM product_selections ${where} ORDER BY created_at DESC, selection_id DESC LIMIT ? OFFSET ?
-  `).all(...filterParameters, limit, offset) as unknown as ProductSelectionRow[];
-  const items = await Promise.all(rows.map(async (row) => mapRow(row, directory, await readBatch(collectionService, row.collectionBatchId))));
+  const totalRow = (await database.queryOne<{ total: number | string }>(
+    `SELECT COUNT(*) AS total FROM product_selections ${where}`,
+    filterParameters,
+  ))!;
+  const total = Number(totalRow.total);
+  const directory = await readForwarderDirectory(database);
+  const limitParam = filterParameters.length + 1;
+  const offsetParam = filterParameters.length + 2;
+  const rows = await database.query<ProductSelectionRow & Record<string, unknown>>(
+    `
+      SELECT selection_id AS "selectionId", category, product_code AS "productCode",
+        supplier_product_url AS "supplierProductUrl", supplier_price_cny AS "supplierPriceCny",
+        shipping_cost_cny AS "shippingCostCny", weight_kg AS "weightKg",
+        competitor_product_url AS "competitorProductUrl", competitor_price_usd AS "competitorPriceUsd",
+        backup_supplier_product_urls_json AS "backupSupplierProductUrlsJson",
+        pricing_quote_usd AS "pricingQuoteUsd", pricing_discount_rate AS "pricingDiscountRate",
+        parameters_json AS "parametersJson", calculations_json AS "calculationsJson",
+        recommendation_json AS "recommendationJson", decision, collection_batch_id AS "collectionBatchId",
+        forwarder_id AS "forwarderId",
+        publish_status AS "publishStatus", publishing_store_id AS "publishingStoreId",
+        publishing_store_ids_json AS "publishingStoreIdsJson", publishing_platform AS "publishingPlatform",
+        publishing_draft_id AS "publishingDraftId",
+        source_product_id AS "sourceProductId", publishing_result_json AS "publishingResultJson",
+        publish_error_detail AS "publishErrorDetail",
+        created_at AS "createdAt", updated_at AS "updatedAt"
+      FROM product_selections ${where} ORDER BY created_at DESC, selection_id DESC LIMIT $${limitParam} OFFSET $${offsetParam}
+    `,
+    [...filterParameters, limit, offset],
+  );
+  const items = await Promise.all(rows.map(async (row) => mapRow(database, row, directory, await readBatch(collectionService, row.collectionBatchId))));
   return { items, page: { limit, offset, total } };
 }
 
-export async function getProductSelection(database: DatabaseSync, selectionId: string, collectionService?: CollectionServiceClient) {
+export async function getProductSelection(database: AsyncServiceDatabase, selectionId: string, collectionService?: CollectionServiceClient) {
   const row = await readSelectionRow(database, selectionId);
-  return row ? mapRow(row, readForwarderDirectory(database), await readBatch(collectionService, row.collectionBatchId)) : undefined;
+  return row ? await mapRow(database, row, await readForwarderDirectory(database), await readBatch(collectionService, row.collectionBatchId)) : undefined;
 }
 
 export async function startProductSelectionCollection(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   selectionId: string,
   now: Date,
   collectionService: CollectionServiceClient,
@@ -629,13 +1220,15 @@ export async function startProductSelectionCollection(
     [selection.supplierProductUrl],
     selection.collectionBatchId ? `product-selection:${selectionId}:${now.getTime()}` : `product-selection:${selectionId}`,
   );
-  await database.prepare("UPDATE product_selections SET collection_batch_id = ?, updated_at = ? WHERE selection_id = ?")
-    .run(batchId, now.toISOString(), selectionId);
-  return getProductSelection(database, selectionId, collectionService);
+  await database.execute(
+    "UPDATE product_selections SET collection_batch_id = $1, updated_at = $2 WHERE selection_id = $3",
+    [batchId, now.toISOString(), selectionId],
+  );
+  return await getProductSelection(database, selectionId, collectionService);
 }
 
 export async function startProductSelectionPublishing(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   selectionId: string,
   platform: string | undefined,
   now: Date,
@@ -645,7 +1238,7 @@ export async function startProductSelectionPublishing(
   if (!selection) throw new SelectionRequestError("not_found", "The product selection does not exist.", 404);
   const targetPlatform = validatePublishingPlatform(platform);
   if (selection.publishStatus === "draft_created" && selection.publishingPlatform === targetPlatform) {
-    return getProductSelection(database, selectionId, collectionService);
+    return await getProductSelection(database, selectionId, collectionService);
   }
   let batchId = selection.collectionBatchId;
   if (!batchId) {
@@ -655,34 +1248,37 @@ export async function startProductSelectionPublishing(
     );
     batchId = created.batchId;
   }
-  await database.prepare(`
-    UPDATE product_selections
-    SET collection_batch_id = ?, publishing_platform = ?, publishing_draft_id = NULL,
-      publish_status = 'collecting', publishing_result_json = NULL, publish_error_detail = NULL, updated_at = ?
-    WHERE selection_id = ?
-  `).run(batchId, targetPlatform, now.toISOString(), selectionId);
-  return getProductSelection(database, selectionId, collectionService);
+  await database.execute(
+    `
+      UPDATE product_selections
+      SET collection_batch_id = $1, publishing_platform = $2, publishing_draft_id = NULL,
+        publish_status = 'collecting', publishing_result_json = NULL, publish_error_detail = NULL, updated_at = $3
+      WHERE selection_id = $4
+    `,
+    [batchId, targetPlatform, now.toISOString(), selectionId],
+  );
+  return await getProductSelection(database, selectionId, collectionService);
 }
 
 export async function processProductSelectionPublishing(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   now: Date,
   collectionService: CollectionServiceClient,
   publishingService: PublishingServiceClient,
 ): Promise<boolean> {
-  const row = await database.prepare(`
-    SELECT selection_id AS selectionId, collection_batch_id AS collectionBatchId,
-      publishing_platform AS publishingPlatform,
-      publish_status AS publishStatus
-    FROM product_selections
-    WHERE collection_batch_id IS NOT NULL AND publish_status IN ('collecting', 'publishing')
-    ORDER BY updated_at, selection_id LIMIT 1
-  `).get() as {
+  const row = await database.queryOne<{
     selectionId: string;
     collectionBatchId: string;
     publishingPlatform: string | null;
     publishStatus: string;
-  } | undefined;
+  }>(`
+    SELECT selection_id AS "selectionId", collection_batch_id AS "collectionBatchId",
+      publishing_platform AS "publishingPlatform",
+      publish_status AS "publishStatus"
+    FROM product_selections
+    WHERE collection_batch_id IS NOT NULL AND publish_status IN ('collecting', 'publishing')
+    ORDER BY updated_at, selection_id LIMIT 1
+  `);
   if (!row) return false;
   const batch = await collectionService.getBatch(row.collectionBatchId);
   if (!batch) {
@@ -705,11 +1301,14 @@ export async function processProductSelectionPublishing(
     await setPublishFailure(database, row.selectionId, "No target platform is configured.", "publishing_failed", now);
     return true;
   }
-  await database.prepare(`
-    UPDATE product_selections
-    SET publish_status = 'publishing', source_product_id = ?, updated_at = ?
-    WHERE selection_id = ?
-  `).run(item.sourceProductId, now.toISOString(), row.selectionId);
+  await database.execute(
+    `
+      UPDATE product_selections
+      SET publish_status = 'publishing', source_product_id = $1, updated_at = $2
+      WHERE selection_id = $3
+    `,
+    [item.sourceProductId, now.toISOString(), row.selectionId],
+  );
   try {
     const result = await publishingService.claimPublishingDraft(
       item.sourceProductId,
@@ -721,12 +1320,15 @@ export async function processProductSelectionPublishing(
       await setPublishFailure(database, row.selectionId, "Publishing service did not return a publishing draft.", "publishing_failed", now, result);
       return true;
     }
-    await database.prepare(`
-      UPDATE product_selections
-      SET publish_status = 'draft_created', publishing_draft_id = ?, publishing_result_json = ?, publish_error_detail = NULL,
-        updated_at = ?
-      WHERE selection_id = ?
-  `).run(draft.draftId, JSON.stringify(result.items), now.toISOString(), row.selectionId);
+    await database.execute(
+      `
+        UPDATE product_selections
+        SET publish_status = 'draft_created', publishing_draft_id = $1, publishing_result_json = $2, publish_error_detail = NULL,
+          updated_at = $3
+        WHERE selection_id = $4
+      `,
+      [draft.draftId, JSON.stringify(result.items), now.toISOString(), row.selectionId],
+    );
   } catch (error) {
     await setPublishFailure(
       database,
@@ -739,54 +1341,69 @@ export async function processProductSelectionPublishing(
   return true;
 }
 
-export async function deleteProductSelections(database: DatabaseSync, selectionIds: string[]): Promise<{ deleted: number; selectionIds: string[] }> {
+export async function deleteProductSelections(database: AsyncServiceDatabase, selectionIds: string[]): Promise<{ deleted: number; selectionIds: string[] }> {
   const ids = [...new Set(selectionIds.map((id) => id.trim()).filter(Boolean))];
   if (!ids.length || ids.length > 100) throw new SelectionRequestError("invalid_request", "Select between one and 100 product selections.", 400);
-  const placeholders = ids.map(() => "?").join(", ");
-  const result = await database.prepare(`DELETE FROM product_selections WHERE selection_id IN (${placeholders})`).run(...ids);
-  return { deleted: Number(result.changes), selectionIds: ids };
+  const placeholders = ids.map((_, index) => `$${index + 1}`).join(", ");
+  const result = await database.execute(`DELETE FROM product_selections WHERE selection_id IN (${placeholders})`, ids);
+  return { deleted: result.rowCount, selectionIds: ids };
 }
 
 async function readBatch(client: CollectionServiceClient | undefined, batchId: string | null) {
   return client && batchId ? client.getBatch(batchId) : undefined;
 }
 
-function readSelectionRow(database: DatabaseSync, selectionId: string) {
-  return database.prepare(`
-    SELECT selection_id AS selectionId, category, product_code AS productCode,
-      supplier_product_url AS supplierProductUrl, supplier_price_cny AS supplierPriceCny,
-      shipping_cost_cny AS shippingCostCny, weight_kg AS weightKg,
-      competitor_product_url AS competitorProductUrl, competitor_price_usd AS competitorPriceUsd,
-      backup_supplier_product_urls_json AS backupSupplierProductUrlsJson,
-      pricing_quote_usd AS pricingQuoteUsd, pricing_discount_rate AS pricingDiscountRate,
-      parameters_json AS parametersJson, calculations_json AS calculationsJson,
-      recommendation_json AS recommendationJson, decision, collection_batch_id AS collectionBatchId,
-      forwarder_id AS forwarderId,
-      publish_status AS publishStatus, publishing_store_id AS publishingStoreId,
-      publishing_store_ids_json AS publishingStoreIdsJson, publishing_platform AS publishingPlatform,
-      publishing_draft_id AS publishingDraftId,
-      source_product_id AS sourceProductId, publishing_result_json AS publishingResultJson,
-      publish_error_detail AS publishErrorDetail,
-      created_at AS createdAt, updated_at AS updatedAt
-    FROM product_selections WHERE selection_id = ?
-  `).get(selectionId) as unknown as ProductSelectionRow | undefined;
+async function readSelectionRow(database: AsyncDatabaseQueryable, selectionId: string) {
+  return await database.queryOne<ProductSelectionRow & Record<string, unknown>>(
+    `
+      SELECT selection_id AS "selectionId", category, product_code AS "productCode",
+        supplier_product_url AS "supplierProductUrl", supplier_price_cny AS "supplierPriceCny",
+        shipping_cost_cny AS "shippingCostCny", weight_kg AS "weightKg",
+        competitor_product_url AS "competitorProductUrl", competitor_price_usd AS "competitorPriceUsd",
+        backup_supplier_product_urls_json AS "backupSupplierProductUrlsJson",
+        pricing_quote_usd AS "pricingQuoteUsd", pricing_discount_rate AS "pricingDiscountRate",
+        parameters_json AS "parametersJson", calculations_json AS "calculationsJson",
+        recommendation_json AS "recommendationJson", decision, collection_batch_id AS "collectionBatchId",
+        forwarder_id AS "forwarderId",
+        publish_status AS "publishStatus", publishing_store_id AS "publishingStoreId",
+        publishing_store_ids_json AS "publishingStoreIdsJson", publishing_platform AS "publishingPlatform",
+        publishing_draft_id AS "publishingDraftId",
+        source_product_id AS "sourceProductId", publishing_result_json AS "publishingResultJson",
+        publish_error_detail AS "publishErrorDetail",
+        created_at AS "createdAt", updated_at AS "updatedAt"
+      FROM product_selections WHERE selection_id = $1
+    `,
+    [selectionId],
+  );
 }
 
-function mapRow(row: ProductSelectionRow, directory: ForwarderDirectory, batch?: CollectionBatch) {
+async function mapRow(database: AsyncDatabaseQueryable, row: ProductSelectionRow, directory: ForwarderDirectory, batch?: CollectionBatch) {
   const item = batch?.items[0];
+  const input: ProductSelectionInput = {
+    category: row.category,
+    productCode: row.productCode,
+    supplierProductUrl: row.supplierProductUrl,
+    supplierPriceCny: row.supplierPriceCny,
+    shippingCostCny: row.shippingCostCny,
+    weightKg: row.weightKg,
+    competitorProductUrl: row.competitorProductUrl,
+    competitorPriceUsd: row.competitorPriceUsd,
+  };
+  const parameters = JSON.parse(row.parametersJson) as ProductSelectionEvaluation["parameters"];
+  const storedCalculations = JSON.parse(row.calculationsJson) as ProductSelectionEvaluation["calculations"];
+  const calculations = {
+    ...storedCalculations,
+    ...calculatePpCodePricing(
+      input,
+      parameters,
+      row.pricingDiscountRate ?? parameters.marketingDiscountRate,
+      row.pricingQuoteUsd ?? storedCalculations.suggestedSalePriceUsd,
+    ),
+  };
   const evaluation = {
-    input: {
-      category: row.category,
-      productCode: row.productCode,
-      supplierProductUrl: row.supplierProductUrl,
-      supplierPriceCny: row.supplierPriceCny,
-      shippingCostCny: row.shippingCostCny,
-      weightKg: row.weightKg,
-      competitorProductUrl: row.competitorProductUrl,
-      competitorPriceUsd: row.competitorPriceUsd,
-    },
-    parameters: JSON.parse(row.parametersJson) as ProductSelectionEvaluation["parameters"],
-    calculations: JSON.parse(row.calculationsJson) as ProductSelectionEvaluation["calculations"],
+    input,
+    parameters,
+    calculations,
     recommendation: JSON.parse(row.recommendationJson) as ProductSelectionEvaluation["recommendation"],
   };
   return {
@@ -794,6 +1411,8 @@ function mapRow(row: ProductSelectionRow, directory: ForwarderDirectory, batch?:
     ...evaluation,
     forwarderId: row.forwarderId,
     forwarder: toForwarderSummary(resolveEffectiveForwarder(directory, row.forwarderId)),
+    forwarderSettings: await readForwarderSettings(database, row.selectionId),
+    pricingPlans: await readPricingPlans(database, row.selectionId),
     forwarderComparison: buildForwarderComparison(row, directory),
     marketingPricing: row.pricingQuoteUsd !== null && row.pricingDiscountRate !== null
       ? calculateMarketingPricing(evaluation, row.pricingQuoteUsd, row.pricingDiscountRate)
@@ -857,23 +1476,23 @@ function toForwarderSummary(forwarder: ForwarderRecord | null | undefined): Prod
   };
 }
 
-function effectiveForwarder(database: DatabaseSync, forwarderId: string | null): ForwarderRecord | null {
-  return resolveEffectiveForwarder(readForwarderDirectory(database), forwarderId);
+async function effectiveForwarder(database: AsyncDatabaseQueryable, forwarderId: string | null): Promise<ForwarderRecord | null> {
+  return resolveEffectiveForwarder(await readForwarderDirectory(database), forwarderId);
 }
 
 /**
  * 请求里的货代 ID：未提供保持原值；空值改回跟随主货代；显式指定必须是启用的货代。
  */
-function nextForwarderId(
-  database: DatabaseSync,
+async function nextForwarderId(
+  database: AsyncDatabaseQueryable,
   values: Record<string, unknown>,
   currentForwarderId: string | null,
-): string | null {
+): Promise<string | null> {
   if (!Object.hasOwn(values, "forwarderId")) return currentForwarderId;
   const raw = values.forwarderId;
   const forwarderId = typeof raw === "string" ? raw.trim() : "";
   if (!forwarderId) return null;
-  const forwarder = readForwarderDirectory(database).items.find((item) => item.forwarderId === forwarderId);
+  const forwarder = (await readForwarderDirectory(database)).items.find((item) => item.forwarderId === forwarderId);
   if (!forwarder?.enabled) {
     throw new SelectionRequestError("invalid_request", "Choose an enabled forwarder.", 400);
   }
@@ -923,18 +1542,21 @@ function comparisonInput(row: ProductSelectionInput): ProductSelectionInput {
 }
 
 async function setPublishFailure(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   selectionId: string,
   detail: string,
   _code: "collection_failed" | "publishing_failed",
   now: Date,
   result?: unknown,
 ) {
-  await database.prepare(`
-    UPDATE product_selections
-    SET publish_status = 'failed', publish_error_detail = ?, publishing_result_json = ?, updated_at = ?
-    WHERE selection_id = ?
-  `).run(detail, result ? JSON.stringify(result) : null, now.toISOString(), selectionId);
+  await database.execute(
+    `
+      UPDATE product_selections
+      SET publish_status = 'failed', publish_error_detail = $1, publishing_result_json = $2, updated_at = $3
+      WHERE selection_id = $4
+    `,
+    [detail, result ? JSON.stringify(result) : null, now.toISOString(), selectionId],
+  );
 }
 
 function parseInput(body: unknown): ProductSelectionInput {
@@ -995,5 +1617,7 @@ function rate(value: unknown, label: string): number {
 }
 
 function round(value: number): number { return Math.round((value + Number.EPSILON) * 1_000_000) / 1_000_000; }
+function roundToCents(value: number): number { return Math.round((value + 1e-9) * 100) / 100; }
+function ceilToCents(value: number): number { return Math.ceil((value - 1e-9) * 100) / 100; }
 function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
 function escapeLike(value: string): string { return value.replace(/[\\%_]/g, "\\$&"); }

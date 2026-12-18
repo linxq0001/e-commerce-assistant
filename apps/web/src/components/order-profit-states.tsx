@@ -20,10 +20,10 @@ export function OrderProfitSection({
   return (
     <section className="flex flex-col gap-2">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h2 className="text-sm font-semibold">{title}</h2>
-        {hint ? <p className="text-xs text-stone-500">{hint}</p> : null}
+        <h2 className="text-base font-semibold text-[var(--text-primary)]">{title}</h2>
+        {hint ? <p className="text-[13px] text-[var(--text-muted)]">{hint}</p> : null}
       </div>
-      <div className="overflow-x-auto rounded-md border border-stone-300 bg-white/70">{children}</div>
+      <div className="overflow-x-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">{children}</div>
     </section>
   );
 }
@@ -43,13 +43,13 @@ export function OrderProfitTableShell({
     return <p className="px-4 py-5 text-sm text-stone-500">{emptyText}</p>;
   }
   return (
-    <table className="w-full border-collapse text-xs">
-      <thead className="bg-stone-100 text-left text-stone-600">
+    <table className="w-full border-collapse text-sm">
+      <thead className="bg-[var(--bg-table-head)] text-left text-[var(--text-primary)]">
         <tr>
           {headers.map((header, index) => (
             <th
               key={header}
-              className={`whitespace-nowrap border-b border-stone-300 px-3 py-2 font-medium ${rightAlignFrom !== undefined && index >= rightAlignFrom ? "text-right" : ""}`}
+              className={`whitespace-nowrap border-b-2 border-[var(--border-strong)] px-3.5 py-2.5 font-semibold ${rightAlignFrom !== undefined && index >= rightAlignFrom ? "text-right" : ""}`}
             >
               {header}
             </th>
@@ -58,11 +58,11 @@ export function OrderProfitTableShell({
       </thead>
       <tbody>
         {rows.map((row, rowIndex) => (
-          <tr key={rowIndex} className="border-b border-stone-200 align-top last:border-0 hover:bg-stone-50">
+          <tr key={rowIndex} className="border-b border-[var(--border-default)] align-top last:border-0 hover:bg-[var(--bg-row-hover)]">
             {row.map((cell, cellIndex) => (
               <td
                 key={cellIndex}
-                className={`whitespace-nowrap px-3 py-2 ${rightAlignFrom !== undefined && cellIndex >= rightAlignFrom ? "text-right tabular-nums" : ""}`}
+                className={`whitespace-nowrap px-3.5 py-2.5 ${rightAlignFrom !== undefined && cellIndex >= rightAlignFrom ? "text-right tabular-nums" : ""}`}
               >
                 {cell}
               </td>

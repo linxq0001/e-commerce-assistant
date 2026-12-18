@@ -1,3 +1,4 @@
+import { storeManagementProblemLabel } from "@/components/publishing-ui-labels";
 import { publishingActionRedirect } from "@/lib/publishing-route-response";
 import { publishingServiceFetch } from "@/lib/publishing-service-client";
 
@@ -18,5 +19,12 @@ export async function POST(
       body: JSON.stringify(defaults),
     },
   );
-  return publishingActionRedirect(request.url, response, "店铺默认值已保存");
+  const returnTo = new URL(request.url).searchParams.get("returnTo") === "/stores" ? "/stores" : "/publishing";
+  return publishingActionRedirect(
+    request.url,
+    response,
+    "店铺默认值已保存",
+    returnTo,
+    (problem) => storeManagementProblemLabel(problem, { fromStoresPage: returnTo === "/stores" }),
+  );
 }

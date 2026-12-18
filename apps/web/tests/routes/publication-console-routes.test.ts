@@ -83,17 +83,17 @@ describe("publication console routes", () => {
     expect(await response.json()).toMatchObject({ code: "publication_result_already_recorded" });
   });
 
-  test("deletes a history record through the service", async () => {
+  test.each(["", "?scope=store", "?scope=product"])("forwards deletion scope %s", async (query) => {
     publishingServiceFetch.mockImplementation(respond({
       historyId: "attempt-1", removedAt: "2026-09-16T02:00:00.000Z", alreadyRemoved: false,
     }));
 
-    const response = await removeHistory(new Request("http://web.local/x", { method: "DELETE" }), {
+    const response = await removeHistory(new Request("http://web.local/x" + query, { method: "DELETE" }), {
       params: Promise.resolve({ historyId: "attempt-1" }),
     });
     expect(response.status).toBe(200);
     expect(publishingServiceFetch).toHaveBeenCalledWith(
-      "/v1/publication-history/attempt-1",
+      "/v1/publication-history/attempt-1" + query,
       { method: "DELETE" },
     );
   });

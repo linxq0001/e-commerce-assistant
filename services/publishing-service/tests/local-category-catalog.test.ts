@@ -186,7 +186,7 @@ async function startService(options: {
     "shein-us-marketplace": adapter("shein-us-marketplace"),
   };
   const collectionService = { baseUrl: collection.baseUrl, token: "collection-secret" };
-  const service = createPublishingService({
+  const service = await createPublishingService({
     dataDir,
     token: "publishing-secret",
     adapters,
@@ -194,7 +194,7 @@ async function startService(options: {
   });
   const baseUrl = await listen(service.server);
   resources.push({ close: async () => {
-    await close(service.server); service.close();
+    await close(service.server); await service.close();
     await rm(dataDir, { recursive: true, force: true });
   } });
   await request(baseUrl, "/v1/target-stores", {

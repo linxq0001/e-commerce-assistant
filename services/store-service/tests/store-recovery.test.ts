@@ -15,6 +15,23 @@ afterEach(async () => {
 });
 
 describe("store connection recovery", () => {
+  test("expires a stale recovery without reopening the browser", async () => {
+    const adapter = checkingAdapter(["needs_login"]);
+    const harness = await startRecoveryHarness(adapter);
+    const storeId = await createStore(harness.baseUrl, "GS20999");
+    await request(harness.baseUrl, `/v1/stores/${storeId}/connection-recoveries`, { method: "POST" });
+    await harness.tick();
+    harness.advance(5 * 60_000);
+    await harness.tick();
+    expect(adapter.checkConnection).toHaveBeenCalledTimes(1);
+    expect(await readRecovery(harness.baseUrl, storeId)).toMatchObject({
+      status: "needs_attention", detailCode: "connection_recovery_expired", nextCheckAt: null,
+    });
+    expect(await managedStores(harness.baseUrl)).toMatchObject([
+      { storeId, connectionRecovery: { status: "needs_attention", detailCode: "connection_recovery_expired" } },
+    ]);
+    expect(await harness.tick()).toBe(false);
+  });
   test("keeps checking after the request returns and connects without a second click", async () => {
     const adapter = checkingAdapter(["needs_login", "needs_login", "connected"]);
     const harness = await startRecoveryHarness(adapter);
@@ -64,6 +81,70 @@ describe("store connection recovery", () => {
     expect(again.reused).toBe(true);
     expect(again.recoveryId).toBe(first.recoveryId);
     expect(adapter.checkConnection).toHaveBeenCalledTimes(1);
+    expect(adapter.checkConnection).toHaveBeenNthCalledWith(1, expect.objectContaining({ openIfMissing: true }));
+
+    // 再次点击后下一次检查会要求重开被关闭的窗口，随后普通周期轮询恢复为只检查不重开。
+    await harness.tick();
+    expect(adapter.checkConnection).toHaveBeenNthCalledWith(2, expect.objectContaining({ openIfMissing: true }));
+    await harness.tick();
+    expect(adapter.checkConnection).toHaveBeenNthCalledWith(3, expect.objectContaining({ openIfMissing: false }));
+  });
+
+  test("rejects starting recovery in Ziniao mode before binding and invalidates connected status on switch/rebind", async () => {
+    const cloak = checkingAdapter(["connected"]);
+    const ziniao = checkingAdapter(["connected"]);
+    Object.assign(ziniao, {
+      listExternalStores: vi.fn(async () => [
+        { externalStoreId: "zn-1", name: "紫鸟一店" },
+        { externalStoreId: "zn-2", name: "紫鸟二店" },
+      ]),
+    });
+    const harness = await startRecoveryHarness(cloak, { ziniao: ziniao as StoreAdapter });
+    const storeId = await createStore(harness.baseUrl, "GS20099");
+
+    // 先在 Cloak 连接成功，绑定 zn-1 后切到紫鸟：旧提供方的已连接状态不能带到新提供方。
+    await request(harness.baseUrl, `/v1/stores/${storeId}/connection-recoveries`, { method: "POST" });
+    await harness.tick();
+    expect(await managedStores(harness.baseUrl)).toMatchObject([{ storeId, connectionStatus: "connected" }]);
+
+    await request(harness.baseUrl, `/v1/stores/${storeId}/browser-bindings/ziniao`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ externalStoreId: "zn-1" }),
+    });
+    const switched = await request(harness.baseUrl, "/v1/browser-settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ activeProvider: "ziniao" }),
+    });
+    expect(switched.status).toBe(200);
+    expect(await managedStores(harness.baseUrl)).toMatchObject([{ storeId, connectionStatus: "needs_login" }]);
+
+    // 在紫鸟下新增一家未绑定店铺，直接发起恢复应立即返回 409 browser_binding_required。
+    const unboundId = await createStore(harness.baseUrl, "GS20100");
+    const rejected = await request(harness.baseUrl, `/v1/stores/${unboundId}/connection-recoveries`, {
+      method: "POST",
+    });
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toMatchObject({ code: "browser_binding_required" });
+
+    // 已连接的紫鸟店铺换绑到另一家外部店铺后，连接状态应失效为 needs_login。
+    await request(harness.baseUrl, `/v1/stores/${storeId}/connection-recoveries`, { method: "POST" });
+    await harness.tick();
+    expect(await managedStores(harness.baseUrl)).toHaveLength(2);
+    expect(await managedStores(harness.baseUrl)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ storeId: unboundId }),
+      expect.objectContaining({ storeId, connectionStatus: "connected" }),
+    ]));
+    await request(harness.baseUrl, `/v1/stores/${storeId}/browser-bindings/ziniao`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ externalStoreId: "zn-2" }),
+    });
+    expect(await managedStores(harness.baseUrl)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ storeId: unboundId }),
+      expect.objectContaining({ storeId, connectionStatus: "needs_login" }),
+    ]));
   });
 
   test("backs off instead of busy-looping while the operator is still logging in", async () => {
@@ -217,12 +298,18 @@ describe("store connection recovery", () => {
       url: "https://www.geiwohuo.com/#/oversea-home",
       bodyText: "卖家中心 GS10001",
     });
+    const loginNotReady = {
+      ok: true,
+      data: { result: JSON.stringify({ ready: false }), targetId: "target-1" },
+    };
     const run = vi.fn()
       // 第一次读不到任何浏览器目标：说明店铺窗口还没打开。
       .mockResolvedValueOnce({ ok: true, data: { result: JSON.stringify({ url: "about:blank" }) } })
       .mockResolvedValueOnce({ ok: true, data: { reused: false } })
       .mockResolvedValueOnce(loginPage)
+      .mockResolvedValueOnce(loginNotReady)
       .mockResolvedValueOnce(loginPage)
+      .mockResolvedValueOnce(loginNotReady)
       // 运营人员完成登录后，同一个窗口自己跳到了卖家中心。
       .mockResolvedValueOnce(sellerPage);
     const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0 });
@@ -240,6 +327,67 @@ describe("store connection recovery", () => {
     ]);
     // 后续检查只读当前页面，不会把运营人员正在填写的登录页导航走。
     expect(run.mock.calls.some(([args]) => args[1] === "visit")).toBe(false);
+  });
+
+  test.each([false, true])("submits a prefilled Ziniao login once and rereads the store (connected=%s)", async (connected) => {
+    const loginPage = ziniaoPage({
+      url: "https://sso.geiwohuo.com/#/login",
+      bodyText: "账号登录 忘记密码",
+    });
+    const readyToSubmit = {
+      ok: true,
+      data: {
+        result: JSON.stringify({ ready: true }),
+        targetId: "target-1",
+      },
+    };
+    const alreadySubmitted = {
+      ok: true,
+      data: {
+        result: JSON.stringify({ ready: false }),
+        targetId: "target-1",
+      },
+    };
+    const run = vi.fn()
+      .mockResolvedValueOnce(loginPage)
+      .mockResolvedValueOnce(readyToSubmit)
+      .mockResolvedValueOnce({ ok: true, data: { clicked: true } })
+      .mockResolvedValueOnce(connected
+        ? ziniaoPage({ url: "https://sellerhub.shein.com/", bodyText: "卖家中心 GS10001" })
+        : loginPage)
+      .mockResolvedValueOnce(loginPage)
+      .mockResolvedValueOnce(alreadySubmitted);
+    const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0 });
+
+    await expect(adapter.checkConnection!(ziniaoInput())).resolves.toBe(connected ? "connected" : "needs_login");
+    await expect(adapter.checkConnection!(ziniaoInput())).resolves.toBe("needs_login");
+
+    const clickCalls = run.mock.calls.filter(([args]) => args[0] === "page" && args[1] === "click");
+    expect(clickCalls).toEqual([[[
+      "page", "click", "--store-id", "zn-1",
+      "--selector", "button[type=\"submit\"]", "--target-id", "target-1",
+    ]]]);
+  });
+
+  test("does not reopen a missing Ziniao window during a follow-up check", async () => {
+    const run = vi.fn().mockResolvedValue({ ok: true, data: { result: JSON.stringify({ url: "about:blank" }) } });
+    const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0 });
+    expect(await adapter.checkConnection!({ ...ziniaoInput(), openIfMissing: false })).toBe("needs_login");
+    expect(run.mock.calls.some(([args]) => args[0] === "store" && args[1] === "open")).toBe(false);
+  });
+
+  test.each([false, true])("cleans up failed order sessions according to ownership (reused=%s)", async (reused) => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { result: JSON.stringify({ url: "about:blank" }) } })
+      .mockResolvedValueOnce({ ok: true, data: { reused } })
+      .mockResolvedValue(ziniaoPage({
+        url: "https://sso.geiwohuo.com/#/login", bodyText: "账号登录",
+      }));
+    const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0 });
+    await expect(adapter.readOrders!({
+      ...ziniaoInput(), visible: false, from: "2026-09-16T00:00:00Z", to: "2026-09-17T00:00:00Z",
+    })).rejects.toMatchObject({ code: "store_connection_required" });
+    expect(run.mock.calls.some(([args]) => args[0] === "store" && args[1] === "close")).toBe(!reused);
   });
 
   test("maps captcha, still-loading, other-store and unreachable pages to stable check results", async () => {
@@ -371,7 +519,7 @@ async function startRecoveryHarness(
   const dataDir = await mkdtemp(join(tmpdir(), "store-recovery-"));
   let current = new Date("2026-09-17T00:00:00.000Z");
   const recoveryIntervalMs = 0;
-  const service = createStoreService({
+  const service = await createStoreService({
     dataDir,
     token: "store-secret",
     adapters: { "shein-us-marketplace": adapter },
@@ -392,7 +540,7 @@ async function startRecoveryHarness(
   resources.push({
     close: async () => {
       await close(service.server);
-      service.close();
+      await service.close();
       await rm(dataDir, { recursive: true, force: true });
     },
   });

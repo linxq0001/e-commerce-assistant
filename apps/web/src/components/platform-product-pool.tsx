@@ -1,12 +1,24 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { StatusBadge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { publicationFailureDetail } from "@/components/publishing-ui-labels";
+import { EmptyState } from "@/components/ui/empty-state";
+import {
+  checkboxControlClass,
+  compactInputControlClass,
+  compactSelectControlClass,
+} from "@/components/ui/form-field";
+import { segmentedGroupClass, segmentedOptionClass } from "@/components/ui/segmented-control";
+import { SlideOverDrawer } from "@/components/ui/slide-over-drawer";
+import { draftIssueLabel, publicationFailureDetail } from "@/components/publishing-ui-labels";
+import { usePublicationBlocks } from "./publication-blocks";
+import { StoreProgressSummary } from "./store-progress-summary";
+import { PublicationProgress, usePublicationProgress } from "./publication-progress";
 import { PlatformDraftBatchDialog } from "./platform-draft-batch-dialog";
-import { PlatformDraftCopyActions } from "./platform-draft-copy-actions";
 
 type PlatformProduct = {
   platformProductId: string;
@@ -18,6 +30,12 @@ type PlatformProduct = {
   revisionCreatedAt?: string;
   status?: "ready" | "needs_input";
   validationIssues?: string[];
+  copyGeneration?: {
+    status: "queued" | "running" | "pending_confirmation" | "confirmed" | "failed" | "stale";
+    provider?: string;
+    model?: string;
+    reason?: string;
+  };
   sourceSummary?: {
     source: { platform: string; productId: string; canonicalUrl?: string; sourceCategory?: { name: string; path: string[] } };
     purchasePrice?: { money: { amount: string; currency: string } } | null;
@@ -92,7 +110,7 @@ type PlatformProduct = {
   };
 };
 
-type ClaimProduct = {
+export type ClaimProduct = {
   sourceProductId: string;
   sourcePlatform: string;
   sourceProductCode: string;
@@ -105,26 +123,28 @@ type Store = { storeId: string; name: string; platform: string; connectionStatus
 type DraftFilter = "all" | "ready" | "needs_input";
 
 const draftColumns = [
-  ["商品", "min-w-[320px]"],
+  ["商品", "w-full min-w-[375px]"],
   ["草稿状态", "min-w-[200px]"],
-  ["平台类目", "min-w-[150px]"],
-  ["售价 / 库存", "min-w-[130px]"],
-  ["操作", "min-w-[230px]"],
+  ["平台类目", "min-w-[140px]"],
+  ["售价 / 库存", "min-w-[110px]"],
+  ["操作", "min-w-[200px]"],
 ] as const;
 
 // 发布服务给出的草稿缺失项代码，用来把“待完善”展开成可读清单。
 const draftIssueLabels: Record<string, string> = {
   "product-code:required": "货号",
   "title:required": "标题",
+  "title:too-long": "标题超长",
   "description:required": "描述",
   "category:required": "类目",
   "skus:incomplete": "售价/库存",
   "media:required": "图片",
   "media:classification-pending": "图片分类",
+  "copy:ai-pending": "AI 文案待确认",
 };
 
 function draftMissingLabels(product: PlatformProduct): string[] {
-  return (product.validationIssues ?? []).map((issue) => draftIssueLabels[issue] ?? issue);
+  return (product.validationIssues ?? []).map((issue) => draftIssueLabels[issue] ?? draftIssueLabel(issue));
 }
 
 function isDraftReady(product: PlatformProduct): boolean {
@@ -134,75 +154,188 @@ function isDraftReady(product: PlatformProduct): boolean {
 export function PlatformProductClaimForm({
   products,
   selectedPlatform,
+  inDrawer = false,
 }: {
   products: ClaimProduct[];
   selectedPlatform: string;
+  inDrawer?: boolean;
 }) {
   const [selected, setSelected] = useState<string[]>([]);
   const selectedIds = useMemo(() => new Set(selected), [selected]);
 
-  return (
-    <Card className="mt-6 overflow-hidden">
-      <details>
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-4 px-5 py-5 marker:hidden sm:px-6">
-          <span className="min-w-0">
-            <span className="garden-caption block font-medium text-[var(--garden-rose)]">领取新商品</span>
-            <span className="mt-2 block text-sm leading-6 text-[var(--garden-muted)]">
+  const formContent = (
+    <form
+      action="/api/publishing/platform-products/claims"
+      method="post"
+      className={inDrawer ? "space-y-4" : "p-5"}
+    >
+      <input type="hidden" name="platform" value={selectedPlatform} />
+      <input type="hidden" name="returnPlatform" value={selectedPlatform} />
+      {!inDrawer ? (
+        <div className="mb-4 flex items-baseline justify-between gap-3 border-b border-[var(--border-cell)] pb-3">
+          <div>
+            <h3 className="text-base font-semibold text-[var(--text-primary)]">领取新商品</h3>
+            <p className="mt-0.5 text-xs text-[var(--text-muted)]">
               {products.length
-                ? `${products.length} 件采集商品可以生成 ${platformLabel(selectedPlatform)} 发布草稿`
+                ? `${products.length} 件采集商品可生成 ${platformLabel(selectedPlatform)} 发布草稿`
                 : "当前平台没有待领取的采集商品"}
-            </span>
-          </span>
-          <span className="garden-caption shrink-0 rounded-full border border-[var(--garden-border-strong)] px-3.5 py-2 font-medium text-[var(--garden-plum)]">展开</span>
-        </summary>
-        <form action="/api/publishing/platform-products/claims" method="post" className="border-t border-[var(--garden-border)] px-5 py-5 sm:px-6">
-          <input type="hidden" name="platform" value={selectedPlatform} />
-          <input type="hidden" name="returnPlatform" value={selectedPlatform} />
-          {products.length ? (
-            <fieldset>
-              <legend className="garden-caption text-[var(--garden-muted)]">选择要生成发布草稿的采集商品</legend>
-              <div className="mt-3 grid gap-2 md:grid-cols-2 xl:grid-cols-3">
-                {products.map((product) => {
-                  const imageUrl = product.imageResourceRef
-                    ? assetUrl(product.sourceProductId, product.imageResourceRef)
-                    : null;
-                  const picked = selectedIds.has(product.sourceProductId);
-                  return (
-                    <label key={product.sourceProductId} className={`flex cursor-pointer items-center gap-3 rounded-xl border p-3 transition-colors ${
-                      picked
-                        ? "border-[var(--garden-rose)] bg-[var(--garden-cream)]"
-                        : "border-[var(--garden-border)] bg-[var(--garden-surface)] hover:border-[var(--garden-border-strong)]"
-                    }`}>
-                      <input
-                        type="checkbox"
-                        name="sourceProductId"
-                        value={product.sourceProductId}
-                        checked={picked}
-                        onChange={() => setSelected((current) => current.includes(product.sourceProductId)
-                          ? current.filter((id) => id !== product.sourceProductId)
-                          : [...current, product.sourceProductId])}
-                        className={rowCheckboxClass}
-                      />
-                      {imageUrl ? <ProductImage src={imageUrl} alt="" compact /> : <ImagePlaceholder compact />}
-                      <span className="min-w-0">
-                        <span className="block truncate text-sm font-medium text-[var(--garden-plum)]">{product.title}</span>
-                        <span className="garden-caption mt-1 block truncate text-[var(--garden-muted)]">{product.sourcePlatform} / {product.sourceProductCode}</span>
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            </fieldset>
-          ) : (
-            <p className="garden-caption rounded-[var(--radius)] bg-[var(--garden-cream)] px-4 py-5 text-[var(--garden-muted)]">当前平台没有新的可领取商品。</p>
-          )}
-          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--garden-border)] pt-4">
-            <p className="garden-caption text-[var(--garden-muted)]">已选择 <span className="tabular-nums text-[var(--garden-plum)]">{selected.length}</span> 件</p>
-            <Button type="submit" variant="primary" disabled={!selected.length} className="text-xs">确认领取</Button>
+            </p>
           </div>
-        </form>
-      </details>
-    </Card>
+        </div>
+      ) : null}
+
+      {products.length ? (
+        <fieldset>
+          <legend className="text-xs font-medium text-[var(--text-muted)]">
+            选择要生成 {platformLabel(selectedPlatform)} 发布草稿的采集商品
+          </legend>
+          <div className={inDrawer ? "mt-2.5 grid gap-2" : "mt-3 grid gap-2 md:grid-cols-2 xl:grid-cols-3"}>
+            {products.map((product) => {
+              const imageUrl = product.imageResourceRef
+                ? assetUrl(product.sourceProductId, product.imageResourceRef)
+                : null;
+              const picked = selectedIds.has(product.sourceProductId);
+              return (
+                <label
+                  key={product.sourceProductId}
+                  className={`flex cursor-pointer items-center gap-3 rounded-lg border p-2.5 transition-colors ${
+                    picked
+                      ? "border-[var(--accent-brand)] bg-[var(--accent-brand-soft)]/70"
+                      : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]/50"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    name="sourceProductId"
+                    value={product.sourceProductId}
+                    checked={picked}
+                    onChange={() => setSelected((current) => current.includes(product.sourceProductId)
+                      ? current.filter((id) => id !== product.sourceProductId)
+                      : [...current, product.sourceProductId])}
+                    className={checkboxControlClass}
+                  />
+                  {imageUrl ? <ProductImage src={imageUrl} alt="" compact /> : <ImagePlaceholder compact />}
+                  <span className="min-w-0 flex-1">
+                    <span className="line-clamp-1 block text-sm font-medium text-[var(--text-primary)]">{product.title}</span>
+                    <span className="mt-0.5 block truncate font-mono text-xs text-[var(--text-muted)]">
+                      {product.sourcePlatform} · {product.sourceProductCode}
+                    </span>
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </fieldset>
+      ) : (
+        <p className="rounded-lg border border-dashed border-[var(--border-default)] bg-[var(--bg-subtle)] px-4 py-6 text-center text-xs text-[var(--text-muted)]">
+          当前平台没有新的可领取采集商品。可先前往采集工作台补充商品。
+        </p>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-default)] pt-4">
+        <p className="text-xs text-[var(--text-muted)]">
+          已选择 <span className="font-semibold tabular-nums text-[var(--text-primary)]">{selected.length}</span> 件
+        </p>
+        <div className="flex items-center gap-2">
+          {products.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => setSelected(selected.length === products.length ? [] : products.map((item) => item.sourceProductId))}
+              className="text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
+            >
+              {selected.length === products.length ? "取消全选" : "全选"}
+            </button>
+          ) : null}
+          <Button type="submit" variant="primary" size="sm" disabled={!selected.length}>
+            确认领取
+          </Button>
+        </div>
+      </div>
+    </form>
+  );
+
+  if (inDrawer) return formContent;
+  return <Card className="overflow-hidden">{formContent}</Card>;
+}
+
+export function PlatformProductClaimDrawer({
+  open,
+  onClose,
+  products,
+  selectedPlatform,
+}: {
+  open: boolean;
+  onClose: () => void;
+  products: ClaimProduct[];
+  selectedPlatform: string;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const handleCancel = (event: Event) => {
+      event.preventDefault();
+      onClose();
+    };
+    dialog.addEventListener("cancel", handleCancel);
+    if (open && !dialog.open) dialog.showModal();
+    if (!open && dialog.open) dialog.close();
+    return () => dialog.removeEventListener("cancel", handleCancel);
+  }, [open, onClose]);
+
+  return (
+    <SlideOverDrawer
+      dialogRef={dialogRef}
+      ariaLabel="领取新商品"
+      title="领取新商品"
+      subtitle={products.length ? `共 ${products.length} 件待领取采集商品` : "暂无待领取商品"}
+      onClose={onClose}
+    >
+      <PlatformProductClaimForm products={products} selectedPlatform={selectedPlatform} inDrawer />
+    </SlideOverDrawer>
+  );
+}
+
+export function PlatformProductClaimTrigger({
+  products,
+  selectedPlatform,
+}: {
+  products: ClaimProduct[];
+  selectedPlatform: string;
+}) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <>
+      <Button
+        type="button"
+        variant={products.length ? "primary" : "outline"}
+        size="sm"
+        onClick={() => setOpen(true)}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+      >
+        <span>领取新商品</span>
+        <span
+          className={`rounded-full px-1.5 py-0.5 font-mono text-xs tabular-nums ${
+            products.length
+              ? "bg-white/20 text-white"
+              : "bg-[var(--bg-subtle)] text-[var(--text-muted)]"
+          }`}
+        >
+          {products.length}
+        </span>
+      </Button>
+      {open ? (
+        <PlatformProductClaimDrawer
+          open={open}
+          onClose={() => setOpen(false)}
+          products={products}
+          selectedPlatform={selectedPlatform}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -210,13 +343,18 @@ export function PlatformProductPool({
   products,
   stores,
   selectedPlatform,
+  claimableProducts = [],
 }: {
   products: PlatformProduct[];
   stores: Store[];
   selectedPlatform: string;
+  claimableProducts?: ClaimProduct[];
 }) {
-  const [currentProducts, setCurrentProducts] = useState(products);
+  const router = useRouter();
+  const [deletedIds, setDeletedIds] = useState<string[]>([]);
+  const currentProducts = products.filter((product) => !deletedIds.includes(product.platformProductId));
   const [query, setQuery] = useState("");
+  const progress = usePublicationProgress();
   const [draftFilter, setDraftFilter] = useState<DraftFilter>("all");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
@@ -232,6 +370,145 @@ export function PlatformProductPool({
     });
   };
   const [showBatch, setShowBatch] = useState(false);
+  const [showClaimDrawer, setShowClaimDrawer] = useState(false);
+  const [batchActionPending, setBatchActionPending] = useState<"confirm-copy" | "ai-images" | "delete" | null>(null);
+  const [batchActionNotice, setBatchActionNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+
+  async function deleteDrafts(ids: string[], label: string) {
+    if (!ids.length || batchActionPending) return;
+    if (!window.confirm(`确定删除${label}？将同时清理未发布的店铺草稿，已有发布任务仍会继续，平台商品不受影响。`)) return;
+    setBatchActionPending("delete");
+    setBatchActionNotice(null);
+    const deleted: string[] = [];
+    let reason = "";
+    for (const id of ids) {
+      try {
+        await deleteFromPool(`/api/publishing/platform-products/${encodeURIComponent(id)}/delete`, { platform: selectedPlatform });
+        deleted.push(id);
+      } catch (error) {
+        reason ||= error instanceof Error ? error.message : "删除失败，请重试。";
+      }
+    }
+    setDeletedIds(current => [...current, ...deleted]);
+    setSelectedIds(current => current.filter(id => !deleted.includes(id)));
+    const failed = ids.length - deleted.length;
+    setBatchActionNotice({
+      tone: failed ? "error" : "ok",
+      text: `已删除 ${deleted.length} 件发布草稿。` + (failed ? `${failed} 件删除失败，${reason}` : ""),
+    });
+    setBatchActionPending(null);
+    router.refresh();
+  }
+
+  async function runBatchConfirmCopy() {
+    if (!selectedDrafts.length || batchActionPending) return;
+    setBatchActionPending("confirm-copy");
+    setBatchActionNotice(null);
+    try {
+      const response = await fetch("/api/publishing/platform-drafts/batch-confirm-copy", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ draftIds: selectedDrafts.map((draft) => draft.draftId) }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      const body = await response.json().catch(() => null) as {
+        detail?: string;
+        summary?: { confirmed: number; skipped: number; total: number };
+      } | null;
+      if (!response.ok || !body?.summary) {
+        setBatchActionNotice({ tone: "error", text: body?.detail ?? "批量确认 AI 文案失败。" });
+        return;
+      }
+      setBatchActionNotice({
+        tone: "ok",
+        text: `已确认 ${body.summary.confirmed} 个草稿文案${body.summary.skipped ? `，跳过 ${body.summary.skipped} 个` : ""}。`,
+      });
+      router.refresh();
+    } catch {
+      setBatchActionNotice({ tone: "error", text: "批量确认 AI 文案超时或网络异常。" });
+    } finally {
+      setBatchActionPending(null);
+    }
+  }
+
+  async function runBatchAiImages() {
+    if (!selectedDrafts.length || batchActionPending) return;
+    setBatchActionPending("ai-images");
+    setBatchActionNotice(null);
+    try {
+      const response = await fetch("/api/publishing/platform-drafts/batch-ai-images", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          draftIds: selectedDrafts.map((draft) => draft.draftId),
+          template: "studio_cleanup",
+          targetSlot: "square",
+        }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      const body = await response.json().catch(() => null) as {
+        detail?: string;
+        items?: Array<{ ok: boolean }>;
+      } | null;
+      if (!response.ok || !Array.isArray(body?.items)) {
+        setBatchActionNotice({ tone: "error", text: body?.detail ?? "批量排队 AI 棚拍图失败。" });
+        return;
+      }
+      const queued = body.items.filter((item) => item.ok).length;
+      setBatchActionNotice({
+        tone: "ok",
+        text: `已为 ${queued} 个草稿排队 AI 棚拍精修图，请在草稿页审核并应用。`,
+      });
+      router.refresh();
+    } catch {
+      setBatchActionNotice({ tone: "error", text: "批量排队 AI 生图超时或网络异常。" });
+    } finally {
+      setBatchActionPending(null);
+    }
+  }
+
+  const generatingIdsKey = currentProducts
+    .filter((product) => {
+      const status = (product.copyGeneration ?? product.content.copyGeneration)?.status;
+      return status === "queued" || status === "running";
+    })
+    .map((product) => product.platformProductId)
+    .join(",");
+
+  useEffect(() => {
+    if (!generatingIdsKey) return;
+    const ids = generatingIdsKey.split(",").filter(Boolean);
+    let cancelled = false;
+    let ticks = 0;
+    const interval = setInterval(async () => {
+      if (cancelled || ticks >= 25) return;
+      ticks += 1;
+      for (const id of ids) {
+        try {
+          const response = await fetch(`/api/publishing/platform-drafts/${encodeURIComponent(id)}`, {
+            signal: AbortSignal.timeout(8_000),
+          });
+          if (!response.ok || cancelled) continue;
+          const body = await response.json() as {
+            copyGeneration?: { status?: string };
+            content?: { copyGeneration?: { status?: string } };
+          };
+          const status = body.copyGeneration?.status ?? body.content?.copyGeneration?.status;
+          if (status && status !== "queued" && status !== "running") {
+            router.refresh();
+            return;
+          }
+        } catch {
+          // 忽略单次轮询失败，下个周期继续查。
+        }
+      }
+    }, 3_000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [generatingIdsKey, router]);
+
   const needsInputCount = currentProducts.filter((product) => !isDraftReady(product)).length;
   const draftFilters: Array<{ value: DraftFilter; label: string; count: number }> = [
     { value: "all", label: "全部草稿", count: currentProducts.length },
@@ -243,6 +520,7 @@ export function PlatformProductPool({
     if (draftFilter === "needs_input" && isDraftReady(product)) return false;
     const haystack = [
       product.content.title?.value,
+      product.content.productCode?.value,
       product.content.sourceTitle,
       product.sourceProductId,
       product.sourceSummary?.source.productId,
@@ -266,137 +544,272 @@ export function PlatformProductPool({
 
   if (!currentProducts.length) {
     return (
-      <section className="mt-6 rounded-[var(--radius)] bg-[var(--garden-plum)] px-6 py-14 text-center text-[var(--garden-cream)]">
-        <h2 className="garden-heading text-2xl font-semibold">还没有发布草稿</h2>
-        <p className="mx-auto mt-3 max-w-md text-sm leading-6 text-[var(--garden-peach)]">在下方领取采集商品，系统会按“来源商品 × 目标平台”生成一份发布草稿；先完善统一内容，点击发布时再选择店铺。</p>
-      </section>
+      <>
+        <EmptyState
+          title="还没有发布草稿"
+          description="点击右上角“领取新商品”将采集商品加入当前平台草稿池；统一完善商品资料后，发布时再按需选择目标店铺。"
+          action={
+            claimableProducts.length ? (
+              <Button variant="primary" size="sm" type="button" onClick={() => setShowClaimDrawer(true)}>
+                领取采集商品（{claimableProducts.length}）
+              </Button>
+            ) : (
+              <Link href="/shared-products" className={buttonVariants({ variant: "outline", size: "sm" })}>
+                前往共享商品池
+              </Link>
+            )
+          }
+        />
+        {showClaimDrawer ? (
+          <PlatformProductClaimDrawer
+            open={showClaimDrawer}
+            onClose={() => setShowClaimDrawer(false)}
+            products={claimableProducts}
+            selectedPlatform={selectedPlatform}
+          />
+        ) : null}
+      </>
     );
   }
 
   return (
-    <Card aria-label="发布草稿" className="mt-6 overflow-hidden">
-      <div className="flex flex-col gap-4 border-b border-[var(--garden-border)] px-5 py-5 sm:px-6 lg:flex-row lg:items-center lg:justify-between">
-        <div role="group" aria-label="草稿状态筛选" className="flex flex-wrap gap-2">
+    <Card aria-label="发布草稿" className="overflow-hidden">
+      <div className="flex flex-col gap-3 border-b border-[var(--border-default)] px-4 py-3.5 sm:px-5 lg:flex-row lg:items-center lg:justify-between">
+        <div role="group" aria-label="草稿状态筛选" className={segmentedGroupClass}>
           {draftFilters.map((filter) => {
             const active = draftFilter === filter.value;
-            return <button
-              key={filter.value}
-              type="button"
-              aria-pressed={active}
-              onClick={() => {
-                setDraftFilter(filter.value);
-                setPage(1);
-              }}
-              className={`garden-caption inline-flex min-h-10 items-center gap-2 rounded-full border px-3.5 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--garden-rose)] ${
-                active
-                  ? "border-[var(--garden-plum)] bg-[var(--garden-plum)] text-[var(--garden-cream)]"
-                  : "border-[var(--garden-border-strong)] text-[var(--garden-muted)] hover:border-[var(--garden-rose)] hover:text-[var(--garden-plum)]"
-              }`}
-            >
-              {filter.label}
-              <span className={`tabular-nums ${active ? "text-[var(--garden-peach)]" : "text-[var(--garden-border-strong)]"}`}>{filter.count}</span>
-            </button>;
+            return (
+              <button
+                key={filter.value}
+                type="button"
+                aria-pressed={active}
+                onClick={() => {
+                  setDraftFilter(filter.value);
+                  setPage(1);
+                }}
+                className={segmentedOptionClass(active, "min-h-8 gap-1.5 px-3 text-xs")}
+              >
+                <span>{filter.label}</span>
+                <span className={`font-mono text-xs tabular-nums ${active ? "text-[var(--accent-brand)]" : "text-[var(--text-subtle)]"}`}>
+                  {filter.count}
+                </span>
+              </button>
+            );
           })}
         </div>
-        <label className="w-full lg:w-72">
-          <span className="sr-only">搜索发布草稿</span>
-          <input
-            type="search"
-            value={query}
-            onChange={(event) => {
-              setQuery(event.currentTarget.value);
-              setPage(1);
-            }}
-            placeholder="搜索标题、货号或来源 ID"
-            className={searchInputClass}
-          />
-        </label>
-      </div>
 
-      {visibleProducts.length ? <>
-        <div className="selection-table-scroll overflow-x-auto">
-          <table aria-label="发布草稿列表" className="w-full min-w-[1060px] border-collapse text-left text-sm text-[var(--garden-plum)]">
-            <thead className="garden-caption bg-[var(--garden-cream)] text-[var(--garden-muted)]">
-              <tr>
-                <th scope="col" className="w-11 px-4 py-3"><input type="checkbox" aria-label="选择本页草稿" className={rowCheckboxClass} checked={pageProducts.length > 0 && selectedOnPage === pageProducts.length} onChange={(event) => {
-                  const ids = pageProducts.map((product) => product.platformProductId);
-                  setSelectedIds((current) => event.target.checked ? [...new Set([...current, ...ids])] : current.filter((id) => !ids.includes(id)));
-                }} /></th>
-                {draftColumns.map(([label, width]) => <th key={label} scope="col" className={`${width} px-3 py-3 font-medium`}>{label}</th>)}
-              </tr>
-            </thead>
-            <tbody>
-              {pageProducts.map((product) => <PlatformDraftRow
-                key={product.platformProductId}
-                product={product}
-                stores={stores.filter((store) => store.platform === selectedPlatform)}
-                selected={selectedIds.includes(product.platformProductId)}
-                onSelect={() => setSelectedIds((current) => current.includes(product.platformProductId)
-                  ? current.filter((id) => id !== product.platformProductId) : [...current, product.platformProductId])}
-                onDeleteDraft={() => {
-                  setCurrentProducts((current) => current.filter((item) => item.platformProductId !== product.platformProductId));
-                  setSelectedIds((current) => current.filter((id) => id !== product.platformProductId));
-                }}
-              />)}
-            </tbody>
-          </table>
-        </div>
-        <footer className="flex flex-col gap-3 border-t border-[var(--garden-border)] px-5 py-4 garden-caption sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex flex-wrap items-center gap-3">
-            <Button
-              variant="primary"
-              type="button"
-              disabled={!selectedDrafts.length}
-              onClick={() => setShowBatch(true)}
-              aria-haspopup="dialog"
-              aria-expanded={showBatch}
-              className="text-xs"
-            >批量发布{selectedDrafts.length ? `（${selectedDrafts.length} 件）` : ""}</Button>
-            {selectedDrafts.length ? <button
-              type="button"
-              onClick={() => setSelectedIds([])}
-              className="text-[var(--garden-muted)] underline decoration-[var(--garden-border-strong)] underline-offset-2 hover:text-[var(--garden-plum)]"
-            >清空选择</button> : null}
-          </div>
-          <label className="flex items-center gap-2 text-[var(--garden-muted)]">每页显示
-            <select
-              value={pageSize}
+        <div className="flex flex-wrap items-center gap-2.5">
+          {selectedDrafts.length ? (
+            <div className="flex items-center gap-2 rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs">
+              <span className="font-medium tabular-nums text-[var(--text-primary)]">已选 {selectedDrafts.length} 件</span>
+              <button
+                type="button"
+                onClick={() => setSelectedIds([])}
+                className="text-[var(--text-muted)] underline underline-offset-2 hover:text-[var(--text-primary)]"
+              >
+                清空
+              </button>
+            </div>
+          ) : null}
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            disabled={!selectedDrafts.length || Boolean(batchActionPending)}
+            onClick={() => void runBatchConfirmCopy()}
+            className="h-9 min-h-9 px-3 text-xs"
+          >
+            {batchActionPending === "confirm-copy" ? "确认中…" : "批量确认文案"}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            disabled={!selectedDrafts.length || Boolean(batchActionPending)}
+            onClick={() => void runBatchAiImages()}
+            className="h-9 min-h-9 px-3 text-xs"
+          >
+            {batchActionPending === "ai-images" ? "排队中…" : "批量 AI 棚拍图"}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            disabled={!selectedDrafts.length || Boolean(batchActionPending)}
+            onClick={() => void deleteDrafts(selectedDrafts.map(draft => draft.draftId), `选中的 ${selectedDrafts.length} 件发布草稿（含其他页和筛选外的勾选项）`)}
+            className="h-9 min-h-9 px-3 text-xs text-[var(--status-danger-text)]"
+          >
+            {batchActionPending === "delete" ? "删除中…" : "批量删除"}
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            type="button"
+            disabled={!selectedDrafts.length || Boolean(batchActionPending)}
+            onClick={() => setShowBatch(true)}
+            aria-haspopup="dialog"
+            aria-expanded={showBatch}
+            className="h-9 min-h-9 px-3.5 text-xs"
+          >
+            批量发布{selectedDrafts.length ? `（${selectedDrafts.length} 件）` : ""}
+          </Button>
+          <label className="w-full sm:w-64">
+            <span className="sr-only">搜索发布草稿</span>
+            <input
+              type="search"
+              value={query}
               onChange={(event) => {
-                setPageSize(Number(event.currentTarget.value));
+                setQuery(event.currentTarget.value);
                 setPage(1);
               }}
-              className="min-h-10 rounded-xl border border-[var(--garden-border-strong)] bg-[var(--garden-surface)] px-3 py-2 text-[var(--garden-plum)] focus-visible:outline-2 focus-visible:outline-[var(--garden-rose)]"
-            >
-              {[20, 50, 100].map((size) => <option key={size} value={size}>{size} 条 / 页</option>)}
-            </select>
+              placeholder="搜索标题、货号或来源 ID"
+              className={compactInputControlClass}
+            />
           </label>
-          <div className="flex items-center justify-between gap-3 sm:justify-end">
-            <span className="text-[var(--garden-muted)]">{selectedIds.length ? `已选 ${selectedIds.length} 件 · ` : ""}第 {currentPage} / {pageCount} 页，共 {visibleProducts.length} 件</span>
-            <Button variant="outline" type="button" disabled={currentPage <= 1} onClick={() => setPage((value) => Math.max(1, value - 1))} className="text-xs">上一页</Button>
-            <Button variant="outline" type="button" disabled={currentPage >= pageCount} onClick={() => setPage((value) => Math.min(pageCount, value + 1))} className="text-xs">下一页</Button>
+        </div>
+      </div>
+
+      {batchActionNotice ? (
+        <p
+          role="status"
+          className={`border-b border-[var(--border-default)] px-4 py-2 text-xs sm:px-5 ${
+            batchActionNotice.tone === "error"
+              ? "bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]"
+              : "bg-[var(--status-success-bg)] text-[var(--status-success-text)]"
+          }`}
+        >
+          {batchActionNotice.text}
+        </p>
+      ) : null}
+
+      {visibleProducts.length ? (
+        <>
+          <div className="selection-table-scroll overflow-x-auto">
+            <table aria-label="发布草稿列表" className="w-full min-w-[1020px] border-collapse text-left text-sm text-[var(--text-primary)]">
+              <thead>
+                <tr>
+                  <th scope="col" className="w-11 px-4 py-3">
+                    <input
+                      type="checkbox"
+                      aria-label="选择本页草稿"
+                      className={checkboxControlClass}
+                      checked={pageProducts.length > 0 && selectedOnPage === pageProducts.length}
+                      onChange={(event) => {
+                        const ids = pageProducts.map((product) => product.platformProductId);
+                        setSelectedIds((current) => event.target.checked
+                          ? [...new Set([...current, ...ids])]
+                          : current.filter((id) => !ids.includes(id)));
+                      }}
+                    />
+                  </th>
+                  {draftColumns.map(([label, width]) => (
+                    <th key={label} scope="col" className={`${width} px-3.5 py-3 font-semibold`}>
+                      {label}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {pageProducts.map((product) => (
+                  <PlatformDraftRow
+                    key={product.platformProductId}
+                    product={product}
+                    tasks={progress.filter((task) => task.draftId === product.platformProductId)}
+                    stores={stores.filter((store) => store.platform === selectedPlatform)}
+                    selected={selectedIds.includes(product.platformProductId)}
+                    onSelect={() => setSelectedIds((current) => current.includes(product.platformProductId)
+                      ? current.filter((id) => id !== product.platformProductId)
+                      : [...current, product.platformProductId])}
+                    deleting={Boolean(batchActionPending)}
+                    onDeleteDraft={(title) => void deleteDrafts([product.platformProductId], `发布草稿“${title}”`)}
+                  />
+                ))}
+              </tbody>
+            </table>
           </div>
-        </footer>
-      </> : <p className="px-6 py-14 text-center text-sm text-[var(--garden-muted)]">没有匹配的发布草稿。</p>}
-      {showBatch ? <PlatformDraftBatchDialog
-        platform={selectedPlatform}
-        drafts={selectedDrafts}
-        stores={stores.filter((store) => store.platform === selectedPlatform)}
-        onClose={() => setShowBatch(false)}
-      /> : null}
+
+          <footer className="flex flex-col gap-3 border-t border-[var(--border-default)] px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between sm:px-5">
+            <span className="tabular-nums text-[var(--text-muted)]">
+              {selectedIds.length ? `已选 ${selectedIds.length} 件 · ` : ""}第 {currentPage} / {pageCount} 页，共 {visibleProducts.length} 件
+            </span>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-2 text-[var(--text-secondary)]">
+                <span className="shrink-0">每页显示</span>
+                <select
+                  value={pageSize}
+                  onChange={(event) => {
+                    setPageSize(Number(event.currentTarget.value));
+                    setPage(1);
+                  }}
+                  className={`${compactSelectControlClass} h-8 w-auto min-w-28 py-0 text-xs`}
+                >
+                  {[20, 50, 100].map((size) => <option key={size} value={size}>{size} 条 / 页</option>)}
+                </select>
+              </label>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  type="button"
+                  disabled={currentPage <= 1}
+                  onClick={() => setPage((value) => Math.max(1, value - 1))}
+                  className="h-8 min-h-8 px-3 text-xs"
+                >
+                  上一页
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  type="button"
+                  disabled={currentPage >= pageCount}
+                  onClick={() => setPage((value) => Math.min(pageCount, value + 1))}
+                  className="h-8 min-h-8 px-3 text-xs"
+                >
+                  下一页
+                </Button>
+              </div>
+            </div>
+          </footer>
+        </>
+      ) : (
+        <div className="p-6">
+          <EmptyState
+            title="没有匹配的发布草稿"
+            description="尝试切换上方的状态筛选，或清空搜索关键词后重试。"
+          />
+        </div>
+      )}
+
+      {showBatch ? (
+        <PlatformDraftBatchDialog
+          platform={selectedPlatform}
+          drafts={selectedDrafts}
+          stores={stores.filter((store) => store.platform === selectedPlatform)}
+          onClose={() => setShowBatch(false)}
+        />
+      ) : null}
     </Card>
   );
 }
 
-function PlatformDraftRow({ product, stores, selected, onSelect, onDeleteDraft }: {
+function PlatformDraftRow({
+  tasks,
+  product,
+  stores,
+  selected,
+  onSelect,
+  deleting,
+  onDeleteDraft,
+}: {
+  tasks: ReturnType<typeof usePublicationProgress>;
   product: PlatformProduct;
   stores: Store[];
   selected: boolean;
   onSelect: () => void;
-  onDeleteDraft: () => void;
+  deleting: boolean;
+  onDeleteDraft: (title: string) => void;
 }) {
   const [showPublish, setShowPublish] = useState(false);
-  const [deletingProduct, setDeletingProduct] = useState(false);
-  const [deleteError, setDeleteError] = useState("");
   const media = product.content.media?.[0]?.sourceAssetRef;
   const title = product.content.title?.value || product.content.sourceTitle || product.sourceProductId;
   const source = product.sourceSummary ?? product.sourceProduct;
@@ -406,86 +819,154 @@ function PlatformDraftRow({ product, stores, selected, onSelect, onDeleteDraft }
   const sourcePrice = source?.purchasePrice?.money;
   const sourceUrl = source?.source.canonicalUrl;
   const missing = draftMissingLabels(product);
+  const copyStatus = (product.copyGeneration ?? product.content.copyGeneration)?.status;
   const editHref = `/publishing/drafts/${encodeURIComponent(product.platformProductId)}`;
+
   return (
-    <>
-      <tr className={`border-t border-[var(--garden-border)] align-top ${selected ? "bg-[var(--garden-cream)]" : "bg-[var(--garden-surface)] hover:bg-[var(--garden-cream)]/40"}`}>
-        <td className="px-4 py-4"><input type="checkbox" aria-label={`选择 ${title}`} checked={selected} onChange={onSelect} className={rowCheckboxClass} /></td>
-        <td className="px-3 py-4">
-          <div className="flex items-start gap-3">
-            <Link href={editHref} aria-label={`完善草稿 ${title}`} className="shrink-0">{media ? <ProductImage src={assetUrl(product.sourceProductId, media)} alt="" /> : <ImagePlaceholder />}</Link>
-            <div className="min-w-0 max-w-[360px]">
-              <h3 className="garden-heading text-sm font-medium leading-5"><Link href={editHref} className="line-clamp-2 hover:text-[var(--garden-rose)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--garden-rose)]">{title}</Link></h3>
-              <p className="mt-2 garden-caption text-[var(--garden-muted)]">
-                <span className="text-[var(--garden-border-strong)]">来源</span> {sourceUrl
-                  ? <a href={sourceUrl} target="_blank" rel="noreferrer" className={rowActionClass}>{source?.source.platform ?? "查看来源"}</a>
-                  : <Link href={`/collection/products/${encodeURIComponent(product.sourceProductId)}`} className={rowActionClass}>{source?.source.platform ?? "查看来源"}</Link>}
-                <span className="mx-2" aria-hidden="true">·</span>
-                <span className="text-[var(--garden-border-strong)]">来源货号</span> <span className="tabular-nums">{sourceCode}</span>
-              </p>
-              <p className="mt-1.5 garden-caption text-[var(--garden-muted)]">
-                <span className="text-[var(--garden-border-strong)]">货源价</span> <span className="tabular-nums">{sourcePrice ? displayMoney(sourcePrice.amount, sourcePrice.currency) : "—"}</span>
-                <span className="mx-2" aria-hidden="true">·</span>
-                <span className="text-[var(--garden-border-strong)]">认领</span> <span className="tabular-nums">{claimTime(product.createdAt)}</span>
-              </p>
-            </div>
+    <tr className={`align-top transition-colors ${selected ? "bg-[var(--accent-brand-soft)]/55" : ""}`}>
+      <td className="px-4 py-2.5">
+        <input
+          type="checkbox"
+          aria-label={`选择 ${title}`}
+          checked={selected}
+          onChange={onSelect}
+          className={checkboxControlClass}
+        />
+      </td>
+      <td className="px-3.5 py-2.5">
+        <div className="flex items-start gap-3">
+          <Link href={editHref} aria-label={`完善草稿 ${title}`} className="shrink-0">
+            {media ? <ProductImage src={assetUrl(product.sourceProductId, media)} alt="" /> : <ImagePlaceholder />}
+          </Link>
+          <div className="@container min-w-0 flex-1">
+            <h3 className="text-sm font-semibold leading-5 text-[var(--text-primary)]">
+              <Link
+                href={editHref}
+                className="line-clamp-2 transition-colors hover:text-[var(--accent-brand)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--border-focus)]"
+              >
+                {title}
+              </Link>
+            </h3>
+            <p className="mt-1 flex flex-wrap items-center gap-x-1 gap-y-0.5 text-xs text-[var(--text-muted)]">
+              <span className="whitespace-nowrap">
+                {sourceUrl ? (
+                  <a href={sourceUrl} target="_blank" rel="noreferrer" className={rowSourceLinkClass}>
+                    {source?.source.platform ?? "查看来源"} ↗
+                  </a>
+                ) : (
+                  <Link href={`/collection/products/${encodeURIComponent(product.sourceProductId)}`} className={rowSourceLinkClass}>
+                    {source?.source.platform ?? "查看来源"}
+                  </Link>
+                )}
+              </span>
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                <span aria-hidden="true" className="text-[var(--border-strong)]">·</span>
+                <span className="sr-only @[300px]:not-sr-only">来源货号</span>
+                <span title={`来源货号 ${sourceCode}`} className="font-mono font-medium tabular-nums text-[var(--text-secondary)]">{sourceCode}</span>
+              </span>
+              {sourcePrice ? (
+                <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                  <span aria-hidden="true" className="text-[var(--border-strong)]">·</span>
+                  <span>货源价</span>
+                  <span className="tabular-nums text-[var(--text-secondary)]">
+                    {displayMoney(sourcePrice.amount, sourcePrice.currency)}
+                  </span>
+                </span>
+              ) : null}
+              {product.createdAt ? (
+                <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                  <span aria-hidden="true" className="text-[var(--border-strong)]">·</span>
+                  <span className="tabular-nums">{claimTime(product.createdAt)}</span>
+                </span>
+              ) : null}
+            </p>
           </div>
-        </td>
-        <td className={rowCellClass}>
-          <span className={`garden-caption inline-flex rounded-full border px-3 py-1 font-medium ${
-            missing.length
-              ? "border-[var(--garden-peach)] bg-[var(--garden-cream)] text-[var(--garden-plum)]"
-              : "border-[var(--garden-leaf)] bg-[var(--garden-leaf)]/25 text-[var(--garden-leaf-ink)]"
-          }`}>{missing.length ? "待完善" : "待发布"}</span>
-          {missing.length
-            ? <ul className="mt-2 flex flex-wrap gap-1.5">
-              {missing.slice(0, 3).map((label) => <li key={label} className="garden-caption rounded-full border border-[var(--garden-border)] px-2 py-0.5 text-[var(--garden-muted)]">{label}</li>)}
-              {missing.length > 3 ? <li className="garden-caption rounded-full border border-[var(--garden-border)] px-2 py-0.5 text-[var(--garden-muted)]">另 {missing.length - 3} 项</li> : null}
+        </div>
+      </td>
+      <td className={rowCellClass}>
+        <div className="flex flex-wrap items-center gap-1">
+          <StatusBadge tone={missing.length ? "warning" : "success"} className="px-1.5 text-xs">
+            {missing.length ? "待完善" : "待发布"}
+          </StatusBadge>
+          {copyStatus === "queued" || copyStatus === "running" ? (
+            <StatusBadge tone="info" className="px-1.5 text-xs">文案生成中</StatusBadge>
+          ) : null}
+          {missing.length ? (
+            <ul className="flex flex-wrap gap-1">
+              {missing.slice(0, 3).map((label) => (
+                <li
+                  key={label}
+                  className="rounded border border-[var(--border-default)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]"
+                >
+                  {label}
+                </li>
+              ))}
+              {missing.length > 3 ? (
+                <li className="rounded border border-[var(--border-default)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-muted)]">
+                  +{missing.length - 3} 项
+                </li>
+              ) : null}
             </ul>
-            : <p className="garden-caption mt-2 text-[var(--garden-muted)]">基础内容已填写</p>}
-          <PlatformDraftCopyActions
-            draftId={product.platformProductId}
-            generation={product.content.copyGeneration}
-            hasAiCopy={product.content.title?.source === "ai_suggestion"
-              || product.content.description?.source === "ai_suggestion"}
-          />
-        </td>
-        <td className={rowCellClass}>
-          <p className="garden-caption leading-6">{category || "待选择"}</p>
-          {sourceCategory ? <p className="mt-1.5 garden-caption leading-5 text-[var(--garden-muted)]">来源：{sourceCategory.path.length ? sourceCategory.path.join(" > ") : sourceCategory.name}</p> : null}
-        </td>
-        <td className={`${rowCellClass} garden-caption tabular-nums`}>
-          <p className="whitespace-nowrap">{draftPrice(product.content)}</p>
-          <p className="mt-1.5 text-[var(--garden-muted)]">{draftInventory(product.content)} 件</p>
-        </td>
-        <td className={rowCellClass}><div className="flex items-center gap-2 whitespace-nowrap">
-          <Link href={editHref} className={buttonVariants({ variant: "outline", className: "text-xs" })}>完善草稿</Link>
-          <Button variant="primary" type="button" onClick={() => setShowPublish(true)} aria-haspopup="dialog" aria-expanded={showPublish} className="text-xs">发布</Button>
+          ) : null}
+        </div>
+        <StoreProgressSummary tasks={tasks} title={title} />
+      </td>
+      <td className={rowCellClass}>
+        <p className={`text-sm ${category ? "font-medium text-[var(--text-primary)]" : "text-[var(--text-muted)]"}`}>
+          {category || "待选择"}
+        </p>
+        {sourceCategory ? (
+          <p className="mt-1 line-clamp-1 text-xs text-[var(--text-muted)]">
+            来源：{sourceCategory.path.length ? sourceCategory.path.join(" > ") : sourceCategory.name}
+          </p>
+        ) : null}
+      </td>
+      <td className={`${rowCellClass} tabular-nums`}>
+        <p className="whitespace-nowrap text-sm font-semibold text-[var(--text-primary)]">{draftPrice(product.content)}</p>
+        <p className="mt-1 text-xs text-[var(--text-muted)]">{draftInventory(product.content)} 件</p>
+      </td>
+      <td className={rowCellClass}>
+        <div className="flex items-center gap-1 whitespace-nowrap">
+          <Link href={editHref} className={buttonVariants({ variant: "outline", size: "sm", className: "h-8 min-h-8 px-2 text-xs" })}>
+            完善草稿
+          </Link>
+          <Button
+            variant="primary"
+            size="sm"
+            type="button"
+            disabled={deleting}
+            onClick={() => setShowPublish(true)}
+            aria-haspopup="dialog"
+            aria-expanded={showPublish}
+            className="h-8 min-h-8 px-2 text-xs"
+          >
+            发布
+          </Button>
           <button
             type="button"
-            disabled={deletingProduct}
+            disabled={deleting}
             aria-label={`删除发布草稿 ${title}`}
-            onClick={async () => {
-              if (!window.confirm(`确定删除发布草稿“${title}”吗？`)) return;
-              setDeletingProduct(true);
-              setDeleteError("");
-              try {
-                await deleteFromPool(`/api/publishing/platform-products/${encodeURIComponent(product.platformProductId)}/delete`, { platform: product.platform });
-                onDeleteDraft();
-              } catch (error) {
-                setDeleteError(error instanceof Error ? error.message : "删除失败，请重试。");
-              } finally {
-                setDeletingProduct(false);
-              }
-            }}
-            className={buttonVariants({ variant: "outline", className: "text-xs text-[var(--garden-rose)] disabled:cursor-wait disabled:opacity-50" })}
-          >{deletingProduct ? "删除中" : "删除"}</button>
+            onClick={() => onDeleteDraft(title)}
+            className={buttonVariants({
+              variant: "ghost",
+              size: "sm",
+              className: "h-8 min-h-8 px-2 text-xs text-[var(--text-muted)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-text)] disabled:cursor-wait",
+            })}
+          >
+            删除
+          </button>
         </div>
-          {deleteError ? <p role="alert" className="mt-2 max-w-44 whitespace-normal text-xs leading-5 text-[var(--garden-rose)]">{deleteError}</p> : null}
-          {showPublish ? <PlatformProductPublishDialog platformDraftId={product.platformProductId} revisionId={product.revisionId ?? ""} title={title} stores={stores} onClose={() => setShowPublish(false)} /> : null}
-        </td>
-      </tr>
-    </>
+        {showPublish ? (
+          <PlatformProductPublishDialog
+            platformDraftId={product.platformProductId}
+            revisionId={product.revisionId ?? ""}
+            title={title}
+            stores={stores}
+            onClose={() => setShowPublish(false)}
+          />
+        ) : null}
+      </td>
+    </tr>
   );
 }
 
@@ -499,7 +980,28 @@ type StorePublicationResult = {
   attemptId?: string;
 };
 
-export function PlatformProductPublishDialog({ platformDraftId, revisionId, title, stores, onClose }: {
+export function PublicationResultBanner({ succeeded, attemptId }: { succeeded: number; attemptId?: string | undefined }) {
+  if (!succeeded) {
+    return (
+      <p role="alert" className="mt-4 rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3 text-sm text-[var(--status-warning-text)]">
+        未创建发布任务，请根据所选店铺的提示处理后重新发布。
+      </p>
+    );
+  }
+  return (
+    <p role="status" className="mt-4 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)] p-3 text-sm text-[var(--status-success-text)]">
+      已启动 {succeeded} 个发布任务。<Link href={attemptId ? `/publishing?attemptId=${encodeURIComponent(attemptId)}` : "/publishing"} className="ml-1 font-medium underline">查看进度</Link>
+    </p>
+  );
+}
+
+export function PlatformProductPublishDialog({
+  platformDraftId,
+  revisionId,
+  title,
+  stores,
+  onClose,
+}: {
   platformDraftId: string;
   revisionId: string;
   title: string;
@@ -514,7 +1016,18 @@ export function PlatformProductPublishDialog({ platformDraftId, revisionId, titl
   const [results, setResults] = useState<StorePublicationResult[]>([]);
   const [publishing, setPublishing] = useState(false);
   const [error, setError] = useState("");
+  const progress = usePublicationProgress(stage === "done");
+  const blocks = usePublicationBlocks([platformDraftId]);
   const succeeded = results.filter((item) => item.ok).length;
+  const selectableStoreIds = stores
+    .filter((store) => {
+      const storeDisconnected = Boolean(store.connectionStatus) && store.connectionStatus !== "connected";
+      const reason = blocks.reason(platformDraftId, store.storeId);
+      return !reason && blocks.ready && !storeDisconnected;
+    })
+    .map((store) => store.storeId);
+  const allSelected = selectableStoreIds.length > 0
+    && selectableStoreIds.every((id) => selectedStoreIds.includes(id));
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -523,7 +1036,7 @@ export function PlatformProductPublishDialog({ platformDraftId, revisionId, titl
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (publishing || !selectedStoreIds.length || stage === "done") return;
+    if (!blocks.ready || publishing || !selectedStoreIds.length || stage === "done") return;
     setPublishing(true);
     setError("");
     try {
@@ -537,7 +1050,7 @@ export function PlatformProductPublishDialog({ platformDraftId, revisionId, titl
           revisionId,
           idempotencyKey: idempotencyKey.current,
         }),
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.timeout(180_000),
       });
       const body = await response.json().catch(() => null) as {
         detail?: string;
@@ -545,71 +1058,205 @@ export function PlatformProductPublishDialog({ platformDraftId, revisionId, titl
         items?: StorePublicationResult[];
       } | null;
       if (!response.ok || !body?.items) {
-        setError(body?.detail || "发布页面打开失败，请重试。");
+        setError(body?.detail || "发布任务创建失败，请重试。");
         return;
       }
-      setResults(body.items);
+      let finalItems = body.items;
+      const needCheckIds = finalItems
+        .filter((item) => !item.ok && item.code === "preflight_required")
+        .map((item) => item.storeId);
+      if (needCheckIds.length) {
+        const checkedResponse = await fetch(`/api/publishing/platform-drafts/${encodeURIComponent(platformDraftId)}/preflight`, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({ storeIds: needCheckIds }),
+          signal: AbortSignal.timeout(180_000),
+        });
+        const checkedBody = await checkedResponse.json().catch(() => null) as {
+          items?: StorePublicationResult[];
+        } | null;
+        if (checkedResponse.ok && checkedBody?.items) {
+          const checkedByStore = new Map(checkedBody.items.map((item) => [item.storeId, item]));
+          const readyIds = checkedBody.items.filter((item) => item.ok).map((item) => item.storeId);
+          const retriedByStore = new Map<string, StorePublicationResult>();
+          if (readyIds.length) {
+            const retriedResponse = await fetch(`/api/publishing/platform-drafts/${encodeURIComponent(platformDraftId)}/publish`, {
+              method: "POST",
+              headers: { "content-type": "application/json", accept: "application/json" },
+              body: JSON.stringify({
+                storeIds: readyIds,
+                confirmed: true,
+                revisionId,
+                idempotencyKey: crypto.randomUUID(),
+              }),
+              signal: AbortSignal.timeout(180_000),
+            });
+            const retriedBody = await retriedResponse.json().catch(() => null) as {
+              items?: StorePublicationResult[];
+            } | null;
+            if (!retriedResponse.ok || !retriedBody?.items) {
+              throw new Error("Publication retry failed");
+            }
+            for (const item of retriedBody.items) retriedByStore.set(item.storeId, item);
+            if (readyIds.some((id) => !retriedByStore.has(id))) throw new Error("Incomplete publication result");
+          }
+          finalItems = finalItems.map((item) =>
+            retriedByStore.get(item.storeId) ?? checkedByStore.get(item.storeId) ?? item);
+        }
+      }
+      setResults(finalItems);
       setStage("done");
     } catch {
-      setError("请求中断，无法确认发布任务是否创建。请到发布调度台查看后再重试。");
+      setError("请求中断，无法确认发布任务是否创建。请到发布管理查看后再重试。");
     } finally {
       setPublishing(false);
     }
   }
 
-  return <dialog ref={dialogRef} aria-labelledby={titleId} className="garden-store-dialog" onClose={onClose} onCancel={(event) => { if (publishing) event.preventDefault(); }}>
-    <header className="flex items-start justify-between gap-4 border-b border-[var(--garden-border)] px-6 py-5">
-      <div className="min-w-0">
-        <h2 id={titleId} className="garden-heading text-3xl font-semibold">{stage === "select" ? "选择发布店铺" : "发布进度"}</h2>
-        <p className="mt-2 line-clamp-2 text-sm text-[var(--garden-muted)]">{title}</p>
-      </div>
-      <Button variant="outline" type="button" aria-label="关闭确认发布" disabled={publishing} onClick={() => dialogRef.current?.close()} className="shrink-0 px-3">×</Button>
-    </header>
-    <form onSubmit={submit} aria-busy={publishing} className="flex min-h-0 flex-col">
-      <div className="min-h-0 overflow-y-auto px-6 py-5">
-        <fieldset disabled={publishing || stage !== "select"} className="overflow-hidden rounded-xl border border-[var(--garden-border)]">
-          <legend className="sr-only">选择要发布的店铺</legend>
-          {stores.map((store) => {
-            const storeDisconnected = Boolean(store.connectionStatus) && store.connectionStatus !== "connected";
-            const result = results.find((item) => item.storeId === store.storeId);
-            return <label key={store.storeId} className="flex min-h-14 cursor-pointer items-start gap-3 border-t border-[var(--garden-border)] px-4 py-3 first:border-t-0 hover:bg-[var(--garden-cream)]/40">
-              <input
-                type="checkbox"
-                name="storeId"
-                value={store.storeId}
-                checked={selectedStoreIds.includes(store.storeId)}
-                onChange={(event) => setSelectedStoreIds((ids) => event.target.checked ? [...ids, store.storeId] : ids.filter((id) => id !== store.storeId))}
-                className={`${rowCheckboxClass} mt-0.5`}
-              />
-              <span className="min-w-0 flex-1">
-                <span className="block text-sm font-medium">{store.name}</span>
-                {result
-                  ? <span className="garden-caption mt-1 block text-[var(--garden-muted)]">{result.ok ? "正在打开平台页面并填表" : publicationFailureDetail(result)}</span>
-                  : storeDisconnected
-                  ? <span className="garden-caption mt-1 block text-[var(--garden-muted)]">店铺未连接，请先完成登录：<Link href="/stores" className="underline decoration-[var(--garden-border-strong)] underline-offset-2 hover:text-[var(--garden-rose)]">前往店铺管理</Link></span>
-                  : <span className="garden-caption mt-1 block text-[var(--garden-muted)]">可选择</span>}
-              </span>
-              {result ? <span className={`garden-caption shrink-0 rounded-full px-2.5 py-1 ${result.ok ? "bg-[var(--garden-leaf)]/25 text-[var(--garden-leaf-ink)]" : "bg-[var(--garden-lilac)] text-[var(--garden-muted)]"}`}>{result.ok ? "已启动" : "未启动"}</span> : null}
-            </label>;
-          })}
-          {!stores.length ? <p className="px-4 py-8 text-center text-sm text-[var(--garden-muted)]">当前平台还没有店铺，请先前往店铺管理添加。</p> : null}
-        </fieldset>
-        {results.some((item) => !item.ok && item.code === "draft_not_ready") ? <Link
-          href={`/publishing/drafts/${encodeURIComponent(platformDraftId)}`}
-          className="mt-3 inline-block text-sm underline"
-        >完善草稿并确认待确认项</Link> : null}
-        {stage === "done" ? <p role="status" className="mt-4 rounded-xl bg-[var(--garden-leaf)]/25 p-3 text-sm text-[var(--garden-leaf-ink)]">已启动 {succeeded} 个发布任务。<Link href="/publishing" className="underline">查看进度</Link></p> : null}
-        {error ? <p role="alert" className="mt-4 rounded-xl bg-[var(--garden-cream)] p-3 text-sm text-[var(--garden-plum)]">{error}</p> : null}
-      </div>
-      <footer className="flex items-center justify-between gap-3 border-t border-[var(--garden-border)] px-6 py-4">
-        <p role="status" className="garden-caption text-[var(--garden-muted)]">{stage === "done" ? `已启动 ${succeeded} 家，未启动 ${results.length - succeeded} 家` : `已选择 ${selectedStoreIds.length} 家店铺`}</p>
-        <div className="flex gap-2">
-          <Button variant="outline" type="button" disabled={publishing} onClick={() => dialogRef.current?.close()}>{stage === "done" ? "完成" : "取消"}</Button>
-          {stage !== "done" ? <Button variant="primary" type="submit" disabled={publishing || !selectedStoreIds.length || !revisionId}>{publishing ? "正在打开…" : "进入发布页面"}</Button> : null}
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      className="garden-store-dialog"
+      onClose={onClose}
+      onCancel={(event) => { if (publishing) event.preventDefault(); }}
+    >
+      <header className="flex items-start justify-between gap-4 border-b border-[var(--border-default)] px-6 py-4">
+        <div className="min-w-0">
+          <h2 id={titleId} className="text-lg font-semibold tracking-tight text-[var(--text-primary)]">
+            {stage === "select" ? "选择发布店铺" : "发布进度"}
+          </h2>
+          <p className="mt-1 line-clamp-2 text-xs text-[var(--text-muted)]">{title}</p>
         </div>
-      </footer>
-    </form>
-  </dialog>;
+        <Button
+          variant="ghost"
+          size="sm"
+          type="button"
+          aria-label="关闭确认发布"
+          disabled={publishing}
+          onClick={() => dialogRef.current?.close()}
+          className="h-8 min-h-8 shrink-0 px-2.5"
+        >
+          ×
+        </Button>
+      </header>
+      <form onSubmit={submit} aria-busy={publishing} className="flex min-h-0 flex-col">
+        <div className="min-h-0 overflow-y-auto px-6 py-5">
+          {stage === "select" ? <p className="mb-3 text-xs text-[var(--text-secondary)]">SHEIN API 店铺确认后会自动上传并提交审核，无需再次确认。</p> : null}
+          {blocks.failed ? <button type="button" onClick={blocks.retry} className="mb-2 text-sm text-red-700 underline">店铺状态读取失败，点击重试</button> : null}
+          <fieldset disabled={publishing} className="overflow-hidden rounded-xl border border-[var(--border-default)]">
+            <legend className="sr-only">选择要发布的店铺</legend>
+            {stage === "select" && stores.length > 0 ? (
+              <label className={`flex items-center gap-3 bg-[var(--bg-subtle)] px-4 py-2 text-xs font-medium text-[var(--text-primary)] ${selectableStoreIds.length ? "cursor-pointer" : "cursor-not-allowed text-[var(--text-muted)]"}`}>
+                <input
+                  type="checkbox"
+                  aria-label="全选可选店铺"
+                  disabled={!selectableStoreIds.length}
+                  checked={allSelected}
+                  onChange={() => setSelectedStoreIds(allSelected ? [] : selectableStoreIds)}
+                  className={checkboxControlClass}
+                />
+                <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                  <span>{allSelected ? "取消全选" : "全选"}</span>
+                  <span className="text-[var(--text-muted)]">
+                    {blocks.ready ? `可选 ${selectableStoreIds.length} / ${stores.length} 家` : "正在查询…"}
+                  </span>
+                </span>
+              </label>
+            ) : null}
+            {stores.map((store) => {
+              const storeDisconnected = Boolean(store.connectionStatus) && store.connectionStatus !== "connected";
+              const reason = blocks.reason(platformDraftId, store.storeId);
+              const disabled = !!reason || !blocks.ready || storeDisconnected;
+              const result = results.find((item) => item.storeId === store.storeId);
+              if (stage === "done" && !result) return null;
+              const task = result?.attemptId ? progress.find((entry) => entry.attemptId === result.attemptId) : undefined;
+              const Row = stage === "done" ? "div" : "label";
+              return (
+                <Row
+                  key={store.storeId}
+                  className={`flex items-center gap-3 border-t border-[var(--border-cell)] px-4 py-2.5 ${stage === "done" ? "first:border-t-0" : disabled ? "cursor-not-allowed bg-[var(--bg-subtle)] text-[var(--text-muted)]" : "cursor-pointer hover:bg-[var(--bg-subtle)]"}`}
+                >
+                  {stage === "select" ? <input
+                    type="checkbox"
+                    name="storeId"
+                    disabled={disabled}
+                    value={store.storeId}
+                    checked={selectedStoreIds.includes(store.storeId)}
+                    onChange={(event) => setSelectedStoreIds((ids) => event.target.checked
+                      ? [...ids, store.storeId]
+                      : ids.filter((id) => id !== store.storeId))}
+                    className={`${checkboxControlClass} mt-0.5`}
+                  /> : null}
+                  <span className={stage === "select" ? "flex min-w-0 flex-1 items-center justify-between gap-2" : "min-w-0 flex-1"}>
+                    <span className="block text-sm font-medium">{store.name}</span>
+                    {task ? (
+                      <Link href={`/publishing?attemptId=${encodeURIComponent(task.attemptId)}`} className="block">
+                        <PublicationProgress task={task} detail />
+                        <span className="text-xs underline">查看步骤与处理任务 →</span>
+                      </Link>
+                    ) : result ? (
+                      <span className="mt-0.5 block text-xs text-[var(--text-muted)]">
+                        {result.ok ? "已加入发布队列，请在发布任务中查看进度" : publicationFailureDetail(result)}
+                      </span>
+                    ) : reason ? <span className="text-xs">{reason} · 不可重复发布</span> : storeDisconnected ? (
+                      <span className="mt-0.5 block text-xs text-[var(--status-warning-text)]">
+                        店铺未连接，请先完成 API 授权或登录。<Link href="/stores" className="font-medium underline underline-offset-2 hover:text-[var(--accent-brand)]">前往店铺管理</Link>
+                      </span>
+                    ) : (
+                      <span className="mt-0.5 block text-xs text-[var(--text-muted)]">{blocks.ready ? "可选择" : blocks.failed ? "状态未知" : "正在查询…"}</span>
+                    )}
+                  </span>
+                  {result ? (
+                    <StatusBadge tone={result.ok && task?.group !== "failed" ? "success" : "warning"} className="shrink-0 text-xs">
+                      {!result.ok ? "未启动" : task?.group === "failed" ? "失败" : task?.group === "completed" ? "已完成" : "已启动"}
+                    </StatusBadge>
+                  ) : null}
+                </Row>
+              );
+            })}
+            {!stores.length ? (
+              <p className="px-4 py-8 text-center text-sm text-[var(--text-muted)]">
+                当前平台还没有店铺，请先前往店铺管理添加。
+              </p>
+            ) : null}
+          </fieldset>
+          {results.some((item) => !item.ok && item.code === "draft_not_ready") ? (
+            <Link
+              href={`/publishing/drafts/${encodeURIComponent(platformDraftId)}`}
+              className="mt-3 inline-block text-xs font-medium text-[var(--accent-brand)] hover:underline"
+            >
+              打开草稿，处理待确认项 →
+            </Link>
+          ) : null}
+          {stage === "done" && !results.some((result) => progress.some((task) => task.attemptId === result.attemptId && task.group === "failed"))
+            ? <PublicationResultBanner succeeded={succeeded} attemptId={results.find((item) => item.ok)?.attemptId} /> : null}
+          {error ? (
+            <p role="alert" className="mt-4 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-3 text-sm text-[var(--status-danger-text)]">
+              {error}
+            </p>
+          ) : null}
+        </div>
+        <footer className="flex items-center justify-between gap-3 border-t border-[var(--border-default)] px-6 py-3.5">
+          <p role="status" className="text-xs text-[var(--text-muted)]">
+            {stage === "done"
+              ? `已启动 ${succeeded} 家，未启动 ${results.length - succeeded} 家`
+              : `已选择 ${selectedStoreIds.length} 家店铺`}
+          </p>
+          <div className="flex gap-2">
+            <Button variant="outline" size="sm" type="button" disabled={publishing} onClick={() => dialogRef.current?.close()}>
+              {stage === "done" ? "完成" : "取消"}
+            </Button>
+            {stage !== "done" ? (
+              <Button variant="primary" size="sm" type="submit" disabled={publishing || !selectedStoreIds.length || !revisionId}>
+                {publishing ? "正在创建…" : "确认创建发布任务"}
+              </Button>
+            ) : null}
+          </div>
+        </footer>
+      </form>
+    </dialog>
+  );
 }
 
 async function deleteFromPool(url: string, values: Record<string, string>): Promise<void> {
@@ -652,161 +1299,40 @@ function claimTime(value?: string): string {
   return `${part("month")}-${part("day")} ${part("hour")}:${part("minute")}`;
 }
 
-const rowCellClass = "px-3 py-4 text-xs";
-const rowCheckboxClass = "size-4 accent-[var(--garden-rose)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--garden-rose)]";
-const rowActionClass = "garden-caption font-medium text-[var(--garden-rose)] hover:text-[var(--garden-rose-hover)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--garden-rose)]";
-
-export function PlatformProductEditor({ product, selectedPlatform }: { product: PlatformProduct; stores: Store[]; selectedPlatform: string }) {
-  const skus = product.content.skus ?? [];
-  const sourceProduct = product.sourceProduct;
-  const imageRef = sourceProduct?.resources.find((resource) => resource.kind === "image" && resource.role === "main")?.resourceRef
-    ?? sourceProduct?.resources.find((resource) => resource.kind === "image")?.resourceRef
-    ?? product.content.media?.[0]?.sourceAssetRef;
-  const sourceTitle = sourceProduct?.title.text || product.content.sourceTitle || "未提供来源标题";
-  const imageCount = sourceProduct?.resources.filter((resource) => resource.kind === "image").length;
-  const videoCount = sourceProduct?.resources.filter((resource) => resource.kind === "video").length;
-
-  return (
-    <article className="min-w-0 p-5 sm:p-6 lg:p-8">
-      <header className="flex flex-col gap-4 border-b border-[#e2cfd0] pb-5 sm:flex-row sm:items-start">
-        {imageRef ? <ProductImage src={assetUrl(product.sourceProductId, imageRef)} alt={sourceTitle} large /> : <ImagePlaceholder large />}
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="rounded-full bg-[#b9d59f] px-2.5 py-1 text-xs font-semibold text-[#244332]">已领取</span>
-            <span className="font-mono text-xs text-[#835c71]">当前修订 v{product.version}</span>
-          </div>
-          <h3 className="mt-3 text-lg font-semibold leading-6">{product.content.title?.value || sourceTitle}</h3>
-          <p className="mt-1 line-clamp-2 text-xs leading-5 text-[#835c71]">来源标题：{sourceTitle}</p>
-          <p className="mt-2 font-mono text-[11px] text-[#835c71]">{platformLabel(product.platform)} / {product.sourceProductId}</p>
-        </div>
-      </header>
-
-      <form action={`/api/publishing/platform-products/${encodeURIComponent(product.platformProductId)}/revisions`} method="post" className="pt-6">
-        <input type="hidden" name="returnPlatform" value={selectedPlatform} />
-        {sourceProduct ? <section aria-labelledby="source-product-overview" className="border-b border-[#e2cfd0] pb-6">
-          <div className="flex flex-wrap items-baseline justify-between gap-3">
-            <div>
-              <p className="text-xs font-medium text-[#c24b61]">来源商品</p>
-              <h4 id="source-product-overview" className="mt-1 text-base font-semibold">商品原始信息</h4>
-            </div>
-            <span className="text-xs text-[#835c71]">只读，不会随平台编辑而改变</span>
-          </div>
-          <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
-            <SourceInfo label="采购参考价" value={sourceProduct.purchasePrice ? formatMoney(sourceProduct.purchasePrice.money.amount, sourceProduct.purchasePrice.money.currency) : "暂未获得可靠价格"} />
-            <SourceInfo label="来源类目" value={sourceProduct.source.sourceCategory?.path.join(" / ") ?? "未识别"} />
-            <SourceInfo label="可售规格" value={`${skus.length} 个组合`} />
-            <SourceInfo label="本地素材" value={`${imageCount ?? 0} 张图片，${videoCount ?? 0} 个视频`} />
-          </dl>
-        </section> : null}
-
-        <PurchasableSkuSelector sourceProduct={sourceProduct} skus={skus} />
-
-        <fieldset>
-          <legend className="text-base font-semibold">商品内容</legend>
-          <p className="mt-1 text-xs leading-5 text-[#835c71]">这些内容可复用于当前平台的多个店铺。</p>
-          <label className={labelClass}>
-            英文标题
-            <input name="title" defaultValue={product.content.title?.value ?? ""} required className={inputClass} />
-          </label>
-          <label className={labelClass}>
-            英文描述
-            <textarea name="description" defaultValue={product.content.description?.value ?? ""} rows={5} className={`${inputClass} resize-y leading-6`} />
-          </label>
-        </fieldset>
-
-        <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-[#e2cfd0] pt-5">
-          <p className="text-xs text-[#835c71]">保存将创建新的不可变修订。</p>
-          <button className={primaryButtonClass}>保存商品内容</button>
-        </div>
-      </form>
-
-    </article>
-  );
-}
-
-function PurchasableSkuSelector({
-  sourceProduct,
-  skus,
-}: {
-  sourceProduct: PlatformProduct["sourceProduct"];
-  skus: NonNullable<PlatformProduct["content"]["skus"]>;
-}) {
-  const sourceSkuById = new Map(sourceProduct?.variants.skus.map((sku) => [sku.sourceSkuId, sku]) ?? []);
-  const axisByCode = new Map(sourceProduct?.variants.axes.map((axis) => [axis.code, axis]) ?? []);
-  const [enabledSkuIds, setEnabledSkuIds] = useState(() => new Set(skus.filter((sku) => sku.enabled !== false).map((sku) => sku.sourceSkuId)));
-
-  return <fieldset className="mb-6 border-b border-[#e2cfd0] pb-6">
-    <legend className="text-base font-semibold">可采购规格</legend>
-    <p className="mt-1 text-xs leading-5 text-[#835c71]">选择要保留到发布草稿的实际规格组合。来源商品数据保持只读。</p>
-    {skus.length ? <div className="mt-4 grid gap-2 sm:grid-cols-2">
-      {skus.map((sku) => {
-        const sourceSku = sourceSkuById.get(sku.sourceSkuId);
-        const selectionLabel = sourceSku?.selections.map((selection) => {
-          const axis = axisByCode.get(selection.axisCode);
-          const value = axis?.values.find((item) => item.valueId === selection.valueId);
-          return value?.label ?? selection.valueId;
-        }).join(" / ") || sku.sourceSkuId;
-        return <label key={sku.sourceSkuId} className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 transition-colors ${
-          enabledSkuIds.has(sku.sourceSkuId) ? "border-[#c24b61]/45 bg-[#fff0e7]" : "border-[#e2cfd0] bg-[#fffaf7] hover:border-[#cbaeb5]"
-        }`}>
-          <input type="hidden" name="skuSourceId" value={sku.sourceSkuId} />
-          <input type="checkbox" name="enabledSkuId" value={sku.sourceSkuId} checked={enabledSkuIds.has(sku.sourceSkuId)} onChange={(event) => {
-            const enabled = event.currentTarget.checked;
-            setEnabledSkuIds((current) => {
-              const next = new Set(current);
-              if (enabled) next.add(sku.sourceSkuId);
-              else next.delete(sku.sourceSkuId);
-              return next;
-            });
-          }} className="mt-0.5 size-4 shrink-0 accent-[#c24b61]" />
-          <span className="min-w-0 flex-1">
-            <span className="block text-sm font-semibold text-[#351b35]">{selectionLabel}</span>
-            <span className="mt-1 block font-mono text-[10px] text-[#835c71]">{sku.sourceSkuId}</span>
-            <span className="sr-only">{sku.sourceSkuId} 平台规格名</span>
-            <input name="skuName" defaultValue={sku.name ?? ""} placeholder="平台规格名（可选）" className={`${inputClass} mt-3`} />
-          </span>
-        </label>;
-      })}
-    </div> : <p className="mt-4 rounded-xl bg-[#fff0e7] px-4 py-3 text-sm text-[#835c71]">这个商品没有可选择的 SKU。</p>}
-  </fieldset>;
-}
-
-function SourceInfo({ label, value }: { label: string; value: string }) {
-  return <div className="rounded-xl bg-[#fff0e7] px-3 py-3">
-    <dt className="text-xs text-[#835c71]">{label}</dt>
-    <dd className="mt-1 break-words text-sm font-medium text-[#351b35]">{value}</dd>
-  </div>;
-}
+const rowCellClass = "px-3.5 py-2.5 text-xs";
+const rowSourceLinkClass = "font-medium text-[var(--accent-brand)] hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--border-focus)]";
 
 function ImagePlaceholder({ compact = false, large = false }: { compact?: boolean; large?: boolean }) {
-  const size = compact ? "size-12" : large ? "size-24" : "size-14";
-  return <span aria-label="暂无商品图" className={`grid ${size} shrink-0 place-items-center rounded-lg border border-dashed border-[var(--garden-border-strong)] bg-[var(--garden-surface)] text-[10px] text-[var(--garden-muted)]`}>暂无图</span>;
+  const size = compact ? "size-11" : large ? "size-20" : "size-14";
+  return (
+    <span
+      aria-label="暂无商品图"
+      className={`grid ${size} shrink-0 place-items-center rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[11px] text-[var(--text-subtle)]`}
+    >
+      暂无图
+    </span>
+  );
 }
 
 function ProductImage({ src, alt, compact = false, large = false }: { src: string; alt: string; compact?: boolean; large?: boolean }) {
   const [failed, setFailed] = useState(false);
   if (failed) return <ImagePlaceholder compact={compact} large={large} />;
-  const size = compact ? "size-12" : large ? "size-24" : "size-14";
-  return <img src={src} alt={alt} onError={() => setFailed(true)} className={`${size} shrink-0 rounded-lg border border-[var(--garden-border)] object-cover`} />;
+  const size = compact ? "size-11" : large ? "size-20" : "size-14";
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={src}
+      alt={alt}
+      onError={() => setFailed(true)}
+      className={`${size} shrink-0 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] object-cover`}
+    />
+  );
 }
 
 function assetUrl(sourceProductId: string, resourceRef: string) {
   return `/api/collection/shared-products/${encodeURIComponent(sourceProductId)}/assets?ref=${encodeURIComponent(resourceRef)}`;
 }
 
-const inputClass = "mt-2 block min-h-10 w-full rounded-xl border border-[var(--garden-border-strong)] bg-[var(--garden-surface)] px-3 py-2.5 font-sans text-sm text-[var(--garden-plum)] outline-none placeholder:text-[var(--garden-muted)] focus:border-[var(--garden-rose)] focus:ring-2 focus:ring-[var(--garden-rose)]/20";
-const searchInputClass = "block min-h-10 w-full rounded-xl border border-[var(--garden-border-strong)] bg-[var(--garden-surface)] px-3 py-2.5 font-sans text-sm text-[var(--garden-plum)] outline-none placeholder:text-[var(--garden-muted)] focus:border-[var(--garden-rose)] focus:ring-2 focus:ring-[var(--garden-rose)]/20";
-const labelClass = "mt-5 block text-xs font-medium text-[#5d3a5a]";
-const primaryButtonClass = "whitespace-nowrap rounded-full bg-[#c24b61] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#a93750] active:translate-y-px disabled:cursor-not-allowed disabled:opacity-40";
-
 function platformLabel(platform: string) {
   return platform === "shein-us-marketplace" ? "SHEIN US Marketplace" : platform;
-}
-
-function formatMoney(amount: string, currency: string) {
-  return new Intl.NumberFormat("zh-CN", {
-    style: "currency",
-    currency,
-    maximumFractionDigits: 2,
-  }).format(Number(amount));
 }

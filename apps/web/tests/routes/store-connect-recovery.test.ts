@@ -1,11 +1,17 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const publishingServiceFetch = vi.hoisted(() => vi.fn());
+const storeServiceFetch = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/publishing-service-client", () => ({ publishingServiceFetch }));
+vi.mock("@/lib/store-service-client", () => ({ storeServiceFetch }));
 
+import { POST as createStore } from "../../src/app/api/publishing/stores/route.js";
 import { POST as connectStore } from "../../src/app/api/publishing/stores/[storeId]/connect/route.js";
 
-beforeEach(() => publishingServiceFetch.mockReset());
+beforeEach(() => {
+  publishingServiceFetch.mockReset();
+  storeServiceFetch.mockReset();
+});
 
 /**
  * 重新登录只负责启动或复用店铺服务的恢复流程：页面文案不再要求运营人员登录后再
@@ -69,6 +75,48 @@ describe("store connection recovery route", () => {
     const location = decodeURIComponent((await connect()).headers.get("location")!.replaceAll("+", " "));
     expect(location).toContain("代理");
     expect(location).not.toContain("The store proxy is unavailable.");
+  });
+
+  test("handles /stores creation in Ziniao mode cleanly without fake login completion or losing created store", async () => {
+    // 紫鸟模式下未选外部店铺：先创建店铺并提示绑定，不发起必败的 /connect。
+    publishingServiceFetch.mockResolvedValueOnce(new Response(JSON.stringify({ storeId: "store-zn-1" }), { status: 201 }));
+    const unboundForm = new FormData();
+    unboundForm.set("name", "紫鸟女鞋新店");
+    unboundForm.set("platform", "shein-us-marketplace");
+    unboundForm.set("platformStoreId", "GS90001");
+    unboundForm.set("activeProvider", "ziniao");
+    const unboundResp = await createStore(new Request("http://web.local/api/publishing/stores?returnTo=/stores", {
+      method: "POST",
+      body: unboundForm,
+    }));
+    expect(publishingServiceFetch).toHaveBeenCalledTimes(1);
+    const unboundLocation = decodeURIComponent(unboundResp.headers.get("location")!.replaceAll("+", " "));
+    expect(unboundLocation).toContain("绑定紫鸟店铺后再点击");
+
+    // 紫鸟模式下已选外部店铺：创建后先绑定紫鸟，再发起异步恢复并提示“等待登录”而非“已完成登录校验”。
+    publishingServiceFetch.mockReset();
+    publishingServiceFetch
+      .mockResolvedValueOnce(new Response(JSON.stringify({ storeId: "store-zn-2" }), { status: 201 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ status: "waiting_login" }), { status: 202 }));
+    storeServiceFetch.mockResolvedValueOnce(new Response("{}", { status: 200 }));
+    const boundForm = new FormData();
+    boundForm.set("name", "紫鸟女鞋二店");
+    boundForm.set("platform", "shein-us-marketplace");
+    boundForm.set("platformStoreId", "GS90002");
+    boundForm.set("activeProvider", "ziniao");
+    boundForm.set("externalStoreId", "zn-2");
+    const boundResp = await createStore(new Request("http://web.local/api/publishing/stores?returnTo=/stores", {
+      method: "POST",
+      body: boundForm,
+    }));
+    expect(storeServiceFetch).toHaveBeenCalledWith(
+      "/v1/stores/store-zn-2/browser-bindings/ziniao",
+      expect.objectContaining({ method: "PUT", body: JSON.stringify({ externalStoreId: "zn-2" }) }),
+    );
+    expect(publishingServiceFetch).toHaveBeenCalledTimes(2);
+    const boundLocation = decodeURIComponent(boundResp.headers.get("location")!.replaceAll("+", " "));
+    expect(boundLocation).toContain("请在打开的专属窗口完成登录");
+    expect(boundLocation).not.toContain("已完成登录校验");
   });
 });
 

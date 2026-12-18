@@ -1,7 +1,6 @@
 "use client";
 
-import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 export type DraftCopyGeneration = {
   status: "queued" | "running" | "pending_confirmation" | "confirmed" | "failed" | "stale";
@@ -12,21 +11,60 @@ export type DraftCopyGeneration = {
 
 /**
  * AI 文案的状态与动作。生成中和生成失败都不阻断发布，所以这里只做状态说明；
- * 只有已经落地的 AI 文案需要运营人员确认或改写后才能发布。
+ * 生成中时自动轮询草稿状态并在落地后刷新页面，确认或重新生成后也会刷新页面带回最新英文文案。
  */
 export function PlatformDraftCopyActions({
   draftId,
   generation,
   hasAiCopy,
+  allowGenerateWhenEmpty = false,
+  compact = false,
 }: {
   draftId: string;
   generation: DraftCopyGeneration | undefined;
   hasAiCopy: boolean;
+  allowGenerateWhenEmpty?: boolean;
+  compact?: boolean;
 }) {
-  const router = useRouter();
+  const [overrideGeneration, setOverrideGeneration] = useState<DraftCopyGeneration | undefined>(undefined);
   const [pending, setPending] = useState<"confirm" | "regenerate" | undefined>();
   const [error, setError] = useState("");
-  if (!generation) return null;
+  const activeGeneration = overrideGeneration ?? generation;
+
+  useEffect(() => {
+    const status = activeGeneration?.status;
+    if (status !== "queued" && status !== "running") return;
+    let cancelled = false;
+    let attempts = 0;
+    const poll = async () => {
+      if (cancelled || attempts >= 40) return;
+      attempts += 1;
+      try {
+        const response = await fetch(
+          `/api/publishing/platform-drafts/${encodeURIComponent(draftId)}`,
+          { signal: AbortSignal.timeout(10_000) },
+        );
+        if (!response.ok || cancelled) return;
+        const body = await response.json() as {
+          copyGeneration?: DraftCopyGeneration;
+          content?: { copyGeneration?: DraftCopyGeneration };
+        };
+        const latest = body.copyGeneration ?? body.content?.copyGeneration;
+        if (latest && latest.status !== "queued" && latest.status !== "running") {
+          window.location.reload();
+        }
+      } catch {
+        // 忽略单次轮询失败，下个周期继续查。
+      }
+    };
+    const interval = setInterval(() => void poll(), 1_500);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [activeGeneration?.status, draftId]);
+
+  if (!activeGeneration && !allowGenerateWhenEmpty) return null;
 
   async function run(action: "confirm" | "regenerate") {
     setPending(action);
@@ -41,7 +79,11 @@ export function PlatformDraftCopyActions({
         setError(body.detail ?? "操作失败，请稍后重试。");
         return;
       }
-      router.refresh();
+      if (action === "regenerate") {
+        setOverrideGeneration({ status: "queued" });
+        return;
+      }
+      window.location.reload();
     } catch {
       setError("请求中断，请稍后重试。");
     } finally {
@@ -49,43 +91,85 @@ export function PlatformDraftCopyActions({
     }
   }
 
-  return (
-    <div className="mt-2 space-y-2">
-      <p className={`garden-caption inline-flex rounded-full px-2.5 py-1 ${chipClass(generation.status)}`}>
-        {statusLabel(generation.status)}
-      </p>
-      {generation.status === "pending_confirmation" ? (
-        <p className="garden-caption text-[var(--garden-muted)]">
-          AI 生成，待确认：确认或自己改写后才能发布。
-        </p>
-      ) : null}
-      {generation.status === "failed" ? (
-        <p className="garden-caption text-[var(--garden-muted)]">
-          生成失败（{generation.reason ?? "未知原因"}），草稿仍可人工填写。
-        </p>
-      ) : null}
-      {generation.status === "stale" ? (
-        <p className="garden-caption text-[var(--garden-muted)]">这份候选已经过期，没有覆盖当前内容。</p>
-      ) : null}
-      <div className="flex flex-wrap gap-2">
-        {hasAiCopy && generation.status === "pending_confirmation" ? (
+  if (compact) {
+    return (
+      <div className="inline-flex flex-wrap items-center gap-1.5">
+        {activeGeneration ? (
+          <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium ${chipClass(activeGeneration.status)}`}>
+            {activeGeneration.status === "failed"
+              ? `文案生成失败（${formatFailureReason(activeGeneration.reason)}）`
+              : statusLabel(activeGeneration.status)}
+          </span>
+        ) : null}
+        {hasAiCopy && activeGeneration?.status === "pending_confirmation" ? (
           <button
             type="button"
             disabled={Boolean(pending)}
             onClick={() => void run("confirm")}
-            className="garden-caption rounded-full border border-[var(--garden-border-strong)] px-3 py-1 text-[var(--garden-plum)] disabled:opacity-50"
+            className="inline-flex h-7 items-center rounded-md border border-[var(--accent-brand)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--accent-brand)] transition-colors hover:bg-[var(--accent-brand-soft)] disabled:opacity-50"
           >{pending === "confirm" ? "正在确认…" : "确认 AI 文案"}</button>
         ) : null}
         <button
           type="button"
           disabled={Boolean(pending)}
           onClick={() => void run("regenerate")}
-          className="garden-caption rounded-full border border-[var(--garden-border-strong)] px-3 py-1 text-[var(--garden-muted)] disabled:opacity-50"
-        >{pending === "regenerate" ? "正在排队…" : "重新生成标题和描述"}</button>
+          className="inline-flex h-7 items-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-50"
+        >{pending === "regenerate" ? "正在排队…" : activeGeneration ? "重新生成标题和描述" : "生成英文标题和描述"}</button>
+        {error ? <span role="alert" className="text-xs text-[var(--status-danger-text)]">{error}</span> : null}
       </div>
-      {error ? <p role="alert" className="garden-caption text-[var(--garden-rose)]">{error}</p> : null}
+    );
+  }
+
+  return (
+    <div className="mt-2 space-y-2">
+      {activeGeneration ? (
+        <p className={`inline-flex rounded-full border px-2.5 py-0.5 text-xs font-medium ${chipClass(activeGeneration.status)}`}>
+          {statusLabel(activeGeneration.status)}
+        </p>
+      ) : null}
+      {activeGeneration?.status === "pending_confirmation" ? (
+        <p className="text-xs text-[var(--text-muted)]">
+          AI 生成，待确认：确认或自己改写后才能发布。
+        </p>
+      ) : null}
+      {activeGeneration?.status === "failed" ? (
+        <p className="text-xs text-[var(--text-muted)]">
+          生成失败（{formatFailureReason(activeGeneration.reason)}），草稿仍可人工填写。
+        </p>
+      ) : null}
+      {activeGeneration?.status === "stale" ? (
+        <p className="text-xs text-[var(--text-muted)]">这份候选已经过期，没有覆盖当前内容。</p>
+      ) : null}
+      <div className="flex flex-wrap gap-2">
+        {hasAiCopy && activeGeneration?.status === "pending_confirmation" ? (
+          <button
+            type="button"
+            disabled={Boolean(pending)}
+            onClick={() => void run("confirm")}
+            className="inline-flex h-8 items-center rounded-md border border-[var(--accent-brand)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--accent-brand)] transition-colors hover:bg-[var(--accent-brand-soft)] disabled:opacity-50"
+          >{pending === "confirm" ? "正在确认…" : "确认 AI 文案"}</button>
+        ) : null}
+        <button
+          type="button"
+          disabled={Boolean(pending)}
+          onClick={() => void run("regenerate")}
+          className="inline-flex h-8 items-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-50"
+        >{pending === "regenerate" ? "正在排队…" : activeGeneration ? "重新生成标题和描述" : "生成英文标题和描述"}</button>
+      </div>
+      {error ? <p role="alert" className="text-xs text-[var(--status-danger-text)]">{error}</p> : null}
     </div>
   );
+}
+
+function formatFailureReason(reason: string | undefined): string {
+  const labels: Record<string, string> = {
+    draft_copy_ai_unavailable: "未配置文案 AI 密钥",
+    provider_unauthorized: "AI 密钥鉴权失败",
+    timeout: "模型响应超时",
+    title_too_long: "生成标题超过 150 字符",
+  };
+  if (!reason) return "未知原因";
+  return labels[reason] ?? reason;
 }
 
 function statusLabel(status: DraftCopyGeneration["status"]) {
@@ -101,8 +185,14 @@ function statusLabel(status: DraftCopyGeneration["status"]) {
 }
 
 function chipClass(status: DraftCopyGeneration["status"]) {
-  if (status === "pending_confirmation") return "bg-[var(--garden-lilac)] text-[var(--garden-plum)]";
-  if (status === "failed") return "bg-[var(--garden-cream)] text-[var(--garden-plum)]";
-  if (status === "confirmed") return "bg-[var(--garden-leaf)]/25 text-[var(--garden-leaf-ink)]";
-  return "border border-[var(--garden-border)] text-[var(--garden-muted)]";
+  if (status === "pending_confirmation") {
+    return "border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-text)]";
+  }
+  if (status === "failed") {
+    return "border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]";
+  }
+  if (status === "confirmed") {
+    return "border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success-text)]";
+  }
+  return "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--text-muted)]";
 }

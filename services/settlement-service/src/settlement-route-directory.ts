@@ -3,6 +3,10 @@ export const settlementRoutes = [
   ["importOfficialOrders", "POST", "/v1/imports/official-orders"],
   ["importForwarderLedger", "POST", "/v1/imports/forwarder-ledger"],
   ["getOrderProfitReport", "GET", "/v1/order-profits"],
+  ["listOrderSyncStatuses", "GET", "/v1/order-sync-statuses"],
+  ["listOrderSyncRuns", "GET", "/v1/order-sync-runs"],
+  ["createOrderSyncRun", "POST", "/v1/order-sync-runs"],
+  ["listReturns", "GET", "/v1/returns"],
 ] as const;
 
 export type SettlementRouteId = (typeof settlementRoutes)[number][0];

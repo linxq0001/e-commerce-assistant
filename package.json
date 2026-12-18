@@ -14,7 +14,7 @@
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "start": "node scripts/start.mjs",
-    "build": "npm run build --workspace @commerce/collection-service && npm run build --workspace @commerce/selection-service && npm run build --workspace @commerce/store-service && npm run build --workspace @commerce/publishing-service && npm run build --workspace @commerce/settlement-service && npm run build --workspace @commerce/maintenance-service && npm run build --workspace @commerce/web",
+    "build": "npm run build --workspace @commerce/collection-service && npm run build --workspace @commerce/selection-service && npm run build --workspace @commerce/store-service && npm run build --workspace @commerce/publishing-service && npm run build --workspace @commerce/settlement-service && npm run build --workspace @commerce/maintenance-service && npm run build --workspace @commerce/logistics-service && npm run build --workspace @commerce/web",
     "lint": "eslint .",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -25,8 +25,7 @@
     "migrate:store": "npm run migrate --workspace @commerce/store-service",
     "migrate:settlement": "npm run migrate --workspace @commerce/settlement-service",
     "migrate:maintenance": "npm run migrate --workspace @commerce/maintenance-service",
-    "migrate:sqlite-to-postgres": "npm run migrate:collection && npm run migrate:selection && npm run migrate:publishing && npm run migrate:store && npm run migrate:maintenance && node scripts/migrate-sqlite-to-postgres.mjs",
-    "migrate:store-profiles": "npm run migrate:from-publishing --workspace @commerce/store-service"
+    "migrate:logistics": "npm run migrate --workspace @commerce/logistics-service"
   },
   "devDependencies": {
     "@types/node": "24.13.3",

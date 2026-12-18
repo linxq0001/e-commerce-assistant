@@ -61,7 +61,9 @@ export interface ProductSelectionEvaluation {
     minimumCompetitorMargin: number;
     targetGrossMargin: number;
     discountRate: number;
+    effectiveDiscountRate: number;
     marketingDiscountRate: number;
+    ppCodeInternationalFreightCnyPerKg: number;
   };
   calculations: {
     purchaseLimitCny: number;
@@ -74,12 +76,20 @@ export interface ProductSelectionEvaluation {
     targetShippingSubsidyCny: number;
     targetProductRevenueCny: number;
     suggestedSalePriceUsd: number;
+    unsubsidizedSuggestedSalePriceUsd: number;
     suggestedListPriceCny: number;
     suggestedListPriceUsd: number;
     targetGrossProfitCny: number;
     targetGrossMargin: number;
     competitorProfitCny: number;
     competitorMargin: number;
+    ppCodeTotalCostCny: number;
+    ppCodeShippingSubsidyCny: number;
+    ppCodeBreakEvenPriceUsd: number;
+    ppCodeHalfPriceUsd: number;
+    ppCodeHalfPriceRevenueCny: number;
+    ppCodeHalfPriceProfitCny: number;
+    ppCodePriceUsd: number;
   };
   forwarder: ForwarderSummary;
   forwarderComparison?: ForwarderComparisonEntry[];
@@ -89,12 +99,30 @@ export interface ProductSelectionEvaluation {
   };
 }
 
+export interface ProductSelectionPricingPlan {
+  planId: string;
+  forwarderId: string;
+  name: string;
+  quoteUsd: number;
+  discountRate: number;
+  isCurrent: boolean;
+}
+
 export interface ProductSelectionRecord extends ProductSelectionEvaluation {
   selectionId: string;
   decision: "selected";
   backupSupplierProductUrls: string[];
   forwarderId: string | null;
   forwarderComparison?: ForwarderComparisonEntry[];
+  forwarderSettings?: Array<{
+    forwarderId: string;
+    supplierPriceCny: number;
+    shippingCostCny: number;
+    weightKg: number;
+    quoteUsd: number | null;
+    marketingDiscountRate: number | null;
+  }>;
+  pricingPlans?: ProductSelectionPricingPlan[];
   marketingPricing?: {
     quoteUsd: number;
     discountRate: number;

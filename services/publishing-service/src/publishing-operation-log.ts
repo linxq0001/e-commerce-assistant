@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
 import {
-  addSqliteColumnIfMissing,
+  addAsyncColumnIfMissing,
   redactSensitiveFields,
+  type AsyncDatabaseQueryable,
+  type AsyncServiceDatabase,
 } from "@commerce/service-runtime";
 
-export function migratePublishingOperationLog(database: DatabaseSync): void {
-  database.exec(`
+export async function migratePublishingOperationLog(database: AsyncServiceDatabase): Promise<void> {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS publishing_operations (
       operation_id TEXT PRIMARY KEY,
       action TEXT NOT NULL,
@@ -16,40 +17,43 @@ export function migratePublishingOperationLog(database: DatabaseSync): void {
       result TEXT NOT NULL DEFAULT 'succeeded',
       details_json TEXT NOT NULL,
       occurred_at TEXT NOT NULL
-    ) STRICT;
+    );
     CREATE INDEX IF NOT EXISTS publishing_operations_time_idx
       ON publishing_operations(occurred_at DESC);
   `);
-  addSqliteColumnIfMissing(database, "publishing_operations", "service", "TEXT NOT NULL DEFAULT 'publishing'");
-  addSqliteColumnIfMissing(database, "publishing_operations", "result", "TEXT NOT NULL DEFAULT 'succeeded'");
+  await addAsyncColumnIfMissing(database, "publishing_operations", "service", "TEXT NOT NULL DEFAULT 'publishing'");
+  await addAsyncColumnIfMissing(database, "publishing_operations", "result", "TEXT NOT NULL DEFAULT 'succeeded'");
 }
 
-export function recordPublishingOperation(
-  database: DatabaseSync,
+export async function recordPublishingOperation(
+  database: AsyncDatabaseQueryable,
   action: string,
   targetType: string,
   targetId: string,
   details: Record<string, unknown>,
   occurredAt = new Date(),
-  result: "succeeded" | "failed" = action.includes("failed") ? "failed" : "succeeded",
-): void {
-  database.prepare(`
-    INSERT INTO publishing_operations (
-      operation_id, action, target_type, target_id, service, result, details_json, occurred_at
-    ) VALUES (?, ?, ?, ?, 'publishing', ?, ?, ?)
-  `).run(
-    randomUUID(),
-    action,
-    targetType,
-    targetId,
-    result,
-    JSON.stringify(redactSensitiveFields(details)),
-    occurredAt.toISOString(),
+  result: "succeeded" | "failed" | "pending" = action.includes("failed") ? "failed" : "succeeded",
+): Promise<void> {
+  await database.execute(
+    `
+      INSERT INTO publishing_operations (
+        operation_id, action, target_type, target_id, service, result, details_json, occurred_at
+      ) VALUES ($1, $2, $3, $4, 'publishing', $5, $6, $7)
+    `,
+    [
+      randomUUID(),
+      action,
+      targetType,
+      targetId,
+      result,
+      JSON.stringify(redactSensitiveFields(details)),
+      occurredAt.toISOString(),
+    ],
   );
 }
 
-export function listPublishingOperations(
-  database: DatabaseSync,
+export async function listPublishingOperations(
+  database: AsyncServiceDatabase,
   filters: {
     limit?: number;
     service?: string | null;
@@ -66,19 +70,24 @@ export function listPublishingOperations(
     ["action", filters.action],
     ["result", filters.result],
   ] as const) {
-    if (value) { clauses.push(`${column} = ?`); values.push(value); }
+    if (value) {
+      values.push(value);
+      clauses.push(`${column} = $${values.length}`);
+    }
   }
-  if (filters.from) { clauses.push("occurred_at >= ?"); values.push(filters.from); }
-  if (filters.to) { clauses.push("occurred_at <= ?"); values.push(filters.to); }
+  if (filters.from) {
+    values.push(filters.from);
+    clauses.push(`occurred_at >= $${values.length}`);
+  }
+  if (filters.to) {
+    values.push(filters.to);
+    clauses.push(`occurred_at <= $${values.length}`);
+  }
   const limit = filters.limit ?? 100;
   values.push(Number.isFinite(limit) ? Math.min(500, Math.max(1, limit)) : 100);
-  return (database.prepare(`
-    SELECT operation_id AS operationId, service, action, result,
-      target_type AS targetType, target_id AS targetId,
-      details_json AS detailsJson, occurred_at AS occurredAt
-    FROM publishing_operations ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
-    ORDER BY occurred_at DESC, rowid DESC LIMIT ?
-  `).all(...values) as Array<{
+  const limitParam = values.length;
+  const rowOrder = "ctid";
+  const rows = await database.query<{
     operationId: string;
     service: string;
     action: string;
@@ -87,5 +96,15 @@ export function listPublishingOperations(
     targetId: string;
     detailsJson: string;
     occurredAt: string;
-  }>).map(({ detailsJson, ...row }) => ({ ...row, details: JSON.parse(detailsJson) }));
+  }>(
+    `
+      SELECT operation_id AS "operationId", service, action, result,
+        target_type AS "targetType", target_id AS "targetId",
+        details_json AS "detailsJson", occurred_at AS "occurredAt"
+      FROM publishing_operations ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
+      ORDER BY occurred_at DESC, ${rowOrder} DESC LIMIT $${limitParam}
+    `,
+    values,
+  );
+  return rows.map(({ detailsJson, ...row }) => ({ ...row, details: JSON.parse(detailsJson) }));
 }

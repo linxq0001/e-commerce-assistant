@@ -1,5 +1,5 @@
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncServiceDatabase } from "./async-database.js";
 
 export interface LocalServiceOptions {
   dataDir: string;
@@ -19,11 +19,11 @@ export interface LocalServiceDefinition {
 
 export interface LocalService {
   server: Server;
-  close: () => void;
+  close: () => void | Promise<void>;
 }
 
 export interface LocalWorker {
-  close: () => void;
+  close: () => void | Promise<void>;
 }
 
 export interface ServiceProcessOptions {
@@ -31,12 +31,12 @@ export interface ServiceProcessOptions {
   port: number;
 }
 
-export interface LocalServiceExtension {
-  migrateDatabase?: (database: DatabaseSync) => void;
+export interface AsyncLocalServiceExtension {
+  migrateDatabase?: (database: AsyncServiceDatabase) => Promise<void> | void;
   extendOpenApi?: (document: Record<string, unknown>) => void;
   handleRequest?: (
     request: IncomingMessage,
     response: ServerResponse,
-    database: DatabaseSync,
+    database: AsyncServiceDatabase,
   ) => boolean | Promise<boolean>;
 }

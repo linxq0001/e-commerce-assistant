@@ -20,6 +20,7 @@ import {
   setTargetStoreDefaults,
 } from "./target-store.js";
 import { setSubmissionMode } from "./publication-lifecycle.js";
+import { syncTargetStoreConnections } from "./store-connection-recovery.js";
 import {
   localPlatformCategoryCatalog,
   syncPlatformCategoryCatalog,
@@ -61,7 +62,7 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
 }) => {
   if (request.method === "GET" && url.pathname === "/v1/operations") {
     const limit = Number(url.searchParams.get("limit") ?? "100");
-    sendJson(response, 200, { items: listPublishingOperations(
+    sendJson(response, 200, { items: await listPublishingOperations(
       database,
       {
         limit: Number.isFinite(limit) ? limit : 100,
@@ -75,7 +76,10 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
     return true;
   }
   if (request.method === "GET" && url.pathname === "/v1/target-stores") {
-    sendJson(response, 200, { items: listTargetStores(database) });
+    if (dependencies.storeService) {
+      await syncTargetStoreConnections(database, dependencies.storeService).catch(() => 0);
+    }
+    sendJson(response, 200, { items: await listTargetStores(database) });
     return true;
   }
   if (request.method === "POST" && url.pathname === "/v1/backups") {
@@ -85,13 +89,13 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
       "content-disposition": "attachment; filename=publishing-service-backup.zip",
     });
     response.end(archive);
-    recordPublishingOperation(database, "backup_created", "publishing_service", "local", {}, dependencies.now());
+    await recordPublishingOperation(database, "backup_created", "publishing_service", "local", {}, dependencies.now());
     return true;
   }
   if (request.method === "POST" && url.pathname === "/v1/restores") {
     try {
-      restorePublishingBackup(database, dependencies.dataDir, await readRequestBody(request));
-      recordPublishingOperation(database, "backup_restored", "publishing_service", "local", {}, dependencies.now());
+      await restorePublishingBackup(database, dependencies.dataDir, await readRequestBody(request));
+      await recordPublishingOperation(database, "backup_restored", "publishing_service", "local", {}, dependencies.now());
       sendJson(response, 200, { restored: true });
     } catch (error) {
       if (!(error instanceof PublishingBackupError)) throw error;
@@ -114,18 +118,29 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
     }
     try {
       const body = await readRequestJson(request);
-      const storeId = randomUUID();
+      let storeId: string = randomUUID();
+      let createdInStoreService = false;
       if (dependencies.storeService) {
-        await dependencies.storeService.createStore(body, idempotencyKey, storeId);
+        const remote = await dependencies.storeService.createStore(body, idempotencyKey, storeId);
+        if (remote.idempotent && remote.storeId) storeId = remote.storeId;
+        createdInStoreService = !remote.idempotent;
       }
-      const result = createTargetStore(
-        database,
-        body,
-        idempotencyKey,
-        dependencies.now(),
-        storeId,
-      );
-      recordPublishingOperation(database, "target_store_created", "target_store", result.storeId, {
+      let result: Awaited<ReturnType<typeof createTargetStore>>;
+      try {
+        result = await createTargetStore(
+          database,
+          body,
+          idempotencyKey,
+          dependencies.now(),
+          storeId,
+        );
+      } catch (error) {
+        if (createdInStoreService && dependencies.storeService) {
+          await dependencies.storeService.deleteStore(storeId).catch(() => undefined);
+        }
+        throw error;
+      }
+      await recordPublishingOperation(database, "target_store_created", "target_store", result.storeId, {
         idempotent: result.idempotent,
       }, dependencies.now());
       sendJson(response, result.idempotent ? 200 : 201, result);
@@ -144,7 +159,7 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
         dependencies.now(),
         dependencies.storeService,
       );
-      recordPublishingOperation(database, "target_store_connection_checked", "target_store", result.storeId, {
+      await recordPublishingOperation(database, "target_store_connection_checked", "target_store", result.storeId, {
         status: result.status,
       }, dependencies.now());
       if (result.recovery) {
@@ -188,7 +203,7 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
         body.categoryId,
         dependencies.now(),
       );
-      recordPublishingOperation(database, "platform_rules_read", "target_store", rulesMatch[1]!, {
+      await recordPublishingOperation(database, "platform_rules_read", "target_store", rulesMatch[1]!, {
         categoryId: result.categoryId, ruleVersionId: result.ruleVersionId,
       }, dependencies.now());
       sendJson(response, 201, result);
@@ -208,7 +223,7 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
         dependencies.now(),
         typeof body.storeId === "string" ? { storeId: body.storeId } : {},
       );
-      recordPublishingOperation(database, "platform_category_catalog_synced", "platform", platform, {
+      await recordPublishingOperation(database, "platform_category_catalog_synced", "platform", platform, {
         categoryCount: catalog.categories.length,
         truncated: catalog.truncated === true,
       }, dependencies.now(), catalog.truncated === true ? "failed" : "succeeded");
@@ -219,10 +234,10 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
   const catalogMatch = /^\/v1\/category-catalogs\/([^/]+)$/.exec(url.pathname);
   if (request.method === "GET" && catalogMatch) {
     const platform = decodeURIComponent(catalogMatch[1]!);
-    const catalog = localPlatformCategoryCatalog(database, platform);
+    const catalog = await localPlatformCategoryCatalog(database, platform);
     sendJson(response, 200, {
       ...catalogSummary(catalog),
-      collection: categoryCollectionProgress(database, platform),
+      collection: await categoryCollectionProgress(database, platform),
     });
     return true;
   }
@@ -237,15 +252,15 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
       if (body.category !== undefined && typeof body.category !== "string") {
         throw new PublishingRequestError("invalid_request", "The category must be a category ID or name.", 400);
       }
-      const store = database.prepare(`
-        SELECT store_id AS storeId, platform, name FROM target_stores WHERE store_id = ?
-      `).get(body.storeId) as { storeId: string; platform: TargetPlatform; name: string } | undefined;
+      const store = await database.queryOne<{ storeId: string; platform: TargetPlatform; name: string }>(`
+        SELECT store_id AS "storeId", platform, name FROM target_stores WHERE store_id = $1
+      `, [body.storeId]);
       if (!store) {
         throw new PublishingRequestError("not_found", "The target store does not exist.", 404);
       }
       // 先刷新类目树，再按刚读到的末级类目排队读取字段方案。
       // 浏览器正被其他采集占用时同步会失败，但本地已有类目树，先排队比整体失败有用。
-      const local = localPlatformCategoryCatalog(database, store.platform);
+      const local = await localPlatformCategoryCatalog(database, store.platform);
       let catalog = local;
       let catalogSyncSkipped: string | undefined;
       try {
@@ -257,7 +272,7 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
         if (!local.categories.length || !(error instanceof PublishingRequestError)) throw error;
         catalogSyncSkipped = error.code;
       }
-      const plan = enqueueCategoryCollectionJobs(
+      const plan = await enqueueCategoryCollectionJobs(
         database,
         store.platform,
         {
@@ -269,7 +284,7 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
         },
         dependencies.now(),
       );
-      recordPublishingOperation(database, "platform_category_collection_queued", "target_store", store.storeId, {
+      await recordPublishingOperation(database, "platform_category_collection_queued", "target_store", store.storeId, {
         catalogNodeCount: catalog.categories.length,
         truncated: catalog.truncated === true,
         ...(catalogSyncSkipped ? { catalogSyncSkipped } : {}),
@@ -277,7 +292,7 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
       }, dependencies.now(), catalog.truncated === true ? "failed" : "succeeded");
       sendJson(response, 201, { storeId: store.storeId, name: store.name, platform: store.platform, ...plan,
         ...(catalogSyncSkipped ? { catalogSyncSkipped } : {}),
-        catalog: catalogSummary(catalog), collection: categoryCollectionProgress(database, store.platform) });
+        catalog: catalogSummary(catalog), collection: await categoryCollectionProgress(database, store.platform) });
     } catch (error) { sendPublishingError(response, error); }
     return true;
   }
@@ -286,8 +301,8 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
     const platform = typeof body.platform === "string" && body.platform
       ? body.platform
       : "shein-us-marketplace";
-    const cancelled = cancelCategoryCollectionJobs(database, platform, dependencies.now());
-    recordPublishingOperation(database, "platform_category_collection_cancelled", "platform", platform, {
+    const cancelled = await cancelCategoryCollectionJobs(database, platform, dependencies.now());
+    await recordPublishingOperation(database, "platform_category_collection_cancelled", "platform", platform, {
       cancelled,
     }, dependencies.now());
     sendJson(response, 200, { platform, cancelled });
@@ -296,13 +311,13 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
   const modeMatch = /^\/v1\/target-stores\/([^/]+)\/submission-mode$/.exec(url.pathname);
   if (request.method === "POST" && modeMatch) {
     try {
-      const result = setSubmissionMode(
+      const result = await setSubmissionMode(
         database,
         decodeURIComponent(modeMatch[1]!),
         await readRequestJson(request),
         dependencies.now(),
       );
-      recordPublishingOperation(database, "submission_mode_changed", "target_store", modeMatch[1]!, {
+      await recordPublishingOperation(database, "submission_mode_changed", "target_store", modeMatch[1]!, {
         mode: result.submissionMode, gateAttemptId: result.gateAttemptId ?? null,
       }, dependencies.now());
       sendJson(response, 200, result);
@@ -312,12 +327,12 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
   const defaultsMatch = /^\/v1\/target-stores\/([^/]+)\/defaults$/.exec(url.pathname);
   if (request.method === "PUT" && defaultsMatch) {
     try {
-      const result = setTargetStoreDefaults(
+      const result = await setTargetStoreDefaults(
         database,
         decodeURIComponent(defaultsMatch[1]!),
         await readRequestJson(request),
       );
-      recordPublishingOperation(database, "target_store_defaults_changed", "target_store", defaultsMatch[1]!, {}, dependencies.now());
+      await recordPublishingOperation(database, "target_store_defaults_changed", "target_store", defaultsMatch[1]!, {}, dependencies.now());
       sendJson(response, 200, result);
     } catch (error) { sendPublishingError(response, error); }
     return true;
@@ -326,9 +341,9 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
   if (request.method === "DELETE" && storeMatch) {
     try {
       const storeId = decodeURIComponent(storeMatch[1]!);
-      ensureTargetStoreCanBeDeleted(database, storeId);
+      await ensureTargetStoreCanBeDeleted(database, storeId);
       if (dependencies.storeService) await dependencies.storeService.deleteStore(storeId);
-      deleteTargetStore(database, dependencies.dataDir, storeId);
+      await deleteTargetStore(database, dependencies.dataDir, storeId);
       sendJson(response, 200, { deleted: true, storeId });
     } catch (error) { sendPublishingError(response, error); }
     return true;

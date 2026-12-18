@@ -1,11 +1,14 @@
-import { sendJson, sendProblem, type LocalServiceExtension } from "@commerce/service-runtime";
-import { sourcePlatforms, type SourcePlatform } from "./browser-session.js";
+import { sendJson, sendProblem, type AsyncLocalServiceExtension } from "@commerce/service-runtime";
+import { SourceLoginRequiredError, sourcePlatforms, type SourcePlatform } from "./browser-session.js";
 import {
   connectCollectionSource,
   listCollectionConnections,
   migrateCollectionConnections,
+  withCollectionProfile,
   type CollectionConnectionDependencies,
 } from "./collection-connections.js";
+import { search1688ByImage } from "./alibaba-image-search.js";
+import { searchSheinCompetitors, type SheinDiscoveryChannel } from "./shein-search-discovery.js";
 import {
   cancelCollectionItem,
   CollectionRequestError,
@@ -45,11 +48,11 @@ import {
 
 export function createCollectionServiceExtension(
   dependencies: CollectionConnectionDependencies,
-): LocalServiceExtension {
+): AsyncLocalServiceExtension {
   return {
-    migrateDatabase: (database) => {
-      migrateCollectionConnections(database);
-      migrateCollectionStore(database);
+    migrateDatabase: async (database) => {
+      await migrateCollectionConnections(database);
+      await migrateCollectionStore(database);
     },
     extendOpenApi: extendCollectionOpenApi,
     handleRequest: async (request, response, database) => {
@@ -57,7 +60,7 @@ export function createCollectionServiceExtension(
       const route = matchCollectionRoute(request.method, url.pathname);
       if (!route) return false;
       if (route.id === "listCollectionConnections") {
-        sendJson(response, 200, { items: listCollectionConnections(database) });
+        sendJson(response, 200, { items: await listCollectionConnections(database) });
         return true;
       }
 
@@ -75,7 +78,7 @@ export function createCollectionServiceExtension(
           return true;
         }
         try {
-          const result = createCollectionBatch(
+          const result = await createCollectionBatch(
             database,
             await readRequestJson(request),
             idempotencyKey,
@@ -90,7 +93,7 @@ export function createCollectionServiceExtension(
 
       if (route.id === "listCollectionBatches") {
         sendJson(response, 200, {
-          items: listCollectionBatches(
+          items: await listCollectionBatches(
             database,
             parseBoundedInteger(url.searchParams.get("limit"), 20, 100),
           ),
@@ -99,7 +102,7 @@ export function createCollectionServiceExtension(
       }
 
       if (route.id === "getCollectionBatch") {
-        const batch = getCollectionBatch(
+        const batch = await getCollectionBatch(
           database,
           decodeURIComponent(route.parameters.batchId!),
         );
@@ -110,7 +113,7 @@ export function createCollectionServiceExtension(
 
       if (route.id === "retryCollectionItem") {
         try {
-          retryCollectionItem(
+          await retryCollectionItem(
             database,
             decodeURIComponent(route.parameters.itemId!),
             dependencies.now(),
@@ -124,7 +127,7 @@ export function createCollectionServiceExtension(
 
       if (route.id === "cancelCollectionItem") {
         try {
-          cancelCollectionItem(
+          await cancelCollectionItem(
             database,
             decodeURIComponent(route.parameters.itemId!),
             dependencies.now(),
@@ -138,8 +141,10 @@ export function createCollectionServiceExtension(
 
       if (route.id === "listSharedProducts") {
         sendJson(response, 200, {
-          items: listSharedProducts(database, {
+          items: await listSharedProducts(database, {
+            poolView: url.searchParams.get("view") === "pool",
             platform: url.searchParams.get("platform"),
+            platformProductId: url.searchParams.get("platformProductId"),
             standardCategoryId: url.searchParams.get("standardCategoryId"),
             qualityIssue: url.searchParams.get("qualityIssue"),
             archived: url.searchParams.get("archived"),
@@ -160,7 +165,7 @@ export function createCollectionServiceExtension(
 
       if (route.id === "listDuplicateHints") {
         sendJson(response, 200, {
-          items: listDuplicateHints(database, {
+          items: await listDuplicateHints(database, {
             limit: parseBoundedInteger(url.searchParams.get("limit"), 20, 100),
             offset: parseBoundedInteger(
               url.searchParams.get("offset"),
@@ -174,7 +179,7 @@ export function createCollectionServiceExtension(
 
       if (route.id === "listCollectionOperations") {
         sendJson(response, 200, {
-          items: listCollectionOperations(
+          items: await listCollectionOperations(
             database,
             {
               limit: parseBoundedInteger(url.searchParams.get("limit"), 100, 500),
@@ -216,7 +221,7 @@ export function createCollectionServiceExtension(
           return true;
         }
         try {
-          restoreCollectionBackup(
+          await restoreCollectionBackup(
             database,
             dependencies.dataDir,
             await readRequestBody(request),
@@ -247,7 +252,7 @@ export function createCollectionServiceExtension(
           const body = (await readRequestJson(request)) as {
             decision?: unknown;
           };
-          decideDuplicateHint(
+          await decideDuplicateHint(
             database,
             decodeURIComponent(route.parameters.hintId!),
             body?.decision,
@@ -261,7 +266,7 @@ export function createCollectionServiceExtension(
       }
 
       if (route.id === "archiveSharedProduct") {
-        const archived = archiveSharedProduct(
+        const archived = await archiveSharedProduct(
           database,
           decodeURIComponent(route.parameters.sourceProductId!),
         );
@@ -290,7 +295,7 @@ export function createCollectionServiceExtension(
           sendJson(
             response,
             200,
-            deleteSharedProducts(
+            await deleteSharedProducts(
               database,
               dependencies.dataDir,
               sourceProductIds.map((id) => (id as string).trim()),
@@ -306,7 +311,7 @@ export function createCollectionServiceExtension(
       if (route.id === "getSharedProductAsset") {
         const sourceProductId = decodeURIComponent(route.parameters.sourceProductId!);
         const assetRef = url.searchParams.get("ref");
-        const asset = assetRef ? getSharedProductResource(
+        const asset = assetRef ? await getSharedProductResource(
           database,
           sourceProductId,
           assetRef,
@@ -329,7 +334,7 @@ export function createCollectionServiceExtension(
       }
 
       if (route.id === "getSharedProduct") {
-        const product = getSharedProduct(
+        const product = await getSharedProduct(
           database,
           dependencies.dataDir,
           decodeURIComponent(route.parameters.sourceProductId!),
@@ -352,12 +357,157 @@ export function createCollectionServiceExtension(
           });
           return true;
         }
+        const rawBody = Buffer.from(await readRequestBody(request)).toString("utf8").trim();
+        let forceVisible = false;
+        let recoveryUrl: string | undefined;
+        if (rawBody) {
+          try {
+            const parsed = JSON.parse(rawBody) as { forceVisible?: unknown; recoveryUrl?: unknown };
+            forceVisible = parsed.forceVisible === true;
+            if (typeof parsed.recoveryUrl === "string" && /^https?:\/\//i.test(parsed.recoveryUrl.trim())) {
+              recoveryUrl = parsed.recoveryUrl.trim();
+            }
+          } catch {
+            // 兼容空请求体或非 JSON 表单提交，忽略无效扩展参数
+          }
+        }
         await connectCollectionSource(
           database,
           response,
           platform as SourcePlatform,
           dependencies,
+          {
+            ...(forceVisible ? { forceVisible: true } : {}),
+            ...(recoveryUrl ? { recoveryUrl } : {}),
+          },
         );
+        return true;
+      }
+
+      if (route.id === "discoverSheinSearch") {
+        try {
+          const body = await readRequestJson(request) as {
+            keyword?: unknown;
+            channel?: unknown;
+            category?: unknown;
+            sort?: unknown;
+            page?: unknown;
+            limit?: unknown;
+          };
+          const channelRaw = body.channel === undefined ? "keyword" : body.channel;
+          if (
+            channelRaw !== "keyword" &&
+            channelRaw !== "new_arrivals" &&
+            channelRaw !== "promotions" &&
+            channelRaw !== "bestsellers"
+          ) {
+            throw new CollectionRequestError(
+              "invalid_request",
+              "Channel must be keyword, new_arrivals, promotions, or bestsellers.",
+              400,
+            );
+          }
+          const channel: SheinDiscoveryChannel = channelRaw;
+          const keyword = typeof body.keyword === "string" ? body.keyword.trim() : "";
+          if (channel === "keyword" && !keyword) {
+            throw new CollectionRequestError("invalid_request", "Keyword is required.", 400);
+          }
+          const category = body.category === "women_apparel" ? "women_apparel" : "women_shoes";
+          const defaultSort = channel === "bestsellers" || channel === "promotions" ? "bestselling" : "newest";
+          const sort = body.sort === undefined ? defaultSort : body.sort;
+          if (sort !== "newest" && sort !== "recommend" && sort !== "bestselling") {
+            throw new CollectionRequestError("invalid_request", "Sort must be newest, recommend, or bestselling.", 400);
+          }
+          const rawPage = body.page === undefined ? 1 : Number(body.page);
+          if (!Number.isInteger(rawPage) || rawPage < 1 || rawPage > 20) {
+            throw new CollectionRequestError("invalid_request", "Page must be between 1 and 20.", 400);
+          }
+          const rawLimit = body.limit === undefined ? 25 : Number(body.limit);
+          if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 100) {
+            throw new CollectionRequestError("invalid_request", "Limit must be between 1 and 100.", 400);
+          }
+          const lease = await withCollectionProfile(
+            database,
+            "shein",
+            dependencies,
+            false,
+            (context) => searchSheinCompetitors(context, {
+              ...(keyword ? { keyword } : {}),
+              channel,
+              category,
+              sort,
+              page: rawPage,
+              limit: rawLimit,
+            }),
+          );
+          if (!lease.acquired) {
+            sendJson(response, 409, {
+              code: "source_profile_busy",
+              platform: "shein",
+              detail: "The shein collection profile is currently in use.",
+            });
+            return true;
+          }
+          sendJson(response, 200, { items: lease.value ?? [] });
+        } catch (error) {
+          if (error instanceof SourceLoginRequiredError) {
+            sendJson(response, 409, {
+              code: "source_auth_required",
+              platform: error.platform,
+              recoveryUrl: error.recoveryUrl ?? null,
+              detail: error.message,
+            });
+            return true;
+          }
+          sendCollectionError(response, error);
+        }
+        return true;
+      }
+
+      if (route.id === "discover1688ImageSearch") {
+        try {
+          const body = await readRequestJson(request) as {
+            imageUrl?: unknown; limit?: unknown;
+          };
+          const imageUrl = typeof body.imageUrl === "string" ? body.imageUrl.trim() : "";
+          if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) {
+            throw new CollectionRequestError("invalid_request", "A valid imageUrl is required.", 400);
+          }
+          const rawLimit = body.limit === undefined ? 5 : Number(body.limit);
+          if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 20) {
+            throw new CollectionRequestError("invalid_request", "Limit must be between 1 and 20.", 400);
+          }
+          const lease = await withCollectionProfile(
+            database,
+            "1688",
+            dependencies,
+            false,
+            (context) => search1688ByImage(context, dependencies.adapters["1688"], {
+              imageUrl,
+              limit: rawLimit,
+            }),
+          );
+          if (!lease.acquired) {
+            sendJson(response, 409, {
+              code: "source_profile_busy",
+              platform: "1688",
+              detail: "The 1688 collection profile is currently in use.",
+            });
+            return true;
+          }
+          sendJson(response, 200, { items: lease.value ?? [] });
+        } catch (error) {
+          if (error instanceof SourceLoginRequiredError) {
+            sendJson(response, 409, {
+              code: "source_auth_required",
+              platform: error.platform,
+              recoveryUrl: error.recoveryUrl ?? null,
+              detail: error.message,
+            });
+            return true;
+          }
+          sendCollectionError(response, error);
+        }
         return true;
       }
       return false;

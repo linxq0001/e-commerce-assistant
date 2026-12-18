@@ -34,7 +34,11 @@ export function CollectionProgress({
   onlyActive = false,
   maxItems,
 }: CollectionProgressProps) {
-  const [batches, setBatches] = useState(initialBatches);
+  const [polledState, setPolledState] = useState<{
+    base: CollectionBatch[];
+    items: CollectionBatch[];
+  } | null>(null);
+  const batches = polledState?.base === initialBatches ? polledState.items : initialBatches;
   const progress = batches.map((batch) => ({
     batch,
     summary: describeCollectionProgress(batch),
@@ -46,14 +50,20 @@ export function CollectionProgress({
   useEffect(() => {
     if (!active) return;
     const refresh = async () => {
-      const response = await fetch("/api/collection/batches?limit=12", { cache: "no-store" });
-      if (!response.ok) return;
-      const body = await response.json() as { items?: CollectionBatch[] };
-      if (Array.isArray(body.items)) setBatches(body.items);
+      try {
+        const response = await fetch("/api/collection/batches?limit=12", { cache: "no-store" });
+        if (!response.ok) return;
+        const body = await response.json() as { items?: CollectionBatch[] };
+        if (Array.isArray(body.items)) {
+          setPolledState({ base: initialBatches, items: body.items });
+        }
+      } catch {
+        // 网络抖动时保留上次进度，等待下次轮询重试。
+      }
     };
     const timer = window.setInterval(() => void refresh(), 2_000);
     return () => window.clearInterval(timer);
-  }, [active]);
+  }, [active, initialBatches]);
 
   if (!displayed.length) return null;
   return (

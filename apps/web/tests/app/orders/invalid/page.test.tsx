@@ -15,9 +15,12 @@ describe("invalid orders page", () => {
 
     const html = renderToStaticMarkup(await InvalidOrdersPage());
 
+    expect(loadOrderProfitReport).toHaveBeenCalledWith({ allowMissingPricing: true });
     expect(html).toContain("无效订单（不进入收益统计）");
     expect(html).toContain("GSU1SX082000M2Y");
     expect(html).toContain("用户已退款");
+    expect(html).toContain("$0.00");
+    expect(html).not.toContain("¥0.00");
     expect(html).not.toContain("GSU1SN44T0006S0");
   });
 });

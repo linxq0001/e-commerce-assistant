@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import type { PublishingAdapters } from "./publishing-browser.js";
 import type { CollectionServiceConnection } from "./collection-service-import.js";
 import { getPlatformProduct } from "./platform-products.js";
 import {
+  confirmPlatformDraftStore,
+  findConfirmedPlatformDraftStore,
   preflightPlatformDraft,
-  publishPlatformDraft,
   type StoreRules,
 } from "./platform-draft-publication.js";
+import type { SelectionServiceConnection } from "./selection-service-client.js";
+import type { StoreServiceClient } from "./store-service-client.js";
 import { hashJson } from "./json-hash.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
 import { PublishingRequestError } from "./target-store.js";
@@ -57,19 +60,22 @@ export interface BatchPublishResponse {
  * 预检，但不创建投放任务、店铺发布快照或发布尝试。
  */
 export async function batchPreflightPlatformDrafts(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   body: unknown,
   now: Date,
   collectionService?: CollectionServiceConnection,
+  selectionService?: SelectionServiceConnection,
+  storeService?: StoreServiceClient,
 ) {
-  const request = validateBatchRequest(database, body);
+  const request = await validateBatchRequest(database, body);
   const storeRules = new Map<string, Promise<StoreRules>>();
+  const firstListingWarehouses = new Map<string, Promise<void>>();
   const items: BatchCombinationResult[] = [];
   for (const draft of request.drafts) {
     // 预检同样绑定请求里的修订：草稿已经被改过就在矩阵里直接说明，而不是留到确认才报错。
-    if (getPlatformProduct(database, draft.draftId).revisionId !== draft.revisionId) {
+    if ((await getPlatformProduct(database, draft.draftId)).revisionId !== draft.revisionId) {
       for (const storeId of request.storeIds) {
         items.push({
           draftId: draft.draftId, revisionId: draft.revisionId, storeId,
@@ -81,7 +87,7 @@ export async function batchPreflightPlatformDrafts(
     }
     const preflight = await preflightPlatformDraft(
       database, dataDir, adapters, draft.draftId,
-      { storeIds: request.storeIds }, now, collectionService, { storeRules },
+      { storeIds: request.storeIds }, now, collectionService, { storeRules, selectionService, storeService, firstListingWarehouses },
     );
     for (const item of preflight.items) {
       items.push({
@@ -99,13 +105,15 @@ export async function batchPreflightPlatformDrafts(
  * 和发布尝试；幂等键相同就重放已处理结果并继续未完成组合。
  */
 export async function batchPublishPlatformDrafts(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   collectionService: CollectionServiceConnection | undefined,
   body: unknown,
   idempotencyKey: string,
   now: Date,
+  selectionService?: SelectionServiceConnection,
+  storeService?: StoreServiceClient,
 ): Promise<{ response: BatchPublishResponse; idempotent: boolean }> {
   if ((body as { confirmed?: unknown })?.confirmed !== true) {
     throw new PublishingRequestError(
@@ -114,20 +122,20 @@ export async function batchPublishPlatformDrafts(
       400,
     );
   }
-  const request = validateBatchRequest(database, body);
+  const request = await validateBatchRequest(database, body);
   const requestHash = hashJson({
     platform: request.platform,
     drafts: request.drafts.map((draft) => ({ draftId: draft.draftId, revisionId: draft.revisionId })),
     storeIds: [...request.storeIds].sort(),
     confirmed: true,
   });
-  const replay = database.prepare(`
-    SELECT batch_id AS batchId, request_hash AS requestHash,
-      response_json AS responseJson, completed
-    FROM platform_draft_batch_publications WHERE idempotency_key = ?
-  `).get(idempotencyKey) as {
+  const replay = await database.queryOne<{
     batchId: string; requestHash: string; responseJson: string; completed: number;
-  } | undefined;
+  }>(`
+    SELECT batch_id AS "batchId", request_hash AS "requestHash",
+      response_json AS "responseJson", completed
+    FROM platform_draft_batch_publications WHERE idempotency_key = $1
+  `, [idempotencyKey]);
   if (replay) {
     if (replay.requestHash !== requestHash) {
       throw new PublishingRequestError("idempotency_key_reused", "The idempotency key was reused.", 409);
@@ -140,14 +148,14 @@ export async function batchPublishPlatformDrafts(
     ? JSON.parse(replay.responseJson) as BatchPublishResponse
     : { batchId: randomUUID(), platform: request.platform, summary: summarize([]), items: [] };
   if (!replay) {
-    database.prepare(`
+    await database.execute(`
       INSERT INTO platform_draft_batch_publications (
         idempotency_key, batch_id, request_hash, response_json, completed, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 0, ?, ?)
-    `).run(
+      ) VALUES ($1, $2, $3, $4, 0, $5, $6)
+    `, [
       idempotencyKey, partial.batchId, requestHash, JSON.stringify(partial),
       now.toISOString(), now.toISOString(),
-    );
+    ]);
   }
 
   const storeRules = new Map<string, Promise<StoreRules>>();
@@ -155,15 +163,15 @@ export async function batchPublishPlatformDrafts(
     for (const storeId of request.storeIds) {
       if (partial.items.some((item) => item.draftId === draft.draftId && item.storeId === storeId)) continue;
       partial.items.push(await publishCombination({
-        database, dataDir, adapters, collectionService, request, draft, storeId, storeRules,
+        database, dataDir, adapters, collectionService, selectionService, storeService, draft, storeId, storeRules,
         idempotencyKey, now,
       }));
-      persistBatchProgress(database, idempotencyKey, partial, false, now);
+      await persistBatchProgress(database, idempotencyKey, partial, false, now);
     }
   }
   partial.summary = summarize(partial.items);
-  persistBatchProgress(database, idempotencyKey, partial, true, now);
-  recordPublishingOperation(database, "platform_drafts_batch_published", "platform_draft_batch", partial.batchId, {
+  await persistBatchProgress(database, idempotencyKey, partial, true, now);
+  await recordPublishingOperation(database, "platform_drafts_batch_published", "platform_draft_batch", partial.batchId, {
     platform: partial.platform,
     draftCount: request.drafts.length,
     storeCount: request.storeIds.length,
@@ -176,11 +184,12 @@ export async function batchPublishPlatformDrafts(
 }
 
 async function publishCombination(input: {
-  database: DatabaseSync;
+  database: AsyncServiceDatabase;
   dataDir: string;
   adapters: PublishingAdapters;
   collectionService: CollectionServiceConnection | undefined;
-  request: BatchRequest;
+  selectionService: SelectionServiceConnection | undefined;
+  storeService: StoreServiceClient | undefined;
   draft: BatchDraftRef;
   storeId: string;
   storeRules: Map<string, Promise<StoreRules>>;
@@ -189,14 +198,17 @@ async function publishCombination(input: {
 }): Promise<BatchCombinationResult> {
   const { database, dataDir, adapters, collectionService, draft, storeId, now } = input;
   const base = { draftId: draft.draftId, revisionId: draft.revisionId, storeId };
+  const combinationKey = `${input.idempotencyKey}:${draft.draftId}:${storeId}`;
+  const recoveredAttemptId = await findConfirmedPlatformDraftStore(database, draft.draftId, storeId, combinationKey);
+  if (recoveredAttemptId) return { ...base, ok: true, issues: [], attemptId: recoveredAttemptId };
   // 预检后草稿被改过时只拦这一个草稿的组合，其他草稿照原请求继续。
-  if (getPlatformProduct(database, draft.draftId).revisionId !== draft.revisionId) {
+  if ((await getPlatformProduct(database, draft.draftId)).revisionId !== draft.revisionId) {
     return { ...base, ok: false, code: "draft_revision_changed", issues: [],
       detail: "The publishing draft changed after preflight. Run preflight again." };
   }
   const preflight = await preflightPlatformDraft(
     database, dataDir, adapters, draft.draftId, { storeIds: [storeId] }, now, collectionService,
-    { storeRules: input.storeRules },
+    { storeRules: input.storeRules, preferCached: true, selectionService: input.selectionService, storeService: input.storeService },
   );
   const item = preflight.items[0];
   if (!item || !item.ok) {
@@ -206,17 +218,15 @@ async function publishCombination(input: {
     };
   }
   try {
-    const published = await publishPlatformDraft(
-      database, dataDir, adapters, collectionService, draft.draftId,
-      { storeIds: [storeId], revisionId: draft.revisionId, confirmed: true },
-      `${input.idempotencyKey}:${draft.draftId}:${storeId}`, now,
+    const result = await confirmPlatformDraftStore(
+      database, dataDir, collectionService, draft.draftId, draft.revisionId,
+      storeId, combinationKey, now, input.selectionService, input.storeService,
     );
-    const result = published.response.items[0];
-    if (!result?.ok || !result.attemptId) {
+    if (!result.ok || !result.attemptId) {
       return {
-        ...base, ok: false, issues: result?.issues ?? [],
-        code: result?.code ?? "publication_orchestration_failed",
-        ...(result?.detail ? { detail: result.detail } : {}),
+        ...base, ok: false, issues: result.issues,
+        code: result.code ?? "publication_orchestration_failed",
+        ...(result.detail ? { detail: result.detail } : {}),
       };
     }
     return { ...base, ok: true, issues: [], attemptId: result.attemptId };
@@ -226,19 +236,19 @@ async function publishCombination(input: {
   }
 }
 
-function persistBatchProgress(
-  database: DatabaseSync,
+async function persistBatchProgress(
+  database: AsyncServiceDatabase,
   idempotencyKey: string,
   response: BatchPublishResponse,
   completed: boolean,
   now: Date,
-): void {
+): Promise<void> {
   response.summary = summarize(response.items);
-  database.prepare(`
+  await database.execute(`
     UPDATE platform_draft_batch_publications
-    SET response_json = ?, completed = ?, updated_at = ?
-    WHERE idempotency_key = ?
-  `).run(JSON.stringify(response), completed ? 1 : 0, now.toISOString(), idempotencyKey);
+    SET response_json = $1, completed = $2, updated_at = $3
+    WHERE idempotency_key = $4
+  `, [JSON.stringify(response), completed ? 1 : 0, now.toISOString(), idempotencyKey]);
 }
 
 function summarize(items: BatchCombinationResult[]): BatchPublishResponse["summary"] {
@@ -266,7 +276,7 @@ function combinationResult(item: {
 }
 
 /** 校验并解析批量请求；它会查库确认草稿与店铺存在，所以叫 validate 而不是 parse。 */
-function validateBatchRequest(database: DatabaseSync, body: unknown): BatchRequest {
+async function validateBatchRequest(database: AsyncServiceDatabase, body: unknown): Promise<BatchRequest> {
   const input = body as { platform?: unknown; drafts?: unknown; storeIds?: unknown };
   if (typeof input?.platform !== "string" || !input.platform.trim()) {
     throw new PublishingRequestError("invalid_request", "Choose one target platform.", 400);
@@ -293,7 +303,7 @@ function validateBatchRequest(database: DatabaseSync, body: unknown): BatchReque
     );
   }
   for (const draft of drafts) {
-    const product = getPlatformProduct(database, draft.draftId);
+    const product = await getPlatformProduct(database, draft.draftId);
     if (product.platform !== platform) {
       throw new PublishingRequestError(
         "draft_platform_mismatch",
@@ -302,7 +312,7 @@ function validateBatchRequest(database: DatabaseSync, body: unknown): BatchReque
       );
     }
   }
-  for (const storeId of storeIds) assertStorePlatform(database, storeId, platform);
+  for (const storeId of storeIds) await assertStorePlatform(database, storeId, platform);
   return { platform, drafts, storeIds };
 }
 
@@ -336,9 +346,15 @@ function parseStoreIds(value: unknown): string[] {
   });
 }
 
-function assertStorePlatform(database: DatabaseSync, storeId: string, platform: string): void {
-  const store = database.prepare("SELECT platform FROM target_stores WHERE store_id = ?")
-    .get(storeId) as { platform: string } | undefined;
+async function assertStorePlatform(
+  database: AsyncServiceDatabase,
+  storeId: string,
+  platform: string,
+): Promise<void> {
+  const store = await database.queryOne<{ platform: string }>(
+    "SELECT platform FROM target_stores WHERE store_id = $1",
+    [storeId],
+  );
   if (!store) throw new PublishingRequestError("not_found", "The target store does not exist.", 404);
   if (store.platform !== platform) {
     throw new PublishingRequestError(

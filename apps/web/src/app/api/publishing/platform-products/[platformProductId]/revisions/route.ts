@@ -34,6 +34,13 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
   const packageDimensions = packageDimensionsFromForm(form);
   const media = parseMediaSelection(form.get("mediaSelectionJson"));
   const variantAxes = parseVariantAxes(form.get("variantAxesJson"));
+  const hasSearchKeywordsField = form.has("searchKeywordsText");
+  const searchKeywords = hasSearchKeywordsField
+    ? String(form.get("searchKeywordsText") ?? "")
+        .split(/[\r\n,，]+/)
+        .map((item) => item.trim())
+        .filter(Boolean)
+    : undefined;
   const response = await publishingServiceFetch(`/v1/platform-drafts/${encodeURIComponent(platformProductId)}/revisions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -44,6 +51,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
       },
       title: { value: String(form.get("title") ?? "") },
       description: { value: String(form.get("description") ?? "") },
+      ...(searchKeywords !== undefined ? { searchKeywords: { value: searchKeywords } } : {}),
       categoryId: String(form.get("categoryId") ?? ""),
       dynamicFields,
       ...(packageWeight === undefined ? {} : {
@@ -58,6 +66,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
         },
       }),
       ...(media ? { media } : {}),
+      ...(form.has("hasFirstListingPads") ? { firstListingPadResourceIds: form.getAll("firstListingPadResourceId").map(String) } : {}),
       ...(variantAxes ? { variantAxes } : {}),
       defaults: {
         shipFrom: String(form.get("shipFrom") ?? ""),
@@ -69,14 +78,23 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
       skus,
     }),
   });
-  if (!response.ok) return publishingActionRedirect(request.url, response, "平台商品编辑失败");
   const returnPath = String(form.get("returnPath") ?? "");
   const draftReturnPath = `/publishing/drafts/${encodeURIComponent(platformProductId)}`;
-  const redirect = new URL(
-    returnPath === draftReturnPath || returnPath.startsWith("/collection/products/") ? returnPath : "/publishing/drafts",
-    request.url,
-  );
+  const safeReturnPath = returnPath === draftReturnPath || returnPath.startsWith("/collection/products/")
+    ? returnPath
+    : "/publishing/drafts";
   const returnPlatform = String(form.get("returnPlatform") ?? "");
+  if (!response.ok) {
+    const failureDestination = new URL(safeReturnPath, request.url);
+    if (returnPlatform) failureDestination.searchParams.set("platform", returnPlatform);
+    return publishingActionRedirect(
+      request.url,
+      response,
+      "发布草稿保存失败",
+      `${failureDestination.pathname}${failureDestination.search}`,
+    );
+  }
+  const redirect = new URL(safeReturnPath, request.url);
   if (returnPlatform) redirect.searchParams.set("platform", returnPlatform);
   redirect.searchParams.set("success", "发布草稿已保存");
   return Response.redirect(redirect, 303);

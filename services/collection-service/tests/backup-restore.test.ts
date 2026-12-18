@@ -31,7 +31,7 @@ describe("collection service backup and restore", () => {
     const backup = new Uint8Array(await backupResponse.arrayBuffer());
     const files = unzipSync(backup);
     const paths = Object.keys(files);
-    expect(paths).toContain("database.sqlite");
+    expect(paths).toContain("database.json");
     expect(paths).toContain("config/non-sensitive.json");
     expect(paths.some((path) => path.startsWith("resources/"))).toBe(true);
     expect(paths.some((path) => path.includes("/evidence/"))).toBe(true);
@@ -75,7 +75,7 @@ describe("collection service backup and restore", () => {
       await (await request(source.baseUrl, source.token, "/v1/backups")).arrayBuffer(),
     );
     const files = unzipSync(valid);
-    files["database.sqlite"] = strToU8("corrupted");
+    files["database.json"] = strToU8("corrupted");
     const corrupted = zipSync(files);
     const target = await startHarness("target-secret");
 
@@ -108,14 +108,14 @@ async function startHarness(token: string) {
     shein: createAdapter("shein"),
     aliexpress: createAdapter("aliexpress"),
   };
-  const service = createCollectionService({ dataDir, token, browserSessions: boundary, adapters });
-  const worker = createCollectionWorker({ dataDir, browserSessions: boundary, adapters });
+  const service = await createCollectionService({ dataDir, token, browserSessions: boundary, adapters });
+  const worker = await createCollectionWorker({ dataDir, browserSessions: boundary, adapters });
   const baseUrl = await listen(service.server);
   resources.push({
     close: async () => {
-      worker.close();
+      await worker.close();
       await close(service.server);
-      service.close();
+      await service.close();
       await rm(dataDir, { recursive: true, force: true });
     },
   });

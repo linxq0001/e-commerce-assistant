@@ -1,11 +1,13 @@
 import {
-  createLocalWorker,
-  openServiceDatabase,
+  createAsyncLocalWorker,
+  openAsyncServiceDatabase,
   type LocalWorker,
   type LocalWorkerOptions,
 } from "@commerce/service-runtime";
 import type { CollectionServiceClient, PublishingServiceClient } from "./collection-service-client.js";
 import { selectionServiceDefinition } from "./definition.js";
+import { processAutoSelectionRuns } from "./auto-selection-runner.js";
+import type { SelectionVlmReviewer } from "./auto-selection-vlm.js";
 import { migrateProductSelections, processProductSelectionPublishing } from "./product-selection.js";
 
 export interface SelectionWorkerOptions extends LocalWorkerOptions {
@@ -13,6 +15,8 @@ export interface SelectionWorkerOptions extends LocalWorkerOptions {
   publishingService: PublishingServiceClient;
   now?: () => Date;
   pollIntervalMs?: number;
+  autoSelectionThrottleMs?: number;
+  vlmReviewer?: SelectionVlmReviewer | null;
 }
 
 export interface SelectionWorker extends LocalWorker {
@@ -20,9 +24,9 @@ export interface SelectionWorker extends LocalWorker {
   runUntilIdle(): Promise<void>;
 }
 
-export function createSelectionWorker(options: SelectionWorkerOptions): SelectionWorker {
-  const heartbeat = createLocalWorker(selectionServiceDefinition, options);
-  const database = openServiceDatabase(
+export async function createSelectionWorker(options: SelectionWorkerOptions): Promise<SelectionWorker> {
+  const heartbeat = await createAsyncLocalWorker(selectionServiceDefinition, options);
+  const database = await openAsyncServiceDatabase(
     selectionServiceDefinition,
     options,
     migrateProductSelections,
@@ -34,12 +38,24 @@ export function createSelectionWorker(options: SelectionWorkerOptions): Selectio
     if (closed || running) return false;
     running = true;
     try {
-      return await processProductSelectionPublishing(
+      const publishingAdvanced = await processProductSelectionPublishing(
         database,
         now(),
         options.collectionService,
         options.publishingService,
       );
+      const autoSelectionAdvanced = await processAutoSelectionRuns(
+        database,
+        now(),
+        options.collectionService,
+        {
+          ...(options.autoSelectionThrottleMs !== undefined
+            ? { throttleMs: options.autoSelectionThrottleMs }
+            : {}),
+          ...(options.vlmReviewer !== undefined ? { vlmReviewer: options.vlmReviewer } : {}),
+        },
+      );
+      return publishingAdvanced || autoSelectionAdvanced;
     } finally {
       running = false;
     }
@@ -47,15 +63,16 @@ export function createSelectionWorker(options: SelectionWorkerOptions): Selectio
   const polling = options.pollIntervalMs
     ? setInterval(() => void runOnce().catch(() => undefined), options.pollIntervalMs)
     : undefined;
+  polling?.unref?.();
   return {
     runOnce,
     runUntilIdle: async () => { while (await runOnce()) { /* durable state advances one record at a time */ } },
-    close: () => {
+    close: async () => {
       if (closed) return;
       closed = true;
       if (polling) clearInterval(polling);
-      heartbeat.close();
-      database.close();
+      await heartbeat.close();
+      await database.close();
     },
   };
 }

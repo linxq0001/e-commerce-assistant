@@ -28,31 +28,43 @@ describe("service overview", () => {
     );
     const publishingPanel = html.slice(
       html.indexOf('data-service="publishing-service"'),
+      html.indexOf('data-service="store-service"'),
     );
     expect(collectionPanel).not.toContain('disabled=""');
     expect(collectionPanel).toContain('href="/collection#collection-tasks"');
-    expect(collectionPanel).toContain('href="/collection#shared-product-pool"');
+    expect(collectionPanel).toContain('href="/shared-products"');
     expect(publishingPanel).toContain('disabled=""');
   });
 
-  test("links every available workspace to its concrete destination", () => {
+  test("links every available workspace across all seven services", () => {
     const html = renderToStaticMarkup(
       <ServiceOverview
         collection={{ status: "available" }}
         selection={{ status: "available" }}
         publishing={{ status: "available" }}
+        store={{ status: "available" }}
+        settlement={{ status: "available" }}
+        maintenance={{ status: "available" }}
+        logistics={{ status: "available" }}
       />,
     );
 
     for (const href of [
       "/selection",
       "/selections",
+      "/forwarders",
       "/collection#collection-tasks",
-      "/collection#shared-product-pool",
-      "/publishing#claims",
-      "/publishing#drafts",
-      "/publishing#review-products",
+      "/shared-products",
+      "/publishing",
+      "/publishing/drafts",
+      "/stores",
+      "/settings",
+      "/orders",
+      "/orders/imports",
+      "/logistics",
     ]) expect(html).toContain(`href="${href}"`);
+    expect(html).not.toContain("补齐 CN46");
+    expect(html).not.toContain("/maintenance/cn46");
   });
 
   test("keeps every service status badge in the title row", () => {
@@ -61,10 +73,14 @@ describe("service overview", () => {
         collection={{ status: "available" }}
         selection={{ status: "available" }}
         publishing={{ status: "available" }}
+        store={{ status: "available" }}
+        settlement={{ status: "available" }}
+        maintenance={{ status: "available" }}
+        logistics={{ status: "available" }}
       />,
     );
 
-    expect(html.match(/class="flex items-start justify-between gap-4"/g)).toHaveLength(3);
+    expect(html.match(/class="flex items-start justify-between gap-4"/g)).toHaveLength(7);
     expect(html).not.toContain("flex flex-wrap items-start justify-between gap-4");
   });
 });

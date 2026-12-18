@@ -1,9 +1,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import { sendProblem } from "@commerce/service-runtime";
 import type { PublishingAiBoundary } from "./publishing-ai.js";
 import type { PublishingAdapters } from "./publishing-browser.js";
 import type { CollectionServiceConnection } from "./collection-service-import.js";
+import type { SelectionServiceConnection } from "./selection-service-client.js";
 import type { StoreServiceClient } from "./store-service-client.js";
 import { PublishingRequestError } from "./target-store.js";
 import type { PlatformDraftAiBoundary } from "./platform-draft-ai.js";
@@ -15,13 +16,15 @@ export interface PublishingRouteDependencies {
   ai: PublishingAiBoundary | undefined;
   categoryAi: PlatformDraftAiBoundary | undefined;
   collectionService: CollectionServiceConnection | undefined;
+  selectionService?: SelectionServiceConnection | undefined;
   storeService: StoreServiceClient | undefined;
+  imageGenConfigured?: boolean | undefined;
 }
 
 export interface PublishingHttpContext {
   request: IncomingMessage;
   response: ServerResponse;
-  database: DatabaseSync;
+  database: AsyncServiceDatabase;
   url: URL;
   dependencies: PublishingRouteDependencies;
 }

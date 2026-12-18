@@ -14,6 +14,19 @@ afterEach(async () => {
 });
 
 describe("store service concurrency", () => {
+  test("未授权的店铺读取 API 类目字段时不会启动浏览器", async () => {
+    const { adapter, started } = controllableAdapter();
+    const baseUrl = await startService(adapter);
+    const { storeId } = await createStore(baseUrl, "GS10001");
+    const response = await request(baseUrl, `/v1/stores/${storeId}/rules`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ categoryId: "4458", apiOnly: true }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "shein_openapi_authorization_required" });
+    expect(started).toEqual([]);
+  });
+
   test("serializes browser actions for one store", async () => {
     const { adapter, release, started } = controllableAdapter();
     const baseUrl = await startService(adapter);
@@ -156,7 +169,7 @@ async function createStore(baseUrl: string, platformStoreId: string) {
 
 async function startService(adapter: StoreAdapter): Promise<string> {
   const dataDir = await mkdtemp(join(tmpdir(), "store-concurrency-"));
-  const service = createStoreService({
+  const service = await createStoreService({
     dataDir,
     token: "store-secret",
     adapters: { "shein-us-marketplace": adapter },
@@ -165,7 +178,7 @@ async function startService(adapter: StoreAdapter): Promise<string> {
   resources.push({
     close: async () => {
       await close(service.server);
-      service.close();
+      await service.close();
       await rm(dataDir, { recursive: true, force: true });
     },
   });

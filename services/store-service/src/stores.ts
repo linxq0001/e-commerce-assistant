@@ -1,8 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
-import { addSqliteColumnIfMissing } from "@commerce/service-runtime";
+import {
+  addAsyncColumnIfMissing,
+  type AsyncDatabaseQueryable,
+  type AsyncServiceDatabase,
+} from "@commerce/service-runtime";
 import type { BrowserProvider, StoreBrowserBinding } from "./store-browser.js";
 
 export type StorePlatform = "shein-us-marketplace";
@@ -18,8 +21,8 @@ export class StoreRequestError extends Error {
   }
 }
 
-export function migrateStores(database: DatabaseSync): void {
-  database.exec(`
+export async function migrateStores(database: AsyncServiceDatabase): Promise<void> {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS stores (
       store_id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -30,17 +33,17 @@ export function migrateStores(database: DatabaseSync): void {
       lease_expires_at TEXT,
       created_at TEXT NOT NULL,
       UNIQUE(platform, platform_store_id)
-    ) STRICT;
+    );
     CREATE TABLE IF NOT EXISTS store_idempotency (
       idempotency_key TEXT PRIMARY KEY,
       request_hash TEXT NOT NULL,
       store_id TEXT NOT NULL REFERENCES stores(store_id)
-    ) STRICT;
+    );
     CREATE TABLE IF NOT EXISTS browser_settings (
       singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
       active_provider TEXT NOT NULL CHECK (active_provider IN ('cloak', 'ziniao')),
       updated_at TEXT NOT NULL
-    ) STRICT;
+    );
     CREATE TABLE IF NOT EXISTS store_browser_bindings (
       store_id TEXT NOT NULL REFERENCES stores(store_id) ON DELETE CASCADE,
       provider TEXT NOT NULL CHECK (provider IN ('ziniao')),
@@ -49,14 +52,23 @@ export function migrateStores(database: DatabaseSync): void {
       verified_at TEXT NOT NULL,
       PRIMARY KEY (store_id, provider),
       UNIQUE (provider, external_store_id)
-    ) STRICT;
+    );
+    CREATE TABLE IF NOT EXISTS store_openapi_credentials (
+      store_id TEXT PRIMARY KEY REFERENCES stores(store_id) ON DELETE CASCADE,
+      provider TEXT NOT NULL CHECK (provider IN ('shein-openapi')),
+      open_key_id TEXT NOT NULL,
+      secret_key TEXT NOT NULL,
+      environment TEXT NOT NULL CHECK (environment IN ('prod', 'test')),
+      authorized_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
     INSERT INTO browser_settings (singleton_id, active_provider, updated_at)
     VALUES (1, 'cloak', '1970-01-01T00:00:00.000Z') ON CONFLICT DO NOTHING;
   `);
-  addSqliteColumnIfMissing(database, "stores", "lease_owner", "TEXT");
-  addSqliteColumnIfMissing(database, "stores", "lease_expires_at", "TEXT");
-  addSqliteColumnIfMissing(database, "stores", "proxy_url", "TEXT");
-  database.exec(`
+  await addAsyncColumnIfMissing(database, "stores", "lease_owner", "TEXT");
+  await addAsyncColumnIfMissing(database, "stores", "lease_expires_at", "TEXT");
+  await addAsyncColumnIfMissing(database, "stores", "proxy_url", "TEXT");
+  await database.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS stores_proxy_url_unique
     ON stores(proxy_url) WHERE proxy_url IS NOT NULL
   `);
@@ -93,7 +105,12 @@ export function normalizeStoreProxyUrl(value: unknown): string | null {
   return trimmed;
 }
 
-export function createStore(database: DatabaseSync, body: unknown, idempotencyKey: string, now: Date) {
+export async function createStore(
+  database: AsyncServiceDatabase,
+  body: unknown,
+  idempotencyKey: string,
+  now: Date,
+) {
   const input = body as {
     storeId?: unknown; name?: unknown; platform?: unknown; platformStoreId?: unknown; proxyUrl?: unknown;
   };
@@ -112,9 +129,10 @@ export function createStore(database: DatabaseSync, body: unknown, idempotencyKe
     name: input.name.trim(), platform: input.platform, platformStoreId,
     ...(proxyUrl ? { proxyUrl } : {}),
   });
-  const existing = database.prepare(`
-    SELECT request_hash AS requestHash, store_id AS storeId FROM store_idempotency WHERE idempotency_key = ?
-  `).get(idempotencyKey) as { requestHash: string; storeId: string } | undefined;
+  const existing = await database.queryOne<{ requestHash: string; storeId: string }>(
+    `SELECT request_hash AS "requestHash", store_id AS "storeId" FROM store_idempotency WHERE idempotency_key = $1`,
+    [idempotencyKey],
+  );
   if (existing) {
     if (existing.requestHash !== requestHash) {
       throw new StoreRequestError("idempotency_key_reused", "The idempotency key was reused.", 409);
@@ -122,60 +140,89 @@ export function createStore(database: DatabaseSync, body: unknown, idempotencyKe
     return { storeId: existing.storeId, idempotent: true };
   }
   const storeId = typeof input.storeId === "string" && input.storeId.trim() ? input.storeId.trim() : randomUUID();
-  database.exec("BEGIN;");
-  try {
-    if (database.prepare("SELECT 1 FROM stores WHERE store_id = ? OR (platform = ? AND platform_store_id = ?)").get(storeId, input.platform, platformStoreId)) {
+  const name = input.name.trim();
+  const platform = input.platform;
+  await database.transaction(async (tx) => {
+    if (await tx.queryOne(
+      "SELECT 1 FROM stores WHERE store_id = $1 OR (platform = $2 AND platform_store_id = $3)",
+      [storeId, platform, platformStoreId],
+    )) {
       throw new StoreRequestError("platform_store_id_exists", "This platform store ID has already been added.", 409);
     }
-    ensureStoreProxyAvailable(database, proxyUrl);
-    database.prepare(`
-      INSERT INTO stores (store_id, name, platform, platform_store_id, proxy_url, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(storeId, input.name.trim(), input.platform, platformStoreId, proxyUrl, now.toISOString());
-    database.prepare(`
-      INSERT INTO store_idempotency (idempotency_key, request_hash, store_id) VALUES (?, ?, ?)
-    `).run(idempotencyKey, requestHash, storeId);
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
+    await ensureStoreProxyAvailable(tx, proxyUrl);
+    await tx.execute(
+      `
+        INSERT INTO stores (store_id, name, platform, platform_store_id, proxy_url, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6)
+      `,
+      [storeId, name, platform, platformStoreId, proxyUrl, now.toISOString()],
+    );
+    await tx.execute(
+      `INSERT INTO store_idempotency (idempotency_key, request_hash, store_id) VALUES ($1, $2, $3)`,
+      [idempotencyKey, requestHash, storeId],
+    );
+  });
   return { storeId, idempotent: false };
 }
 
-export function listStores(database: DatabaseSync) {
-  const stores = database.prepare(`
-    SELECT store_id AS storeId, name, platform, platform_store_id AS platformStoreId,
-      connection_status AS connectionStatus, proxy_url AS proxyUrl, created_at AS createdAt
+export async function listStores(database: AsyncServiceDatabase) {
+  const stores = await database.query<Record<string, unknown> & { storeId: string; connectionStatus: string }>(`
+    SELECT store_id AS "storeId", name, platform, platform_store_id AS "platformStoreId",
+      connection_status AS "connectionStatus", proxy_url AS "proxyUrl", created_at AS "createdAt"
     FROM stores ORDER BY created_at DESC, store_id DESC
-  `).all() as Array<Record<string, unknown> & { storeId: string }>;
-  const bindingQuery = database.prepare(`
-    SELECT provider, external_store_id AS externalStoreId,
-      external_store_name AS externalStoreName, verified_at AS verifiedAt
-    FROM store_browser_bindings WHERE store_id = ?
   `);
+  const bindings = await database.query<StoreBrowserBinding & Record<string, unknown> & { storeId: string }>(`
+    SELECT store_id AS "storeId", provider, external_store_id AS "externalStoreId",
+      external_store_name AS "externalStoreName", verified_at AS "verifiedAt"
+    FROM store_browser_bindings
+  `);
+  const openApiRows = await database.query<{
+    storeId: string;
+    openKeyId: string;
+    environment: "prod" | "test";
+    authorizedAt: string;
+    updatedAt: string;
+  }>(`
+    SELECT store_id AS "storeId", open_key_id AS "openKeyId", environment,
+      authorized_at AS "authorizedAt", updated_at AS "updatedAt"
+    FROM store_openapi_credentials
+  `);
+  const byStore = new Map<string, Record<string, Omit<StoreBrowserBinding, "provider">>>();
+  for (const { storeId, provider, ...binding } of bindings) {
+    const entry = byStore.get(storeId) ?? {};
+    entry[provider] = binding;
+    byStore.set(storeId, entry);
+  }
+  const openApiByStore = new Map<string, StoreOpenApiSummary>();
+  for (const row of openApiRows) {
+    openApiByStore.set(row.storeId, {
+      authorized: true,
+      openKeyId: row.openKeyId,
+      environment: row.environment,
+      authorizedAt: row.authorizedAt,
+      updatedAt: row.updatedAt,
+    });
+  }
   return stores.map((store) => ({
     ...store,
-    browserBindings: Object.fromEntries(
-      (bindingQuery.all(store.storeId) as unknown as StoreBrowserBinding[])
-        .map(({ provider, ...binding }) => [provider, binding]),
-    ),
+    browserBindings: byStore.get(store.storeId) ?? {},
+    openApi: openApiByStore.get(store.storeId) ?? null,
   }));
 }
 
-export function getBrowserSettings(
-  database: DatabaseSync,
+export async function getBrowserSettings(
+  database: AsyncServiceDatabase,
   availableProviders: BrowserProvider[],
 ) {
-  const row = database.prepare(`
-    SELECT active_provider AS activeProvider, updated_at AS updatedAt
+  const row = (await database.queryOne<{ activeProvider: BrowserProvider; updatedAt: string }>(`
+    SELECT active_provider AS "activeProvider", updated_at AS "updatedAt"
     FROM browser_settings WHERE singleton_id = 1
-  `).get() as { activeProvider: BrowserProvider; updatedAt: string };
+  `))!;
   return { ...row, availableProviders };
 }
 
-export function setActiveBrowserProvider(
-  database: DatabaseSync,
+export async function setActiveBrowserProvider(
+  database: AsyncServiceDatabase,
   provider: unknown,
   availableProviders: BrowserProvider[],
   now: Date,
@@ -187,13 +234,13 @@ export function setActiveBrowserProvider(
     throw new StoreRequestError("browser_provider_unavailable", "The selected browser provider is unavailable.", 409);
   }
   if (provider === "ziniao") {
-    const missing = database.prepare(`
+    const missing = (await database.queryOne<{ count: number | string }>(`
       SELECT COUNT(*) AS count FROM stores store
       WHERE NOT EXISTS (
         SELECT 1 FROM store_browser_bindings binding
         WHERE binding.store_id = store.store_id AND binding.provider = 'ziniao'
       )
-    `).get() as { count: number };
+    `))!;
     if (Number(missing.count) > 0) {
       throw new StoreRequestError(
         "browser_binding_required",
@@ -202,43 +249,51 @@ export function setActiveBrowserProvider(
       );
     }
   }
-  database.prepare(`
-    UPDATE browser_settings SET active_provider = ?, updated_at = ? WHERE singleton_id = 1
-  `).run(provider, now.toISOString());
-  return getBrowserSettings(database, availableProviders);
+  await database.execute(
+    `UPDATE browser_settings SET active_provider = $1, updated_at = $2 WHERE singleton_id = 1`,
+    [provider, now.toISOString()],
+  );
+  return await getBrowserSettings(database, availableProviders);
 }
 
-export function getActiveBrowserProvider(database: DatabaseSync): BrowserProvider {
-  return (database.prepare(`
-    SELECT active_provider AS activeProvider FROM browser_settings WHERE singleton_id = 1
-  `).get() as { activeProvider: BrowserProvider }).activeProvider;
+export async function getActiveBrowserProvider(database: AsyncServiceDatabase): Promise<BrowserProvider> {
+  const row = (await database.queryOne<{ activeProvider: BrowserProvider }>(`
+    SELECT active_provider AS "activeProvider" FROM browser_settings WHERE singleton_id = 1
+  `))!;
+  return row.activeProvider;
 }
 
-export function getStoreBrowserBinding(
-  database: DatabaseSync,
+export async function getStoreBrowserBinding(
+  database: AsyncServiceDatabase,
   storeId: string,
   provider: BrowserProvider,
-): StoreBrowserBinding | undefined {
-  return database.prepare(`
-    SELECT provider, external_store_id AS externalStoreId,
-      external_store_name AS externalStoreName, verified_at AS verifiedAt
-    FROM store_browser_bindings WHERE store_id = ? AND provider = ?
-  `).get(storeId, provider) as StoreBrowserBinding | undefined;
+): Promise<StoreBrowserBinding | undefined> {
+  return await database.queryOne<StoreBrowserBinding & Record<string, unknown>>(
+    `
+      SELECT provider, external_store_id AS "externalStoreId",
+        external_store_name AS "externalStoreName", verified_at AS "verifiedAt"
+      FROM store_browser_bindings WHERE store_id = $1 AND provider = $2
+    `,
+    [storeId, provider],
+  );
 }
 
-export function setStoreBrowserBinding(
-  database: DatabaseSync,
+export async function setStoreBrowserBinding(
+  database: AsyncServiceDatabase,
   storeId: string,
   provider: "ziniao",
   externalStoreId: string,
   externalStoreName: string,
   now: Date,
 ) {
-  getStore(database, storeId);
-  const conflict = database.prepare(`
-    SELECT store_id AS storeId FROM store_browser_bindings
-    WHERE provider = ? AND external_store_id = ? AND store_id <> ?
-  `).get(provider, externalStoreId, storeId) as { storeId: string } | undefined;
+  await getStore(database, storeId);
+  const conflict = await database.queryOne<{ storeId: string }>(
+    `
+      SELECT store_id AS "storeId" FROM store_browser_bindings
+      WHERE provider = $1 AND external_store_id = $2 AND store_id <> $3
+    `,
+    [provider, externalStoreId, storeId],
+  );
   if (conflict) {
     throw new StoreRequestError(
       "browser_store_already_bound",
@@ -246,45 +301,57 @@ export function setStoreBrowserBinding(
       409,
     );
   }
-  database.prepare(`
-    INSERT INTO store_browser_bindings (
-      store_id, provider, external_store_id, external_store_name, verified_at
-    ) VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(store_id, provider) DO UPDATE SET
-      external_store_id = excluded.external_store_id,
-      external_store_name = excluded.external_store_name,
-      verified_at = excluded.verified_at
-  `).run(storeId, provider, externalStoreId, externalStoreName, now.toISOString());
-  return getStoreBrowserBinding(database, storeId, provider)!;
+  await database.execute(
+    `
+      INSERT INTO store_browser_bindings (
+        store_id, provider, external_store_id, external_store_name, verified_at
+      ) VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT(store_id, provider) DO UPDATE SET
+        external_store_id = excluded.external_store_id,
+        external_store_name = excluded.external_store_name,
+        verified_at = excluded.verified_at
+    `,
+    [storeId, provider, externalStoreId, externalStoreName, now.toISOString()],
+  );
+  return (await getStoreBrowserBinding(database, storeId, provider))!;
 }
 
-export function getStore(database: DatabaseSync, storeId: string) {
-  const store = database.prepare(`
-    SELECT store_id AS storeId, name, platform, platform_store_id AS platformStoreId,
-      connection_status AS connectionStatus, proxy_url AS proxyUrl, created_at AS createdAt
-    FROM stores WHERE store_id = ?
-  `).get(storeId) as {
+export async function getStore(database: AsyncServiceDatabase, storeId: string) {
+  const store = await database.queryOne<{
     storeId: string; name: string; platform: StorePlatform; platformStoreId: string;
     connectionStatus: string; proxyUrl: string | null; createdAt: string;
-  } | undefined;
+  }>(
+    `
+      SELECT store_id AS "storeId", name, platform, platform_store_id AS "platformStoreId",
+        connection_status AS "connectionStatus", proxy_url AS "proxyUrl", created_at AS "createdAt"
+      FROM stores WHERE store_id = $1
+    `,
+    [storeId],
+  );
   if (!store) throw new StoreRequestError("not_found", "The store does not exist.", 404);
   return store;
 }
 
-export function setStoreProxyUrl(database: DatabaseSync, storeId: string, body: unknown) {
-  getStore(database, storeId);
+export async function setStoreProxyUrl(database: AsyncServiceDatabase, storeId: string, body: unknown) {
+  await getStore(database, storeId);
   const proxyUrl = normalizeStoreProxyUrl((body as { proxyUrl?: unknown } | null)?.proxyUrl);
-  ensureStoreProxyAvailable(database, proxyUrl, storeId);
-  database.prepare("UPDATE stores SET proxy_url = ? WHERE store_id = ?").run(proxyUrl, storeId);
+  await ensureStoreProxyAvailable(database, proxyUrl, storeId);
+  await database.execute("UPDATE stores SET proxy_url = $1 WHERE store_id = $2", [proxyUrl, storeId]);
   return { storeId, proxyUrl };
 }
 
-function ensureStoreProxyAvailable(database: DatabaseSync, proxyUrl: string | null, storeId?: string): void {
+async function ensureStoreProxyAvailable(
+  database: AsyncDatabaseQueryable,
+  proxyUrl: string | null,
+  storeId?: string,
+): Promise<void> {
   if (!proxyUrl) return;
-  const assigned = database.prepare(`
-    SELECT store_id AS storeId FROM stores
-    WHERE proxy_url = ? AND (? IS NULL OR store_id <> ?)
-  `).get(proxyUrl, storeId ?? null, storeId ?? null) as { storeId: string } | undefined;
+  const assigned = await database.queryOne<{ storeId: string }>(
+    storeId === undefined
+      ? `SELECT store_id AS "storeId" FROM stores WHERE proxy_url = $1`
+      : `SELECT store_id AS "storeId" FROM stores WHERE proxy_url = $1 AND store_id <> $2`,
+    storeId === undefined ? [proxyUrl] : [proxyUrl, storeId],
+  );
   if (assigned) {
     throw new StoreRequestError(
       "store_proxy_already_bound",
@@ -294,24 +361,119 @@ function ensureStoreProxyAvailable(database: DatabaseSync, proxyUrl: string | nu
   }
 }
 
-export function setStoreConnectionStatus(database: DatabaseSync, storeId: string, status: string) {
-  const result = database.prepare("UPDATE stores SET connection_status = ? WHERE store_id = ?").run(status, storeId);
-  if (result.changes !== 1) throw new StoreRequestError("not_found", "The store does not exist.", 404);
+export async function setStoreConnectionStatus(
+  database: AsyncServiceDatabase,
+  storeId: string,
+  status: string,
+) {
+  const result = await database.execute(
+    "UPDATE stores SET connection_status = $1 WHERE store_id = $2",
+    [status, storeId],
+  );
+  if (result.rowCount !== 1) throw new StoreRequestError("not_found", "The store does not exist.", 404);
   return { storeId, status };
 }
 
-export function deleteStore(database: DatabaseSync, dataDir: string, storeId: string): void {
-  const store = getStore(database, storeId);
-  database.exec("BEGIN;");
-  try {
-    database.prepare("DELETE FROM store_idempotency WHERE store_id = ?").run(storeId);
-    database.prepare("DELETE FROM store_browser_bindings WHERE store_id = ?").run(storeId);
-    database.prepare("DELETE FROM stores WHERE store_id = ?").run(storeId);
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
+export async function invalidateConnectedStores(database: AsyncServiceDatabase): Promise<void> {
+  await database.execute(
+    "UPDATE stores SET connection_status = 'needs_login' WHERE connection_status = 'connected'",
+  );
+}
+
+export interface StoreOpenApiCredentials {
+  storeId: string;
+  provider: "shein-openapi";
+  openKeyId: string;
+  secretKey: string;
+  environment: "prod" | "test";
+  authorizedAt: string;
+  updatedAt: string;
+}
+
+export interface StoreOpenApiSummary {
+  authorized: true;
+  openKeyId: string;
+  environment: "prod" | "test";
+  authorizedAt: string;
+  updatedAt: string;
+}
+
+export async function getStoreOpenApiCredentials(
+  database: AsyncServiceDatabase,
+  storeId: string,
+): Promise<StoreOpenApiCredentials | undefined> {
+  return await database.queryOne<StoreOpenApiCredentials & Record<string, unknown>>(
+    `
+      SELECT store_id AS "storeId", provider, open_key_id AS "openKeyId",
+        secret_key AS "secretKey", environment, authorized_at AS "authorizedAt",
+        updated_at AS "updatedAt"
+      FROM store_openapi_credentials WHERE store_id = $1
+    `,
+    [storeId],
+  );
+}
+
+export async function saveStoreOpenApiCredentials(
+  database: AsyncServiceDatabase,
+  storeId: string,
+  input: { openKeyId: string; secretKey: string; environment: "prod" | "test" },
+  now: Date,
+): Promise<StoreOpenApiSummary & { storeId: string }> {
+  await getStore(database, storeId);
+  const openKeyId = input.openKeyId.trim();
+  const secretKey = input.secretKey.trim();
+  if (!openKeyId || !secretKey) {
+    throw new StoreRequestError("invalid_request", "openKeyId and secretKey are required.", 400);
   }
+  const timestamp = now.toISOString();
+  await database.execute(
+    `
+      INSERT INTO store_openapi_credentials (
+        store_id, provider, open_key_id, secret_key, environment, authorized_at, updated_at
+      ) VALUES ($1, 'shein-openapi', $2, $3, $4, $5, $6)
+      ON CONFLICT(store_id) DO UPDATE SET
+        open_key_id = excluded.open_key_id,
+        secret_key = excluded.secret_key,
+        environment = excluded.environment,
+        updated_at = excluded.updated_at
+    `,
+    [storeId, openKeyId, secretKey, input.environment, timestamp, timestamp],
+  );
+  const saved = (await getStoreOpenApiCredentials(database, storeId))!;
+  return {
+    storeId: saved.storeId,
+    authorized: true,
+    openKeyId: saved.openKeyId,
+    environment: saved.environment,
+    authorizedAt: saved.authorizedAt,
+    updatedAt: saved.updatedAt,
+  };
+}
+
+export async function deleteStoreOpenApiCredentials(
+  database: AsyncServiceDatabase,
+  storeId: string,
+): Promise<{ storeId: string; deleted: boolean }> {
+  await getStore(database, storeId);
+  const result = await database.execute(
+    "DELETE FROM store_openapi_credentials WHERE store_id = $1",
+    [storeId],
+  );
+  return { storeId, deleted: result.rowCount > 0 };
+}
+
+export async function deleteStore(
+  database: AsyncServiceDatabase,
+  dataDir: string,
+  storeId: string,
+): Promise<void> {
+  const store = await getStore(database, storeId);
+  await database.transaction(async (tx) => {
+    await tx.execute("DELETE FROM store_idempotency WHERE store_id = $1", [storeId]);
+    await tx.execute("DELETE FROM store_browser_bindings WHERE store_id = $1", [storeId]);
+    await tx.execute("DELETE FROM store_openapi_credentials WHERE store_id = $1", [storeId]);
+    await tx.execute("DELETE FROM stores WHERE store_id = $1", [storeId]);
+  });
   rmSync(storeProfileDirectory(dataDir, store.platform, store.platformStoreId), { recursive: true, force: true });
 }
 

@@ -10,7 +10,8 @@ import {
 import { PublishingRequestError, readTargetStoreRules } from "./target-store.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
 import { getDraft, saveDraftRevision } from "./publishing-drafts.js";
-import { getPublicationTask, listPublicationTasks } from "./publication-tasks.js";
+import { publicationManagement } from "./publication-management.js";
+import { dismissTask, retryUpload, getPublicationTask, listPublicationTasks } from "./publication-tasks.js";
 import {
   cancelPublicationTask,
   pausePublicationTask,
@@ -19,6 +20,7 @@ import {
 import {
   evaluateStorePublicationEligibility,
   listPublicationHistory,
+  listPublicationBlocks,
   removePublicationHistory,
 } from "./publication-history.js";
 import {
@@ -33,36 +35,43 @@ export const handlePublications: PublishingHttpHandler = async ({
   request, response, database, url, dependencies,
 }) => {
   if (request.method === "GET" && url.pathname === "/v1/publication-tasks") {
-    sendJson(response, 200, { items: listPublicationTasks(database, {
+    if (["products", "records"].includes(url.searchParams.get("view") ?? "")) {
+      sendJson(response, 200, await publicationManagement(database, url.searchParams, dependencies.now()));
+      return true;
+    }
+    sendJson(response, 200, { items: await listPublicationTasks(database, {
       limit: Number(url.searchParams.get("limit") ?? "200"),
+      includePublished: url.searchParams.get("includePublished") === "1",
     }) });
     return true;
   }
   const taskMatch = /^\/v1\/publication-tasks\/([^/]+)$/.exec(url.pathname);
   if (request.method === "GET" && taskMatch) {
     try {
-      sendJson(response, 200, getPublicationTask(database, decodeURIComponent(taskMatch[1]!)));
+      sendJson(response, 200, await getPublicationTask(database, decodeURIComponent(taskMatch[1]!)));
     } catch (error) { sendPublishingError(response, error); }
     return true;
   }
-  const taskCommandMatch = /^\/v1\/publication-tasks\/([^/]+)\/(pause|resume|cancel)$/.exec(url.pathname);
+  const taskCommandMatch = /^\/v1\/publication-tasks\/([^/]+)\/(pause|resume|cancel|retry-upload|dismiss)$/.exec(url.pathname);
   if (request.method === "POST" && taskCommandMatch) {
     const attemptId = decodeURIComponent(taskCommandMatch[1]!);
-    const command = taskCommandMatch[2] as "pause" | "resume" | "cancel";
+    const command = taskCommandMatch[2] as "pause" | "resume" | "cancel" | "retry-upload" | "dismiss";
     try {
       const apply = {
+        "retry-upload": retryUpload,
+        dismiss: dismissTask,
         pause: pausePublicationTask,
         resume: resumePublicationTask,
         cancel: cancelPublicationTask,
       }[command];
-      apply(database, attemptId, dependencies.now());
+      await apply(database, attemptId, dependencies.now());
       // Web 只转发命令，状态改写和投影都以服务端返回为准。
-      sendJson(response, 200, getPublicationTask(database, attemptId));
+      sendJson(response, 200, await getPublicationTask(database, attemptId));
     } catch (error) { sendPublishingError(response, error); }
     return true;
   }
   if (request.method === "GET" && url.pathname === "/v1/publication-history") {
-    sendJson(response, 200, listPublicationHistory(database, {
+    sendJson(response, 200, await listPublicationHistory(database, {
       platform: url.searchParams.get("platform"),
       storeId: url.searchParams.get("storeId"),
       productCode: url.searchParams.get("productCode"),
@@ -70,6 +79,17 @@ export const handlePublications: PublishingHttpHandler = async ({
       page: Number(url.searchParams.get("page") ?? "1"),
       pageSize: Number(url.searchParams.get("pageSize") ?? "20"),
     }));
+    return true;
+  }
+  if (request.method === "GET" && url.pathname === "/v1/publication-history/blocks") {
+    const ids = [...new Set(url.searchParams.getAll("draftId"))];
+    if (!ids.length || ids.length > 100) {
+      sendProblem(response, requestProblem("invalid_request", "Provide 1 to 100 drafts.", 400));
+    } else {
+      try {
+        sendJson(response, 200, { items: await listPublicationBlocks(database, ids) });
+      } catch (error) { sendPublishingError(response, error); }
+    }
     return true;
   }
   if (request.method === "GET" && url.pathname === "/v1/publication-history/eligibility") {
@@ -87,7 +107,7 @@ export const handlePublications: PublishingHttpHandler = async ({
     try {
       sendJson(response, 200, {
         productCode,
-        items: evaluateStorePublicationEligibility(database, { productCode, platform, storeIds }),
+        items: await evaluateStorePublicationEligibility(database, { productCode, platform, storeIds }),
       });
     } catch (error) { sendPublishingError(response, error); }
     return true;
@@ -95,14 +115,14 @@ export const handlePublications: PublishingHttpHandler = async ({
   const historyMatch = /^\/v1\/publication-history\/([^/]+)$/.exec(url.pathname);
   if (request.method === "DELETE" && historyMatch) {
     try {
-      sendJson(response, 200, removePublicationHistory(
-        database, decodeURIComponent(historyMatch[1]!), dependencies.now(),
+      sendJson(response, 200, await removePublicationHistory(
+        database, decodeURIComponent(historyMatch[1]!), dependencies.now(), url.searchParams.get("scope") ?? "record",
       ));
     } catch (error) { sendPublishingError(response, error); }
     return true;
   }
   if (request.method === "GET" && url.pathname === "/v1/publication-attempts") {
-    sendJson(response, 200, { items: listPublicationAttempts(database, {
+    sendJson(response, 200, { items: await listPublicationAttempts(database, {
       storeId: url.searchParams.get("storeId"),
       status: url.searchParams.get("status"),
       limit: Number(url.searchParams.get("limit") ?? "100"),
@@ -130,14 +150,14 @@ export const handlePublications: PublishingHttpHandler = async ({
     try {
       const draftId = decodeURIComponent(confirmMatch[1]!);
       await refreshDraftRules(database, draftId, dependencies);
-      const result = confirmPublication(
+      const result = await confirmPublication(
         database,
         draftId,
         idempotencyKey,
         await readRequestJson(request),
         dependencies.now(),
       );
-      recordPublishingOperation(database, "publication_confirmed", "publication_attempt", result.attemptId, {
+      await recordPublishingOperation(database, "publication_confirmed", "publication_attempt", result.attemptId, {
         draftId, idempotent: result.idempotent,
       }, dependencies.now());
       sendJson(response, result.idempotent ? 200 : 202, result);
@@ -147,20 +167,20 @@ export const handlePublications: PublishingHttpHandler = async ({
   const attemptMatch = /^\/v1\/publication-attempts\/([^/]+)$/.exec(url.pathname);
   if (request.method === "GET" && attemptMatch) {
     try {
-      sendJson(response, 200, getPublicationAttempt(database, decodeURIComponent(attemptMatch[1]!)));
+      sendJson(response, 200, await getPublicationAttempt(database, decodeURIComponent(attemptMatch[1]!)));
     } catch (error) { sendPublishingError(response, error); }
     return true;
   }
   const manualMatch = /^\/v1\/publication-attempts\/([^/]+)\/manual-result$/.exec(url.pathname);
   if (request.method === "POST" && manualMatch) {
     try {
-      const result = recordManualResult(
+      const result = await recordManualResult(
         database,
         decodeURIComponent(manualMatch[1]!),
         await readRequestJson(request),
         dependencies.now(),
       );
-      recordPublishingOperation(database, "manual_result_recorded", "publication_attempt", manualMatch[1]!, {
+      await recordPublishingOperation(database, "manual_result_recorded", "publication_attempt", manualMatch[1]!, {
         status: String((result as { status?: unknown }).status ?? "unknown"),
       }, dependencies.now());
       sendJson(response, 200, result);
@@ -176,10 +196,13 @@ export const handlePublications: PublishingHttpHandler = async ({
         dependencies.adapters,
         decodeURIComponent(syncMatch[1]!),
         dependencies.now(),
+        dependencies.storeService?.observeFirstListing,
       );
-      recordPublishingOperation(database, "publication_status_synced", "publication_attempt", syncMatch[1]!, {
-        status: String((result as { status?: unknown }).status ?? "not_found"),
-      }, dependencies.now());
+      if (!("reconciliation" in result && result.reconciliation === "quote")) {
+        await recordPublishingOperation(database, "publication_status_synced", "publication_attempt", syncMatch[1]!, {
+          status: "reconciliation" in result && result.reconciliation === "not_found" ? "not_found" : String((result as { status?: unknown }).status ?? "not_found"),
+        }, dependencies.now());
+      }
       sendJson(response, 200, result);
     } catch (error) { sendPublishingError(response, error); }
     return true;
@@ -195,7 +218,7 @@ export const handlePublications: PublishingHttpHandler = async ({
         await readRequestJson(request),
         dependencies.now(),
       );
-      recordPublishingOperation(
+      await recordPublishingOperation(
         database,
         "browser_upload_authorized",
         "publication_attempt",
@@ -221,13 +244,13 @@ async function confirmOne(
   }
   try {
     await refreshDraftRules(database, input.draftId, dependencies);
-    return { ok: true, ...confirmPublication(
+    return { ok: true, ...(await confirmPublication(
       database,
       input.draftId,
       input.idempotencyKey,
       { confirmed: true },
       dependencies.now(),
-    ) };
+    )) };
   } catch (error) {
     if (!(error instanceof PublishingRequestError)) throw error;
     return { ok: false, draftId: input.draftId, code: error.code, detail: error.message };
@@ -239,7 +262,7 @@ async function refreshDraftRules(
   draftId: string,
   dependencies: PublishingRouteDependencies,
 ): Promise<void> {
-  const before = getDraft(database, draftId) as {
+  const before = (await getDraft(database, draftId)) as {
     storeId: string;
     categoryId: string;
     revision: { ruleVersionId: string; content: unknown };
@@ -253,5 +276,5 @@ async function refreshDraftRules(
     dependencies.now(),
   );
   if (latest.ruleVersionId === before.revision.ruleVersionId) return;
-  saveDraftRevision(database, draftId, before.revision.content, dependencies.now());
+  await saveDraftRevision(database, draftId, before.revision.content, dependencies.now());
 }

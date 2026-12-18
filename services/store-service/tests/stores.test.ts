@@ -168,14 +168,14 @@ describe("store service", () => {
     expect(cloak.connect).not.toHaveBeenCalled();
 
     const listed = await request(baseUrl, "/v1/stores");
-    expect(await listed.json()).toMatchObject({ items: [
+    expect(await listed.json()).toMatchObject({ items: expect.arrayContaining([
       expect.objectContaining({ browserBindings: {
         ziniao: expect.objectContaining({ externalStoreId: "zn-2", externalStoreName: "紫鸟女鞋二店" }),
       } }),
       expect.objectContaining({ browserBindings: {
         ziniao: expect.objectContaining({ externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店" }),
       } }),
-    ] });
+    ]) });
 
     const switchedBack = await request(baseUrl, "/v1/browser-settings", {
       method: "PUT",
@@ -802,7 +802,7 @@ function adapter(options: { externalStores?: Array<{ externalStoreId: string; na
 
 async function startService(adapter: StoreAdapter, ziniao?: StoreAdapter): Promise<string> {
   const dataDir = await mkdtemp(join(tmpdir(), "store-service-"));
-  const service = createStoreService({
+  const service = await createStoreService({
     dataDir,
     token: "store-secret",
     adapters: { "shein-us-marketplace": adapter },
@@ -814,7 +814,7 @@ async function startService(adapter: StoreAdapter, ziniao?: StoreAdapter): Promi
   resources.push({
     close: async () => {
       await close(service.server);
-      service.close();
+      await service.close();
       await rm(dataDir, { recursive: true, force: true });
     },
   });

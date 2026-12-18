@@ -15,7 +15,7 @@ const evaluation: ProductSelectionEvaluation = {
     competitorPriceUsd: 28,
   },
   parameters: {
-    exchangeRateCnyPerUsd: 6.8,
+    exchangeRateCnyPerUsd: 6.6,
     shippingSubsidyThresholdUsd: 29,
     targetShippingSubsidyThresholdCny: 150,
     shippingSubsidyCny: 21,
@@ -29,8 +29,10 @@ const evaluation: ProductSelectionEvaluation = {
     maximumWeightKg: 0.8,
     minimumCompetitorMargin: 0.2,
     targetGrossMargin: 0.4,
-    discountRate: 0.6,
+    discountRate: 0.8,
+    effectiveDiscountRate: 1,
     marketingDiscountRate: 0.5,
+    ppCodeInternationalFreightCnyPerKg: 72,
   },
   calculations: {
     purchaseLimitCny: 60,
@@ -42,13 +44,21 @@ const evaluation: ProductSelectionEvaluation = {
     targetRevenueCny: 213.333333,
     targetShippingSubsidyCny: 0,
     targetProductRevenueCny: 213.333333,
-    suggestedSalePriceUsd: 52.287582,
-    suggestedListPriceCny: 355.555556,
-    suggestedListPriceUsd: 52.287582,
+    suggestedSalePriceUsd: 39.215686,
+    unsubsidizedSuggestedSalePriceUsd: 39.215686,
+    suggestedListPriceCny: 266.666667,
+    suggestedListPriceUsd: 39.215686,
     targetGrossProfitCny: 85.333333,
     targetGrossMargin: 0.4,
     competitorProfitCny: 83.4,
     competitorMargin: 0.394513,
+    ppCodeTotalCostCny: 116.6,
+    ppCodeShippingSubsidyCny: 21,
+    ppCodeBreakEvenPriceUsd: 28.12,
+    ppCodeHalfPriceUsd: 19.61,
+    ppCodeHalfPriceRevenueCny: 87.674,
+    ppCodeHalfPriceProfitCny: -28.926,
+    ppCodePriceUsd: 28.12,
   },
   recommendation: { recommended: false, failedChecks: ["competitor_margin"] },
   forwarder: { forwarderId: "forwarder-default", name: "默认货代", isPrimary: true },
@@ -65,7 +75,15 @@ describe("product selection evaluation details", () => {
     expect(html).toContain("系统建议");
     expect(html).toContain("不建议入选");
     expect(html).toContain("SHEIN 重新报价");
-    expect(html).toContain("$52.29");
+    expect(html).toContain("$39.22");
+    expect(html).toContain("无运补建议价");
+    expect(html).toContain("按平台运补为 0 反推");
+    expect(html).toContain("PP 码保本价");
+    expect(html).toContain("$28.12");
+    expect(html).toContain("主产品价 $39.22");
+    expect(html).toContain("50% 价格 $19.61，预计亏损 ¥28.93");
+    expect(html).toContain("普通物流新成本 ¥116.60");
+    expect(html).toContain("普通物流 72 元/kg");
     expect(html).toContain("产品原价（人民币）");
     expect(html).toContain("总成本");
     expect(html).toContain("¥128.00");
@@ -82,8 +100,8 @@ describe("product selection evaluation details", () => {
 
   test("renders the forwarder comparison with primary and effective markers", () => {
     const entries: ForwarderComparisonEntry[] = [
-      { forwarderId: "forwarder-default", name: "默认货代", isPrimary: true, isEffective: false, totalCostCny: 128, suggestedSalePriceUsd: 52.287582, competitorMargin: 0.394513, recommended: true, failedChecks: [] },
-      { forwarderId: "forwarder-b", name: "林小姐", isPrimary: false, isEffective: true, totalCostCny: 141.4, suggestedSalePriceUsd: 55.985294, competitorMargin: 0.331128, recommended: false, failedChecks: ["competitor_margin"] },
+      { forwarderId: "forwarder-default", name: "默认货代", isPrimary: true, isEffective: false, totalCostCny: 128, suggestedSalePriceUsd: 39.215686, competitorMargin: 0.394513, recommended: true, failedChecks: [] },
+      { forwarderId: "forwarder-b", name: "林小姐", isPrimary: false, isEffective: true, totalCostCny: 141.4, suggestedSalePriceUsd: 43.321078, competitorMargin: 0.331128, recommended: false, failedChecks: ["competitor_margin"] },
     ];
     const html = renderToStaticMarkup(<ForwarderComparisonTable entries={entries} />);
 
@@ -91,7 +109,7 @@ describe("product selection evaluation details", () => {
     expect(html).toContain("主货代");
     expect(html).toContain("生效");
     expect(html).toContain("¥128.00");
-    expect(html).toContain("$52.29");
+    expect(html).toContain("$39.22");
     expect(html).toContain("竞品毛利率低于 20%");
   });
 });

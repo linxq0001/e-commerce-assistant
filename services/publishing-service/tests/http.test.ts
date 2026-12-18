@@ -15,7 +15,7 @@ afterEach(async () => {
 describe("publishing service HTTP API", () => {
   test("starts independently and exposes only its own authenticated health", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "publishing-service-test-"));
-    const service = createPublishingService({
+    const service = await createPublishingService({
       dataDir,
       token: "publishing-secret",
     });
@@ -23,7 +23,7 @@ describe("publishing service HTTP API", () => {
     resources.push({
       close: async () => {
         await close(service.server);
-        service.close();
+        await service.close();
         await rm(dataDir, { recursive: true, force: true });
       },
     });
@@ -44,7 +44,7 @@ describe("publishing service HTTP API", () => {
 
   test("publishes its own OpenAPI document through the authenticated API", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "publishing-openapi-test-"));
-    const service = createPublishingService({
+    const service = await createPublishingService({
       dataDir,
       token: "publishing-secret",
     });
@@ -52,7 +52,7 @@ describe("publishing service HTTP API", () => {
     resources.push({
       close: async () => {
         await close(service.server);
-        service.close();
+        await service.close();
         await rm(dataDir, { recursive: true, force: true });
       },
     });
@@ -137,7 +137,8 @@ describe("publishing service HTTP API", () => {
         "/v1/publication-history/{historyId}": expect.objectContaining({
           delete: expect.objectContaining({
             operationId: "removePublicationHistory",
-            responses: expect.objectContaining({ "409": expect.any(Object) }),
+            parameters: expect.arrayContaining([expect.objectContaining({ name: "scope", in: "query" })]),
+            responses: expect.objectContaining({ "400": expect.any(Object) }),
           }),
         }),
         "/v1/platform-drafts/batch-preflight": expect.objectContaining({
@@ -170,7 +171,7 @@ describe("publishing service HTTP API", () => {
 
   test("returns stable problem details for unknown API resources", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "publishing-problem-test-"));
-    const service = createPublishingService({
+    const service = await createPublishingService({
       dataDir,
       token: "publishing-secret",
     });
@@ -178,7 +179,7 @@ describe("publishing service HTTP API", () => {
     resources.push({
       close: async () => {
         await close(service.server);
-        service.close();
+        await service.close();
         await rm(dataDir, { recursive: true, force: true });
       },
     });
@@ -200,17 +201,17 @@ describe("publishing service HTTP API", () => {
 
   test("reports only the publishing worker connected to its data directory", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "publishing-worker-test-"));
-    const service = createPublishingService({
+    const service = await createPublishingService({
       dataDir,
       token: "publishing-secret",
     });
-    const worker = createPublishingWorker({ dataDir });
+    const worker = await createPublishingWorker({ dataDir });
     const baseUrl = await listen(service.server);
     resources.push({
       close: async () => {
-        worker.close();
+        await worker.close();
         await close(service.server);
-        service.close();
+        await service.close();
         await rm(dataDir, { recursive: true, force: true });
       },
     });

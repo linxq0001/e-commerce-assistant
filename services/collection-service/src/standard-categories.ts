@@ -87,8 +87,8 @@ export const standardCategories: StandardCategoryDefinition[] = [
     id: "women-shoes.slippers",
     label: "拖鞋",
     labelEn: "Slippers",
-    sourceAliases: ["拖鞋", "人字拖", "穆勒鞋", "slippers", "flip flops"],
-    keyword: /(?:拖鞋|人字拖|穆勒|slippers?|flip[\s-]?flops?|mules?)/,
+    sourceAliases: ["拖鞋", "居家拖鞋", "毛毛拖鞋", "凉拖", "人字拖", "穆勒鞋", "slippers", "flip flops"],
+    keyword: /(?:拖鞋|凉拖|居家鞋|人字拖|穆勒|slippers?|flip[\s-]?flops?|mules?)/,
   },
   {
     id: "women-shoes.flats",
@@ -234,7 +234,9 @@ const familySignals: Record<string, RegExp> = {
 // 女鞋/女装父类只做兜底：识别出属于该家族但分不出具体类型时使用。
 const womenShoesKeyword = /(?:女鞋|女士鞋|女款鞋|女靴|women'?s?[\s-]?(?:shoes?|footwear)|womens[\s-]?(?:shoes?))/;
 const womenApparelKeyword = /(?:女装|女士服装|女款|women'?s?[\s-]?(?:clothing|apparel)|womens[\s-]?(?:clothing|wear)|ladies[\s-]?(?:wear|clothing))/;
-const excludedContext = /(?:童装|童鞋|儿童|婴童|男装|男鞋|男士|男款|情侣|亲子|鞋垫|鞋架|鞋柜|鞋带|鞋盒|鞋套|鞋刷|袜子|帽子|围巾|手套|箱包|背包|抱枕|床品|宠物)/;
+const excludedDemographicContext = /(?:童装|童鞋|儿童|婴童|男装|男鞋|男士|男款|情侣|亲子|宠物)/;
+const excludedAccessoryContext = /(?:鞋垫|鞋架|鞋柜|鞋带|鞋盒|鞋套|鞋刷|袜子|帽子|围巾|手套|箱包|背包|抱枕|床品)/;
+const giftOrPairingMention = /(?:赠送|附赠|送|赠|搭配|配|含|带)(?:鞋垫|鞋架|鞋柜|鞋带|鞋盒|鞋套|鞋刷|袜子|帽子|围巾|手套|箱包|背包)/g;
 
 export interface StandardCategoryEvidence {
   title?: string;
@@ -261,7 +263,15 @@ export function inferStandardCategory(
   const searchText = `${title} ${categoryName} ${pathText}`;
   const attributeText = normalize((evidence.attributes ?? [])
     .map((attribute) => `${attribute.name} ${attribute.value}`).join(" "));
-  if (excludedContext.test(searchText)) return undefined;
+  const categoryContext = `${categoryName} ${pathText}`;
+  const titleWithoutGiftMentions = title.replace(giftOrPairingMention, "");
+  if (
+    excludedDemographicContext.test(searchText)
+    || excludedAccessoryContext.test(categoryContext)
+    || excludedAccessoryContext.test(titleWithoutGiftMentions)
+  ) {
+    return undefined;
+  }
 
   const scored: ScoredCategory[] = standardCategories.flatMap((definition) => {
     const family = definition.id.split(".")[0]!;
@@ -295,6 +305,11 @@ export function inferStandardCategory(
     if (pathAlias) {
       score = Math.max(score, 1);
       matchLength = Math.max(matchLength, pathAlias.length);
+    }
+    const attrAlias = attributeText ? matchAlias(attributeText) : undefined;
+    if (score > 0 && attrAlias) {
+      score += 1;
+      matchLength = Math.max(matchLength, attrAlias.length);
     }
     return score ? [{ id: definition.id, score, matchLength }] : [];
   });

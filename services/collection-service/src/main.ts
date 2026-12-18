@@ -11,7 +11,7 @@ if (!token) {
   throw new Error("COLLECTION_SERVICE_TOKEN is required.");
 }
 
-const service = createCollectionService({
+const service = await createCollectionService({
   dataDir: resolve(
     process.env.COLLECTION_DATA_DIR ?? "../../data/collection-service",
   ),

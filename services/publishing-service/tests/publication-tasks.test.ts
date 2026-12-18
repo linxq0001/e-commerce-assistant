@@ -12,6 +12,51 @@ import {
 afterEach(closePublicationFixtures);
 
 describe("publication task console", () => {
+  test("按图片持久化进度，失败保留、重试续传，移除不删除历史", async () => {
+    const { adapter } = durableStepAdapter();
+    const original = adapter.runPublicationStep!;
+    let calls = 0;
+    const receipts = { image: "https://example.test/receipt" };
+    adapter.runPublicationStep = async (input) => {
+      const result = await original(input);
+      if (result.binding) result.binding = { ...result.binding, externalStoreId: "openapi", targetId: "openapi:shop" };
+      if (input.step !== "media_upload") return result;
+      calls++;
+      expect(input.mediaReceipts).toEqual(calls === 1 ? {} : receipts);
+      const mediaUpload = { total: 2, completed: 1, current: "细节图 第 2/2 张", receipts };
+      if (calls === 1) return { state: "progressed", verified: false, mediaUpload };
+      return { state: "mismatch", verified: false, mismatches: ["图片不合规"], mediaUpload };
+    };
+    const harness = await startHarness(adapter);
+    const target = await readyPlatformDraft(harness.baseUrl, "upload");
+    const attemptId = await publishPlatformDraft(harness.baseUrl, target, "upload-test");
+    const path = `/v1/publication-tasks/${attemptId}`;
+    const command = (action: string) => request(harness.baseUrl, path + "/" + action, { method: "POST" });
+    await harness.worker.runUntilIdle();
+    const body = await (await request(harness.baseUrl, "/v1/publication-tasks")).json();
+    expect(body).toMatchObject({ items: [{
+      attemptId, group: "failed", canRetryUpload: true, currentStep: "media_upload",
+      mediaUpload: { completed: 1, total: 2 }, platformReason: "图片不合规",
+    }] });
+    expect(JSON.stringify(body)).not.toContain("https://example.test/receipt");
+    const management = async (query: string) => (await request(harness.baseUrl, "/v1/publication-tasks?" + query)).json();
+    expect(await management("view=products&tab=attention")).toMatchObject({
+      total: 1, items: [{ attemptId, attention: true, history: { historyId: attemptId } }],
+    });
+    expect((await command("retry-upload")).status).toBe(200);
+    expect((await command("retry-upload")).status).toBe(409);
+    expect((await command("dismiss")).status).toBe(409);
+    await harness.worker.runUntilIdle();
+    expect(calls).toBe(3);
+    expect((await command("dismiss")).status).toBe(200);
+    expect(await management("view=products")).toMatchObject({ total: 0, items: [] });
+    expect(await management("view=records&range=archived&attemptId=" + attemptId)).toMatchObject({
+      total: 1, selected: { attemptId, archived: true }, counts: { attention: 0 }, timeline: [{ id: attemptId }],
+    });
+    expect(await (await request(harness.baseUrl, "/v1/publication-tasks")).json()).toEqual({ items: [] });
+    expect((await request(harness.baseUrl, path)).status).toBe(200);
+  });
+
   test("lists a queued task with the product, platform and store an operator can recognize", async () => {
     const { adapter } = durableStepAdapter();
     const harness = await startHarness(adapter);
@@ -94,6 +139,15 @@ describe("publication task console", () => {
       .then(async (response) => await response.json() as { status: string; actions: string[] });
     expect(task.status).toBe("platform_processing");
     expect(task.actions).toEqual(["pause"]);
+    for (let index = 0; index < 2; index++) {
+      const sync = await request(harness.baseUrl, `/v1/publication-attempts/${attemptId}/sync`, { method: "POST" });
+      expect(sync.status).toBe(200);
+    }
+    const detail = await request(harness.baseUrl, `/v1/publication-tasks/${attemptId}`);
+    expect(await detail.json()).toMatchObject({ events: expect.arrayContaining([
+      expect.objectContaining({ action: "manual_result_recorded", status: "platform_processing" }),
+      expect.objectContaining({ action: "publication_status_synced", status: "not_found", count: 2 }),
+    ]) });
   });
 
   test("shows completed steps with their times, the current step and the next step", async () => {

@@ -9,6 +9,8 @@ export function readRuleDrivenDynamicFields(
   previous: Record<string, DynamicFieldFormValue> = {},
 ): Record<string, DynamicFieldFormValue> {
   const fields = structuredClone(previous);
+  // 商家逐项勾选「已核对」的 AI 候选值，才从 AI 建议转为人工确认；只保存表单不算确认。
+  const confirmed = new Set(form.getAll("dynamicConfirm").map(String));
   for (const fieldId of form.getAll("dynamicFieldId").map(String)) {
     const current = fields[fieldId];
     const control = String(form.get(`dynamicFieldControl-${fieldId}`) ?? "text");
@@ -17,12 +19,16 @@ export function readRuleDrivenDynamicFields(
       delete fields[fieldId];
       continue;
     }
-    fields[fieldId] = current && JSON.stringify(current.value) === JSON.stringify(value)
-      ? current
-      : {
-        value,
-        source: fieldId === "brand" && value === "no-brand" ? "platform_rule" : "manual",
-      };
+    if (current && JSON.stringify(current.value) === JSON.stringify(value)) {
+      fields[fieldId] = current.source === "ai_suggestion" && confirmed.has(fieldId)
+        ? { value: current.value, source: "manual" }
+        : current;
+      continue;
+    }
+    fields[fieldId] = {
+      value,
+      source: fieldId === "brand" && value === "no-brand" ? "platform_rule" : "manual",
+    };
   }
   return fields;
 }

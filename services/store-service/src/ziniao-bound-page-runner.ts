@@ -60,10 +60,7 @@ export function createBoundPageRunner(commands: ZiniaoPageCommandRunner): BoundP
       } catch (error) {
         if (!isPageCommand || !externalStoreId || !targetId || !isTargetNotFound(error)) throw error;
         targets.delete(externalStoreId);
-        const discovery = await commands.run([
-          "page", "exec", "--store-id", externalStoreId,
-          "--script", browserTargetIdentityScript(),
-        ]);
+        const discovery = await rediscoverTarget(commands, externalStoreId);
         const replacement = findStringProperty(discovery, "targetId")?.trim();
         if (!replacement) {
           throw targetIdentityError(
@@ -98,6 +95,23 @@ export function createBoundPageRunner(commands: ZiniaoPageCommandRunner): BoundP
       return response;
     },
   };
+}
+
+async function rediscoverTarget(
+  commands: ZiniaoPageCommandRunner,
+  externalStoreId: string,
+): Promise<unknown> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await commands.run([
+        "page", "exec", "--store-id", externalStoreId,
+        "--script", browserTargetIdentityScript(),
+      ]);
+    } catch (error) {
+      if (!isTargetNotFound(error) || attempt >= 2) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
 }
 
 export function browserTargetIdentityScript(): string {
@@ -149,6 +163,12 @@ export function readJsonResult(value: unknown): Record<string, unknown> | undefi
 
 export function stringValue(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+export function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
 }
 
 function isTargetNotFound(error: unknown): boolean {

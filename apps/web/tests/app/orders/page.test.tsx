@@ -22,6 +22,7 @@ describe("order profit overview page", () => {
     expect(html).toContain("结算汇率");
     expect(html).toContain("尾程运费");
     expect(html).toContain("按收货日");
+    expect(html).toContain("弘联");
     expect(html).toContain("按货号");
     expect(html).toContain("976133698596");
   });

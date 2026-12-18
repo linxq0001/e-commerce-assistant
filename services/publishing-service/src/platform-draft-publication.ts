@@ -1,4 +1,5 @@
-import type { DatabaseSync } from "node:sqlite";
+import { libraryPad } from "./pad-library.js";
+import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import type { PlatformRuleSet, PublishingAdapters } from "./publishing-browser.js";
 import { confirmPublication } from "./publication-lifecycle.js";
 import {
@@ -8,15 +9,22 @@ import {
 } from "./platform-products.js";
 import {
   readCollectedProduct,
+  type CollectedProduct,
   type CollectionServiceConnection,
 } from "./collection-service-import.js";
 import { hashJson } from "./json-hash.js";
 import { mapSourceParameters } from "./source-parameter-mapping.js";
-import { PublishingRequestError, readTargetStoreRules } from "./target-store.js";
+import { PublishingRequestError, readTargetStoreRules, withTargetStoreProfile } from "./target-store.js";
 import { deriveVariantAxes } from "./publishing-claims.js";
-import { evaluateComplianceIssues } from "./publishing-draft-readiness.js";
+import { evaluateComplianceIssues, evaluateDraftIssues, exceedsColorLimit, isGalleryMediaRole } from "./publishing-draft-readiness.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
 import { evaluateStorePublicationEligibility } from "./publication-history.js";
+import { readFirstListingQuote, type SelectionServiceConnection } from "./selection-service-client.js";
+import { firstListingMedia, firstListingSkuTargets, firstListingWarehouse } from "./first-listing-rules.js";
+import { isFirstListingEnabled } from "./first-listing-workflow.js";
+import { getDraft, saveStoreSnapshotRevision } from "./publishing-drafts.js";
+import type { DraftContent } from "./publishing-draft-readiness.js";
+import type { StoreServiceClient } from "./store-service-client.js";
 
 export type StoreRules = Awaited<ReturnType<typeof readTargetStoreRules>>;
 
@@ -26,10 +34,14 @@ export type StoreRules = Awaited<ReturnType<typeof readTargetStoreRules>>;
  */
 export interface PlatformDraftPreflightOptions {
   storeRules?: Map<string, Promise<StoreRules>>;
+  preferCached?: boolean;
+  selectionService?: SelectionServiceConnection | undefined;
+  storeService?: StoreServiceClient | undefined;
+  firstListingWarehouses?: Map<string, Promise<void>>;
 }
 
 export async function preflightPlatformDraft(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   draftId: string,
@@ -39,17 +51,22 @@ export async function preflightPlatformDraft(
   options: PlatformDraftPreflightOptions = {},
 ) {
   const storeIds = parseStoreIds(body);
-  const draft = getPlatformProduct(database, draftId);
+  const refreshRules = (body as { refreshRules?: unknown })?.refreshRules === true;
+  const effectiveOptions: PlatformDraftPreflightOptions = {
+    ...options,
+    preferCached: options.preferCached ?? !refreshRules,
+  };
+  const draft = await getPlatformProduct(database, draftId);
   const product = collectionService
     ? await readCollectedProduct(collectionService, draft.sourceProductId)
     : undefined;
   const items = [];
   for (const storeId of storeIds) {
     try {
-      validatePlatformDraftStore(database, draft.platform, storeId);
-      assertPublicationEligible(database, draft, storeId);
+      await validatePlatformDraftStore(database, draft.platform, storeId);
+      await assertPublicationEligible(database, draft, storeId);
       const rules = await readRulesOnce(
-        database, dataDir, adapters, storeId, draft.content.categoryId, now, options,
+        database, dataDir, adapters, storeId, draft.content.categoryId, now, effectiveOptions,
       );
       const sourceMappedFields = product ? mapSourceParameters(product, rules.fields) : {};
       const effectiveDynamicFields = {
@@ -57,7 +74,25 @@ export async function preflightPlatformDraft(
         ...draft.content.dynamicFields,
         ...merchantDeclarations(draft.platform),
       };
-      const issues = evaluateStoreIssues(draft, rules, effectiveDynamicFields);
+      const defaults = await effectiveStoreDefaults(database, storeId, draft.content.defaults,
+        draft.platform === "shein-us-marketplace" && rules.parserVersion.startsWith("shein-openapi"));
+      const firstListing = await resolveFirstListing(database, draft, storeId, options.selectionService);
+      if (firstListing) {
+        validateFirstListingMedia(draft, rules, dataDir);
+        await assertFirstListingWarehouse(database, storeId, now, options.storeService, options.firstListingWarehouses);
+        firstListingSkuTargets({
+          variantAxes: product && rules.variantAxes?.length
+            ? applyPlatformVariantMapping(deriveVariantAxes(product, rules.variantAxes), draft.content.variantAxes) as NonNullable<DraftContent["variantAxes"]>
+            : draft.content.variantAxes ?? [],
+          skus: draft.content.skus.map((sku) => ({ ...sku, storeSku: sku.sourceSkuId })),
+        }, firstListing.quoteCents);
+        defaults.warehouse = firstListingWarehouse;
+      }
+      const issues = evaluateStoreIssues(draft, rules, effectiveDynamicFields, {
+        library: Boolean(firstListing && !draft.content.firstListingPadResourceIds?.length),
+        defaults,
+        ...(product ? { product } : {}),
+      });
       items.push({
         storeId,
         ok: issues.length === 0,
@@ -84,7 +119,7 @@ export async function preflightPlatformDraft(
 }
 
 async function readRulesOnce(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   storeId: string,
@@ -92,27 +127,69 @@ async function readRulesOnce(
   now: Date,
   options: PlatformDraftPreflightOptions,
 ): Promise<StoreRules> {
+  const load = async (): Promise<StoreRules> => {
+    if (options.preferCached) {
+      const orderColumn = "ctid";
+      const cached = await database.queryOne<{
+        ruleVersionId: string;
+        contentHash: string;
+        rulesJson: string;
+        parserVersion: string;
+        platform: string;
+      }>(`
+        SELECT rule.rule_version_id AS "ruleVersionId", rule.content_hash AS "contentHash",
+          rule.rules_json AS "rulesJson", rule.parser_version AS "parserVersion",
+          store.platform AS platform
+        FROM platform_rule_versions rule
+        JOIN target_stores store ON store.store_id = rule.store_id
+        WHERE rule.store_id = $1 AND rule.category_id = $2
+        ORDER BY rule.fetched_at DESC, rule.${orderColumn} DESC
+        LIMIT 1
+      `, [storeId, categoryId]);
+      const broken = cached?.platform === "shein-us-marketplace"
+        && ["shein-women-shoes-ziniao-3", "shein-women-shoes-ziniao-4"].includes(cached.parserVersion);
+      const replacedByApi = cached?.platform === "shein-us-marketplace"
+        && !cached.parserVersion.startsWith("shein-openapi")
+        && (await options.storeService?.readConnectionRecovery(storeId))?.openApiReady;
+      if (cached && !broken && !replacedByApi) {
+        return {
+          ruleVersionId: cached.ruleVersionId,
+          storeId,
+          categoryId,
+          contentHash: cached.contentHash,
+          ...JSON.parse(cached.rulesJson) as PlatformRuleSet,
+        };
+      }
+    }
+    return await readTargetStoreRules(database, dataDir, adapters, storeId, categoryId, now);
+  };
   const cache = options.storeRules;
-  if (!cache) return await readTargetStoreRules(database, dataDir, adapters, storeId, categoryId, now);
+  if (!cache) return await load();
   const key = `${storeId}:${categoryId}`;
   const cached = cache.get(key);
   if (cached) return await cached;
-  const pending = readTargetStoreRules(database, dataDir, adapters, storeId, categoryId, now);
+  const pending = load();
   cache.set(key, pending);
   return await pending;
 }
 
+// SHEIN OpenAPI 会将鞋类款式和材质等属性统一标为普通项。只扩展可由图片或来源参数支持的枚举。
+const sheinOptionalAiFields = new Set([
+  "25", "31", "47", "77", "101", "128", "1000437", "1001137", "109", "106", "99", "45", "146",
+  "160", "112", "1000003", "51", "68",
+]);
+
 export async function preparePlatformDraftFieldSchema(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   draftId: string,
   categoryId: string | undefined,
   now: Date,
   collectionService?: CollectionServiceConnection,
-  options: { localOnly?: boolean } = {},
+  options: { localOnly?: boolean; apiOnly?: boolean } = {},
 ) {
-  const draft = getPlatformProduct(database, draftId);
+  const draft = await getPlatformProduct(database, draftId);
   const selectedCategoryId = categoryId?.trim() || draft.content.categoryId;
   if (!selectedCategoryId) {
     throw new PublishingRequestError("category_required", "Choose a terminal platform category first.", 400);
@@ -120,23 +197,22 @@ export async function preparePlatformDraftFieldSchema(
   const productPromise = collectionService
     ? readCollectedProduct(collectionService, draft.sourceProductId)
     : Promise.resolve(undefined);
-  const cached = database.prepare(`
-    SELECT rule.rule_version_id AS ruleVersionId, rule.store_id AS storeId,
-      rule.content_hash AS contentHash, rule.rules_json AS rulesJson,
-      rule.parser_version AS parserVersion
-    FROM platform_rule_versions rule
-    JOIN target_stores store ON store.store_id = rule.store_id
-    WHERE store.platform = ? AND rule.category_id = ?
-    ORDER BY rule.fetched_at DESC, rule.rule_version_id DESC
-    LIMIT 1
-  `).get(draft.platform, selectedCategoryId) as {
+  const cached = await database.queryOne<{
     ruleVersionId: string; storeId: string; contentHash: string; rulesJson: string;
     parserVersion: string;
-  } | undefined;
+  }>(`
+    SELECT rule.rule_version_id AS "ruleVersionId", rule.store_id AS "storeId",
+      rule.content_hash AS "contentHash", rule.rules_json AS "rulesJson",
+      rule.parser_version AS "parserVersion"
+    FROM platform_rule_versions rule
+    JOIN target_stores store ON store.store_id = rule.store_id
+    WHERE store.platform = $1 AND rule.category_id = $2
+    ORDER BY rule.fetched_at DESC, rule.rule_version_id DESC
+    LIMIT 1
+  `, [draft.platform, selectedCategoryId]);
   const cacheHasKnownBrokenControlDetection = draft.platform === "shein-us-marketplace"
     && ["shein-women-shoes-ziniao-3", "shein-women-shoes-ziniao-4"].includes(cached?.parserVersion ?? "");
-  // 命中本地缓存的类目字段方案时不再打开平台页面；只有本地没有该末级类目时才读页面。
-  let rulesSource: "local-cache" | "platform-page" = "local-cache";
+  let rulesSource: "local-cache" | "platform-page" | "shein-api" = "local-cache";
   let rules: Awaited<ReturnType<typeof readTargetStoreRules>> | undefined = cached && !cacheHasKnownBrokenControlDetection
     ? {
       ruleVersionId: cached.ruleVersionId,
@@ -155,12 +231,12 @@ export async function preparePlatformDraftFieldSchema(
       );
     }
     rulesSource = "platform-page";
-    const stores = database.prepare(`
-      SELECT store_id AS storeId
+    const stores = await database.query<{ storeId: string }>(`
+      SELECT store_id AS "storeId"
       FROM target_stores
-      WHERE platform = ? AND connection_status = 'connected'
+      WHERE platform = $1 AND connection_status = 'connected'
       ORDER BY created_at, store_id
-    `).all(draft.platform) as Array<{ storeId: string }>;
+    `, [draft.platform]);
     if (!stores.length) {
       throw new PublishingRequestError(
         "store_connection_required",
@@ -173,12 +249,14 @@ export async function preparePlatformDraftFieldSchema(
       try {
         rules = await readTargetStoreRules(
           database, dataDir, adapters, store.storeId, selectedCategoryId, now,
+          options.apiOnly ? { apiOnly: true } : {},
         );
+        if (rules.parserVersion.startsWith("shein-openapi")) rulesSource = "shein-api";
         break;
       } catch (error) {
         lastReadError = error;
         if (error instanceof PublishingRequestError &&
-          !["store_connection_required", "store_proxy_unavailable", "browser_binding_required",
+          !["shein_openapi_authorization_required", "store_connection_required", "store_proxy_unavailable", "browser_binding_required",
             "browser_provider_unavailable", "ziniao_cli_failed"].includes(error.code)) {
           throw error;
         }
@@ -225,12 +303,16 @@ export async function preparePlatformDraftFieldSchema(
     ),
     dynamicFields,
     issues: evaluateStoreIssues(schemaDraft, rules, dynamicFields),
+    optionalAiFieldIds: draft.platform === "shein-us-marketplace"
+      ? rules.fields.filter((field) => !field.required && field.requirement !== "recommended"
+        && field.options?.length && sheinOptionalAiFields.has(field.id)).map((field) => field.id)
+      : [],
     sourceMappedFieldIds: Object.keys(sourceMappedFields),
   };
 }
 
 export async function publishPlatformDraft(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   collectionService: CollectionServiceConnection | undefined,
@@ -238,6 +320,8 @@ export async function publishPlatformDraft(
   body: unknown,
   idempotencyKey: string,
   now: Date,
+  selectionService?: SelectionServiceConnection,
+  storeService?: StoreServiceClient,
 ) {
   if ((body as { confirmed?: unknown })?.confirmed !== true) {
     throw new PublishingRequestError(
@@ -256,14 +340,14 @@ export async function publishPlatformDraft(
     );
   }
   const requestHash = hashJson({ draftId, revisionId: expectedRevisionId, storeIds: [...storeIds].sort(), confirmed: true });
-  const replay = database.prepare(`
-    SELECT request_hash AS requestHash, response_json AS responseJson, completed
-    FROM platform_draft_publication_idempotency WHERE idempotency_key = ?
-  `).get(idempotencyKey) as {
+  const replay = await database.queryOne<{
     requestHash: string;
     responseJson: string;
     completed: number;
-  } | undefined;
+  }>(`
+    SELECT request_hash AS "requestHash", response_json AS "responseJson", completed
+    FROM platform_draft_publication_idempotency WHERE idempotency_key = $1
+  `, [idempotencyKey]);
   if (replay) {
     if (replay.requestHash !== requestHash) {
       throw new PublishingRequestError("idempotency_key_reused", "The idempotency key was reused.", 409);
@@ -272,7 +356,7 @@ export async function publishPlatformDraft(
       return { response: JSON.parse(replay.responseJson), idempotent: true };
     }
   }
-  const draft = getPlatformProduct(database, draftId);
+  const draft = await getPlatformProduct(database, draftId);
   if (expectedRevisionId !== draft.revisionId) {
     throw new PublishingRequestError(
       "draft_revision_changed",
@@ -280,95 +364,24 @@ export async function publishPlatformDraft(
       409,
     );
   }
-  type PublicationItem = {
-    storeId: string;
-    ok: boolean;
-    attemptId?: string;
-    code?: string;
-    detail?: string;
-    issues: string[];
-  };
   const partialResponse = replay
     ? JSON.parse(replay.responseJson) as { draftId: string; revisionId: string; items: PublicationItem[] }
     : { draftId, revisionId: expectedRevisionId, items: [] as PublicationItem[] };
   if (!replay) {
-    database.prepare(`
+    await database.execute(`
       INSERT INTO platform_draft_publication_idempotency (
         idempotency_key, request_hash, response_json, completed
-      ) VALUES (?, ?, ?, 0)
-    `).run(idempotencyKey, requestHash, JSON.stringify(partialResponse));
+      ) VALUES ($1, $2, $3, 0)
+    `, [idempotencyKey, requestHash, JSON.stringify(partialResponse)]);
   }
   const items = partialResponse.items;
   for (const storeId of storeIds) {
     if (items.some((item) => item.storeId === storeId)) continue;
-    const recoveredAttempt = database.prepare(`
-      SELECT attempt.attempt_id AS attemptId
-      FROM publication_attempts attempt
-      JOIN publishing_drafts snapshot ON snapshot.draft_id = attempt.draft_id
-      JOIN placement_tasks task ON task.task_id = snapshot.task_id
-      WHERE attempt.idempotency_key = ? AND task.platform_product_id = ?
-        AND attempt.store_id = ?
-    `).get(`${idempotencyKey}:${storeId}:confirm`, draftId, storeId) as {
-      attemptId: string;
-    } | undefined;
-    if (recoveredAttempt) {
-      items.push({ storeId, ok: true, attemptId: recoveredAttempt.attemptId, issues: [] });
-      persistPublicationProgress(database, idempotencyKey, { ...partialResponse, items }, false);
-      continue;
-    }
     try {
-      validatePlatformDraftStore(database, draft.platform, storeId);
-      assertPublicationEligible(database, draft, storeId);
-      // 最终确认只做数据库内的编排：平台规则必须在预检阶段读完并缓存。
-      // 这里读平台页面会把任务创建挂到浏览器响应时间上，也绕过运营人员的预检复核。
-      const cachedRules = database.prepare(`
-        SELECT 1 FROM platform_rule_versions WHERE store_id = ? AND category_id = ? LIMIT 1
-      `).get(storeId, draft.content.categoryId);
-      if (!cachedRules) {
-        throw new PublishingRequestError(
-          "preflight_required",
-          "Run store preflight for this draft before confirming the publication.",
-          409,
-        );
-      }
-      const dispatched = await dispatchPlatformProduct(
-        database,
-        draftId,
-        {
-          storeId,
-          categoryId: draft.content.categoryId,
-          revisionId: expectedRevisionId,
-        },
-        `${idempotencyKey}:${storeId}:dispatch`,
-        now,
-        dataDir,
-        collectionService,
-      );
-      const dispatchItem = dispatched.items[0] as {
-        ok: boolean;
-        draftId?: string;
-        code?: string;
-        detail?: string;
-      };
-      if (!dispatchItem.ok || !dispatchItem.draftId) {
-        items.push({
-          storeId,
-          ok: false,
-          code: dispatchItem.code ?? "draft_creation_failed",
-          detail: dispatchItem.detail ?? "The store publishing snapshot could not be created.",
-          issues: [],
-        });
-        persistPublicationProgress(database, idempotencyKey, { ...partialResponse, items }, false);
-        continue;
-      }
-      const attempt = confirmPublication(
-        database,
-        dispatchItem.draftId,
-        `${idempotencyKey}:${storeId}:confirm`,
-        { confirmed: true, openEditor: true },
-        now,
-      );
-      items.push({ storeId, ok: true, attemptId: attempt.attemptId, issues: [] });
+      items.push(await confirmPlatformDraftStore(
+        database, dataDir, collectionService, draftId, expectedRevisionId, storeId, idempotencyKey, now,
+        selectionService, storeService,
+      ));
     } catch (error) {
       if (error instanceof PublishingRequestError) {
         items.push({ storeId, ok: false, code: error.code, detail: error.message, issues: [] });
@@ -381,25 +394,216 @@ export async function publishPlatformDraft(
           issues: [],
         });
       }
-      persistPublicationProgress(database, idempotencyKey, { ...partialResponse, items }, false);
     }
+    await persistPublicationProgress(database, idempotencyKey, { ...partialResponse, items }, false);
   }
   const response = { draftId, revisionId: expectedRevisionId, items };
-  persistPublicationProgress(database, idempotencyKey, response, true);
+  await persistPublicationProgress(database, idempotencyKey, response, true);
   return { response, idempotent: false };
 }
 
-function persistPublicationProgress(
-  database: DatabaseSync,
+export interface PublicationItem {
+  storeId: string;
+  ok: boolean;
+  attemptId?: string;
+  code?: string;
+  detail?: string;
+  issues: string[];
+  fieldLabels?: Record<string, string>;
+}
+
+export async function findConfirmedPlatformDraftStore(
+  database: AsyncServiceDatabase,
+  draftId: string,
+  storeId: string,
+  idempotencyKey: string,
+): Promise<string | undefined> {
+  const row = await database.queryOne<{ attemptId: string }>(`
+    SELECT attempt.attempt_id AS "attemptId"
+    FROM publication_attempts attempt
+    JOIN publishing_drafts snapshot ON snapshot.draft_id = attempt.draft_id
+    JOIN placement_tasks task ON task.task_id = snapshot.task_id
+    WHERE attempt.idempotency_key = $1 AND task.platform_product_id = $2
+      AND attempt.store_id = $3
+  `, [`${idempotencyKey}:${storeId}:confirm`, draftId, storeId]);
+  return row?.attemptId;
+}
+
+export async function confirmPlatformDraftStore(
+  database: AsyncServiceDatabase,
+  dataDir: string,
+  collectionService: CollectionServiceConnection | undefined,
+  draftId: string,
+  revisionId: string,
+  storeId: string,
+  idempotencyKey: string,
+  now: Date,
+  selectionService?: SelectionServiceConnection,
+  storeService?: StoreServiceClient,
+): Promise<PublicationItem> {
+  const recoveredAttemptId = await findConfirmedPlatformDraftStore(database, draftId, storeId, idempotencyKey);
+  if (recoveredAttemptId) return { storeId, ok: true, attemptId: recoveredAttemptId, issues: [] };
+  const draft = await getPlatformProduct(database, draftId);
+  if (draft.revisionId !== revisionId) {
+    throw new PublishingRequestError("draft_revision_changed", "The publishing draft changed. Refresh it before opening the editor.", 409);
+  }
+  await validatePlatformDraftStore(database, draft.platform, storeId);
+  await assertPublicationEligible(database, draft, storeId);
+  // 正式提交复用预检缓存的平台规则，首次上架的目标仓库单独复核。
+  const orderColumn = "ctid";
+  const cachedRules = await database.queryOne<{ rulesJson: string; parserVersion: string }>(`
+    SELECT rules_json AS "rulesJson", parser_version AS "parserVersion" FROM platform_rule_versions WHERE store_id = $1 AND category_id = $2
+    ORDER BY fetched_at DESC, ${orderColumn} DESC LIMIT 1
+  `, [storeId, draft.content.categoryId]);
+  const apiRules = cachedRules?.parserVersion.startsWith("shein-openapi") === true;
+  if (!cachedRules || (!apiRules && draft.platform === "shein-us-marketplace"
+    && (await storeService?.readConnectionRecovery(storeId))?.openApiReady)) {
+    throw new PublishingRequestError(
+      "preflight_required", "Run store preflight for this draft before confirming the publication.", 409,
+    );
+  }
+  const rules = JSON.parse(cachedRules.rulesJson) as PlatformRuleSet;
+  const sheinApi = apiRules && draft.platform === "shein-us-marketplace";
+  if (sheinApi) {
+    const issues = [...draft.validationIssues, ...evaluateComplianceIssues(draft.content.dynamicFields, rules)];
+    if (issues.length) return { storeId, ok: false, code: "draft_not_ready", issues, fieldLabels: issueFieldLabels(rules, issues) };
+  }
+  const quote = await resolveFirstListing(database, draft, storeId, selectionService);
+  if (quote) {
+    validateFirstListingMedia(draft, rules, dataDir);
+    await assertFirstListingWarehouse(database, storeId, now, storeService);
+  }
+  const queueSnapshot = async (): Promise<PublicationItem> => {
+    if (quote) {
+      const sameRequest = await findConfirmedPlatformDraftStore(database, draftId, storeId, idempotencyKey);
+      if (sameRequest) return { storeId, ok: true, attemptId: sameRequest, issues: [] };
+      await assertPublicationEligible(database, draft, storeId);
+      if (!await isFirstListingEnabled(database, storeId)) {
+        throw new PublishingRequestError("first_listing_disabled", "店铺首次上架流程已暂停，请重新预检。", 409);
+      }
+    }
+    const dispatched = await dispatchPlatformProduct(
+      database, draftId,
+      { storeId, categoryId: draft.content.categoryId, revisionId },
+      `${idempotencyKey}:${storeId}:dispatch`, now, dataDir, collectionService,
+    );
+    const dispatchItem = dispatched.items[0] as { ok: boolean; draftId?: string; code?: string; detail?: string };
+    if (!dispatchItem.ok || !dispatchItem.draftId) {
+      return {
+        storeId, ok: false, code: dispatchItem.code ?? "draft_creation_failed",
+        detail: dispatchItem.detail ?? "The store publishing snapshot could not be created.", issues: [],
+      };
+    }
+    if (sheinApi) {
+      const snapshot = (await getDraft(database, dispatchItem.draftId)).revision.content as DraftContent;
+      const defaults = await effectiveStoreDefaults(database, storeId, draft.content.defaults, true);
+      if (quote) defaults.warehouse = firstListingWarehouse;
+      const content = { ...snapshot, defaults: { ...snapshot.defaults, ...defaults } };
+      if (hashJson(snapshot) !== hashJson(content)) {
+        await saveStoreSnapshotRevision(database, dispatchItem.draftId, content, now);
+      }
+      const issues = await evaluateDraftIssues(database, dispatchItem.draftId, content, rules);
+      if (quote && !draft.content.firstListingPadResourceIds?.length && rules.media?.maximumCount !== undefined
+        && !exceedsColorLimit(content.media ?? [], rules.media.maximumCount) && issues.includes("media:maximum-count")) {
+        issues.splice(issues.indexOf("media:maximum-count"), 1);
+      }
+      if (issues.length) return { storeId, ok: false, code: "draft_not_ready", issues, fieldLabels: issueFieldLabels(rules, issues) };
+    }
+    const firstListing = quote ? await prepareFirstListingSnapshot(database, draft, dispatchItem.draftId, quote, now, dataDir, rules) : undefined;
+    const attempt = await confirmPublication(
+      database, dispatchItem.draftId, `${idempotencyKey}:${storeId}:confirm`,
+      { confirmed: true, openEditor: !apiRules }, now, firstListing, sheinApi,
+    );
+    return { storeId, ok: true, attemptId: attempt.attemptId, issues: [] };
+  };
+  return quote ? withTargetStoreProfile(database, storeId, now, queueSnapshot) : queueSnapshot();
+}
+
+async function resolveFirstListing(
+  database: AsyncServiceDatabase, draft: Awaited<ReturnType<typeof getPlatformProduct>>,
+  storeId: string, connection: SelectionServiceConnection | undefined,
+) {
+  if (draft.platform !== "shein-us-marketplace" || !await isFirstListingEnabled(database, storeId)) return undefined;
+  const quote = await readFirstListingQuote(connection, draft.draftId, draft.sourceProductId, draft.content.productCode?.value);
+  if (!quote && draft.content.firstListingPadResourceIds?.length) {
+    throw new PublishingRequestError("first_listing_selection_unavailable", "已选择垫图，无法确认对应的女鞋选品和报价，请先核对选品。", 409);
+  }
+  return quote;
+}
+
+function validateFirstListingMedia(draft: Awaited<ReturnType<typeof getPlatformProduct>>, rules: PlatformRuleSet, dataDir: string) {
+  if (!draft.content.firstListingPadResourceIds?.length) {
+    const { pad, error } = libraryPad(dataDir, draft);
+    if (!pad || pad.width < (rules.media?.minimumWidth ?? 1) || pad.height < (rules.media?.minimumHeight ?? 1)) {
+      throw new PublishingRequestError("first_listing_media_invalid", error ?? "垫图尺寸不符合平台要求。", 409);
+    }
+    return;
+  }
+  const { initial, final } = firstListingMedia(draft.content.media, draft.content.firstListingPadResourceIds ?? []);
+  if (!final.length || (rules.media?.maximumCount !== undefined && initial.length > rules.media.maximumCount)
+    || final.some((photo) => photo.width < (rules.media?.minimumWidth ?? 1)
+      || photo.height < (rules.media?.minimumHeight ?? 1))) {
+    throw new PublishingRequestError("first_listing_media_invalid", "首次提交和移除垫图后的图库都须符合平台图片规则。", 409);
+  }
+}
+
+async function assertFirstListingWarehouse(
+  database: AsyncServiceDatabase, storeId: string, now: Date, storeService?: StoreServiceClient,
+  cache?: Map<string, Promise<void>>,
+) {
+  const cached = cache?.get(storeId);
+  if (cached) return await cached;
+  const verified = withTargetStoreProfile(database, storeId, now, async () => {
+    const check = storeService?.verifyFirstListingWarehouse;
+    if (!check) throw new PublishingRequestError("first_listing_warehouse_unverified", "店铺服务暂时无法核验 JFK 仓库。", 409);
+    if (!await check(storeId)) {
+      throw new PublishingRequestError("first_listing_warehouse_missing", `该店铺缺少可用仓库「${firstListingWarehouse}」。`, 409);
+    }
+  });
+  cache?.set(storeId, verified);
+  await verified;
+}
+
+async function prepareFirstListingSnapshot(
+  database: AsyncServiceDatabase, draft: Awaited<ReturnType<typeof getPlatformProduct>>,
+  storeDraftId: string, quote: NonNullable<Awaited<ReturnType<typeof readFirstListingQuote>>>, now: Date, dataDir: string, rules: PlatformRuleSet,
+) {
+  const snapshot = (await getDraft(database, storeDraftId)).revision.content as DraftContent;
+  let padResourceIds = draft.content.firstListingPadResourceIds ?? [];
+  let media = snapshot.media ?? [];
+  if (!padResourceIds.length) {
+    const { pad, error } = libraryPad(dataDir, draft);
+    if (!pad) throw new PublishingRequestError("first_listing_media_invalid", error ?? "垫图库不可用。", 409);
+    const maxColorMedia = rules.media?.maximumCount
+      ?? (draft.platform === "shein-us-marketplace" ? SHEIN_DEFAULT_MAX_COLOR_MEDIA : undefined);
+    const prepared = prepareLibraryMedia(snapshot, pad, maxColorMedia);
+    media = prepared.media;
+    padResourceIds = prepared.ids;
+  }
+  const { initial } = firstListingMedia(media, padResourceIds);
+  const skus = firstListingSkuTargets(snapshot, quote.quoteCents);
+  const content = {
+    ...snapshot,
+    media: initial,
+    firstListingPadResourceIds: padResourceIds,
+    defaults: { ...snapshot.defaults, warehouse: firstListingWarehouse },
+    skus: (snapshot.skus ?? []).map((sku) => sku.enabled === true ? { ...sku, inventory: 0, inventorySource: "manual" } : sku),
+  };
+  if (hashJson(snapshot) !== hashJson(content)) await saveStoreSnapshotRevision(database, storeDraftId, content, now);
+  return { ...quote, padResourceIds, skus };
+}
+
+async function persistPublicationProgress(
+  database: AsyncServiceDatabase,
   idempotencyKey: string,
   response: unknown,
   completed: boolean,
-): void {
-  database.prepare(`
+): Promise<void> {
+  await database.execute(`
     UPDATE platform_draft_publication_idempotency
-    SET response_json = ?, completed = ?
-    WHERE idempotency_key = ?
-  `).run(JSON.stringify(response), completed ? 1 : 0, idempotencyKey);
+    SET response_json = $1, completed = $2
+    WHERE idempotency_key = $3
+  `, [JSON.stringify(response), completed ? 1 : 0, idempotencyKey]);
 }
 
 function parseStoreIds(body: unknown): string[] {
@@ -415,12 +619,12 @@ function parseStoreIds(body: unknown): string[] {
  * 发布确认必须复用发布历史页面用的同一套资格规则，而不是另写一份“按草稿 +
  * 店铺”的判断；否则历史页说“不可发布”，实际提交却能建出第二条有效尝试。
  */
-function assertPublicationEligible(
-  database: DatabaseSync,
-  draft: ReturnType<typeof getPlatformProduct>,
+async function assertPublicationEligible(
+  database: AsyncServiceDatabase,
+  draft: Awaited<ReturnType<typeof getPlatformProduct>>,
   storeId: string,
-): void {
-  const [result] = evaluateStorePublicationEligibility(database, {
+): Promise<void> {
+  const [result] = await evaluateStorePublicationEligibility(database, {
     productCode: draft.content.productCode?.value ?? "",
     platform: draft.platform,
     storeIds: [storeId],
@@ -429,11 +633,15 @@ function assertPublicationEligible(
   throw new PublishingRequestError(result.code, result.reason, 409);
 }
 
-function validatePlatformDraftStore(database: DatabaseSync, platform: string, storeId: string): void {
-  const store = database.prepare(`
-    SELECT platform, connection_status AS connectionStatus
-    FROM target_stores WHERE store_id = ?
-  `).get(storeId) as { platform: string; connectionStatus: string } | undefined;
+async function validatePlatformDraftStore(
+  database: AsyncServiceDatabase,
+  platform: string,
+  storeId: string,
+): Promise<void> {
+  const store = await database.queryOne<{ platform: string; connectionStatus: string }>(`
+    SELECT platform, connection_status AS "connectionStatus"
+    FROM target_stores WHERE store_id = $1
+  `, [storeId]);
   if (!store) throw new PublishingRequestError("not_found", "The target store does not exist.", 404);
   if (store.platform !== platform) {
     throw new PublishingRequestError(
@@ -448,16 +656,34 @@ function validatePlatformDraftStore(database: DatabaseSync, platform: string, st
 }
 
 function evaluateStoreIssues(
-  draft: ReturnType<typeof getPlatformProduct>,
+  draft: Awaited<ReturnType<typeof getPlatformProduct>>,
   rules: PlatformRuleSet,
   dynamicFields: PlatformProductDynamicFields = draft.content.dynamicFields,
+  context: { defaults?: Record<string, unknown>; product?: CollectedProduct; library?: boolean } = {},
 ): string[] {
   const issues = [...draft.validationIssues, ...evaluateComplianceIssues(dynamicFields, rules)];
-  // 与草稿就绪校验一致：平台字段方案里没有品牌字段的店铺（没有授权品牌）不要求品牌。
   // 与草稿就绪校验一致：平台字段方案里没有品牌字段的店铺（没有授权品牌）不要求品牌。
   if ((rules.fields ?? []).some((field) => field.id === "brand")
     && dynamicFields.brand?.value !== "no-brand") {
     issues.push("field:brand:no-brand-required");
+  }
+  // 店铺发布快照会要求币种和仓库，预检必须用同一口径。
+  if (context.defaults && (!context.defaults.currency || !context.defaults.warehouse)) {
+    issues.push("defaults:incomplete");
+  }
+  // 规格轴映射：用和店铺快照相同的「自动匹配 + 草稿中已确认的覆盖」结果判断是否完整。
+  if (context.product && rules.variantAxes?.length) {
+    const effective = applyPlatformVariantMapping(
+      deriveVariantAxes(context.product, rules.variantAxes),
+      draft.content.variantAxes,
+    ) as Array<{
+      axisCode?: string; platformAttributeId?: string;
+      values?: Array<{ valueId?: string; platformValueId?: string; platformValueLabel?: string; platformValueSource?: string }>;
+    }>;
+    const incomplete = effective.some((axis) => !axis.platformAttributeId || !axis.values?.length ||
+      axis.values.some((value) => !value.platformValueId &&
+        !(value.platformValueSource === "custom" && value.platformValueLabel?.trim())));
+    if (incomplete) issues.push("variants:incomplete");
   }
   for (const field of rules.fields ?? []) {
     const conditionsMet = (field.conditions ?? []).every(({ fieldId, equals }) =>
@@ -480,10 +706,32 @@ function evaluateStoreIssues(
     asset.height < (rules.media?.minimumHeight ?? 1))) {
     issues.push("media:dimensions");
   }
-  if (rules.media?.maximumCount !== undefined && media.length > rules.media.maximumCount) {
+  if (rules.media?.maximumCount !== undefined && (context.library ? exceedsColorLimit(media, rules.media.maximumCount) : media.length > rules.media.maximumCount)) {
     issues.push("media:maximum-count");
   }
   return [...new Set(issues)];
+}
+
+/** 店铺默认值与草稿里已填的发布配置合并（草稿优先，空字符串不算填写），和店铺快照一致。 */
+async function effectiveStoreDefaults(
+  database: AsyncServiceDatabase,
+  storeId: string,
+  draftDefaults: Record<string, unknown> | undefined,
+  sheinApi: boolean,
+): Promise<Record<string, unknown>> {
+  const row = await database.queryOne<{ defaultsJson: string }>(
+    "SELECT defaults_json AS \"defaultsJson\" FROM target_stores WHERE store_id = $1",
+    [storeId],
+  );
+  const merged: Record<string, unknown> = row ? JSON.parse(row.defaultsJson) as Record<string, unknown> : {};
+  for (const [key, value] of Object.entries(draftDefaults ?? {})) {
+    if (typeof value === "string" && value.trim()) merged[key] = value;
+  }
+  if (sheinApi) {
+    if (!merged.currency) merged.currency = "USD";
+    if (!merged.warehouse) merged.warehouse = firstListingWarehouse;
+  }
+  return merged;
 }
 
 /** 预检问题里的动态字段中文名来自店铺规则，回传界面后不必再显示原始字段 ID。 */
@@ -522,4 +770,55 @@ function ratioTotal(value: unknown): number | undefined {
     ? Number((item as { ratio?: unknown }).ratio)
     : NaN);
   return ratios.every(Number.isFinite) ? ratios.reduce((total, ratio) => total + ratio, 0) : undefined;
+}
+
+const SHEIN_DEFAULT_MAX_COLOR_MEDIA = 11;
+
+function mediaDedupeKey(assetRef: unknown): string {
+  const value = String(assetRef ?? "").trim();
+  if (!value) return "";
+  const segment = value.split(/[/\\]/).pop() ?? "";
+  return /^[0-9a-f]{64}\.[a-z0-9]+$/i.test(segment) ? `hash:${segment.toLowerCase()}` : value;
+}
+
+export function prepareLibraryMedia(snapshot: DraftContent, pad: { assetRef: string; width: number; height: number }, limit?: number) {
+  const axis = snapshot.variantAxes?.find(a => String(a.platformAttributeId) === "27" || /^(color|colour|颜色|颜色分类)$/i.test(String(a.axisCode)));
+  const colors = new Set(snapshot.skus?.filter(s => s.enabled).flatMap(s =>
+    s.selections?.filter(v => axis && v.axisCode === axis.axisCode).map(v => String(v.valueId)) ?? []));
+  const originals = (snapshot.media ?? [])
+    .filter((item) => !String(item.sourceResourceId ?? "").startsWith("library:"))
+    .map((item) => {
+      if (!("restoreAfterPads" in item)) return item;
+      const rest = { ...item } as typeof item & { restoreAfterPads?: unknown };
+      delete rest.restoreAfterPads;
+      return rest;
+    });
+  const pads = [...colors].flatMap((colorValueId, index) => [0, 1, 2].map(slot => ({
+    assetRef: pad.assetRef, width: pad.width, height: pad.height, colorValueId, sourceRole: "detail",
+    sourceResourceId: `library:${index}:${slot}`,
+  })));
+  const counts = new Map<string, number>();
+  const seenByColor = new Map<string, Set<string>>();
+  const media = originals.flatMap((item) => {
+    const color = String(item.colorValueId);
+    if (!colors.has(color) || !isGalleryMediaRole(item.sourceRole)) return [item];
+    const key = mediaDedupeKey(item.assetRef);
+    if (key) {
+      let seen = seenByColor.get(color);
+      if (!seen) {
+        seen = new Set<string>();
+        seenByColor.set(color, seen);
+      }
+      if (seen.has(key)) return [];
+      seen.add(key);
+    }
+    const count = (counts.get(color) ?? 0) + 1;
+    counts.set(color, count);
+    if (limit && count > limit - 3) return [];
+    return [item];
+  });
+  if (!colors.size || (limit !== undefined && (limit < 4 || [...counts.values()].some(n => n > limit)))) {
+    throw new PublishingRequestError("first_listing_media_invalid", "颜色或图片数量无法满足首次上架要求。", 409);
+  }
+  return { media: [...pads, ...media], ids: pads.map(m => m.sourceResourceId) };
 }

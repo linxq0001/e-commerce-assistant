@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncServiceDatabase } from "@commerce/service-runtime";
+import { addAsyncColumnIfMissing } from "@commerce/service-runtime";
 import { join } from "node:path";
 import { rmSync } from "node:fs";
 import type {
@@ -7,7 +8,6 @@ import type {
   PublishingAdapters,
   TargetPlatform,
 } from "./publishing-browser.js";
-import { addSqliteColumnIfMissing } from "@commerce/service-runtime";
 import { refreshDraftStatuses } from "./publishing-drafts.js";
 import { hashJson } from "./json-hash.js";
 import type { StoreServiceClient } from "./store-service-client.js";
@@ -23,8 +23,8 @@ export class PublishingRequestError extends Error {
   }
 }
 
-export function migrateTargetStores(database: DatabaseSync): void {
-  database.exec(`
+export async function migrateTargetStores(database: AsyncServiceDatabase): Promise<void> {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS target_stores (
       store_id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -36,12 +36,12 @@ export function migrateTargetStores(database: DatabaseSync): void {
       lease_owner TEXT,
       lease_expires_at TEXT,
       created_at TEXT NOT NULL
-    ) STRICT;
+    );
     CREATE TABLE IF NOT EXISTS target_store_idempotency (
       idempotency_key TEXT PRIMARY KEY,
       request_hash TEXT NOT NULL,
       store_id TEXT NOT NULL REFERENCES target_stores(store_id)
-    ) STRICT;
+    );
     CREATE TABLE IF NOT EXISTS platform_rule_versions (
       rule_version_id TEXT PRIMARY KEY,
       store_id TEXT NOT NULL REFERENCES target_stores(store_id),
@@ -51,34 +51,36 @@ export function migrateTargetStores(database: DatabaseSync): void {
       rules_json TEXT NOT NULL,
       fetched_at TEXT NOT NULL,
       UNIQUE(store_id, category_id, content_hash)
-    ) STRICT;
+    );
   `);
-  addSqliteColumnIfMissing(database, "target_stores", "lease_owner", "TEXT");
-  addSqliteColumnIfMissing(database, "target_stores", "lease_expires_at", "TEXT");
-  addSqliteColumnIfMissing(database, "target_stores", "defaults_json", "TEXT NOT NULL DEFAULT '{}'");
-  addSqliteColumnIfMissing(database, "target_stores", "platform_store_id", "TEXT");
-  database.exec(`
+  await addAsyncColumnIfMissing(database, "target_stores", "lease_owner", "TEXT");
+  await addAsyncColumnIfMissing(database, "target_stores", "lease_expires_at", "TEXT");
+  await addAsyncColumnIfMissing(database, "target_stores", "defaults_json", "TEXT NOT NULL DEFAULT '{}'");
+  await addAsyncColumnIfMissing(database, "target_stores", "platform_store_id", "TEXT");
+  await database.exec(`
     UPDATE target_stores SET platform_store_id = store_id WHERE platform_store_id IS NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS target_stores_platform_identity_unique
       ON target_stores(platform, platform_store_id);
   `);
 }
 
-export function createTargetStore(
-  database: DatabaseSync,
+export async function createTargetStore(
+  database: AsyncServiceDatabase,
   body: unknown,
   idempotencyKey: string,
   now: Date,
-  storeId = randomUUID(),
+  storeId: string = randomUUID(),
 ) {
   const input = body as { name?: unknown; platform?: unknown; platformStoreId?: unknown };
   if (typeof input?.name !== "string" || !input.name.trim()) {
     throw new PublishingRequestError("invalid_request", "Store name is required.", 400);
   }
-  if (input.platform !== "aliexpress-global" && input.platform !== "shein-us-marketplace") {
+  const name = input.name.trim();
+  const platform = input.platform;
+  if (platform !== "aliexpress-global" && platform !== "shein-us-marketplace") {
     throw new PublishingRequestError("invalid_target_platform", "Choose a supported target platform.", 422);
   }
-  if (input.platform === "shein-us-marketplace" &&
+  if (platform === "shein-us-marketplace" &&
     (typeof input.platformStoreId !== "string" || !input.platformStoreId.trim())) {
     throw new PublishingRequestError(
       "platform_store_id_required",
@@ -90,62 +92,62 @@ export function createTargetStore(
     ? input.platformStoreId.trim()
     : null;
   const requestHash = hashJson({
-    name: input.name.trim(),
-    platform: input.platform,
+    name,
+    platform,
     platformStoreId,
   });
-  const existing = database.prepare(`
-    SELECT request_hash AS requestHash, store_id AS storeId
-    FROM target_store_idempotency WHERE idempotency_key = ?
-  `).get(idempotencyKey) as { requestHash: string; storeId: string } | undefined;
+  const existing = await database.queryOne<{ requestHash: string; storeId: string }>(`
+    SELECT request_hash AS "requestHash", store_id AS "storeId"
+    FROM target_store_idempotency WHERE idempotency_key = $1
+  `, [idempotencyKey]);
   if (existing) {
     if (existing.requestHash !== requestHash) {
       throw new PublishingRequestError("idempotency_key_reused", "The idempotency key was reused.", 409);
     }
     return { storeId: existing.storeId, idempotent: true };
   }
-  database.exec("BEGIN IMMEDIATE;");
-  try {
-    if (platformStoreId && database.prepare(`
-      SELECT 1 FROM target_stores WHERE platform = ? AND platform_store_id = ?
-    `).get(input.platform, platformStoreId)) {
+  await database.transaction(async (tx) => {
+    if (platformStoreId && await tx.queryOne(`
+      SELECT 1 FROM target_stores WHERE platform = $1 AND platform_store_id = $2
+    `, [platform, platformStoreId])) {
       throw new PublishingRequestError(
         "platform_store_id_exists",
         "This platform store ID has already been added.",
         409,
       );
     }
-    database.prepare(`
+    await tx.execute(`
       INSERT INTO target_stores (
         store_id, name, platform, platform_store_id, created_at
-      ) VALUES (?, ?, ?, ?, ?)
-    `).run(storeId, input.name.trim(), input.platform, platformStoreId ?? storeId, now.toISOString());
-    database.prepare(`
+      ) VALUES ($1, $2, $3, $4, $5)
+    `, [storeId, name, platform, platformStoreId ?? storeId, now.toISOString()]);
+    await tx.execute(`
       INSERT INTO target_store_idempotency (idempotency_key, request_hash, store_id)
-      VALUES (?, ?, ?)
-    `).run(idempotencyKey, requestHash, storeId);
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
+      VALUES ($1, $2, $3)
+    `, [idempotencyKey, requestHash, storeId]);
+  });
   return { storeId, idempotent: false };
 }
 
-export function listTargetStores(database: DatabaseSync) {
-  return (database.prepare(`
-    SELECT store_id AS storeId, name, platform, platform_store_id AS platformStoreId,
-      connection_status AS connectionStatus,
-      submission_mode AS submissionMode, defaults_json AS defaultsJson,
-      created_at AS createdAt
-    FROM target_stores ORDER BY created_at DESC, rowid DESC
-  `).all() as Array<Record<string, unknown> & { defaultsJson: string }>).map(
-    ({ defaultsJson, ...store }) => ({ ...store, defaults: JSON.parse(defaultsJson) }),
-  );
+export async function listTargetStores(database: AsyncServiceDatabase) {
+  const orderColumn = "ctid";
+  const rows = await database.query<Record<string, unknown> & { defaultsJson: string }>(`
+    SELECT s.store_id AS "storeId", name, platform, platform_store_id AS "platformStoreId",
+      connection_status AS "connectionStatus",
+      submission_mode AS "submissionMode", defaults_json AS "defaultsJson",
+      s.created_at AS "createdAt", COALESCE(f.enabled, 0) AS "firstListingEnabled"
+    FROM target_stores s LEFT JOIN first_listing_stores f ON f.store_id = s.store_id
+    ORDER BY s.created_at DESC, s.${orderColumn} DESC
+  `);
+  return rows.map(({ defaultsJson, firstListingEnabled, ...store }) => ({
+    ...store,
+    ...(firstListingEnabled === 1 ? { firstListingEnabled: true } : {}),
+    defaults: JSON.parse(defaultsJson),
+  }));
 }
 
-export function setTargetStoreDefaults(
-  database: DatabaseSync,
+export async function setTargetStoreDefaults(
+  database: AsyncServiceDatabase,
   storeId: string,
   body: unknown,
 ) {
@@ -164,82 +166,82 @@ export function setTargetStoreDefaults(
       400,
     );
   }
-  const existing = database.prepare(
-    "SELECT defaults_json AS defaultsJson FROM target_stores WHERE store_id = ?",
-  ).get(storeId) as { defaultsJson: string } | undefined;
+  const existing = await database.queryOne<{ defaultsJson: string }>(
+    "SELECT defaults_json AS \"defaultsJson\" FROM target_stores WHERE store_id = $1",
+    [storeId],
+  );
   const current = existing ? JSON.parse(existing.defaultsJson) as Record<string, unknown> : {};
   const defaults = {
     ...current,
     ...Object.fromEntries(provided.map((key) => [key, String(input[key]).trim()])),
   };
-  const result = database.prepare(`
-    UPDATE target_stores SET defaults_json = ? WHERE store_id = ?
-  `).run(JSON.stringify(defaults), storeId);
-  if (result.changes !== 1) {
+  const result = await database.execute(`
+    UPDATE target_stores SET defaults_json = $1 WHERE store_id = $2
+  `, [JSON.stringify(defaults), storeId]);
+  if (result.rowCount !== 1) {
     throw new PublishingRequestError("not_found", "The target store does not exist.", 404);
   }
-  database.prepare(`
+  await database.execute(`
     UPDATE publishing_drafts SET status = 'needs_input'
-    WHERE task_id IN (SELECT task_id FROM placement_tasks WHERE store_id = ?)
-  `).run(storeId);
+    WHERE task_id IN (SELECT task_id FROM placement_tasks WHERE store_id = $1)
+  `, [storeId]);
   return { storeId, defaults };
 }
 
-export function deleteTargetStore(
-  database: DatabaseSync,
+export async function deleteTargetStore(
+  database: AsyncServiceDatabase,
   dataDir: string,
   storeId: string,
-): void {
-  const store = ensureTargetStoreCanBeDeleted(database, storeId);
-  database.exec("BEGIN IMMEDIATE;");
-  try {
+): Promise<void> {
+  const store = await ensureTargetStoreCanBeDeleted(database, storeId);
+  await database.transaction(async (tx) => {
     // 店铺被删除后这些发布领域数据已经没有归属，按依赖顺序一并清理，
     // 否则预发布记录会留下悬空引用，店铺也就永远删不掉。
-    database.prepare(`
+    await tx.execute(`
       DELETE FROM ai_suggestions WHERE draft_id IN (
         SELECT d.draft_id FROM publishing_drafts d
         JOIN placement_tasks t ON t.task_id = d.task_id
-        WHERE t.store_id = ?
+        WHERE t.store_id = $1
       )
-    `).run(storeId);
-    database.prepare(`
+    `, [storeId]);
+    await tx.execute(`
       DELETE FROM draft_revisions WHERE draft_id IN (
         SELECT d.draft_id FROM publishing_drafts d
         JOIN placement_tasks t ON t.task_id = d.task_id
-        WHERE t.store_id = ?
+        WHERE t.store_id = $1
       )
-    `).run(storeId);
-    database.prepare("DELETE FROM store_media WHERE store_id = ?").run(storeId);
-    database.prepare(`
+    `, [storeId]);
+    await tx.execute("DELETE FROM store_media WHERE store_id = $1", [storeId]);
+    await tx.execute(`
       DELETE FROM publishing_drafts WHERE task_id IN (
-        SELECT task_id FROM placement_tasks WHERE store_id = ?
+        SELECT task_id FROM placement_tasks WHERE store_id = $1
       )
-    `).run(storeId);
-    database.prepare("DELETE FROM placement_tasks WHERE store_id = ?").run(storeId);
-    database.prepare("DELETE FROM store_category_mappings WHERE store_id = ?").run(storeId);
-    database.prepare("DELETE FROM platform_rule_versions WHERE store_id = ?").run(storeId);
-    database.prepare("DELETE FROM target_store_idempotency WHERE store_id = ?").run(storeId);
-    database.prepare("DELETE FROM target_stores WHERE store_id = ?").run(storeId);
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
+    `, [storeId]);
+    await tx.execute("DELETE FROM placement_tasks WHERE store_id = $1", [storeId]);
+    await tx.execute("DELETE FROM store_category_mappings WHERE store_id = $1", [storeId]);
+    await tx.execute("DELETE FROM platform_rule_versions WHERE store_id = $1", [storeId]);
+    await tx.execute("DELETE FROM target_store_idempotency WHERE store_id = $1", [storeId]);
+    await tx.execute("DELETE FROM target_stores WHERE store_id = $1", [storeId]);
+  });
   rmSync(
     targetStoreProfileDirectory(dataDir, store.platform, store.platformStoreId, storeId),
     { recursive: true, force: true },
   );
 }
 
-export function ensureTargetStoreCanBeDeleted(database: DatabaseSync, storeId: string) {
-  const store = getStore(database, storeId);
-  const submitted = database.prepare(`
-    SELECT COUNT(*) AS count FROM publication_attempts WHERE store_id = ?
-  `).get(storeId) as { count: number };
-  if (Number(submitted.count) > 0) {
+export async function ensureTargetStoreCanBeDeleted(
+  database: AsyncServiceDatabase,
+  storeId: string,
+) {
+  const store = await getStore(database, storeId);
+  const submitted = await database.queryOne<{ count: number | string }>(`
+    SELECT COUNT(*) AS count FROM publication_attempts WHERE store_id = $1
+  `, [storeId]);
+  const count = Number(submitted?.count ?? 0);
+  if (count > 0) {
     throw new PublishingRequestError(
       "store_has_publishing_history",
-      `This store already has ${Number(submitted.count)} publication attempt(s); delete them before removing the store.`,
+      `This store already has ${count} publication attempt(s); delete them before removing the store.`,
       409,
     );
   }
@@ -259,14 +261,14 @@ export interface TargetStoreConnectionResult {
 }
 
 export async function connectTargetStore(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   storeId: string,
   now = new Date(),
   storeService?: StoreServiceClient,
 ): Promise<TargetStoreConnectionResult> {
-  const store = getStore(database, storeId);
+  const store = await getStore(database, storeId);
   // SHEIN 店铺的连接由店铺服务拥有。这里只启动或复用它的恢复流程并立即返回，
   // 不在这个请求里等待人工登录，也不再把结果当成发布服务的权威连接状态。
   if (store.platform === "shein-us-marketplace" && storeService) {
@@ -292,9 +294,9 @@ export async function connectTargetStore(
       maxPages: 2,
     }));
   if (status === "store_mismatch") {
-    database.prepare(`
-      UPDATE target_stores SET connection_status = 'needs_login' WHERE store_id = ?
-    `).run(storeId);
+    await database.execute(`
+      UPDATE target_stores SET connection_status = 'needs_login' WHERE store_id = $1
+    `, [storeId]);
     await mirrorStoreConnection(storeService, storeId, "needs_login");
     throw new PublishingRequestError(
       "store_identity_mismatch",
@@ -302,20 +304,20 @@ export async function connectTargetStore(
       409,
     );
   }
-  database.prepare(`
-    UPDATE target_stores SET connection_status = ? WHERE store_id = ?
-  `).run(status, storeId);
+  await database.execute(`
+    UPDATE target_stores SET connection_status = $1 WHERE store_id = $2
+  `, [status, storeId]);
   await mirrorStoreConnection(storeService, storeId, status === "connected" ? "connected" : "needs_login");
   if (status === "connected") {
-    database.prepare(`
+    await database.execute(`
       UPDATE placement_tasks SET status = 'awaiting_category'
-      WHERE store_id = ? AND status = 'awaiting_connection'
-    `).run(storeId);
-    database.prepare(`
+      WHERE store_id = $1 AND status = 'awaiting_connection'
+    `, [storeId]);
+    await database.execute(`
       UPDATE publication_attempts SET status = 'queued', execution_state = NULL, platform_reason = NULL,
         next_attempt_at = NULL, locked_by = NULL, locked_at = NULL, heartbeat_at = NULL
-      WHERE store_id = ? AND status = 'awaiting_connection'
-    `).run(storeId);
+      WHERE store_id = $1 AND status = 'awaiting_connection'
+    `, [storeId]);
   }
   return { storeId, status };
 }
@@ -337,18 +339,18 @@ async function mirrorStoreConnection(
 }
 
 export async function readTargetStoreRules(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   storeId: string,
   categoryId: unknown,
   now: Date,
-  options: { scope?: "publication" | "catalog"; categoryLabel?: string } = {},
+  options: { scope?: "publication" | "catalog"; categoryLabel?: string; apiOnly?: boolean } = {},
 ) {
   if (typeof categoryId !== "string" || !categoryId) {
     throw new PublishingRequestError("invalid_request", "Category ID is required.", 400);
   }
-  const store = getStore(database, storeId);
+  const store = await getStore(database, storeId);
   if (store.status !== "connected") {
     throw new PublishingRequestError("store_connection_required", "Reconnect this store first.", 409);
   }
@@ -360,54 +362,54 @@ export async function readTargetStoreRules(
       profileDirectory: targetStoreProfileDirectory(
         dataDir, store.platform, store.platformStoreId, storeId,
       ),
+      ...(options.apiOnly ? { apiOnly: true } : {}),
       ...(options.scope ? { scope: options.scope } : {}),
       ...(options.categoryLabel ? { categoryLabel: options.categoryLabel } : {}),
       maxPages: 2,
     }));
   validateRules(rules, categoryId);
   const contentHash = hashJson(rules);
-  const existing = database.prepare(`
-    SELECT rule_version_id AS ruleVersionId FROM platform_rule_versions
-    WHERE store_id = ? AND category_id = ? AND content_hash = ?
-  `).get(storeId, categoryId, contentHash) as { ruleVersionId: string } | undefined;
+  const existing = await database.queryOne<{ ruleVersionId: string }>(`
+    SELECT rule_version_id AS "ruleVersionId" FROM platform_rule_versions
+    WHERE store_id = $1 AND category_id = $2 AND content_hash = $3
+  `, [storeId, categoryId, contentHash]);
   const ruleVersionId = existing?.ruleVersionId ?? randomUUID();
   if (!existing) {
-    database.prepare(`
+    await database.execute(`
       INSERT INTO platform_rule_versions (
         rule_version_id, store_id, category_id, parser_version,
         content_hash, rules_json, fetched_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+    `, [
       ruleVersionId, storeId, categoryId, rules.parserVersion,
       contentHash, JSON.stringify(rules), now.toISOString(),
-    );
-    database.prepare(`
-      UPDATE placement_tasks SET rule_version_id = ?
-      WHERE store_id = ? AND category_id = ? AND rule_version_id <> ?
-    `).run(ruleVersionId, storeId, categoryId, ruleVersionId);
+    ]);
+    await database.execute(`
+      UPDATE placement_tasks SET rule_version_id = $1
+      WHERE store_id = $2 AND category_id = $3 AND rule_version_id <> $4
+    `, [ruleVersionId, storeId, categoryId, ruleVersionId]);
   }
   // 每次读到规则都按最新规则重判草稿状态：规则内容没变时草稿也可能已经可以发布，
   // 一律保留旧的 needs_input 会让确认发布一直失败。
-  refreshDraftStatuses(database, storeId, categoryId);
+  await refreshDraftStatuses(database, storeId, categoryId);
   return { ruleVersionId, storeId, categoryId, contentHash, ...rules };
 }
 
 export async function withTargetStoreProfile<T>(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   storeId: string,
   now: Date,
   action: () => Promise<T>,
 ): Promise<T> {
   const owner = randomUUID();
   const expiresAt = new Date(now.getTime() + 5 * 60_000).toISOString();
-  database.exec("BEGIN IMMEDIATE;");
-  try {
-    const result = database.prepare(`
-      UPDATE target_stores SET lease_owner = ?, lease_expires_at = ?
-      WHERE store_id = ? AND (lease_owner IS NULL OR lease_expires_at <= ?)
-    `).run(owner, expiresAt, storeId, now.toISOString());
-    if (result.changes !== 1) {
-      if (!database.prepare("SELECT 1 FROM target_stores WHERE store_id = ?").get(storeId)) {
+  await database.transaction(async (tx) => {
+    const result = await tx.execute(`
+      UPDATE target_stores SET lease_owner = $1, lease_expires_at = $2
+      WHERE store_id = $3 AND (lease_owner IS NULL OR lease_expires_at <= $4)
+    `, [owner, expiresAt, storeId, now.toISOString()]);
+    if (result.rowCount !== 1) {
+      if (!await tx.queryOne("SELECT 1 FROM target_stores WHERE store_id = $1", [storeId])) {
         throw new PublishingRequestError("not_found", "The target store does not exist.", 404);
       }
       throw new PublishingRequestError(
@@ -416,23 +418,21 @@ export async function withTargetStoreProfile<T>(
         409,
       );
     }
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
+  });
   let leaseLost = false;
   const renewal = setInterval(() => {
-    try {
-      const renewedUntil = new Date(Date.now() + 5 * 60_000).toISOString();
-      const result = database.prepare(`
-        UPDATE target_stores SET lease_expires_at = ?
-        WHERE store_id = ? AND lease_owner = ?
-      `).run(renewedUntil, storeId, owner);
-      if (result.changes !== 1) leaseLost = true;
-    } catch {
-      leaseLost = true;
-    }
+    void (async () => {
+      try {
+        const renewedUntil = new Date(Date.now() + 5 * 60_000).toISOString();
+        const result = await database.execute(`
+          UPDATE target_stores SET lease_expires_at = $1
+          WHERE store_id = $2 AND lease_owner = $3
+        `, [renewedUntil, storeId, owner]);
+        if (result.rowCount !== 1) leaseLost = true;
+      } catch {
+        leaseLost = true;
+      }
+    })();
   }, 60_000);
   renewal.unref();
   try {
@@ -447,26 +447,26 @@ export async function withTargetStoreProfile<T>(
     return result;
   } finally {
     clearInterval(renewal);
-    database.prepare(`
+    await database.execute(`
       UPDATE target_stores SET lease_owner = NULL, lease_expires_at = NULL
-      WHERE store_id = ? AND lease_owner = ?
-    `).run(storeId, owner);
+      WHERE store_id = $1 AND lease_owner = $2
+    `, [storeId, owner]);
   }
 }
 
-function getStore(database: DatabaseSync, storeId: string): {
+async function getStore(database: AsyncServiceDatabase, storeId: string): Promise<{
   platform: TargetPlatform;
   platformStoreId: string;
   status: string;
-} {
-  const row = database.prepare(`
-    SELECT platform, platform_store_id AS platformStoreId,
-      connection_status AS status FROM target_stores WHERE store_id = ?
-  `).get(storeId) as {
+}> {
+  const row = await database.queryOne<{
     platform: TargetPlatform;
     platformStoreId: string;
     status: string;
-  } | undefined;
+  }>(`
+    SELECT platform, platform_store_id AS "platformStoreId",
+      connection_status AS status FROM target_stores WHERE store_id = $1
+  `, [storeId]);
   if (!row) throw new PublishingRequestError("not_found", "The target store does not exist.", 404);
   return row;
 }

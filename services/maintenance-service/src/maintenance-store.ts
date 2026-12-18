@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
 import type { MaintenanceStore, OnlineProductList } from "./maintenance-types.js";
 
 export type TaskStatus = "queued" | "running" | "completed" | "waiting_connection" | "failed"
@@ -45,8 +45,8 @@ interface ProductRow {
   updatedAt: string;
 }
 
-export function migrateMaintenance(database: DatabaseSync): void {
-  database.exec(`
+export async function migrateMaintenance(database: AsyncServiceDatabase): Promise<void> {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS maintenance_tasks (
       task_id TEXT PRIMARY KEY,
       idempotency_key TEXT NOT NULL UNIQUE,
@@ -87,192 +87,212 @@ export function migrateMaintenance(database: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS maintenance_products_status_idx
       ON maintenance_task_products(task_id, status);
   `);
-  for (const statement of [
-    "ALTER TABLE maintenance_task_products ADD COLUMN verification_json TEXT",
-    "ALTER TABLE maintenance_task_products ADD COLUMN receipt TEXT",
-  ]) {
-    try {
-      database.exec(statement);
-    } catch {
-      // 新表已包含字段；旧库只在字段尚不存在时执行成功。
-    }
-  }
+  await database.exec(`
+    ALTER TABLE maintenance_task_products ADD COLUMN IF NOT EXISTS verification_json TEXT;
+    ALTER TABLE maintenance_task_products ADD COLUMN IF NOT EXISTS receipt TEXT;
+  `);
 }
 
-export function createTask(
-  database: DatabaseSync,
+export async function createTask(
+  database: AsyncServiceDatabase,
   idempotencyKey: string,
   stores: MaintenanceStore[],
   now: Date,
-): { taskId: string; idempotent: boolean } {
-  const existing = database.prepare(`
-    SELECT task_id AS taskId FROM maintenance_tasks WHERE idempotency_key = ?
-  `).get(idempotencyKey) as { taskId: string } | undefined;
-  if (existing) return { taskId: existing.taskId, idempotent: true };
-  const storeIds = [...new Set(stores.map((store) => store.storeId))];
-  const active = database.prepare(`
-    SELECT task.task_id AS taskId
-    FROM maintenance_tasks AS task
-    JOIN maintenance_task_stores AS store ON store.task_id = task.task_id
-    WHERE task.status IN ('queued', 'running', 'waiting_connection', 'stop_requested')
-      AND store.status NOT IN ('completed', 'failed', 'stopped')
-      AND store.store_id IN (${storeIds.map(() => "?").join(", ")})
-    ORDER BY task.created_at, task.rowid
-    LIMIT 1
-  `).get(...storeIds) as { taskId: string } | undefined;
-  // 同一店铺同时存在第二个任务只会重复扫描并制造整批跳过记录；不同店铺互不阻塞。
-  if (active) return { taskId: active.taskId, idempotent: true };
-  const taskId = randomUUID();
-  const timestamp = now.toISOString();
-  database.exec("BEGIN");
-  try {
-    database.prepare(`
+): Promise<{ taskId: string; idempotent: boolean }> {
+  const rowOrder = "ctid";
+  return database.transaction(async (tx) => {
+    const existing = await tx.queryOne<{ taskId: string }>(`
+      SELECT task_id AS "taskId" FROM maintenance_tasks WHERE idempotency_key = $1
+    `, [idempotencyKey]);
+    if (existing) return { taskId: existing.taskId, idempotent: true };
+
+    const storeIds = [...new Set(stores.map((store) => store.storeId))];
+    if (storeIds.length > 0) {
+      const placeholders = storeIds.map((_, index) => `$${index + 1}`).join(", ");
+      const active = await tx.queryOne<{ taskId: string }>(`
+        SELECT task.task_id AS "taskId"
+        FROM maintenance_tasks AS task
+        JOIN maintenance_task_stores AS store ON store.task_id = task.task_id
+        WHERE task.status IN ('queued', 'running', 'waiting_connection', 'stop_requested')
+          AND store.status NOT IN ('completed', 'failed', 'stopped')
+          AND store.store_id IN (${placeholders})
+        ORDER BY task.created_at, task.${rowOrder}
+        LIMIT 1
+      `, storeIds);
+      // 同一店铺同时存在第二个任务只会重复扫描并制造整批跳过记录；不同店铺互不阻塞。
+      if (active) return { taskId: active.taskId, idempotent: true };
+    }
+
+    const taskId = randomUUID();
+    const timestamp = now.toISOString();
+    await tx.execute(`
       INSERT INTO maintenance_tasks (
         task_id, idempotency_key, status, source_size, target_size, created_at, updated_at
-      ) VALUES (?, ?, 'queued', 'CN32', 'CN46', ?, ?)
-    `).run(taskId, idempotencyKey, timestamp, timestamp);
-    const insertStore = database.prepare(`
-      INSERT INTO maintenance_task_stores (task_id, store_id, name, store_order, status)
-      VALUES (?, ?, ?, ?, 'queued')
-    `);
-    stores.forEach((store, index) => insertStore.run(taskId, store.storeId, store.name, index));
-    database.exec("COMMIT");
-  } catch (error) {
-    database.exec("ROLLBACK");
-    throw error;
-  }
-  return { taskId, idempotent: false };
+      ) VALUES ($1, $2, 'queued', 'CN32', 'CN46', $3, $4)
+    `, [taskId, idempotencyKey, timestamp, timestamp]);
+    for (let index = 0; index < stores.length; index += 1) {
+      const store = stores[index]!;
+      await tx.execute(`
+        INSERT INTO maintenance_task_stores (task_id, store_id, name, store_order, status)
+        VALUES ($1, $2, $3, $4, 'queued')
+      `, [taskId, store.storeId, store.name, index]);
+    }
+    return { taskId, idempotent: false };
+  });
 }
 
-export function setTaskStatus(database: DatabaseSync, taskId: string, status: TaskStatus, now: Date): void {
-  database.prepare(`UPDATE maintenance_tasks SET status = ?, updated_at = ? WHERE task_id = ?`)
-    .run(status, now.toISOString(), taskId);
+export async function setTaskStatus(
+  database: AsyncDatabaseQueryable,
+  taskId: string,
+  status: TaskStatus,
+  now: Date,
+): Promise<void> {
+  await database.execute(
+    `UPDATE maintenance_tasks SET status = $1, updated_at = $2 WHERE task_id = $3`,
+    [status, now.toISOString(), taskId],
+  );
 }
 
-export function taskStatus(database: DatabaseSync, taskId: string): TaskStatus | undefined {
-  return (database.prepare(`SELECT status FROM maintenance_tasks WHERE task_id = ?`)
-    .get(taskId) as { status: TaskStatus } | undefined)?.status;
+export async function taskStatus(
+  database: AsyncDatabaseQueryable,
+  taskId: string,
+): Promise<TaskStatus | undefined> {
+  const row = await database.queryOne<{ status: TaskStatus }>(
+    `SELECT status FROM maintenance_tasks WHERE task_id = $1`,
+    [taskId],
+  );
+  return row?.status;
 }
 
-export function requestTaskStop(database: DatabaseSync, taskId: string, now: Date): TaskStatus | undefined {
-  const status = taskStatus(database, taskId);
+export async function requestTaskStop(
+  database: AsyncDatabaseQueryable,
+  taskId: string,
+  now: Date,
+): Promise<TaskStatus | undefined> {
+  const status = await taskStatus(database, taskId);
   if (!status || ["completed", "failed", "stopped"].includes(status)) return status;
-  database.prepare(`
+  await database.execute(`
     UPDATE maintenance_tasks
-    SET status = 'stop_requested', updated_at = ?
+    SET status = 'stop_requested', updated_at = $1
     WHERE status IN ('queued', 'running', 'waiting_connection', 'stop_requested')
       AND EXISTS (
         SELECT 1
         FROM maintenance_task_stores AS requested_store
         JOIN maintenance_task_stores AS candidate_store
           ON candidate_store.store_id = requested_store.store_id
-        WHERE requested_store.task_id = ?
+        WHERE requested_store.task_id = $2
           AND candidate_store.task_id = maintenance_tasks.task_id
       )
-  `).run(now.toISOString(), taskId);
+  `, [now.toISOString(), taskId]);
   return "stop_requested";
 }
 
-export function listStopRequestedTaskIds(database: DatabaseSync): string[] {
-  return (database.prepare(`
-    SELECT task_id AS taskId FROM maintenance_tasks
+export async function listStopRequestedTaskIds(
+  database: AsyncServiceDatabase,
+): Promise<string[]> {
+  const rowOrder = "ctid";
+  const rows = await database.query<{ taskId: string }>(`
+    SELECT task_id AS "taskId" FROM maintenance_tasks
     WHERE status = 'stop_requested'
-    ORDER BY created_at, rowid
-  `).all() as unknown as Array<{ taskId: string }>).map((row) => row.taskId);
+    ORDER BY created_at, ${rowOrder}
+  `);
+  return rows.map((row) => row.taskId);
 }
 
-export function finalizeTaskStop(database: DatabaseSync, taskId: string, now: Date): void {
+export async function finalizeTaskStop(
+  database: AsyncServiceDatabase,
+  taskId: string,
+  now: Date,
+): Promise<void> {
   const timestamp = now.toISOString();
-  database.exec("BEGIN");
-  try {
-    database.prepare(`
+  await database.transaction(async (tx) => {
+    await tx.execute(`
       UPDATE maintenance_task_products
-      SET status = 'stopped', reason_code = 'task_stopped', reason = '任务已由用户停止。', updated_at = ?
-      WHERE task_id = ? AND status IN ('queued', 'running')
-    `).run(timestamp, taskId);
-    database.prepare(`
+      SET status = 'stopped', reason_code = 'task_stopped', reason = '任务已由用户停止。', updated_at = $1
+      WHERE task_id = $2 AND status IN ('queued', 'running')
+    `, [timestamp, taskId]);
+    await tx.execute(`
       UPDATE maintenance_task_stores
       SET status = 'stopped', reason = COALESCE(reason, '任务已由用户停止。')
-      WHERE task_id = ? AND status NOT IN ('completed', 'failed')
-    `).run(taskId);
-    database.prepare(`
-      UPDATE maintenance_tasks SET status = 'stopped', updated_at = ? WHERE task_id = ?
-    `).run(timestamp, taskId);
-    database.exec("COMMIT");
-  } catch (error) {
-    database.exec("ROLLBACK");
-    throw error;
-  }
+      WHERE task_id = $1 AND status NOT IN ('completed', 'failed')
+    `, [taskId]);
+    await tx.execute(`
+      UPDATE maintenance_tasks SET status = 'stopped', updated_at = $1 WHERE task_id = $2
+    `, [timestamp, taskId]);
+  });
 }
 
-export function listResumableTaskIds(database: DatabaseSync): string[] {
-  return (database.prepare(`
-    SELECT task_id AS taskId FROM maintenance_tasks
+export async function listResumableTaskIds(
+  database: AsyncDatabaseQueryable,
+): Promise<string[]> {
+  const rows = await database.query<{ taskId: string }>(`
+    SELECT task_id AS "taskId" FROM maintenance_tasks
     WHERE status IN ('queued', 'running', 'waiting_connection')
     ORDER BY created_at
-  `).all() as unknown as Array<{ taskId: string }>).map((row) => row.taskId);
+  `);
+  return rows.map((row) => row.taskId);
 }
 
-export function stopUnattendedTasks(database: DatabaseSync, now: Date): void {
+export async function stopUnattendedTasks(
+  database: AsyncServiceDatabase,
+  now: Date,
+): Promise<void> {
   const taskIds = new Set([
-    ...listResumableTaskIds(database),
-    ...listStopRequestedTaskIds(database),
+    ...(await listResumableTaskIds(database)),
+    ...(await listStopRequestedTaskIds(database)),
   ]);
-  for (const taskId of taskIds) finalizeTaskStop(database, taskId, now);
+  for (const taskId of taskIds) await finalizeTaskStop(database, taskId, now);
 }
 
-export function listTaskStores(database: DatabaseSync, taskId: string): StoreRow[] {
-  return database.prepare(`
-    SELECT task_id AS taskId, store_id AS storeId, name, store_order AS storeOrder,
-      status, expected_count AS expectedCount, scanned_at AS scannedAt, reason
-    FROM maintenance_task_stores WHERE task_id = ? ORDER BY store_order
-  `).all(taskId) as unknown as StoreRow[];
+export async function listTaskStores(
+  database: AsyncDatabaseQueryable,
+  taskId: string,
+): Promise<StoreRow[]> {
+  return database.query<StoreRow & Record<string, unknown>>(`
+    SELECT task_id AS "taskId", store_id AS "storeId", name, store_order AS "storeOrder",
+      status, expected_count AS "expectedCount", scanned_at AS "scannedAt", reason
+    FROM maintenance_task_stores WHERE task_id = $1 ORDER BY store_order
+  `, [taskId]);
 }
 
-export function recordStoreScan(
-  database: DatabaseSync,
+export async function recordStoreScan(
+  database: AsyncServiceDatabase,
   taskId: string,
   storeId: string,
   list: OnlineProductList,
   now: Date,
-): void {
-  database.exec("BEGIN");
-  try {
-    database.prepare(`
+): Promise<void> {
+  await database.transaction(async (tx) => {
+    await tx.execute(`
       UPDATE maintenance_task_stores
-      SET status = 'running', expected_count = ?, scanned_at = ?, reason = NULL
-      WHERE task_id = ? AND store_id = ?
-    `).run(list.expectedCount, list.scannedAt, taskId, storeId);
-    const insert = database.prepare(`
-      INSERT INTO maintenance_task_products (
-        task_id, store_id, spu, item_code, title, status, reason_code, reason, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(task_id, store_id, spu) DO UPDATE SET
-        item_code = excluded.item_code,
-        title = excluded.title
-    `);
-    const findPrior = database.prepare(`
-      SELECT product.status, product.reason
-      FROM maintenance_task_products AS product
-      JOIN maintenance_tasks AS task ON task.task_id = product.task_id
-      WHERE product.task_id <> ? AND product.store_id = ? AND product.spu = ?
-        AND (
-          product.status IN ('reviewing', 'result_unknown')
-          OR (
-            product.status IN ('queued', 'running')
-            AND task.status IN ('queued', 'running', 'waiting_connection', 'stop_requested')
-          )
-        )
-      ORDER BY product.updated_at DESC
-      LIMIT 1
-    `);
+      SET status = 'running', expected_count = $1, scanned_at = $2, reason = NULL
+      WHERE task_id = $3 AND store_id = $4
+    `, [list.expectedCount, list.scannedAt, taskId, storeId]);
     for (const product of list.items) {
-      const prior = findPrior.get(taskId, storeId, product.spu) as {
-        status: ProductStatus;
-        reason: string | null;
-      } | undefined;
+      const prior = await tx.queryOne<{ status: ProductStatus; reason: string | null }>(`
+        SELECT product.status, product.reason
+        FROM maintenance_task_products AS product
+        JOIN maintenance_tasks AS task ON task.task_id = product.task_id
+        WHERE product.task_id <> $1 AND product.store_id = $2 AND product.spu = $3
+          AND (
+            product.status IN ('reviewing', 'result_unknown')
+            OR (
+              product.status IN ('queued', 'running')
+              AND task.status IN ('queued', 'running', 'waiting_connection', 'stop_requested')
+            )
+          )
+        ORDER BY product.updated_at DESC
+        LIMIT 1
+      `, [taskId, storeId, product.spu]);
       const duplicate = priorProductStatus(prior);
-      insert.run(
+      await tx.execute(`
+        INSERT INTO maintenance_task_products (
+          task_id, store_id, spu, item_code, title, status, reason_code, reason, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ON CONFLICT(task_id, store_id, spu) DO UPDATE SET
+          item_code = excluded.item_code,
+          title = excluded.title
+      `, [
         taskId,
         storeId,
         product.spu,
@@ -282,13 +302,9 @@ export function recordStoreScan(
         duplicate.reasonCode,
         duplicate.reason,
         now.toISOString(),
-      );
+      ]);
     }
-    database.exec("COMMIT");
-  } catch (error) {
-    database.exec("ROLLBACK");
-    throw error;
-  }
+  });
 }
 
 function priorProductStatus(prior: { status: ProductStatus; reason: string | null } | undefined): {
@@ -318,20 +334,25 @@ function priorProductStatus(prior: { status: ProductStatus; reason: string | nul
   };
 }
 
-export function listPendingProducts(database: DatabaseSync, taskId: string, storeId: string): ProductRow[] {
-  return database.prepare(`
-    SELECT task_id AS taskId, store_id AS storeId, spu, item_code AS itemCode, title,
-      status, reason_code AS reasonCode, reason, source_json AS sourceJson,
-      target_json AS targetJson, verification_json AS verificationJson, receipt,
-      submitted_at AS submittedAt, updated_at AS updatedAt
+export async function listPendingProducts(
+  database: AsyncServiceDatabase,
+  taskId: string,
+  storeId: string,
+): Promise<ProductRow[]> {
+  const rowOrder = "ctid";
+  return database.query<ProductRow & Record<string, unknown>>(`
+    SELECT task_id AS "taskId", store_id AS "storeId", spu, item_code AS "itemCode", title,
+      status, reason_code AS "reasonCode", reason, source_json AS "sourceJson",
+      target_json AS "targetJson", verification_json AS "verificationJson", receipt,
+      submitted_at AS "submittedAt", updated_at AS "updatedAt"
     FROM maintenance_task_products
-    WHERE task_id = ? AND store_id = ? AND status IN ('queued', 'running')
-    ORDER BY rowid
-  `).all(taskId, storeId) as unknown as ProductRow[];
+    WHERE task_id = $1 AND store_id = $2 AND status IN ('queued', 'running')
+    ORDER BY ${rowOrder}
+  `, [taskId, storeId]);
 }
 
-export function setProductStatus(
-  database: DatabaseSync,
+export async function setProductStatus(
+  database: AsyncDatabaseQueryable,
   row: Pick<ProductRow, "taskId" | "storeId" | "spu">,
   status: ProductStatus,
   now: Date,
@@ -344,14 +365,14 @@ export function setProductStatus(
     receipt?: string;
     submitted?: boolean;
   } = {},
-): void {
-  database.prepare(`
-    UPDATE maintenance_task_products SET status = ?, reason_code = ?, reason = ?,
-      source_json = COALESCE(?, source_json), target_json = COALESCE(?, target_json),
-      verification_json = COALESCE(?, verification_json), receipt = COALESCE(?, receipt),
-      submitted_at = CASE WHEN ? = 1 THEN ? ELSE submitted_at END, updated_at = ?
-    WHERE task_id = ? AND store_id = ? AND spu = ?
-  `).run(
+): Promise<void> {
+  await database.execute(`
+    UPDATE maintenance_task_products SET status = $1, reason_code = $2, reason = $3,
+      source_json = COALESCE($4, source_json), target_json = COALESCE($5, target_json),
+      verification_json = COALESCE($6, verification_json), receipt = COALESCE($7, receipt),
+      submitted_at = CASE WHEN $8 = 1 THEN $9 ELSE submitted_at END, updated_at = $10
+    WHERE task_id = $11 AND store_id = $12 AND spu = $13
+  `, [
     status,
     detail.reasonCode ?? null,
     detail.reason ?? null,
@@ -362,37 +383,57 @@ export function setProductStatus(
     detail.submitted ? 1 : 0,
     now.toISOString(),
     now.toISOString(),
-    row.taskId, row.storeId, row.spu,
-  );
+    row.taskId,
+    row.storeId,
+    row.spu,
+  ]);
 }
 
-export function setStoreStatus(
-  database: DatabaseSync,
+export async function setStoreStatus(
+  database: AsyncDatabaseQueryable,
   taskId: string,
   storeId: string,
   status: string,
   reason?: string,
-): void {
-  database.prepare(`
-    UPDATE maintenance_task_stores SET status = ?, reason = ? WHERE task_id = ? AND store_id = ?
-  `).run(status, reason ?? null, taskId, storeId);
+): Promise<void> {
+  await database.execute(
+    `UPDATE maintenance_task_stores SET status = $1, reason = $2 WHERE task_id = $3 AND store_id = $4`,
+    [status, reason ?? null, taskId, storeId],
+  );
 }
 
-export function getTask(database: DatabaseSync, taskId: string) {
-  const task = database.prepare(`
-    SELECT task_id AS taskId, idempotency_key AS idempotencyKey, status,
-      source_size AS sourceSize, target_size AS targetSize,
-      created_at AS createdAt, updated_at AS updatedAt
-    FROM maintenance_tasks WHERE task_id = ?
-  `).get(taskId) as TaskRow | undefined;
+export async function listTasks(database: AsyncServiceDatabase, limit = 10) {
+  const rowOrder = "ctid";
+  const clamped = Math.max(1, Math.min(limit, 50));
+  const rows = await database.query<{ taskId: string }>(`
+    SELECT task_id AS "taskId"
+    FROM maintenance_tasks
+    ORDER BY created_at DESC, ${rowOrder} DESC
+    LIMIT $1
+  `, [clamped]);
+  const tasks = await Promise.all(rows.map((row) => getTask(database, row.taskId)));
+  return tasks.filter((task): task is NonNullable<typeof task> => Boolean(task));
+}
+
+export async function getTask(database: AsyncServiceDatabase, taskId: string) {
+  const rowOrder = "ctid";
+  const task = await database.queryOne<TaskRow & Record<string, unknown>>(`
+    SELECT task_id AS "taskId", idempotency_key AS "idempotencyKey", status,
+      source_size AS "sourceSize", target_size AS "targetSize",
+      created_at AS "createdAt", updated_at AS "updatedAt"
+    FROM maintenance_tasks WHERE task_id = $1
+  `, [taskId]);
   if (!task) return undefined;
-  const products = database.prepare(`
-    SELECT task_id AS taskId, store_id AS storeId, spu, item_code AS itemCode, title,
-      status, reason_code AS reasonCode, reason, source_json AS sourceJson,
-      target_json AS targetJson, verification_json AS verificationJson, receipt,
-      submitted_at AS submittedAt, updated_at AS updatedAt
-    FROM maintenance_task_products WHERE task_id = ? ORDER BY rowid
-  `).all(taskId) as unknown as ProductRow[];
+  const [products, taskStores] = await Promise.all([
+    database.query<ProductRow & Record<string, unknown>>(`
+      SELECT task_id AS "taskId", store_id AS "storeId", spu, item_code AS "itemCode", title,
+        status, reason_code AS "reasonCode", reason, source_json AS "sourceJson",
+        target_json AS "targetJson", verification_json AS "verificationJson", receipt,
+        submitted_at AS "submittedAt", updated_at AS "updatedAt"
+      FROM maintenance_task_products WHERE task_id = $1 ORDER BY ${rowOrder}
+    `, [taskId]),
+    listTaskStores(database, taskId),
+  ]);
   const productViews = products.map((product) => ({
     taskId: product.taskId,
     storeId: product.storeId,
@@ -409,7 +450,7 @@ export function getTask(database: DatabaseSync, taskId: string) {
     submittedAt: product.submittedAt,
     updatedAt: product.updatedAt,
   }));
-  const stores = listTaskStores(database, taskId).map((store) => {
+  const stores = taskStores.map((store) => {
     const matching = productViews.filter((product) => product.storeId === store.storeId);
     return {
       storeId: store.storeId,

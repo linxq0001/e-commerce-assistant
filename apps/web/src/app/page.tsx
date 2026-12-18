@@ -1,40 +1,46 @@
+import Link from "next/link";
+import { DashboardCockpit } from "@/components/dashboard-cockpit";
 import { ServiceOverview } from "@/components/service-overview";
-import { Button } from "@/components/ui/button";
+import { PageShell } from "@/components/ui/page-shell";
 import { loadConfiguredServiceStatuses } from "@/lib/configured-service-statuses";
+import { loadDashboardSummary } from "@/lib/dashboard-summary";
 
 export const dynamic = "force-dynamic";
 
 export default async function HomePage() {
-  const statuses = await loadConfiguredServiceStatuses();
+  const [statuses, summary] = await Promise.all([
+    loadConfiguredServiceStatuses(),
+    loadDashboardSummary(),
+  ]);
 
   return (
-    <main className="garden-page min-h-[100dvh] overflow-hidden bg-[#f9f0ed] px-4 py-5 text-[#351b35] sm:px-7 sm:py-7 lg:px-10">
-      <div className="mx-auto max-w-7xl">
-        <header className="mb-8 flex flex-col gap-5 border-b border-[#e2cfd0] pb-7 sm:flex-row sm:items-end sm:justify-between">
-          <div>
-            <p className="mb-2 text-xs font-medium text-[#835c71]">商品花园</p>
-            <h1 className="font-[Iowan_Old_Style,Songti_SC,serif] text-4xl leading-none tracking-[-0.05em] sm:text-6xl">
-              电商商品助手
-            </h1>
-            <p className="mt-3 max-w-xl text-sm leading-6 text-[#835c71] sm:text-base">
-              选品、采集与发布分别运行，维护一侧不会打断另一侧工作。
-            </p>
-          </div>
-
-          <form method="get">
-            <Button type="submit" className="w-full sm:w-auto">
-              重新检查
-            </Button>
-          </form>
-        </header>
-
-        <ServiceOverview
-          collection={statuses.collection}
-          selection={statuses.selection}
-          publishing={statuses.publishing}
-        />
-
+    <PageShell
+      eyebrow="运营总览"
+      title="运营驾驶舱"
+      description="集中查看商品选品、平台资料、官方订单及七个底层工作区运行态势。"
+      actions={
+        <>
+          <Link
+            href="/selection"
+            prefetch={false}
+            className="inline-flex min-h-8 items-center justify-center rounded-md bg-[var(--accent-brand)] px-3 text-xs font-medium text-white shadow-xs transition-colors hover:bg-[var(--accent-brand-hover)]"
+          >
+            新建选品评估
+          </Link>
+          <Link
+            href="/selections"
+            prefetch={false}
+            className="inline-flex min-h-8 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)] shadow-xs transition-colors hover:bg-[var(--bg-subtle)]"
+          >
+            已入选商品
+          </Link>
+        </>
+      }
+    >
+      <div className="space-y-3.5">
+        <DashboardCockpit summary={summary} />
+        <ServiceOverview {...statuses} />
       </div>
-    </main>
+    </PageShell>
   );
 }

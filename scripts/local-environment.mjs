@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -11,6 +12,17 @@ const databaseUrlVariables = [
   "STORE_SERVICE_DATABASE_URL",
   "SETTLEMENT_SERVICE_DATABASE_URL",
   "MAINTENANCE_SERVICE_DATABASE_URL",
+  "LOGISTICS_SERVICE_DATABASE_URL",
+];
+
+const serviceDescriptors = [
+  { tokenEnv: "COLLECTION_SERVICE_TOKEN", urlEnv: "COLLECTION_SERVICE_URL", defaultUrl: "http://127.0.0.1:4101", dataDirEnv: "COLLECTION_DATA_DIR", defaultDataDir: "data/collection-service-v2", preserveDataDirFromEnv: true },
+  { tokenEnv: "PUBLISHING_SERVICE_TOKEN", urlEnv: "PUBLISHING_SERVICE_URL", defaultUrl: "http://127.0.0.1:4102", dataDirEnv: "PUBLISHING_DATA_DIR", defaultDataDir: "data/publishing-service", preserveDataDirFromEnv: true },
+  { tokenEnv: "SELECTION_SERVICE_TOKEN", urlEnv: "SELECTION_SERVICE_URL", defaultUrl: "http://127.0.0.1:4103", dataDirEnv: "SELECTION_DATA_DIR", defaultDataDir: "data/selection-service", preserveDataDirFromEnv: false },
+  { tokenEnv: "STORE_SERVICE_TOKEN", urlEnv: "STORE_SERVICE_URL", defaultUrl: "http://127.0.0.1:4104", dataDirEnv: "STORE_DATA_DIR", defaultDataDir: "data/store-service", preserveDataDirFromEnv: false },
+  { tokenEnv: "SETTLEMENT_SERVICE_TOKEN", urlEnv: "SETTLEMENT_SERVICE_URL", defaultUrl: "http://127.0.0.1:4105", dataDirEnv: "SETTLEMENT_DATA_DIR", defaultDataDir: "data/settlement-service", preserveDataDirFromEnv: false },
+  { tokenEnv: "MAINTENANCE_SERVICE_TOKEN", urlEnv: "MAINTENANCE_SERVICE_URL", defaultUrl: "http://127.0.0.1:4106", dataDirEnv: "MAINTENANCE_DATA_DIR", defaultDataDir: "data/maintenance-service", preserveDataDirFromEnv: false },
+  { tokenEnv: "LOGISTICS_SERVICE_TOKEN", urlEnv: "LOGISTICS_SERVICE_URL", defaultUrl: "http://127.0.0.1:4107", dataDirEnv: "LOGISTICS_DATA_DIR", defaultDataDir: "data/logistics-service", preserveDataDirFromEnv: false },
 ];
 
 export function loadLocalEnvEnvironment() {
@@ -37,4 +49,51 @@ export function requireDatabaseUrls(environment) {
     "服务不会回落到 data/ 下的旧 SQLite 文件，请按 .env.example 在 .env 中补齐后重试。",
   ].join("\n"));
   process.exit(1);
+}
+
+export function buildServiceEnvironment({
+  rootDirectory = process.cwd(),
+  preserveExistingTokensAndUrls = false,
+} = {}) {
+  const localEnvironment = loadLocalEnvEnvironment();
+  const environment = {
+    ...process.env,
+    ...localEnvironment,
+  };
+
+  for (const descriptor of serviceDescriptors) {
+    environment[descriptor.tokenEnv] = preserveExistingTokensAndUrls
+      ? (process.env[descriptor.tokenEnv] ?? randomBytes(24).toString("hex"))
+      : randomBytes(24).toString("hex");
+    environment[descriptor.urlEnv] = preserveExistingTokensAndUrls
+      ? (process.env[descriptor.urlEnv] ?? descriptor.defaultUrl)
+      : descriptor.defaultUrl;
+    const configuredDir = preserveExistingTokensAndUrls || descriptor.preserveDataDirFromEnv
+      ? (process.env[descriptor.dataDirEnv] ?? localEnvironment[descriptor.dataDirEnv] ?? descriptor.defaultDataDir)
+      : descriptor.defaultDataDir;
+    environment[descriptor.dataDirEnv] = resolve(rootDirectory, configuredDir);
+  }
+
+  requireDatabaseUrls(environment);
+  return environment;
+}
+
+export function superviseChildren(children) {
+  let stopping = false;
+  function stop(exitCode = 0) {
+    if (stopping) return;
+    stopping = true;
+    for (const child of children) child.kill("SIGTERM");
+    process.exitCode = exitCode;
+  }
+
+  for (const child of children) {
+    child.once("error", () => stop(1));
+    child.once("exit", (code, signal) => {
+      if (!stopping) stop(code ?? (signal === null ? 0 : 1));
+    });
+  }
+
+  process.once("SIGINT", () => stop());
+  process.once("SIGTERM", () => stop());
 }

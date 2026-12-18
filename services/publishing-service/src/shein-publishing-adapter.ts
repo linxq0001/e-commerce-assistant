@@ -101,6 +101,7 @@ export function createStoreServicePublishingAdapter(
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           categoryId: input.categoryId,
+          ...(input.apiOnly ? { apiOnly: true } : {}),
           ...(input.scope ? { scope: input.scope } : {}),
           ...(input.categoryLabel ? { categoryLabel: input.categoryLabel } : {}),
         }),
@@ -137,6 +138,31 @@ export function createStoreServicePublishingAdapter(
         ReturnType<NonNullable<PublishingPlatformAdapter["readCategoryCatalog"]>>
       >;
     },
+    suggestCategories: async (input) => {
+      const response = await request(`/v1/stores/${encodeURIComponent(input.storeId)}/category-suggestions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...(input.url ? { url: input.url } : {}),
+          ...(input.imagePath ? { imagePath: input.imagePath } : {}),
+          ...(input.productInfo ? { productInfo: input.productInfo } : {}),
+        }),
+      });
+      if (!response.ok) {
+        const problem = await response.json().catch(() => ({})) as { code?: string; detail?: string };
+        throw new PublishingRequestError(
+          problem.code ?? "store_service_rejected",
+          problem.detail ?? "The store service could not suggest SHEIN categories.",
+          response.status === 400 || response.status === 404 || response.status === 409
+            ? response.status
+            : 409,
+        );
+      }
+      const body = await response.json() as {
+        items?: Awaited<ReturnType<NonNullable<PublishingPlatformAdapter["suggestCategories"]>>>;
+      };
+      return Array.isArray(body.items) ? body.items : [];
+    },
     runPublicationStep: async (input) => {
       const response = await request(
         `/v1/stores/${encodeURIComponent(input.storeId)}/publication-steps/${encodeURIComponent(input.step)}`,
@@ -145,6 +171,9 @@ export function createStoreServicePublishingAdapter(
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             attemptId: input.attemptId,
+            openApiTarget: input.openApiTarget,
+            mediaReceipts: input.mediaReceipts,
+            reviewBatch: input.reviewBatch,
             categoryId: input.categoryId,
             content: input.content,
             submissionMode: input.submissionMode,

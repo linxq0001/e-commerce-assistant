@@ -10,7 +10,7 @@ export interface OrderProfitImage {
 
 const placeholderClassName = "flex h-10 w-10 shrink-0 items-center justify-center rounded border text-[10px]";
 
-const imageClassName = "h-10 w-10 shrink-0 rounded border border-stone-200 object-cover";
+const imageClassName = "h-10 w-10 max-w-none shrink-0 rounded border border-stone-200 object-cover";
 
 /**
  * 商品图缩略图。没有图时点击会调用采集接口重新采集这一件入选商品，
@@ -22,6 +22,7 @@ export function OrderProductThumbnail({ image, selectionId }: {
 }) {
   const [collecting, setCollecting] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [completedWithoutImage, setCompletedWithoutImage] = useState(false);
   const [error, setError] = useState("");
   const [collected, setCollected] = useState<OrderProfitImage | null>(null);
 
@@ -44,9 +45,18 @@ export function OrderProductThumbnail({ image, selectionId }: {
           return;
         }
         const status = item.collection?.itemStatus ?? item.collection?.batchStatus ?? "";
+        if (item.collection?.sourceProductId || status === "succeeded" || status === "duplicate") {
+          setCollecting(false);
+          setCompletedWithoutImage(true);
+          return;
+        }
         if (["failed", "cancelled", "completed_with_errors", "needs_login", "interrupted"].includes(status)) {
           setCollecting(false);
-          setError(item.collection?.errorDetail || "采集失败，点击重试。");
+          setError(
+            status === "needs_login"
+              ? "请先在采集工作台重新连接来源账号。"
+              : item.collection?.errorDetail || "采集失败，点击重试。",
+          );
           return;
         }
       } catch {
@@ -68,6 +78,7 @@ export function OrderProductThumbnail({ image, selectionId }: {
   async function collect() {
     if (!selectionId || collecting || submitting) return;
     setError("");
+    setCompletedWithoutImage(false);
     setSubmitting(true);
     try {
       const response = await fetch(`/api/collection/product-selections/${encodeURIComponent(selectionId)}/collect`, {
@@ -101,7 +112,7 @@ export function OrderProductThumbnail({ image, selectionId }: {
       <span className={`${placeholderClassName} border-dashed border-stone-300 bg-stone-50 text-stone-400`}>无图</span>
     );
   }
-  const label = submitting ? "提交中" : collecting ? "采集中" : error ? "采集失败" : "点击采集";
+  const label = submitting ? "提交中" : collecting ? "采集中" : error ? "采集失败" : completedWithoutImage ? "暂无图片" : "点击采集";
   return (
     <button
       type="button"

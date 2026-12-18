@@ -9,7 +9,7 @@ const categoryAi = createPlatformDraftAi();
 const storeService = process.env.STORE_SERVICE_URL && process.env.STORE_SERVICE_TOKEN
   ? { baseUrl: process.env.STORE_SERVICE_URL, token: process.env.STORE_SERVICE_TOKEN }
   : undefined;
-const worker = createPublishingWorker({
+const worker = await createPublishingWorker({
   dataDir: resolve(
     process.env.PUBLISHING_DATA_DIR ?? "../../data/publishing-service",
   ),

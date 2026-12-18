@@ -16,6 +16,9 @@ export function ProductSelectionEvaluationDetails({
 }) {
   const { calculations, recommendation, parameters, input } = evaluation;
   const effectiveForwarderName = evaluation.forwarder.name;
+  const ppCodeHalfPriceResult = calculations.ppCodeHalfPriceProfitCny >= 0
+    ? `预计盈利 ${moneyCny(calculations.ppCodeHalfPriceProfitCny)}`
+    : `预计亏损 ${moneyCny(Math.abs(calculations.ppCodeHalfPriceProfitCny))}`;
   return <>
     <div className={`border-b px-5 py-4 sm:px-6 ${recommendation.recommended ? "border-emerald-200 bg-emerald-50" : "border-rose-200 bg-rose-50"}`}>
       <p className="text-sm font-medium text-stone-600">系统建议</p>
@@ -26,13 +29,25 @@ export function ProductSelectionEvaluationDetails({
     </div>
 
     <div className="bg-stone-200">
-      <div className="border-l-4 border-amber-500 bg-amber-50 px-5 py-4">
-        <p className="text-xs font-medium text-amber-900">SHEIN 重新报价</p>
-        <p className="mt-1 font-mono text-3xl font-semibold tracking-tight text-amber-950">{moneyUsd(calculations.suggestedSalePriceUsd)}</p>
-        <p className="mt-1 text-xs text-amber-900">最终成交报价，请以此价格在 SHEIN 设置商品售价。</p>
+      <div className="grid gap-px bg-amber-200 sm:grid-cols-2">
+        <div className="border-l-4 border-amber-500 bg-amber-50 px-5 py-4">
+          <p className="text-xs font-medium text-amber-900">SHEIN 重新报价</p>
+          <p className="mt-1 font-mono text-3xl font-semibold tracking-tight text-amber-950">{moneyUsd(calculations.suggestedSalePriceUsd)}</p>
+          <p className="mt-1 text-xs text-amber-900">按当前运补规则计算，仅作为售价建议。</p>
+        </div>
+        <div className="border-l-4 border-violet-500 bg-violet-50 px-5 py-4">
+          <p className="text-xs font-medium text-violet-900">无运补建议价</p>
+          <p className="mt-1 font-mono text-3xl font-semibold tracking-tight text-violet-950">{moneyUsd(calculations.unsubsidizedSuggestedSalePriceUsd)}</p>
+          <p className="mt-1 text-xs text-violet-900">按平台运补为 0 反推，目标毛利率保持不变。</p>
+        </div>
       </div>
-      <div className="grid grid-cols-1 gap-px sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-px sm:grid-cols-4">
         <Metric label="产品原价（人民币）" value={moneyCny(calculations.suggestedListPriceCny)} />
+        <Metric
+          label="PP 码价"
+          value={moneyUsd(calculations.ppCodePriceUsd)}
+          note={`主产品价 ${moneyUsd(calculations.suggestedSalePriceUsd)} · 普通物流新成本 ${moneyCny(calculations.ppCodeTotalCostCny)} · 50% 价格 ${moneyUsd(calculations.ppCodeHalfPriceUsd)}，${ppCodeHalfPriceResult} · 普通物流 ${parameters.ppCodeInternationalFreightCnyPerKg} 元/kg · 折扣跟随主产品`}
+        />
         <Metric label="总成本" value={moneyCny(calculations.totalCostCny)} />
         <Metric label="竞品毛利率" value={percent(calculations.competitorMargin)} />
       </div>
@@ -84,7 +99,15 @@ export function ProductSelectionEvaluationDetails({
             <Data label="目标运补" value={moneyCny(calculations.targetShippingSubsidyCny)} />
             <Data label="产品收入" value={moneyCny(calculations.targetProductRevenueCny)} />
             <Data label="SHEIN 重新报价" value={moneyUsd(calculations.suggestedSalePriceUsd)} />
+            <Data label="无运补建议价" value={moneyUsd(calculations.unsubsidizedSuggestedSalePriceUsd)} />
             <Data label="建议原价人民币" value={moneyCny(calculations.suggestedListPriceCny)} />
+            <Data label="PP 码价" value={moneyUsd(calculations.ppCodePriceUsd)} />
+            <Data label="主产品价" value={moneyUsd(calculations.suggestedSalePriceUsd)} />
+            <Data label="50% 价格" value={moneyUsd(calculations.ppCodeHalfPriceUsd)} />
+            <Data label={ppCodeHalfPriceResult.startsWith("预计盈利") ? "50% 价格预计盈利" : "50% 价格预计亏损"} value={moneyCny(Math.abs(calculations.ppCodeHalfPriceProfitCny))} />
+            <Data label="PP 码保本价" value={moneyUsd(calculations.ppCodeBreakEvenPriceUsd)} />
+            <Data label="普通物流新成本" value={moneyCny(calculations.ppCodeTotalCostCny)} />
+            <Data label="PP 码运补" value={moneyCny(calculations.ppCodeShippingSubsidyCny)} />
           </CalculationGroup>
           <CalculationGroup title="利润目标">
             <Data label="目标毛利润" value={moneyCny(calculations.targetGrossProfitCny)} />
@@ -130,6 +153,11 @@ export function ProductSelectionEvaluationDetails({
                 label="重新报价美金"
                 formula={`${moneyCny(calculations.suggestedListPriceCny)} ÷ ${parameters.exchangeRateCnyPerUsd} = ${moneyUsd(calculations.suggestedSalePriceUsd)}`}
               />
+              <FormulaStep
+                label="无运补建议价"
+                formula={`${moneyCny(calculations.targetRevenueCny)} ÷ ${percent(parameters.discountRate)} ÷ ${percent(parameters.effectiveDiscountRate)} ÷ ${parameters.exchangeRateCnyPerUsd} = ${moneyUsd(calculations.unsubsidizedSuggestedSalePriceUsd)}`}
+                note="平台运补固定按 0 计算，目标毛利率与其他定价参数保持不变。"
+              />
             </ol>
           </CalculationGroup>
         </div>
@@ -140,8 +168,8 @@ export function ProductSelectionEvaluationDetails({
   </>;
 }
 
-function Metric({ label, value }: { label: string; value: string }) {
-  return <div className="bg-white px-5 py-4"><p className="text-xs text-stone-500">{label}</p><p className="mt-1 font-mono text-xl font-semibold tracking-tight">{value}</p></div>;
+function Metric({ label, value, note }: { label: string; value: string; note?: string }) {
+  return <div className="bg-white px-5 py-4"><p className="text-xs text-stone-500">{label}</p><p className="mt-1 font-mono text-xl font-semibold tracking-tight">{value}</p>{note ? <p className="mt-1 text-[11px] text-stone-500">{note}</p> : null}</div>;
 }
 
 export function ForwarderComparisonTable({ entries }: { entries: ForwarderComparisonEntry[] | undefined }) {

@@ -28,7 +28,7 @@ describe("shared product pool", () => {
       />,
     );
 
-    expect(html).toContain("独立共享商品池");
+    expect(html).toContain("共享商品池");
     expect(html).toContain("合金项链");
     expect(html).toContain("<table");
     expect(html).toContain('name="sourceProductId"');
@@ -39,15 +39,13 @@ describe("shared product pool", () => {
     expect(html).not.toContain(">归档</button>");
     expect(html).toContain('action="/api/collection/shared-products/delete"');
     expect(html).toContain(">删除</button>");
-    expect(html).toContain(">批量删除</button>");
+    expect(html).not.toContain(">批量删除</button>");
     expect(html).not.toContain('name="qualityIssue"');
     expect(html).not.toContain('name="archived"');
-    expect(html).toContain('<select name="standardCategoryId" aria-label="类目筛选"');
-    expect(html).toContain('<option value="women-apparel">女装</option><option value="women-shoes">女鞋</option>');
-    expect(html).not.toContain('value="adult-fashion-jewelry.necklace"');
-    expect(html).toContain('name="selectionStatus"');
-    expect(html).toContain("未入选商品");
-    expect(html).toContain('action="/api/publishing/shared-product-claims"');
+    expect(html).toContain('name="q"');
+    expect(html).toContain("待认领");
+    expect(html).not.toContain("目标平台");
+    expect(html).not.toContain("发布进度");
     expect(html).toContain('name="returnSearch" value="platform=1688"');
     expect(html).not.toContain("返回采集工作台");
     expect(html).not.toContain("rounded-[1.4rem]");
@@ -77,8 +75,9 @@ describe("shared product pool", () => {
 
     const selected = renderToStaticMarkup(<SharedProductPool available products={[product]} selectedSupplierProductIds={["1688-9"]} />);
     expect(selected).not.toContain(">选品评估</button>");
-    expect(selected).toContain('href="/selections"');
+    expect(selected).toContain('href="/selections?productCode=1688-9"');
     expect(selected).toContain(">已入选商品</a>");
+    expect(selected).toContain(">认领</button>");
   });
 
   test("shows the concrete source category when a product has no standard category", () => {

@@ -1,21 +1,26 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
 
 export interface PersistedJobPayload {
   attempts: number;
   nextAttemptAt: string;
 }
 
-export function enqueuePersistedJob(
-  database: DatabaseSync,
+export async function enqueuePersistedJob(
+  database: AsyncDatabaseQueryable,
   jobId: string,
   kind: string,
   payload: PersistedJobPayload,
   now: Date,
-): void {
-  database.prepare(`INSERT OR IGNORE INTO persisted_jobs (
-    job_id, kind, status, payload_json, created_at, updated_at
-  ) VALUES (?, ?, 'queued', ?, ?, ?)`).run(
-    jobId, kind, JSON.stringify(payload), now.toISOString(), now.toISOString(),
+): Promise<void> {
+  const timestamp = now.toISOString();
+  await database.execute(
+    `
+      INSERT INTO persisted_jobs (
+        job_id, kind, status, payload_json, created_at, updated_at
+      ) VALUES ($1, $2, 'queued', $3, $4, $5)
+      ON CONFLICT(job_id) DO NOTHING
+    `,
+    [jobId, kind, JSON.stringify(payload), timestamp, timestamp],
   );
 }
 
@@ -23,34 +28,43 @@ export function enqueuePersistedJob(
  * 重新排队一个已经结束的作业。正在排队或执行中的作业保持不变，
  * 避免重置它的重试退避时间。
  */
-export function requeuePersistedJob(
-  database: DatabaseSync,
+export async function requeuePersistedJob(
+  database: AsyncDatabaseQueryable,
   jobId: string,
   kind: string,
   payload: PersistedJobPayload,
   now: Date,
-): void {
-  database.prepare(`INSERT INTO persisted_jobs (
-    job_id, kind, status, payload_json, created_at, updated_at
-  ) VALUES (?, ?, 'queued', ?, ?, ?)
-  ON CONFLICT(job_id) DO UPDATE SET
-    status = 'queued',
-    payload_json = excluded.payload_json,
-    updated_at = excluded.updated_at
-  WHERE persisted_jobs.status <> 'queued'`).run(
-    jobId, kind, JSON.stringify(payload), now.toISOString(), now.toISOString(),
+): Promise<void> {
+  const timestamp = now.toISOString();
+  await database.execute(
+    `
+      INSERT INTO persisted_jobs (
+        job_id, kind, status, payload_json, created_at, updated_at
+      ) VALUES ($1, $2, 'queued', $3, $4, $5)
+      ON CONFLICT(job_id) DO UPDATE SET
+        status = 'queued',
+        payload_json = excluded.payload_json,
+        updated_at = excluded.updated_at
+      WHERE persisted_jobs.status <> 'queued'
+    `,
+    [jobId, kind, JSON.stringify(payload), timestamp, timestamp],
   );
 }
 
-export function nextPersistedJob<T extends PersistedJobPayload>(
-  database: DatabaseSync,
+export async function nextPersistedJob<T extends PersistedJobPayload>(
+  database: AsyncServiceDatabase,
   kind: string,
   now: Date,
-): { jobId: string; payload: T } | undefined {
-  const jobs = database.prepare(`SELECT job_id AS jobId, payload_json AS payloadJson
-    FROM persisted_jobs WHERE kind = ? AND status = 'queued' ORDER BY created_at, job_id`).all(kind) as
-    Array<{ jobId: string; payloadJson: string }>;
-  return jobs.map((row) => ({ jobId: row.jobId, payload: JSON.parse(row.payloadJson) as T }))
+): Promise<{ jobId: string; payload: T } | undefined> {
+  const jobs = await database.query<{ jobId: string; payloadJson: string }>(
+    `
+      SELECT job_id AS "jobId", payload_json AS "payloadJson"
+      FROM persisted_jobs WHERE kind = $1 AND status = 'queued' ORDER BY created_at, job_id
+    `,
+    [kind],
+  );
+  return jobs
+    .map((row) => ({ jobId: row.jobId, payload: JSON.parse(row.payloadJson) as T }))
     .find((row) => Date.parse(row.payload.nextAttemptAt) <= now.getTime());
 }
 
@@ -58,43 +72,56 @@ export function nextPersistedJob<T extends PersistedJobPayload>(
  * 原子领取：多个 worker 同时看到同一个作业时，只有一个能把 queued 改成 running，
  * 于是同一个作业不会被执行两次。
  */
-export function claimPersistedJob(database: DatabaseSync, jobId: string, now: Date): boolean {
-  return database.prepare(`
-    UPDATE persisted_jobs SET status = 'running', updated_at = ?
-    WHERE job_id = ? AND status = 'queued'
-  `).run(now.toISOString(), jobId).changes === 1;
+export async function claimPersistedJob(
+  database: AsyncServiceDatabase,
+  jobId: string,
+  now: Date,
+): Promise<boolean> {
+  const result = await database.execute(
+    `
+      UPDATE persisted_jobs SET status = 'running', updated_at = $1
+      WHERE job_id = $2 AND status = 'queued'
+    `,
+    [now.toISOString(), jobId],
+  );
+  return result.rowCount === 1;
 }
 
-export function retryPersistedJob<T extends PersistedJobPayload>(
-  database: DatabaseSync,
+export async function retryPersistedJob<T extends PersistedJobPayload>(
+  database: AsyncServiceDatabase,
   job: { jobId: string; payload: T },
   now: Date,
   maxAttempts = 10,
   options: { maxDelayMs?: number } = {},
-): void {
+): Promise<void> {
   const attempts = job.payload.attempts + 1;
   if (attempts > maxAttempts) {
-    completePersistedJob(database, job.jobId, "failed", now);
+    await completePersistedJob(database, job.jobId, "failed", now);
     return;
   }
   const delay = Math.min(options.maxDelayMs ?? 600_000, 30_000 * 4 ** Math.min(attempts - 1, 3));
-  database.prepare("UPDATE persisted_jobs SET status = 'queued', payload_json = ?, updated_at = ? WHERE job_id = ?").run(
-    JSON.stringify({
-      ...job.payload,
-      attempts,
-      nextAttemptAt: new Date(now.getTime() + delay).toISOString(),
-    }),
-    now.toISOString(),
-    job.jobId,
+  await database.execute(
+    "UPDATE persisted_jobs SET status = 'queued', payload_json = $1, updated_at = $2 WHERE job_id = $3",
+    [
+      JSON.stringify({
+        ...job.payload,
+        attempts,
+        nextAttemptAt: new Date(now.getTime() + delay).toISOString(),
+      }),
+      now.toISOString(),
+      job.jobId,
+    ],
   );
 }
 
-export function completePersistedJob(
-  database: DatabaseSync,
+export async function completePersistedJob(
+  database: AsyncServiceDatabase,
   jobId: string,
   status: string,
   now: Date,
-): void {
-  database.prepare("UPDATE persisted_jobs SET status = 'completed', payload_json = ?, updated_at = ? WHERE job_id = ?")
-    .run(JSON.stringify({ result: status }), now.toISOString(), jobId);
+): Promise<void> {
+  await database.execute(
+    "UPDATE persisted_jobs SET status = 'completed', payload_json = $1, updated_at = $2 WHERE job_id = $3",
+    [JSON.stringify({ result: status }), now.toISOString(), jobId],
+  );
 }

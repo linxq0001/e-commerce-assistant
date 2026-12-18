@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserContext } from "playwright-core";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { openAsyncServiceDatabase } from "@commerce/service-runtime";
 import { close, listen } from "../../../tests/support/http-service.js";
+import { collectionServiceDefinition } from "../src/definition.js";
 import type {
   BrowserSessionBoundary,
   CapturedProduct,
@@ -72,6 +74,11 @@ describe("durable collection flow", () => {
 
     const pool = await json(request(harness.baseUrl, "/v1/shared-products"));
     expect(pool.items).toHaveLength(3);
+    const compact = await json(request(harness.baseUrl, "/v1/shared-products?view=pool&limit=1&offset=1"));
+    expect(compact.items).toHaveLength(1);
+    expect(compact.items[0]).toMatchObject({ imageCount: 4, sourceProductId: pool.items[1].sourceProductId, skuCount: 1 });
+    expect(compact.items[0].media).not.toHaveProperty("storagePath");
+    expect(compact.items[0]).not.toHaveProperty("skus");
     expect(
       new Set(
         pool.items.map(
@@ -102,6 +109,18 @@ describe("durable collection flow", () => {
       "/v1/shared-products?standardCategoryId=women-shoes",
     ));
     expect(otherCategory.items).toHaveLength(0);
+    const exactOffer = await json(request(
+      harness.baseUrl,
+      "/v1/shared-products?platform=1688&platformProductId=1001&archived=false",
+    ));
+    expect(exactOffer.items).toEqual([
+      expect.objectContaining({ source: expect.objectContaining({ platform: "1688", productId: "1001" }) }),
+    ]);
+    const partialOffer = await json(request(
+      harness.baseUrl,
+      "/v1/shared-products?platform=1688&platformProductId=100",
+    ));
+    expect(partialOffer.items).toEqual([]);
     const product = await json(request(
       harness.baseUrl,
       `/v1/shared-products/${pool.items[0].sourceProductId}`,
@@ -253,12 +272,12 @@ describe("durable collection flow", () => {
     });
     const body = (await created.json()) as { batchId: string };
 
-    harness.worker.close();
+    await harness.worker.close();
     const item = (
       await json(request(harness.baseUrl, `/v1/collection-batches/${body.batchId}`))
     ).items[0];
     await harness.mutateDatabase(
-      "UPDATE collection_items SET status = 'collecting' WHERE item_id = ?",
+      "UPDATE collection_items SET status = 'collecting' WHERE item_id = $1",
       item.itemId,
     );
     await harness.restartWorker();
@@ -287,9 +306,9 @@ describe("durable collection flow", () => {
       listUrl: "https://us.shein.com/Women-Jewelry-c-3634.html",
     });
     const { batchId } = (await created.json()) as { batchId: string };
-    harness.worker.close();
+    await harness.worker.close();
     await harness.mutateDatabase(
-      "UPDATE collection_batches SET discovery_status = 'discovering' WHERE batch_id = ?",
+      "UPDATE collection_batches SET discovery_status = 'discovering' WHERE batch_id = $1",
       batchId,
     );
 
@@ -422,13 +441,13 @@ async function startHarness(
     options.discoveredCount ?? 0,
     options.omitCategory ?? false,
   );
-  const service = createCollectionService({
+  const service = await createCollectionService({
     dataDir,
     token: "collection-secret",
     browserSessions: boundary,
     adapters,
   });
-  let worker = createCollectionWorker({ dataDir, browserSessions: boundary, adapters });
+  let worker = await createCollectionWorker({ dataDir, browserSessions: boundary, adapters });
   const baseUrl = await listen(service.server);
   const harness = {
     adapters,
@@ -438,20 +457,19 @@ async function startHarness(
       return worker;
     },
     async mutateDatabase(sql: string, value: string) {
-      const { DatabaseSync } = await import("node:sqlite");
-      const database = new DatabaseSync(join(dataDir, "collection-service.sqlite"));
-      database.prepare(sql).run(value);
-      database.close();
+      const database = await openAsyncServiceDatabase(collectionServiceDefinition, { dataDir });
+      await database.execute(sql, [value]);
+      await database.close();
     },
     async restartWorker() {
-      worker = createCollectionWorker({ dataDir, browserSessions: boundary, adapters });
+      worker = await createCollectionWorker({ dataDir, browserSessions: boundary, adapters });
     },
   };
   resources.push({
     close: async () => {
-      worker.close();
+      await worker.close();
       await close(service.server);
-      service.close();
+      await service.close();
       await rm(dataDir, { recursive: true, force: true });
     },
   });

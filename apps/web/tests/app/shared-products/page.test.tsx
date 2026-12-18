@@ -7,6 +7,9 @@ const loadSelectedSupplierProductIds = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/collection-service-client", () => ({ loadSharedProductPool }));
 vi.mock("@/lib/product-selection-service-client", () => ({ loadSelectedSupplierProductIds }));
 
+const publishingServiceFetch = vi.hoisted(() => vi.fn(async () => Response.json({ items: [] })));
+vi.mock("@/lib/publishing-service-client", () => ({ publishingServiceFetch }));
+
 import SharedProductsPage from "../../../src/app/shared-products/page.js";
 
 describe("shared products page", () => {
@@ -20,7 +23,7 @@ describe("shared products page", () => {
 
     expect(loadSharedProductPool).toHaveBeenCalledWith({ platform: "1688" });
     expect(loadSelectedSupplierProductIds).toHaveBeenCalled();
-    expect(html).toContain("独立共享商品池");
+    expect(html).toContain("共享商品池");
   });
 
   test("pages the filtered pool with the page-size control", async () => {
@@ -93,3 +96,23 @@ function sharedProduct(sourceProductId: string, productId: string, title: string
     collectedAt: "2026-09-13T00:00:00.000Z",
   };
 }
+
+test("defaults to unclaimed and finds existing drafts by supplier link", async () => {
+  loadSharedProductPool.mockResolvedValue({ available: true, products: [
+    sharedProduct("one", "1001", "已认领短靴"), sharedProduct("two", "1002", "待认领凉鞋"),
+  ] });
+  loadSelectedSupplierProductIds.mockResolvedValue(["1002"]);
+  const drafts = { items: [{ sourceProductId: "one", platformProductId: "draft-1" }] };
+  publishingServiceFetch.mockResolvedValueOnce(Response.json(drafts));
+  const pending = renderToStaticMarkup(await SharedProductsPage({ searchParams: Promise.resolve({}) }));
+  expect(pending).not.toContain("已认领短靴");
+  expect(pending).toContain("待认领凉鞋");
+  expect(pending).toContain(">认领</button>");
+  publishingServiceFetch.mockResolvedValueOnce(Response.json(drafts));
+  const search = renderToStaticMarkup(await SharedProductsPage({
+    searchParams: Promise.resolve({ q: "https://detail.1688.com/offer/1001.html?x=1" }),
+  }));
+  expect(search).toContain('href="/publishing/drafts/draft-1"');
+  expect(search).not.toContain(">认领</button>");
+  expect(search).not.toContain("待认领凉鞋");
+});

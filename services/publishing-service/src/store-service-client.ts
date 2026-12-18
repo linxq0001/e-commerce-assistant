@@ -1,4 +1,6 @@
 import { PublishingRequestError } from "./target-store.js";
+import type { FirstListingAction, FirstListingObservation, FirstListingTarget } from "@commerce/publishing-contracts";
+import type { FirstListingBrowser } from "./first-listing-workflow.js";
 
 export interface StoreServiceConnection {
   baseUrl: string;
@@ -33,6 +35,7 @@ export interface StoreConnectionRecoveryView {
 
 export interface StoreConnectionStateView {
   connectionStatus: string;
+  openApiReady?: boolean;
   recovery: StoreConnectionRecoveryView | null;
 }
 
@@ -42,7 +45,8 @@ export interface StoreConnectionRecoveryBoundary {
   readConnectionRecovery(storeId: string): Promise<StoreConnectionStateView | undefined>;
 }
 
-export interface StoreServiceClient {
+export interface StoreServiceClient extends Partial<FirstListingBrowser> {
+  verifyFirstListingWarehouse?(storeId: string): Promise<boolean>;
   createStore(body: unknown, idempotencyKey: string, storeId: string): Promise<{ storeId: string; idempotent: boolean }>;
   deleteStore(storeId: string): Promise<void>;
   setConnectionStatus(storeId: string, status: string): Promise<void>;
@@ -65,20 +69,77 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
       throw new PublishingRequestError("store_service_unavailable", "The store service could not be reached.", 409);
     }
   };
+  const throwStoreProblem = async (
+    response: Response,
+    fallbackCode: string,
+    fallbackMessage: string,
+    fallbackStatus: 400 | 404 | 409 | 422,
+  ): Promise<never> => {
+    let code = fallbackCode;
+    let detail = fallbackMessage;
+    try {
+      const body = await response.json() as { code?: unknown; detail?: unknown };
+      if (typeof body.code === "string" && body.code) code = body.code;
+      if (typeof body.detail === "string" && body.detail) detail = body.detail;
+    } catch {
+      // 店铺服务未返回标准 Problem JSON 时回退到预设稳定错误码。
+    }
+    const status: 400 | 404 | 409 | 422 = response.status === 400 || response.status === 404
+      || response.status === 409 || response.status === 422
+      ? response.status
+      : fallbackStatus;
+    throw new PublishingRequestError(code, detail, status);
+  };
+  const firstListing = async (storeId: string, target: FirstListingTarget, action?: FirstListingAction, quoteCents?: number) => {
+    const response = await request(`/v1/stores/${encodeURIComponent(storeId)}/first-listing`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal: AbortSignal.timeout(120_000),
+      body: JSON.stringify({ target, action, quoteCents }),
+    });
+    if (!response.ok) await throwStoreProblem(response, "first_listing_browser_unavailable", "未能读取 SHEIN 首次上架页面。", 409);
+    return response.json();
+  };
   return {
+    async verifyFirstListingWarehouse(storeId) {
+      const response = await request(`/v1/stores/${encodeURIComponent(storeId)}/first-listing/warehouse`, {
+        method: "POST", signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) await throwStoreProblem(response, "first_listing_warehouse_unverified", "未能验证店铺的 JFK 仓库。", 409);
+      return (await response.json() as { exists?: boolean }).exists === true;
+    },
+    observeFirstListing: async (storeId, target) => await firstListing(storeId, target) as FirstListingObservation | null,
+    applyFirstListing: async (storeId, target, action, quoteCents) => {
+      const result = await firstListing(storeId, target, action, quoteCents) as { state?: string };
+      return result.state === "submitted" || result.state === "not_applied" ? result.state : "unknown";
+    },
     async createStore(body, idempotencyKey, storeId) {
       const response = await request("/v1/stores", {
         method: "POST",
         headers: { "content-type": "application/json", "idempotency-key": idempotencyKey },
         body: JSON.stringify({ ...(body as Record<string, unknown>), storeId }),
       });
-      if (!response.ok) throw new PublishingRequestError("store_service_rejected", "The store service rejected this store.", response.status === 409 ? 409 : 422);
+      if (!response.ok) {
+        return await throwStoreProblem(
+          response,
+          "store_service_rejected",
+          "The store service rejected this store.",
+          response.status === 409 ? 409 : 422,
+        );
+      }
       return await response.json() as { storeId: string; idempotent: boolean };
     },
     async deleteStore(storeId) {
       const response = await request(`/v1/stores/${encodeURIComponent(storeId)}`, { method: "DELETE" });
       if (response.status === 404) return;
-      if (!response.ok) throw new PublishingRequestError("store_service_rejected", "The store service could not delete this store.", 409);
+      if (!response.ok) {
+        await throwStoreProblem(
+          response,
+          "store_service_rejected",
+          "The store service could not delete this store.",
+          409,
+        );
+      }
     },
     async setConnectionStatus(storeId, status) {
       const response = await request(`/v1/stores/${encodeURIComponent(storeId)}/connection-status`, {
@@ -89,7 +150,8 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
       // A legacy store that never reached the store service has nothing to update.
       if (response.status === 404) return;
       if (!response.ok) {
-        throw new PublishingRequestError(
+        await throwStoreProblem(
+          response,
           "store_service_rejected",
           "The store service could not record the connection status.",
           409,
@@ -102,7 +164,8 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
         { method: "POST", signal: AbortSignal.timeout(recoveryStartTimeoutMs) },
       );
       if (!response.ok) {
-        throw new PublishingRequestError(
+        return await throwStoreProblem(
+          response,
           "store_recovery_rejected",
           "The store service could not start the connection recovery.",
           response.status === 404 ? 404 : 409,

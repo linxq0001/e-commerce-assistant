@@ -1,8 +1,12 @@
-import { createHash } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
-import { addSqliteColumnIfMissing } from "@commerce/service-runtime";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  addAsyncColumnIfMissing,
+  type AsyncDatabaseQueryable,
+  type AsyncServiceDatabase,
+} from "@commerce/service-runtime";
 import type { ForwarderReceipt } from "./forwarder-ledger.js";
 import type { OfficialOrderLine } from "./official-orders.js";
+import { nextOrderSyncAt } from "./order-sync-schedule.js";
 
 export type SettlementImportKind = "official_orders" | "forwarder_ledger";
 
@@ -10,7 +14,7 @@ export type SettlementImportKind = "official_orders" | "forwarder_ledger";
  * 文件摘要里带上解析器版本：解析口径升级后，同一份文件会被重新解析并覆盖旧明细，
  * 否则按内容幂等会把升级前的数据永久留在库里。改动解析字段时同步加一。
  */
-export const settlementParserVersion = 4;
+export const settlementParserVersion = 8;
 const parserVersionTag = `:parser-v${settlementParserVersion}`;
 
 export interface SettlementImport {
@@ -20,7 +24,16 @@ export interface SettlementImport {
   contentSha256: string;
   rowCount: number;
   receivedLabel: string;
+  storeId: string;
+  storeName: string;
+  forwarderCode: string;
+  forwarderName: string;
   importedAt: string;
+}
+
+export interface OfficialOrderStore {
+  storeId: string;
+  storeName: string;
 }
 
 export interface RecordedImport {
@@ -28,8 +41,8 @@ export interface RecordedImport {
   idempotent: boolean;
 }
 
-export function migrateSettlement(database: DatabaseSync): void {
-  database.exec(`
+export async function migrateSettlement(database: AsyncServiceDatabase): Promise<void> {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS settlement_imports (
       import_id TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
@@ -37,10 +50,12 @@ export function migrateSettlement(database: DatabaseSync): void {
       content_sha256 TEXT NOT NULL,
       row_count INTEGER NOT NULL,
       received_label TEXT NOT NULL DEFAULT '',
+      store_id TEXT NOT NULL DEFAULT '',
+      store_name TEXT NOT NULL DEFAULT '',
+      forwarder_code TEXT NOT NULL DEFAULT '',
+      forwarder_name TEXT NOT NULL DEFAULT '',
       imported_at TEXT NOT NULL
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS settlement_imports_digest_idx
-      ON settlement_imports(kind, content_sha256);
     CREATE TABLE IF NOT EXISTS official_order_lines (
       line_id TEXT PRIMARY KEY,
       source_row INTEGER NOT NULL DEFAULT 0,
@@ -64,11 +79,72 @@ export function migrateSettlement(database: DatabaseSync): void {
       stock_mark TEXT NOT NULL DEFAULT '',
       state TEXT NOT NULL DEFAULT '',
       city TEXT NOT NULL DEFAULT '',
+      store_id TEXT NOT NULL DEFAULT '',
+      store_name TEXT NOT NULL DEFAULT '',
       import_id TEXT NOT NULL,
       imported_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS official_order_lines_order_idx ON official_order_lines(order_number);
     CREATE INDEX IF NOT EXISTS official_order_lines_tracking_idx ON official_order_lines(tracking_number);
+    CREATE TABLE IF NOT EXISTS order_sync_statuses (
+      store_id TEXT PRIMARY KEY,
+      store_name TEXT NOT NULL,
+      status TEXT NOT NULL,
+      last_success_at TEXT,
+      next_sync_at TEXT NOT NULL,
+      last_error TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS order_sync_runs (
+      run_id TEXT PRIMARY KEY,
+      store_id TEXT NOT NULL,
+      store_name TEXT NOT NULL,
+      trigger_kind TEXT NOT NULL,
+      status TEXT NOT NULL,
+      window_from TEXT NOT NULL,
+      window_to TEXT NOT NULL,
+      order_count INTEGER NOT NULL DEFAULT 0,
+      return_count INTEGER NOT NULL DEFAULT 0,
+      error_detail TEXT,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      completed_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS order_sync_runs_store_idx
+      ON order_sync_runs(store_id, created_at);
+    CREATE TABLE IF NOT EXISTS return_cases (
+      return_id TEXT PRIMARY KEY,
+      store_id TEXT NOT NULL,
+      store_name TEXT NOT NULL,
+      return_number TEXT NOT NULL,
+      order_number TEXT NOT NULL,
+      status TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      return_package_status TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      platform_updated_at TEXT NOT NULL,
+      completed_at TEXT NOT NULL,
+      currency TEXT NOT NULL,
+      refund_amount REAL NOT NULL DEFAULT 0,
+      carrier TEXT NOT NULL,
+      tracking_number TEXT NOT NULL,
+      synced_at TEXT NOT NULL,
+      UNIQUE(store_id, return_number)
+    );
+    CREATE INDEX IF NOT EXISTS return_cases_order_idx ON return_cases(store_id, order_number);
+    CREATE TABLE IF NOT EXISTS return_items (
+      return_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      order_line_id TEXT NOT NULL,
+      product_id TEXT NOT NULL,
+      product_code TEXT NOT NULL,
+      product_name TEXT NOT NULL,
+      sku TEXT NOT NULL,
+      spec TEXT NOT NULL,
+      quantity INTEGER NOT NULL,
+      PRIMARY KEY(return_id, item_id)
+    );
     CREATE TABLE IF NOT EXISTS forwarder_receipts (
       receipt_id TEXT PRIMARY KEY,
       import_id TEXT NOT NULL,
@@ -82,8 +158,11 @@ export function migrateSettlement(database: DatabaseSync): void {
       tracking_number TEXT NOT NULL DEFAULT '',
       shop_name TEXT NOT NULL DEFAULT '',
       declared_price_usd REAL NOT NULL DEFAULT 0,
+      forwarder_code TEXT NOT NULL DEFAULT '',
+      forwarder_name TEXT NOT NULL DEFAULT '',
       intl_freight_cny REAL NOT NULL DEFAULT 0,
       last_mile_cny REAL NOT NULL DEFAULT 0,
+      operation_fee_cny REAL NOT NULL DEFAULT 0,
       packing_cny REAL NOT NULL DEFAULT 0,
       last_mile_freight_cny REAL NOT NULL DEFAULT 0,
       weight_kg REAL NOT NULL DEFAULT 0,
@@ -94,161 +173,277 @@ export function migrateSettlement(database: DatabaseSync): void {
   `);
   // 早期版本把台账「运费运补」列存成 shipping_subsidy_cny；结算口径把它改成
   // 成本项后字段改名。老库把已有数值搬过来，新库根本没有这一列。
-  addSqliteColumnIfMissing(database, "forwarder_receipts", "last_mile_freight_cny", "REAL NOT NULL DEFAULT 0");
-  addSqliteColumnIfMissing(database, "forwarder_receipts", "weight_kg", "REAL NOT NULL DEFAULT 0");
-  addSqliteColumnIfMissing(database, "official_order_lines", "source_row", "INTEGER NOT NULL DEFAULT 0");
-  addSqliteColumnIfMissing(database, "official_order_lines", "fulfillment_service_fee_cny", "REAL NOT NULL DEFAULT 0");
-  const columns = database.prepare("PRAGMA table_info(forwarder_receipts)").all() as Array<{ name: string }>;
-  if (columns.some((column) => column.name === "shipping_subsidy_cny")) {
-    database.prepare(`
+  await addAsyncColumnIfMissing(database, "forwarder_receipts", "last_mile_freight_cny", "REAL NOT NULL DEFAULT 0");
+  await addAsyncColumnIfMissing(database, "forwarder_receipts", "weight_kg", "REAL NOT NULL DEFAULT 0");
+  await addAsyncColumnIfMissing(database, "forwarder_receipts", "forwarder_code", "TEXT NOT NULL DEFAULT ''");
+  await addAsyncColumnIfMissing(database, "forwarder_receipts", "forwarder_name", "TEXT NOT NULL DEFAULT ''");
+  await addAsyncColumnIfMissing(database, "forwarder_receipts", "operation_fee_cny", "REAL NOT NULL DEFAULT 0");
+  await addAsyncColumnIfMissing(database, "official_order_lines", "source_row", "INTEGER NOT NULL DEFAULT 0");
+  await addAsyncColumnIfMissing(database, "official_order_lines", "fulfillment_service_fee_cny", "REAL NOT NULL DEFAULT 0");
+  await addAsyncColumnIfMissing(database, "official_order_lines", "store_id", "TEXT NOT NULL DEFAULT ''");
+  await addAsyncColumnIfMissing(database, "official_order_lines", "store_name", "TEXT NOT NULL DEFAULT ''");
+  await addAsyncColumnIfMissing(database, "official_order_lines", "platform_updated_at", "TEXT NOT NULL DEFAULT ''");
+  await addAsyncColumnIfMissing(database, "official_order_lines", "source_kind", "TEXT NOT NULL DEFAULT 'import'");
+  await addAsyncColumnIfMissing(database, "settlement_imports", "store_id", "TEXT NOT NULL DEFAULT ''");
+  await addAsyncColumnIfMissing(database, "return_cases", "return_package_status", "TEXT NOT NULL DEFAULT ''");
+  await addAsyncColumnIfMissing(database, "settlement_imports", "store_name", "TEXT NOT NULL DEFAULT ''");
+  await addAsyncColumnIfMissing(database, "settlement_imports", "forwarder_code", "TEXT NOT NULL DEFAULT ''");
+  await addAsyncColumnIfMissing(database, "settlement_imports", "forwarder_name", "TEXT NOT NULL DEFAULT ''");
+  // 多货代上线前系统只支持弘联；旧台账在新增货代字段时得到的是空值。
+  await database.exec(`
+    UPDATE forwarder_receipts
+      SET forwarder_code = 'honglian', forwarder_name = '弘联'
+      WHERE forwarder_code = '' AND forwarder_name = '';
+    UPDATE settlement_imports
+      SET forwarder_code = 'honglian', forwarder_name = '弘联'
+      WHERE kind = 'forwarder_ledger' AND forwarder_code = '' AND forwarder_name = '';
+  `);
+  const digestIndexColumns = (await database.query<{ name: string }>(`
+    SELECT a.attname AS name
+    FROM pg_class idx
+    JOIN pg_index i ON i.indexrelid = idx.oid
+    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+    JOIN pg_namespace n ON n.oid = idx.relnamespace
+    WHERE idx.relname = 'settlement_imports_digest_idx'
+      AND n.nspname = current_schema()
+    ORDER BY array_position(i.indkey, a.attnum)
+  `)).map(({ name }) => name);
+  if (digestIndexColumns.join(",") !== "kind,content_sha256,store_id") {
+    await database.exec(`
+      DROP INDEX IF EXISTS settlement_imports_digest_idx;
+      CREATE UNIQUE INDEX settlement_imports_digest_idx
+        ON settlement_imports(kind, content_sha256, store_id);
+    `);
+  }
+  const hasLegacySubsidy = Boolean(await database.queryOne(`
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = current_schema()
+      AND table_name = 'forwarder_receipts'
+      AND column_name = 'shipping_subsidy_cny'
+  `));
+  if (hasLegacySubsidy) {
+    await database.execute(`
       UPDATE forwarder_receipts SET last_mile_freight_cny = shipping_subsidy_cny
       WHERE last_mile_freight_cny = 0 AND shipping_subsidy_cny <> 0
-    `).run();
+    `);
   }
 }
 
-export function contentDigest(bytes: Uint8Array): string {
-  return createHash("sha256").update(bytes).update(parserVersionTag).digest("hex");
+export function contentDigest(bytes: Uint8Array, parseScope = ""): string {
+  return createHash("sha256").update(bytes).update(parserVersionTag).update(parseScope).digest("hex");
 }
 
-function importId(kind: SettlementImportKind, digest: string): string {
-  return `settlement_import:${kind}:${digest}`;
+function importId(kind: SettlementImportKind, digest: string, storeId: string): string {
+  return ["settlement_import", kind, storeId, digest].filter(Boolean).join(":");
 }
 
-function findImport(database: DatabaseSync, kind: SettlementImportKind, digest: string): SettlementImport | undefined {
-  return database.prepare(`
-    SELECT import_id AS importId, kind, file_name AS fileName, content_sha256 AS contentSha256,
-      row_count AS rowCount, received_label AS receivedLabel, imported_at AS importedAt
-    FROM settlement_imports WHERE kind = ? AND content_sha256 = ?
-  `).get(kind, digest) as SettlementImport | undefined;
+async function findImport(
+  database: AsyncDatabaseQueryable,
+  kind: SettlementImportKind,
+  digest: string,
+  storeId: string,
+): Promise<SettlementImport | undefined> {
+  return await database.queryOne<SettlementImport & Record<string, unknown>>(
+    `
+      SELECT import_id AS "importId", kind, file_name AS "fileName", content_sha256 AS "contentSha256",
+        row_count AS "rowCount", received_label AS "receivedLabel", store_id AS "storeId",
+        store_name AS "storeName", forwarder_code AS "forwarderCode", forwarder_name AS "forwarderName",
+        imported_at AS "importedAt"
+      FROM settlement_imports WHERE kind = $1 AND content_sha256 = $2 AND store_id = $3
+    `,
+    [kind, digest, storeId],
+  );
 }
 
-function insertImport(
-  database: DatabaseSync,
+async function insertImport(
+  database: AsyncDatabaseQueryable,
   kind: SettlementImportKind,
   fileName: string,
   digest: string,
   rowCount: number,
   receivedLabel: string,
+  context: { storeId?: string; storeName?: string; forwarderCode?: string; forwarderName?: string },
   now: Date,
-): SettlementImport {
+): Promise<SettlementImport> {
+  const storeId = context.storeId ?? "";
   const item: SettlementImport = {
-    importId: importId(kind, digest),
+    importId: importId(kind, digest, storeId),
     kind,
     fileName,
     contentSha256: digest,
     rowCount,
     receivedLabel,
+    storeId,
+    storeName: context.storeName ?? "",
+    forwarderCode: context.forwarderCode ?? "",
+    forwarderName: context.forwarderName ?? "",
     importedAt: now.toISOString(),
   };
-  database.prepare(`
-    INSERT INTO settlement_imports
-      (import_id, kind, file_name, content_sha256, row_count, received_label, imported_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(item.importId, item.kind, item.fileName, item.contentSha256, item.rowCount, item.receivedLabel, item.importedAt);
+  await database.execute(
+    `
+      INSERT INTO settlement_imports
+        (import_id, kind, file_name, content_sha256, row_count, received_label, store_id, store_name,
+         forwarder_code, forwarder_name, imported_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    `,
+    [
+      item.importId, item.kind, item.fileName, item.contentSha256, item.rowCount, item.receivedLabel,
+      item.storeId, item.storeName, item.forwarderCode, item.forwarderName, item.importedAt,
+    ],
+  );
   return item;
 }
 
 /**
- * 官方订单导出是平台侧某一时刻的完整快照，因此新导入整体替换旧明细；
+ * 官方订单导出是一个店铺在平台侧某一时刻的完整快照，因此新导入只替换同店明细；
  * 同一份文件重复导入只返回既有记录。
  */
-export function importOfficialOrderLines(
-  database: DatabaseSync,
+export async function importOfficialOrderLines(
+  database: AsyncServiceDatabase,
+  store: OfficialOrderStore,
   lines: OfficialOrderLine[],
   fileName: string,
   digest: string,
   now: Date,
-): RecordedImport {
-  const existing = findImport(database, "official_orders", digest);
-  if (existing) return { item: existing, idempotent: true };
-  const item = insertImport(database, "official_orders", fileName, digest, lines.length, "", now);
-  database.prepare("DELETE FROM official_order_lines").run();
-  const insert = database.prepare(`
-    INSERT INTO official_order_lines
-      (line_id, source_row, order_number, order_status, order_created_at, required_at, product_name, product_code,
-       spec, size, shein_sku, skc, product_id, tracking_number, package_code, currency,
-       expected_income_usd, consumption_tax_cny, fulfillment_service_fee_cny, stock_mark, state, city, import_id, imported_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  for (const line of lines) {
-    insert.run(
-      line.lineId, line.sourceRow, line.orderNumber, line.orderStatus, line.orderCreatedAt, line.requiredAt,
-      line.productName, line.productCode, line.spec, line.size, line.sheinSku, line.skc,
-      line.productId, line.trackingNumber, line.packageCode, line.currency,
-      line.expectedIncomeUsd, line.consumptionTaxCny, line.fulfillmentServiceFeeCny,
-      line.stockMark, line.state, line.city,
-      item.importId, item.importedAt,
-    );
-  }
-  return { item, idempotent: false };
+): Promise<RecordedImport> {
+  return await database.transaction(async (tx) => {
+    const existing = await findImport(tx, "official_orders", digest, store.storeId);
+    if (existing) return { item: existing, idempotent: true };
+    const item = await insertImport(tx, "official_orders", fileName, digest, lines.length, "", store, now);
+    // 升级前的官方订单全部来自女鞋-001。先认领历史导入记录，再用该店最新快照替换明细；
+    // 导入其他店铺时不能碰这批尚未归属的数据。
+    if (store.storeName === "女鞋-001") {
+      await tx.execute(
+        `UPDATE official_order_lines SET store_id = $1, store_name = $2 WHERE store_id = ''`,
+        [store.storeId, store.storeName],
+      );
+      await tx.execute(
+        `UPDATE settlement_imports SET store_id = $1, store_name = $2 WHERE kind = 'official_orders' AND store_id = ''`,
+        [store.storeId, store.storeName],
+      );
+    }
+    const upsertSql = `
+      INSERT INTO official_order_lines
+        (line_id, source_row, order_number, order_status, order_created_at, required_at, product_name, product_code,
+         spec, size, shein_sku, skc, product_id, tracking_number, package_code, currency,
+         expected_income_usd, consumption_tax_cny, fulfillment_service_fee_cny, stock_mark, state, city,
+         store_id, store_name, import_id, imported_at, platform_updated_at, source_kind)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
+      ON CONFLICT(line_id) DO UPDATE SET
+        source_row = excluded.source_row, order_status = excluded.order_status,
+        order_created_at = excluded.order_created_at, required_at = excluded.required_at,
+        product_name = excluded.product_name, product_code = excluded.product_code,
+        spec = excluded.spec, size = excluded.size, shein_sku = excluded.shein_sku,
+        skc = excluded.skc, product_id = excluded.product_id,
+        tracking_number = excluded.tracking_number, package_code = excluded.package_code,
+        currency = excluded.currency, expected_income_usd = excluded.expected_income_usd,
+        consumption_tax_cny = excluded.consumption_tax_cny,
+        fulfillment_service_fee_cny = excluded.fulfillment_service_fee_cny,
+        stock_mark = excluded.stock_mark, state = excluded.state, city = excluded.city,
+        store_name = excluded.store_name, import_id = excluded.import_id,
+        imported_at = excluded.imported_at,
+        platform_updated_at = CASE WHEN excluded.platform_updated_at <> ''
+          THEN excluded.platform_updated_at ELSE official_order_lines.platform_updated_at END,
+        source_kind = excluded.source_kind
+    `;
+    for (const line of lines) {
+      await tx.execute(upsertSql, [
+        `${store.storeId}|${line.lineId}`, line.sourceRow, line.orderNumber, line.orderStatus, line.orderCreatedAt, line.requiredAt,
+        line.productName, line.productCode, line.spec, line.size, line.sheinSku, line.skc,
+        line.productId, line.trackingNumber, line.packageCode, line.currency,
+        line.expectedIncomeUsd, line.consumptionTaxCny, line.fulfillmentServiceFeeCny,
+        line.stockMark, line.state, line.city,
+        store.storeId, store.storeName,
+        item.importId, item.importedAt, "", "import",
+      ]);
+    }
+    return { item, idempotent: false };
+  });
 }
 
 /**
- * 货代台账按日累积。收货记录以「货代内部订单号 + 货代商品编码 + 收货日期」为主键，
+ * 货代台账按日累积。各格式解析器生成带货代边界的收货记录 ID，
  * 同一份表被重发或重存都不会重复计费。
  */
-export function importForwarderReceipts(
-  database: DatabaseSync,
+export async function importForwarderReceipts(
+  database: AsyncServiceDatabase,
   receipts: ForwarderReceipt[],
   fileName: string,
   receivedLabel: string,
   digest: string,
   now: Date,
-): RecordedImport {
-  const existing = findImport(database, "forwarder_ledger", digest);
-  if (existing) return { item: existing, idempotent: true };
-  const item = insertImport(database, "forwarder_ledger", fileName, digest, receipts.length, receivedLabel, now);
-  const insert = database.prepare(`
-    INSERT INTO forwarder_receipts
-      (receipt_id, import_id, file_name, received_on, received_label, internal_order_id, online_order_number,
-       source_row, forwarder_product_code, tracking_number, shop_name, declared_price_usd, intl_freight_cny,
-       last_mile_cny, packing_cny, last_mile_freight_cny, weight_kg, imported_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(receipt_id) DO UPDATE SET
-      import_id = excluded.import_id,
-      file_name = excluded.file_name,
-      online_order_number = excluded.online_order_number,
-      source_row = excluded.source_row,
-      tracking_number = excluded.tracking_number,
-      shop_name = excluded.shop_name,
-      declared_price_usd = excluded.declared_price_usd,
-      intl_freight_cny = excluded.intl_freight_cny,
-      last_mile_cny = excluded.last_mile_cny,
-      packing_cny = excluded.packing_cny,
-      last_mile_freight_cny = excluded.last_mile_freight_cny,
-      weight_kg = excluded.weight_kg,
-      imported_at = excluded.imported_at
-  `);
-  for (const receipt of receipts) {
-    insert.run(
-      receipt.receiptId, item.importId, fileName, receipt.receivedOn, receipt.receivedLabel,
-      receipt.internalOrderId, receipt.onlineOrderNumber, receipt.sourceRow, receipt.forwarderProductCode,
-      receipt.trackingNumber, receipt.shopName, receipt.declaredPriceUsd, receipt.intlFreightCny,
-      receipt.lastMileCny, receipt.packingCny, receipt.lastMileFreightCny, receipt.weightKg, item.importedAt,
-    );
-  }
-  return { item, idempotent: false };
+): Promise<RecordedImport> {
+  return await database.transaction(async (tx) => {
+    const existing = await findImport(tx, "forwarder_ledger", digest, "");
+    if (existing) return { item: existing, idempotent: true };
+    const item = await insertImport(tx, "forwarder_ledger", fileName, digest, receipts.length, receivedLabel, {
+      forwarderCode: receipts[0]?.forwarderCode ?? "",
+      forwarderName: receipts[0]?.forwarderName ?? "",
+    }, now);
+    const upsertSql = `
+      INSERT INTO forwarder_receipts
+        (receipt_id, import_id, file_name, received_on, received_label, internal_order_id, online_order_number,
+         source_row, forwarder_product_code, tracking_number, shop_name, declared_price_usd,
+         forwarder_code, forwarder_name, intl_freight_cny, last_mile_cny, operation_fee_cny,
+         packing_cny, last_mile_freight_cny, weight_kg, imported_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+      ON CONFLICT(receipt_id) DO UPDATE SET
+        import_id = excluded.import_id,
+        file_name = excluded.file_name,
+        online_order_number = CASE
+          WHEN excluded.online_order_number <> '' THEN excluded.online_order_number
+          ELSE forwarder_receipts.online_order_number
+        END,
+        source_row = excluded.source_row,
+        tracking_number = excluded.tracking_number,
+        shop_name = excluded.shop_name,
+        declared_price_usd = excluded.declared_price_usd,
+        forwarder_code = excluded.forwarder_code,
+        forwarder_name = excluded.forwarder_name,
+        intl_freight_cny = excluded.intl_freight_cny,
+        last_mile_cny = excluded.last_mile_cny,
+        operation_fee_cny = excluded.operation_fee_cny,
+        packing_cny = excluded.packing_cny,
+        last_mile_freight_cny = excluded.last_mile_freight_cny,
+        weight_kg = excluded.weight_kg,
+        imported_at = excluded.imported_at
+    `;
+    for (const receipt of receipts) {
+      await tx.execute(upsertSql, [
+        receipt.receiptId, item.importId, fileName, receipt.receivedOn, receipt.receivedLabel,
+        receipt.internalOrderId, receipt.onlineOrderNumber, receipt.sourceRow, receipt.forwarderProductCode,
+        receipt.trackingNumber, receipt.shopName, receipt.declaredPriceUsd,
+        receipt.forwarderCode, receipt.forwarderName, receipt.intlFreightCny,
+        receipt.lastMileCny, receipt.operationFeeCny, receipt.packingCny,
+        receipt.lastMileFreightCny, receipt.weightKg, item.importedAt,
+      ]);
+    }
+    return { item, idempotent: false };
+  });
 }
 
 export interface OfficialOrderLineRow extends OfficialOrderLine {
+  storeId: string;
+  storeName: string;
   importId: string;
   importedAt: string;
 }
 
-export function listOfficialOrderLines(database: DatabaseSync): OfficialOrderLineRow[] {
-  return database.prepare(`
-    SELECT line_id AS lineId, order_number AS orderNumber, order_status AS orderStatus,
-      source_row AS sourceRow,
-      order_created_at AS orderCreatedAt, required_at AS requiredAt, product_name AS productName,
-      product_code AS productCode, spec, size, shein_sku AS sheinSku, skc, product_id AS productId,
-      tracking_number AS trackingNumber, package_code AS packageCode, currency,
-      expected_income_usd AS expectedIncomeUsd, consumption_tax_cny AS consumptionTaxCny,
-      fulfillment_service_fee_cny AS fulfillmentServiceFeeCny,
-      stock_mark AS stockMark, state, city, import_id AS importId, imported_at AS importedAt
+export async function listOfficialOrderLines(database: AsyncServiceDatabase): Promise<OfficialOrderLineRow[]> {
+  return await database.query<OfficialOrderLineRow & Record<string, unknown>>(`
+    SELECT line_id AS "lineId", order_number AS "orderNumber", order_status AS "orderStatus",
+      source_row AS "sourceRow",
+      order_created_at AS "orderCreatedAt", required_at AS "requiredAt", product_name AS "productName",
+      product_code AS "productCode", spec, size, shein_sku AS "sheinSku", skc, product_id AS "productId",
+      tracking_number AS "trackingNumber", package_code AS "packageCode", currency,
+      expected_income_usd AS "expectedIncomeUsd", consumption_tax_cny AS "consumptionTaxCny",
+      fulfillment_service_fee_cny AS "fulfillmentServiceFeeCny",
+      stock_mark AS "stockMark", state, city, store_id AS "storeId", store_name AS "storeName",
+      import_id AS "importId", imported_at AS "importedAt"
     FROM official_order_lines
     ORDER BY order_created_at, order_number, line_id
-  `).all() as unknown as OfficialOrderLineRow[];
+  `);
 }
 
 export interface ForwarderReceiptRow extends ForwarderReceipt {
@@ -257,23 +452,432 @@ export interface ForwarderReceiptRow extends ForwarderReceipt {
   importedAt: string;
 }
 
-export function listForwarderReceipts(database: DatabaseSync): ForwarderReceiptRow[] {
-  return database.prepare(`
-    SELECT receipt_id AS receiptId, import_id AS importId, file_name AS fileName,
-      received_on AS receivedOn, received_label AS receivedLabel, internal_order_id AS internalOrderId,
-      source_row AS sourceRow, online_order_number AS onlineOrderNumber, forwarder_product_code AS forwarderProductCode,
-      tracking_number AS trackingNumber, shop_name AS shopName, declared_price_usd AS declaredPriceUsd,
-      intl_freight_cny AS intlFreightCny, last_mile_cny AS lastMileCny, packing_cny AS packingCny,
-      last_mile_freight_cny AS lastMileFreightCny, weight_kg AS weightKg, imported_at AS importedAt
+export async function listForwarderReceipts(database: AsyncServiceDatabase): Promise<ForwarderReceiptRow[]> {
+  return await database.query<ForwarderReceiptRow & Record<string, unknown>>(`
+    SELECT receipt_id AS "receiptId", import_id AS "importId", file_name AS "fileName",
+      received_on AS "receivedOn", received_label AS "receivedLabel", internal_order_id AS "internalOrderId",
+      source_row AS "sourceRow", online_order_number AS "onlineOrderNumber", forwarder_product_code AS "forwarderProductCode",
+      tracking_number AS "trackingNumber", shop_name AS "shopName", declared_price_usd AS "declaredPriceUsd",
+      forwarder_code AS "forwarderCode", forwarder_name AS "forwarderName",
+      intl_freight_cny AS "intlFreightCny", last_mile_cny AS "lastMileCny",
+      operation_fee_cny AS "operationFeeCny", packing_cny AS "packingCny",
+      last_mile_freight_cny AS "lastMileFreightCny", weight_kg AS "weightKg", imported_at AS "importedAt"
     FROM forwarder_receipts
     ORDER BY received_on, file_name, source_row, receipt_id
-  `).all() as unknown as ForwarderReceiptRow[];
+  `);
 }
 
-export function listSettlementImports(database: DatabaseSync, limit: number): SettlementImport[] {
-  return database.prepare(`
-    SELECT import_id AS importId, kind, file_name AS fileName, content_sha256 AS contentSha256,
-      row_count AS rowCount, received_label AS receivedLabel, imported_at AS importedAt
-    FROM settlement_imports ORDER BY imported_at DESC, import_id DESC LIMIT ?
-  `).all(limit) as unknown as SettlementImport[];
+export async function listSettlementImports(database: AsyncServiceDatabase, limit: number): Promise<SettlementImport[]> {
+  return await database.query<SettlementImport & Record<string, unknown>>(
+    `
+      SELECT import_id AS "importId", kind, file_name AS "fileName", content_sha256 AS "contentSha256",
+        row_count AS "rowCount", received_label AS "receivedLabel", store_id AS "storeId", store_name AS "storeName",
+        forwarder_code AS "forwarderCode", forwarder_name AS "forwarderName", imported_at AS "importedAt"
+      FROM settlement_imports ORDER BY imported_at DESC, import_id DESC LIMIT $1
+    `,
+    [limit],
+  );
+}
+
+export interface SyncedOrderLine extends OfficialOrderLine {
+  updatedAt: string;
+}
+
+export interface SyncedReturnItem {
+  itemId: string;
+  orderLineId: string;
+  productId: string;
+  productCode: string;
+  productName: string;
+  sku: string;
+  spec: string;
+  quantity: number;
+}
+
+export interface SyncedReturnCase {
+  returnId: string;
+  returnNumber: string;
+  orderNumber: string;
+  status: string;
+  returnPackageStatus?: string;
+  reason: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string;
+  currency: string;
+  refundAmount: number;
+  carrier: string;
+  trackingNumber: string;
+  items: SyncedReturnItem[];
+}
+
+export async function upsertSyncedOrders(
+  database: AsyncServiceDatabase,
+  store: OfficialOrderStore,
+  lines: SyncedOrderLine[],
+  runId: string,
+  now: Date,
+): Promise<number> {
+  if (lines.length === 0) return 0;
+  const upsertSql = `
+    INSERT INTO official_order_lines
+      (line_id, source_row, order_number, order_status, order_created_at, required_at, product_name, product_code,
+       spec, size, shein_sku, skc, product_id, tracking_number, package_code, currency,
+       expected_income_usd, consumption_tax_cny, fulfillment_service_fee_cny, stock_mark, state, city,
+       store_id, store_name, import_id, imported_at, platform_updated_at, source_kind)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, 'sync')
+    ON CONFLICT(line_id) DO UPDATE SET
+      order_status = excluded.order_status, order_created_at = excluded.order_created_at,
+      required_at = excluded.required_at, product_name = excluded.product_name,
+      product_code = excluded.product_code, spec = excluded.spec, size = excluded.size,
+      shein_sku = excluded.shein_sku, skc = excluded.skc, product_id = excluded.product_id,
+      tracking_number = excluded.tracking_number, package_code = excluded.package_code,
+      currency = excluded.currency, expected_income_usd = excluded.expected_income_usd,
+      consumption_tax_cny = excluded.consumption_tax_cny,
+      fulfillment_service_fee_cny = excluded.fulfillment_service_fee_cny,
+      stock_mark = excluded.stock_mark, state = excluded.state, city = excluded.city,
+      store_name = excluded.store_name, import_id = excluded.import_id,
+      imported_at = excluded.imported_at, platform_updated_at = excluded.platform_updated_at,
+      source_kind = 'sync'
+  `;
+  const importedAt = now.toISOString();
+  await database.transaction(async (tx) => {
+    for (const [index, line] of lines.entries()) {
+      await tx.execute(upsertSql, [
+        `${store.storeId}|${line.lineId}`, index, line.orderNumber, line.orderStatus,
+        line.orderCreatedAt, line.requiredAt, line.productName, line.productCode,
+        line.spec, line.size, line.sheinSku, line.skc, line.productId,
+        line.trackingNumber, line.packageCode, line.currency, line.expectedIncomeUsd,
+        line.consumptionTaxCny, line.fulfillmentServiceFeeCny, line.stockMark, line.state, line.city,
+        store.storeId, store.storeName, runId, importedAt, line.updatedAt,
+      ]);
+    }
+  });
+  return lines.length;
+}
+
+export async function upsertSyncedReturns(
+  database: AsyncServiceDatabase,
+  store: OfficialOrderStore,
+  returns: SyncedReturnCase[],
+  now: Date,
+): Promise<number> {
+  if (returns.length === 0) return 0;
+  const upsertCaseSql = `
+    INSERT INTO return_cases
+      (return_id, store_id, store_name, return_number, order_number, status, reason, return_package_status,
+       created_at, platform_updated_at, completed_at, currency, refund_amount,
+       carrier, tracking_number, synced_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+    ON CONFLICT(return_id) DO UPDATE SET
+      store_name = excluded.store_name, order_number = excluded.order_number,
+      status = excluded.status, reason = excluded.reason,
+      return_package_status = excluded.return_package_status,
+      platform_updated_at = excluded.platform_updated_at, completed_at = excluded.completed_at,
+      currency = excluded.currency, refund_amount = excluded.refund_amount,
+      carrier = excluded.carrier, tracking_number = excluded.tracking_number,
+      synced_at = excluded.synced_at
+  `;
+  const upsertItemSql = `
+    INSERT INTO return_items
+      (return_id, item_id, order_line_id, product_id, product_code, product_name, sku, spec, quantity)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    ON CONFLICT(return_id, item_id) DO UPDATE SET
+      order_line_id = excluded.order_line_id, product_id = excluded.product_id,
+      product_code = excluded.product_code, product_name = excluded.product_name,
+      sku = excluded.sku, spec = excluded.spec, quantity = excluded.quantity
+  `;
+  const syncedAt = now.toISOString();
+  await database.transaction(async (tx) => {
+    for (const item of returns) {
+      const returnId = `${store.storeId}|${item.returnId}`;
+      await tx.execute(upsertCaseSql, [
+        returnId, store.storeId, store.storeName, item.returnNumber, item.orderNumber,
+        item.status, item.reason, item.returnPackageStatus ?? "", item.createdAt, item.updatedAt, item.completedAt,
+        item.currency, item.refundAmount, item.carrier, item.trackingNumber, syncedAt,
+      ]);
+      for (const line of item.items) {
+        await tx.execute(upsertItemSql, [
+          returnId, line.itemId, line.orderLineId, line.productId, line.productCode,
+          line.productName, line.sku, line.spec, line.quantity,
+        ]);
+      }
+    }
+  });
+  return returns.length;
+}
+
+export async function listReturnCases(database: AsyncServiceDatabase, storeId?: string) {
+  const cases = await database.query<Record<string, unknown> & { returnId: string }>(
+    storeId === undefined
+      ? `
+          SELECT return_id AS "returnId", store_id AS "storeId", store_name AS "storeName",
+            return_number AS "returnNumber", order_number AS "orderNumber", status, reason,
+            return_package_status AS "returnPackageStatus",
+            created_at AS "createdAt", platform_updated_at AS "updatedAt", completed_at AS "completedAt",
+            currency, refund_amount AS "refundAmount", carrier, tracking_number AS "trackingNumber",
+            synced_at AS "syncedAt"
+          FROM return_cases
+          ORDER BY platform_updated_at DESC, return_id DESC
+        `
+      : `
+          SELECT return_id AS "returnId", store_id AS "storeId", store_name AS "storeName",
+            return_number AS "returnNumber", order_number AS "orderNumber", status, reason,
+            return_package_status AS "returnPackageStatus",
+            created_at AS "createdAt", platform_updated_at AS "updatedAt", completed_at AS "completedAt",
+            currency, refund_amount AS "refundAmount", carrier, tracking_number AS "trackingNumber",
+            synced_at AS "syncedAt"
+          FROM return_cases WHERE store_id = $1
+          ORDER BY platform_updated_at DESC, return_id DESC
+        `,
+    storeId === undefined ? [] : [storeId],
+  );
+  const itemSql = `
+    SELECT item_id AS "itemId", order_line_id AS "orderLineId", product_id AS "productId",
+      product_code AS "productCode", product_name AS "productName", sku, spec, quantity
+    FROM return_items WHERE return_id = $1 ORDER BY item_id
+  `;
+  return await Promise.all(cases.map(async (item) => ({
+    ...item,
+    items: await database.query(itemSql, [item.returnId]),
+  })));
+}
+
+export type OrderSyncRunStatus = "queued" | "running" | "completed" | "needs_login" | "failed";
+
+export async function ensureOrderSyncStatus(
+  database: AsyncDatabaseQueryable,
+  store: OfficialOrderStore,
+  now: Date,
+): Promise<void> {
+  await database.execute(
+    `
+      INSERT INTO order_sync_statuses
+        (store_id, store_name, status, next_sync_at, updated_at)
+      VALUES ($1, $2, 'due', $3, $4)
+      ON CONFLICT(store_id) DO UPDATE SET store_name = excluded.store_name,
+        next_sync_at = excluded.next_sync_at
+      WHERE order_sync_statuses.store_name <> excluded.store_name
+        OR order_sync_statuses.next_sync_at <> excluded.next_sync_at
+    `,
+    [store.storeId, store.storeName, nextOrderSyncAt(now), now.toISOString()],
+  );
+}
+
+export async function hasScheduledOrderSyncSince(
+  database: AsyncServiceDatabase,
+  storeId: string,
+  since: string,
+): Promise<boolean> {
+  return Boolean(await database.queryOne(
+    `
+      SELECT 1 FROM order_sync_runs
+      WHERE store_id = $1 AND trigger_kind = 'scheduled' AND created_at >= $2
+      LIMIT 1
+    `,
+    [storeId, since],
+  ));
+}
+
+export async function createOrderSyncRun(
+  database: AsyncServiceDatabase,
+  store: OfficialOrderStore,
+  trigger: "manual" | "scheduled",
+  now: Date,
+): Promise<{ runId: string; reused: boolean }> {
+  return await database.transaction(async (tx) => {
+    await ensureOrderSyncStatus(tx, store, now);
+    const existing = await tx.queryOne<{ runId: string }>(
+      `
+        SELECT run_id AS "runId" FROM order_sync_runs
+        WHERE store_id = $1 AND status IN ('queued', 'running')
+        ORDER BY created_at LIMIT 1
+      `,
+      [store.storeId],
+    );
+    if (existing) return { runId: existing.runId, reused: true };
+    const status = (await readOrderSyncStatus(tx, store.storeId))!;
+    const to = now.toISOString();
+    const initialFrom = new Date(now.getTime() - 90 * 24 * 60 * 60_000);
+    const overlapFrom = status.lastSuccessAt
+      ? new Date(Date.parse(status.lastSuccessAt) - 24 * 60 * 60_000)
+      : initialFrom;
+    const nonterminalFrom = await earliestNonterminalTime(tx, store.storeId);
+    const requestedFrom = nonterminalFrom === undefined
+      ? overlapFrom.getTime()
+      : Math.min(overlapFrom.getTime(), nonterminalFrom);
+    const from = new Date(Math.max(initialFrom.getTime(), requestedFrom)).toISOString();
+    const runId = randomUUID();
+    await tx.execute(
+      `
+        INSERT INTO order_sync_runs
+          (run_id, store_id, store_name, trigger_kind, status, window_from, window_to, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7, $8)
+      `,
+      [runId, store.storeId, store.storeName, trigger, from, to, to, to],
+    );
+    await tx.execute(
+      `UPDATE order_sync_statuses SET status = 'queued', last_error = NULL, updated_at = $1 WHERE store_id = $2`,
+      [to, store.storeId],
+    );
+    return { runId, reused: false };
+  });
+}
+
+export async function startOrderSyncRun(database: AsyncServiceDatabase, runId: string, now: Date): Promise<boolean> {
+  const timestamp = now.toISOString();
+  return await database.transaction(async (tx) => {
+    const result = await tx.execute(
+      `
+        UPDATE order_sync_runs SET status = 'running', started_at = $1, updated_at = $2
+        WHERE run_id = $3 AND status = 'queued'
+      `,
+      [timestamp, timestamp, runId],
+    );
+    const changed = result.rowCount === 1;
+    if (changed) {
+      await tx.execute(
+        `
+          UPDATE order_sync_statuses SET status = 'running', updated_at = $1
+          WHERE store_id = (SELECT store_id FROM order_sync_runs WHERE run_id = $2)
+        `,
+        [timestamp, runId],
+      );
+    }
+    return changed;
+  });
+}
+
+export async function updateOrderSyncProgress(
+  database: AsyncServiceDatabase,
+  runId: string,
+  counts: { orderCount: number; returnCount: number },
+  now: Date,
+): Promise<void> {
+  await database.execute(
+    `
+      UPDATE order_sync_runs SET order_count = $1, return_count = $2, updated_at = $3
+      WHERE run_id = $4 AND status = 'running'
+    `,
+    [counts.orderCount, counts.returnCount, now.toISOString(), runId],
+  );
+}
+
+export async function finishOrderSyncRun(
+  database: AsyncServiceDatabase,
+  runId: string,
+  status: Exclude<OrderSyncRunStatus, "queued" | "running">,
+  counts: { orderCount: number; returnCount: number },
+  now: Date,
+  error?: string,
+): Promise<void> {
+  const timestamp = now.toISOString();
+  const next = nextOrderSyncAt(now);
+  await database.transaction(async (tx) => {
+    await tx.execute(
+      `
+        UPDATE order_sync_runs SET status = $1, order_count = $2, return_count = $3,
+          error_detail = $4, completed_at = $5, updated_at = $6 WHERE run_id = $7
+      `,
+      [status, counts.orderCount, counts.returnCount, error ?? null, timestamp, timestamp, runId],
+    );
+    await tx.execute(
+      `
+        UPDATE order_sync_statuses SET status = $1,
+          last_success_at = CASE WHEN $2 = 'completed' THEN $3 ELSE last_success_at END,
+          next_sync_at = $4, last_error = $5, updated_at = $6
+        WHERE store_id = (SELECT store_id FROM order_sync_runs WHERE run_id = $7)
+      `,
+      [status, status, timestamp, next, error ?? null, timestamp, runId],
+    );
+  });
+}
+
+export async function readOrderSyncStatus(database: AsyncDatabaseQueryable, storeId: string) {
+  return await database.queryOne<{
+    storeId: string;
+    storeName: string;
+    status: string;
+    lastSuccessAt: string | null;
+    nextSyncAt: string;
+    lastError: string | null;
+    updatedAt: string;
+  }>(
+    `
+      SELECT store_id AS "storeId", store_name AS "storeName", status,
+        last_success_at AS "lastSuccessAt", next_sync_at AS "nextSyncAt",
+        last_error AS "lastError", updated_at AS "updatedAt"
+      FROM order_sync_statuses WHERE store_id = $1
+    `,
+    [storeId],
+  );
+}
+
+export async function listOrderSyncStatuses(database: AsyncServiceDatabase) {
+  return await database.query(`
+    SELECT store_id AS "storeId", store_name AS "storeName", status,
+      last_success_at AS "lastSuccessAt", next_sync_at AS "nextSyncAt",
+      last_error AS "lastError", updated_at AS "updatedAt"
+    FROM order_sync_statuses ORDER BY store_name, store_id
+  `);
+}
+
+export async function getOrderSyncRun(database: AsyncServiceDatabase, runId: string) {
+  return await database.queryOne(
+    `
+      SELECT run_id AS "runId", store_id AS "storeId", store_name AS "storeName",
+        trigger_kind AS "trigger", status, window_from AS "windowFrom", window_to AS "windowTo",
+        order_count AS "orderCount", return_count AS "returnCount", error_detail AS "errorDetail",
+        created_at AS "createdAt", started_at AS "startedAt", completed_at AS "completedAt",
+        updated_at AS "updatedAt"
+      FROM order_sync_runs WHERE run_id = $1
+    `,
+    [runId],
+  );
+}
+
+export async function listOrderSyncRuns(database: AsyncServiceDatabase, limit = 50) {
+  return await database.query(
+    `
+      SELECT run_id AS "runId", store_id AS "storeId", store_name AS "storeName",
+        trigger_kind AS "trigger", status, window_from AS "windowFrom", window_to AS "windowTo",
+        order_count AS "orderCount", return_count AS "returnCount", error_detail AS "errorDetail",
+        created_at AS "createdAt", started_at AS "startedAt", completed_at AS "completedAt",
+        updated_at AS "updatedAt"
+      FROM order_sync_runs ORDER BY created_at DESC LIMIT $1
+    `,
+    [limit],
+  );
+}
+
+async function earliestNonterminalTime(database: AsyncDatabaseQueryable, storeId: string): Promise<number | undefined> {
+  const order = await database.queryOne<{ value: string | null }>(
+    `
+      SELECT MIN(order_created_at) AS value FROM official_order_lines
+      WHERE store_id = $1
+        AND order_status NOT LIKE '%退款%'
+        AND order_status NOT LIKE '%取消%'
+        AND order_status NOT LIKE '%签收%'
+        AND lower(order_status) NOT LIKE '%delivered%'
+        AND lower(order_status) NOT LIKE '%cancelled%'
+        AND lower(order_status) NOT LIKE '%refunded%'
+    `,
+    [storeId],
+  );
+  const returned = await database.queryOne<{ value: string | null }>(
+    `
+      SELECT MIN(created_at) AS value FROM return_cases
+      WHERE store_id = $1
+        AND status NOT LIKE '%完成%'
+        AND status NOT LIKE '%关闭%'
+        AND status NOT LIKE '%取消%'
+        AND lower(status) NOT LIKE '%completed%'
+        AND lower(status) NOT LIKE '%closed%'
+        AND lower(status) NOT LIKE '%cancelled%'
+    `,
+    [storeId],
+  );
+  const times = [order?.value, returned?.value]
+    .flatMap((value) => value && Number.isFinite(Date.parse(value)) ? [Date.parse(value)] : []);
+  return times.length ? Math.min(...times) : undefined;
 }

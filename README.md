@@ -1,6 +1,6 @@
 # 电商商品助手
 
-一个统一 Next.js 前端，加上五个可独立部署的 TypeScript/Node.js 微服务。
+一个统一 Next.js 前端，加上七个可独立部署的 TypeScript/Node.js 微服务。
 
 ## 部署单元
 
@@ -8,10 +8,12 @@
 - `selection-service`：拥有选品 PostgreSQL 数据库，编排“采集服务 → 发布服务”的选品发布流程。
 - `publishing-service`：拥有发布 PostgreSQL 数据库、持久任务入口和发布数据目录。
 - `store-service`：拥有目标店铺、店铺连接及其独立数据目录。
-- `settlement-service`：拥有官方订单明细、货代收货台账与订单收益归集口径，按货号只读引用选品服务取得采购价。
+- `settlement-service`：每天北京时间 03:00 经店铺服务同步 SHEIN 官方订单与售后退货，拥有订单明细、同步记录、货代收货台账与订单收益归集口径。
+- `maintenance-service`：拥有平台商品上架后的维护任务与审计结果。
+- `logistics-service`：点击手动同步从妙手读取采购物流清单，过滤已建单订单后生成建单 Excel 与任务记录，并支持一键导入 ShopMell 建立入库单。
 - `web`：只在 Next.js 服务端调用微服务，不保存业务数据，也不向浏览器暴露服务令牌。
 
-五个微服务默认只监听 `127.0.0.1`，共用一个 PostgreSQL 实例但分别使用 `collection`、`selection`、`publishing`、`store`、`settlement` 五个逻辑数据库，不共享表、任务队列或可写目录。
+七个微服务默认只监听 `127.0.0.1`，共用一个 PostgreSQL 实例但分别使用 `collection`、`selection`、`publishing`、`store`、`settlement`、`maintenance`、`logistics` 七个逻辑数据库，不共享表、任务队列或可写目录。
 
 ## 本地开发
 
@@ -23,7 +25,7 @@ npm install   # 首次或依赖变更后
 ./stop.sh     # 停止应用并释放端口；加 --postgres 连数据库一起停止
 ```
 
-`compose.yaml` 只提供本地 PostgreSQL 实例，应用本身在本机运行：采集依赖本机平台的 CloakBrowser 构建，不要放进容器。`./start.sh` 在后台启动前端、四个 API 和三个 worker，日志写入 `.run/dev.log`，访问 `http://127.0.0.1:3000` 查看服务状态。需要前台运行并直接查看输出时改用 `npm run dev`。
+`compose.yaml` 只提供本地 PostgreSQL 实例，应用本身在本机运行：采集与采购物流同步依赖本机平台的 CloakBrowser 构建，不要放进容器。`./start.sh` 在后台启动前端、七个 API 和三个 worker，日志写入 `.run/dev.log`，访问 `http://127.0.0.1:3000` 查看服务状态。需要前台运行并直接查看输出时改用 `npm run dev`。
 
 日常启动、停止、重启、状态检查、测试和迁移命令见[系统维护手册](docs/operations.md)。标准开发启动始终使用新版采集数据目录 `data/collection-service-v2`；旧目录不会被自动迁移或读取。
 
@@ -39,6 +41,8 @@ npm run migrate:publishing
 npm run migrate:selection
 npm run migrate:store
 npm run migrate:settlement
+npm run migrate:maintenance
+npm run migrate:logistics
 ```
 
 单独运行某个服务时，先按 `.env.example` 配置该服务自己的 token、端口、数据目录和 `*_DATABASE_URL`。
@@ -55,7 +59,7 @@ npm run migrate:sqlite-to-postgres
 
 图片按颜色分类可使用任意 OpenAI-compatible 视觉接口。在本地 `.env` 配置 `VISION_PROVIDER`、`VISION_API_KEY`、`VISION_BASE_URL` 和 `VISION_MODEL`；更换其中任一项并重启 worker 后，已有平台商品会在后台重新分类一次，打开或刷新页面不会调用模型。
 
-`.env.example` 默认示例是 ModelScope 当前可用的 `Qwen/Qwen3-VL-8B-Instruct`。密钥只写入已忽略的 `.env`，不应写入源码或提交到 Git。旧 `ZHIPU_*` 配置仍可兼容读取，但通用 `VISION_*` 配置的优先级更高。
+`.env.example` 使用 DeepSeek 官方接口 `https://api.deepseek.com` 和 `deepseek-flash`。将密钥填入 Git 已忽略的本地 `.env` 的 `VISION_API_KEY`。SHEIN 类目和属性识别、英文文案及 ShopMell 物流 AI 默认复用这套配置。商品生图和改图由 `IMAGE_GEN_AI_*` 独立配置。
 
 ## 类目与属性识别模型
 

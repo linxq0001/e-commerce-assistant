@@ -17,7 +17,7 @@ afterEach(async () => {
 describe("service status loading", () => {
   test("keeps the available service usable when the other service is offline", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "web-status-test-"));
-    const service = createCollectionService({
+    const service = await createCollectionService({
       dataDir,
       token: "collection-secret",
     });
@@ -25,7 +25,7 @@ describe("service status loading", () => {
     resources.push({
       close: async () => {
         await close(service.server);
-        service.close();
+        await service.close();
         await rm(dataDir, { recursive: true, force: true });
       },
     });
@@ -46,11 +46,19 @@ describe("service status loading", () => {
       status: "unavailable",
       reason: "无法连接发布服务，请检查服务是否已启动。",
     });
+    expect(statuses.store.status).toBe("unavailable");
+    expect(statuses.settlement.status).toBe("unavailable");
+    expect(statuses.maintenance.status).toBe("unavailable");
+    expect(statuses.logistics.status).toBe("unavailable");
 
     const html = renderToStaticMarkup(
       ServiceOverview({
         collection: statuses.collection,
         publishing: statuses.publishing,
+        store: statuses.store,
+        settlement: statuses.settlement,
+        maintenance: statuses.maintenance,
+        logistics: statuses.logistics,
       }),
     );
     expect(html).not.toContain("collection-secret");

@@ -5,6 +5,8 @@ export const selectionRoutes = [
   ["deleteProductSelection", "DELETE", "/v1/product-selections/{selectionId}"],
   ["getProductSelection", "GET", "/v1/product-selections/{selectionId}"],
   ["updateProductSelection", "PATCH", "/v1/product-selections/{selectionId}"],
+  ["listProductSelectionPricingPlans", "GET", "/v1/product-selections/{selectionId}/pricing-plans/{forwarderId}"],
+  ["changeProductSelectionPricingPlans", "POST", "/v1/product-selections/{selectionId}/pricing-plans/{forwarderId}"],
   ["updateProductSelectionBackupLinks", "PUT", "/v1/product-selections/{selectionId}/backup-links"],
   ["listProductSelections", "GET", "/v1/product-selections"],
   ["listSelectedSupplierProductIds", "GET", "/v1/selected-supplier-product-ids"],
@@ -14,6 +16,19 @@ export const selectionRoutes = [
   ["createForwarder", "POST", "/v1/forwarders"],
   ["updateForwarder", "PATCH", "/v1/forwarders/{forwarderId}"],
   ["setPrimaryForwarder", "PUT", "/v1/primary-forwarder"],
+  ["getAutoSelectionKeywords", "GET", "/v1/auto-selection/keywords"],
+  ["refreshAutoSelectionKeywords", "POST", "/v1/auto-selection/keywords/refresh"],
+  ["createAutoSelectionRun", "POST", "/v1/auto-selection/runs"],
+  ["createTrendingProductsRun", "POST", "/v1/auto-selection/runs/trending-products"],
+  ["importCompetitorsRun", "POST", "/v1/auto-selection/runs/import-competitors"],
+  ["listAutoSelectionRuns", "GET", "/v1/auto-selection/runs"],
+  ["getAutoSelectionRun", "GET", "/v1/auto-selection/runs/{runId}"],
+  ["resumeAutoSelectionRun", "POST", "/v1/auto-selection/runs/{runId}/resume"],
+  ["cancelAutoSelectionRun", "POST", "/v1/auto-selection/runs/{runId}/cancel"],
+  ["listAutoSelectionCandidates", "GET", "/v1/auto-selection/candidates"],
+  ["updateAutoSelectionCandidate", "PATCH", "/v1/auto-selection/candidates/{candidateId}"],
+  ["promoteAutoSelectionCandidate", "POST", "/v1/auto-selection/candidates/{candidateId}/promote"],
+  ["rejectAutoSelectionCandidate", "POST", "/v1/auto-selection/candidates/{candidateId}/reject"],
 ] as const;
 
 export type SelectionRouteId = (typeof selectionRoutes)[number][0];

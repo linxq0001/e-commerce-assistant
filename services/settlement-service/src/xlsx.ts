@@ -1,4 +1,5 @@
 import { strFromU8, unzipSync } from "fflate";
+import { readFirstSheet, type Cell as LegacyXlsCell } from "xls-reader";
 import { SettlementRequestError } from "./settlement-errors.js";
 
 /**
@@ -10,6 +11,7 @@ export type SheetCell = string | number | boolean | null;
 export type SheetRow = SheetCell[];
 
 export function readFirstWorksheetRows(bytes: Uint8Array): SheetRow[] {
+  if (isLegacyXls(bytes)) return readLegacyXlsRows(bytes);
   const files = unzipWorkbook(bytes);
   const worksheet = readWorksheetXml(files);
   if (!worksheet) {
@@ -17,6 +19,35 @@ export function readFirstWorksheetRows(bytes: Uint8Array): SheetRow[] {
   }
   const sharedStrings = readSharedStrings(files);
   return readSheetRows(worksheet, sharedStrings);
+}
+
+function isLegacyXls(bytes: Uint8Array): boolean {
+  const signature = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+  return signature.every((value, index) => bytes[index] === value);
+}
+
+function readLegacyXlsRows(bytes: Uint8Array): SheetRow[] {
+  try {
+    const sheet = readFirstSheet(bytes);
+    if (!sheet) {
+      throw new SettlementRequestError("unsupported_file", "The workbook does not contain a worksheet.", 400);
+    }
+    return sheet.rows.map((row) => row.map(readLegacyXlsCell));
+  } catch (error) {
+    if (error instanceof SettlementRequestError) throw error;
+    throw new SettlementRequestError("unsupported_file", "The file is not a readable legacy Excel workbook.", 400);
+  }
+}
+
+function readLegacyXlsCell(cell: LegacyXlsCell): SheetCell {
+  if (cell === null || typeof cell === "string" || typeof cell === "number" || typeof cell === "boolean") {
+    return cell;
+  }
+  if (cell instanceof Date) {
+    const iso = cell.toISOString();
+    return iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : `${iso.slice(0, 10)} ${iso.slice(11, 19)}`;
+  }
+  return String(cell);
 }
 
 function unzipWorkbook(bytes: Uint8Array): Record<string, Uint8Array> {

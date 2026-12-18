@@ -5,11 +5,15 @@ import { createCloakStoreBrowserSessions, createSheinStoreAdapter } from "./stor
 import { storeServiceDefinition } from "./definition.js";
 import { createZiniaoStoreAdapter } from "./ziniao-browser.js";
 import { createUploadCoordinator } from "./upload-coordinator.js";
+import { createSheinOpenApiClient, createSheinOpenApiConfigFromEnv } from "./shein-openapi.js";
 
 const token = process.env.STORE_SERVICE_TOKEN;
 if (!token) throw new Error("STORE_SERVICE_TOKEN is required.");
 
-const service = createStoreService({
+const sheinOpenApiConfig = createSheinOpenApiConfigFromEnv();
+const sheinOpenApi = sheinOpenApiConfig ? createSheinOpenApiClient(sheinOpenApiConfig) : undefined;
+
+const service = await createStoreService({
   dataDir: resolve(process.env.STORE_DATA_DIR ?? "../../data/store-service"),
   token,
   adapters: { "shein-us-marketplace": createSheinStoreAdapter(createCloakStoreBrowserSessions()) },
@@ -19,6 +23,7 @@ const service = createStoreService({
       uploads: createUploadCoordinator(),
     }) },
   },
+  ...(sheinOpenApi ? { sheinOpenApi } : {}),
 });
 
 await runHttpServiceProcess(storeServiceDefinition.serviceName, service, {

@@ -26,8 +26,12 @@ npm install
 - 选品 API 与 worker：4103
 - 店铺 API：4104
 - 结算 API：4105
+- 平台维护 API：4106
+- 采购物流 API：4107
 
 用 `npm run dev` 前台运行时，停止系统在对应终端按 `Ctrl+C`。
+
+结算服务每天只在北京时间 03:00 这一分钟为已连接的 SHEIN 店铺启动一次官方订单与售后退货同步，首次回溯 90 天。错过该时段会等下一天，登录恢复后也按此时间执行。“订单收益 → 官方订单”可随时逐店立即同步。`SETTLEMENT_SYNC_POLL_INTERVAL_MS` 控制检查频率，默认及最大间隔为 30000 毫秒，设为 0 可关闭周期检查。
 
 采集服务固定使用 `data/collection-service-v2`。这个目录保存当前采集商品、原图、SKU 图和详情图；不要改回旧的 `data/collection-service`，也不要手动删除该目录。
 
@@ -41,7 +45,7 @@ npm install
 
 ## PostgreSQL 数据库
 
-应用在宿主机直接运行，`compose.yaml` 只提供一个本地 PostgreSQL 18 实例。五个服务各用一个逻辑数据库（`collection`、`selection`、`publishing`、`store`、`settlement`），数据保存在 named volume `postgres-data`；采集媒体和浏览器 profile 仍在宿主机 `data/`。
+应用在宿主机直接运行，`compose.yaml` 只提供一个本地 PostgreSQL 18 实例。七个服务各用一个逻辑数据库（`collection`、`selection`、`publishing`、`store`、`settlement`、`maintenance`、`logistics`），数据保存在 named volume `postgres-data`；采集媒体和浏览器 profile 仍在宿主机 `data/`。
 
 数据库只监听 `127.0.0.1:${POSTGRES_PORT:-5432}`。默认连接串为 `postgresql://commerce:commerce@127.0.0.1:5432/<数据库名>`，需要时用 `.env` 里的 `*_DATABASE_URL` 覆盖。
 
@@ -62,7 +66,7 @@ docker compose stop postgres
 docker compose down
 ```
 
-不要执行 `docker compose down -v`，它会删除 `postgres-data`。数据库不可用时应先恢复数据库，再执行 `npm run dev`，否则五个服务都会因连接失败而退出。
+不要执行 `docker compose down -v`，它会删除 `postgres-data`。数据库不可用时应先恢复数据库，再执行 `npm run dev`，否则七个服务都会因连接失败而退出。
 
 ### 数据备份
 
@@ -73,7 +77,7 @@ docker compose exec -T postgres pg_dumpall -U commerce > ../e-commerce-assistant
 tar -czf ../e-commerce-assistant-data-backup.tar.gz data
 ```
 
-SQL 备份包含五个服务数据库；目录备份包含采集媒体和浏览器 profile，可能较大。确认两个备份都可读取后再开始更新。
+SQL 备份包含七个服务数据库；目录备份包含采集媒体和浏览器 profile，可能较大。确认两个备份都可读取后再开始更新。
 
 ### 数据库迁移
 
@@ -85,6 +89,8 @@ npm run migrate:selection
 npm run migrate:publishing
 npm run migrate:store
 npm run migrate:settlement
+npm run migrate:maintenance
+npm run migrate:logistics
 ```
 
 首次从 SQLite 切换到 PostgreSQL 时执行一次 `npm run migrate:sqlite-to-postgres`。该命令拒绝向非空业务表合并数据，不要重复执行；原 `.sqlite` 文件不会被删除。迁移完成后重新执行 `npm run dev`。
@@ -102,7 +108,7 @@ docker compose config
 常见情况：
 
 - `address already in use`：宿主机 `5432` 已被占用，改用 `POSTGRES_PORT=5433 docker compose up -d postgres`，并同步更新 `.env` 里的 `*_DATABASE_URL`。
-- 五个服务启动即退出并报连接错误：确认 `docker compose ps` 显示 postgres 为 healthy。
+- 七个服务启动即退出并报连接错误：确认 `docker compose ps` 显示 postgres 为 healthy。
 - 数据库容器反复重启：执行 `docker compose logs --tail=200 postgres`，从第一条错误开始排查。
 - 紫鸟设置不可选：确认紫鸟/ZClaw 客户端已登录、Bridge 已启动，并执行 `ziniao-cli store list`；如 CLI 不在 `PATH`，设置 `ZINIAO_CLI_PATH` 后重启。
 - 磁盘持续增长：使用 `docker system df` 检查 `postgres-data`，并确认 `data/` 中的媒体确实仍需保留；不要直接删除 PostgreSQL volume 或浏览器 profile 文件。
@@ -112,7 +118,7 @@ docker compose config
 本地开发时可检查各端口是否监听：
 
 ```bash
-for port in 3000 4101 4102 4103 4104 4105; do
+for port in 3000 4101 4102 4103 4104 4105 4106 4107; do
   lsof -nP -iTCP:$port -sTCP:LISTEN
 done
 ```
@@ -140,6 +146,8 @@ npm run migrate:selection
 npm run migrate:publishing
 npm run migrate:store
 npm run migrate:settlement
+npm run migrate:maintenance
+npm run migrate:logistics
 ```
 
 迁移前先停止系统；迁移完成后再执行 `npm run dev`。

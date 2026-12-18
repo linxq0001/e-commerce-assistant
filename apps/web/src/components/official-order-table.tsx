@@ -3,9 +3,11 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { money, profitNode, shortProductName, specSummary, usd } from "@/components/order-profit-format";
 import { OrderProductThumbnail, type OrderProfitImage } from "@/components/order-product-thumbnail";
+import { SegmentedControl } from "@/components/ui/segmented-control";
 import type { OfficialOrderRow } from "@/lib/order-profit-types";
 
-const pageSize = 20;
+const defaultPageSize = 20;
+const pageSizeOptions = [20, 50, 100];
 type ReceiptFilter = "all" | "received" | "pending";
 type SortOrder = "newest" | "oldest";
 /**
@@ -14,15 +16,17 @@ type SortOrder = "newest" | "oldest";
  */
 export type OrderTableVariant = "official" | "forwarder";
 
-export function OfficialOrderTable({ rows, images = [], variant = "official" }: {
+export function OfficialOrderTable({ rows, images = [], variant = "official", pricingUnavailable = false }: {
   rows: OfficialOrderRow[];
   images?: OrderProfitImage[];
   variant?: OrderTableVariant;
+  pricingUnavailable?: boolean;
 }) {
   const forwarder = variant === "forwarder";
   const [query, setQuery] = useState("");
   const [receipt, setReceipt] = useState<ReceiptFilter>(forwarder ? "received" : "all");
   const [order, setOrder] = useState<SortOrder>(forwarder ? "oldest" : "newest");
+  const [pageSize, setPageSize] = useState(defaultPageSize);
   const [page, setPage] = useState(1);
   const [openKey, setOpenKey] = useState("");
 
@@ -34,7 +38,7 @@ export function OfficialOrderTable({ rows, images = [], variant = "official" }: 
       if (receipt === "received" && !row.received) return false;
       if (receipt === "pending" && row.received) return false;
       if (!keyword) return true;
-      return [row.orderNumber, row.productCode, row.productName, row.spec, row.trackingNumber]
+      return [row.storeName, row.forwarderName, row.orderNumber, row.productCode, row.productName, row.spec, row.trackingNumber]
         .some((field) => field.toLowerCase().includes(keyword));
     });
     // 官方订单视角的基准序是服务返回的下单时间倒序，货代视角自己按收货日升序排。
@@ -52,7 +56,7 @@ export function OfficialOrderTable({ rows, images = [], variant = "official" }: 
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
   const currentPage = Math.min(page, pageCount);
   const visible = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
-  const receivedCount = rows.filter((row) => row.received).length;
+  const receivedCount = filtered.filter((row) => row.received).length;
 
   return (
     <div className="flex flex-col gap-3">
@@ -61,7 +65,7 @@ export function OfficialOrderTable({ rows, images = [], variant = "official" }: 
           type="search"
           value={query}
           onChange={(event) => { setQuery(event.target.value); setPage(1); }}
-          placeholder="搜索订单号、货号、商品或运单号"
+          placeholder="搜索店铺、货代、订单号、货号、商品或运单号"
           aria-label="搜索官方订单"
           className="min-h-10 w-full max-w-sm rounded-md border border-stone-300 bg-white px-3 text-sm"
         />
@@ -84,44 +88,61 @@ export function OfficialOrderTable({ rows, images = [], variant = "official" }: 
             <>共 <span className="font-medium tabular-nums">{filtered.length}</span> 件</>
           ) : (
             <>
-              共 <span className="font-medium tabular-nums">{filtered.length}</span> 单，已签收
-              <span className="mx-1 font-medium tabular-nums text-emerald-800">{receivedCount}</span>单
+              共 <span className="font-medium tabular-nums">{filtered.length}</span> 行，已签收
+              <span className="mx-1 font-medium tabular-nums text-emerald-800">{receivedCount}</span>行
             </>
           )}
         </p>
       </div>
 
-      <div className="overflow-x-auto rounded-md border border-stone-300 bg-white/70">
-        <table className="w-full border-collapse text-xs">
-          <thead className="bg-stone-100 text-left text-stone-600">
+      <div className="overflow-x-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)] xl:overflow-x-hidden">
+        <table className="w-full min-w-[1140px] border-collapse text-sm xl:min-w-0 xl:table-fixed">
+          <colgroup>
+            <col style={{ width: "5%" }} />
+            <col style={{ width: "8.5%" }} />
+            <col style={{ width: "6%" }} />
+            <col style={{ width: "8.5%" }} />
+            <col style={{ width: "17%" }} />
+            <col style={{ width: "8%" }} />
+            <col style={{ width: "10%" }} />
+            <col style={{ width: "10%" }} />
+            <col style={{ width: "5.75%" }} />
+            <col style={{ width: "5.75%" }} />
+            <col style={{ width: "5.75%" }} />
+            <col style={{ width: "5.75%" }} />
+            <col style={{ width: "4%" }} />
+          </colgroup>
+          <thead className="bg-[var(--bg-table-head)] text-left text-[var(--text-primary)]">
             <tr>
-              <th className="w-14 border-b border-stone-300 px-2 py-2">
+              <th className="border-b border-stone-300 px-1.5 py-2">
                 <span className="sr-only">商品图</span>
               </th>
-              <th className="whitespace-nowrap border-b border-stone-300 px-3 py-2 font-medium">订单号</th>
-              <th className="whitespace-nowrap border-b border-stone-300 px-3 py-2 font-medium">{forwarder ? "收货日" : "订单时间"}</th>
-              <th className="whitespace-nowrap border-b border-stone-300 px-3 py-2 font-medium">商品</th>
-              <th className="whitespace-nowrap border-b border-stone-300 px-3 py-2 font-medium">货号</th>
-              <th className="whitespace-nowrap border-b border-stone-300 px-3 py-2 font-medium">运单号</th>
-              {forwarder ? null : (
-                <th className="whitespace-nowrap border-b border-stone-300 px-3 py-2 font-medium">货代签收</th>
-              )}
-              <th className="whitespace-nowrap border-b border-stone-300 px-3 py-2 text-right font-medium">结算收入</th>
-              <th className="whitespace-nowrap border-b border-stone-300 px-3 py-2 text-right font-medium">货代支出</th>
-              <th className="whitespace-nowrap border-b border-stone-300 px-3 py-2 text-right font-medium">商品成本</th>
-              <th className="whitespace-nowrap border-b border-stone-300 px-3 py-2 text-right font-medium">收益</th>
-              <th className="border-b border-stone-300 px-2 py-2" />
+              <th className="truncate border-b border-stone-300 px-2 py-2 font-medium">订单号</th>
+              <th className="truncate border-b border-stone-300 px-2 py-2 font-medium">店铺</th>
+              <th className="truncate border-b border-stone-300 px-2 py-2 font-medium">{forwarder ? "收货日" : "订单时间"}</th>
+              <th className="truncate border-b border-stone-300 px-2 py-2 font-medium">商品</th>
+              <th className="truncate border-b border-stone-300 px-2 py-2 font-medium">货号</th>
+              <th className="truncate border-b border-stone-300 px-2 py-2 font-medium">运单号</th>
+              <th className="truncate border-b border-stone-300 px-2 py-2 font-medium">
+                {forwarder ? "货代" : "货代签收"}
+              </th>
+              <th className="truncate border-b border-stone-300 px-1.5 py-2 text-right font-medium">结算收入</th>
+              <th className="truncate border-b border-stone-300 px-1.5 py-2 text-right font-medium">货代支出</th>
+              <th className="truncate border-b border-stone-300 px-1.5 py-2 text-right font-medium">商品成本</th>
+              <th className="truncate border-b border-stone-300 px-1.5 py-2 text-right font-medium">收益</th>
+              <th className="border-b border-stone-300 px-1 py-2" />
             </tr>
           </thead>
           <tbody>
             {visible.map((row) => {
-              const key = `${row.orderNumber}|${row.spec}|${row.officialRow}`;
+              const key = `${row.storeId}|${row.orderNumber}|${row.spec}|${row.officialRow}`;
               return (
                 <RowGroup
                   key={key}
                   row={row}
                   image={row.sourceProductId ? imageBySourceId.get(row.sourceProductId) : undefined}
                   forwarder={forwarder}
+                  pricingUnavailable={pricingUnavailable}
                   open={openKey === key}
                   onToggle={() => setOpenKey(openKey === key ? "" : key)}
                 />
@@ -131,15 +152,31 @@ export function OfficialOrderTable({ rows, images = [], variant = "official" }: 
         </table>
         {visible.length === 0 ? (
           <p className="px-4 py-6 text-sm text-stone-500">
-            {rows.length === 0 ? "还没有导入官方订单。" : "没有匹配的订单。"}
+            {rows.length === 0 ? "还没有官方订单，可等待店铺自动同步或前往导入文件。" : "没有匹配的订单。"}
           </p>
         ) : null}
       </div>
 
-      {pageCount > 1 ? (
-        <nav aria-label="官方订单分页" className="flex items-center justify-between gap-3 text-xs">
+      {filtered.length > 0 ? (
+        <nav aria-label="官方订单分页" className="flex flex-wrap items-center justify-between gap-3 text-xs">
           <button type="button" disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)} className="min-h-9 rounded-md border border-stone-300 bg-white px-3 disabled:opacity-40">上一页</button>
-          <span className="text-stone-600">第 <span className="tabular-nums">{currentPage}</span> / <span className="tabular-nums">{pageCount}</span> 页</span>
+          <div className="flex flex-wrap items-center justify-center gap-4">
+            <label className="flex items-center gap-2 text-stone-600">
+              每页显示
+              <select
+                aria-label="每页显示"
+                value={pageSize}
+                onChange={(event) => {
+                  setPageSize(Number(event.currentTarget.value));
+                  setPage(1);
+                }}
+                className="h-9 rounded-md border border-stone-300 bg-white px-2 font-medium text-stone-700"
+              >
+                {pageSizeOptions.map((size) => <option key={size} value={size}>{size} 条 / 页</option>)}
+              </select>
+            </label>
+            <span className="text-stone-600">第 <span className="tabular-nums">{currentPage}</span> / <span className="tabular-nums">{pageCount}</span> 页</span>
+          </div>
           <button type="button" disabled={currentPage === pageCount} onClick={() => setPage(currentPage + 1)} className="min-h-9 rounded-md border border-stone-300 bg-white px-3 disabled:opacity-40">下一页</button>
         </nav>
       ) : null}
@@ -157,71 +194,64 @@ function Segmented<T extends string>({
 }) {
   return (
     <div className="inline-flex items-center gap-2">
-      <span className="text-xs text-stone-500">{label}</span>
-      <div role="group" aria-label={label} className="inline-flex overflow-hidden rounded-md border border-stone-300">
-        {options.map(([key, text]) => (
-          <button
-            key={key}
-            type="button"
-            aria-pressed={value === key}
-            onClick={() => onChange(key)}
-            className={`min-h-10 px-3 text-sm ${value === key ? "bg-stone-900 text-stone-50" : "bg-white text-stone-700 hover:bg-stone-100"}`}
-          >
-            {text}
-          </button>
-        ))}
-      </div>
+      <span className="text-[13px] font-medium text-[var(--text-secondary)]">{label}</span>
+      <SegmentedControl ariaLabel={label} value={value} onChange={onChange} options={options} />
     </div>
   );
 }
 
-function RowGroup({ row, image, forwarder, open, onToggle }: {
+function RowGroup({ row, image, forwarder, pricingUnavailable, open, onToggle }: {
   row: OfficialOrderRow;
   image?: OrderProfitImage | undefined;
   forwarder: boolean;
+  pricingUnavailable: boolean;
   open: boolean;
   onToggle: () => void;
 }) {
+  const missingPrice = pricingUnavailable ? "暂不可用" : "缺选品记录";
   return (
     <>
       <tr className="border-b border-stone-200 align-top hover:bg-stone-50">
-        <td className="px-2 py-2">
+        <td className="overflow-hidden px-1.5 py-2">
           <OrderProductThumbnail image={image} selectionId={row.selectionId} />
         </td>
-        <td className="whitespace-nowrap px-3 py-2 font-medium">{row.orderNumber}</td>
-        <td className="whitespace-nowrap px-3 py-2 tabular-nums text-stone-600">
+        <td className="truncate px-2 py-2 font-medium" title={row.orderNumber}>{row.orderNumber}</td>
+        <td className="truncate px-2 py-2 text-stone-600" title={row.storeName}>{row.storeName}</td>
+        <td className="truncate px-2 py-2 tabular-nums text-stone-600" title={forwarder ? row.receivedLabel || row.receivedOn : row.orderCreatedAt || "—"}>
           {forwarder ? row.receivedLabel || row.receivedOn : row.orderCreatedAt || "—"}
         </td>
-        <td className="min-w-[240px] px-3 py-2">
+        <td className="overflow-hidden px-2 py-2">
           <div className="min-w-0">
-            <span className="block max-w-[320px] truncate" title={row.productName}>
+            <span className="block truncate" title={row.productName}>
               {shortProductName(row.productName, row.productCode)}
             </span>
-            <span className="mt-0.5 block text-[11px] text-stone-500">{specSummary(row.spec, row.size)}</span>
+            <span className="mt-0.5 block truncate text-xs text-[var(--text-muted)]" title={specSummary(row.spec, row.size)}>{specSummary(row.spec, row.size)}</span>
           </div>
         </td>
-        <td className="whitespace-nowrap px-3 py-2 tabular-nums text-stone-600">{row.productCode}</td>
-        <td className="whitespace-nowrap px-3 py-2 tabular-nums text-stone-600">{row.trackingNumber || "—"}</td>
-        {forwarder ? null : (
-          <td className="whitespace-nowrap px-3 py-2">
+        <td className="truncate px-2 py-2 tabular-nums text-stone-600" title={row.productCode}>{row.productCode}</td>
+        <td className="truncate px-2 py-2 tabular-nums text-stone-600" title={row.trackingNumber || "—"}>{row.trackingNumber || "—"}</td>
+        {forwarder ? (
+          <td className="truncate px-2 py-2" title={row.forwarderName || "—"}>{row.forwarderName || "—"}</td>
+        ) : (
+          <td className="overflow-hidden px-2 py-2">
             {row.received ? (
-              <span className="inline-flex items-center rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
-                已签收 {row.receivedLabel}
+              <span className="block truncate rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-800" title={`${row.forwarderName} · 已签收 ${row.receivedLabel}`}>
+                {row.forwarderName} · 已签收 {row.receivedLabel}
               </span>
             ) : (
-              <span className="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+              <span className="block truncate rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800">
                 {row.pendingReason === "not_shipped" ? "未下单" : "已出单未收"}
               </span>
             )}
           </td>
         )}
-        <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">{row.received && row.incomeCny !== null ? money(row.incomeCny) : "—"}</td>
-        <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">{row.received && row.forwarderCostCny !== null ? money(row.forwarderCostCny) : "—"}</td>
-        <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">
-          {!row.received ? "—" : row.totalCostCny === null ? <span className="text-amber-700">缺选品记录</span> : money(row.totalCostCny)}
+        <td className="truncate px-1.5 py-2 text-right tabular-nums">{row.received && row.incomeCny !== null ? money(row.incomeCny) : "—"}</td>
+        <td className="truncate px-1.5 py-2 text-right tabular-nums">{row.received && row.forwarderCostCny !== null ? money(row.forwarderCostCny) : "—"}</td>
+        <td className="truncate px-1.5 py-2 text-right tabular-nums">
+          {!row.received ? "—" : row.totalCostCny === null ? <span className="text-amber-700">{missingPrice}</span> : money(row.totalCostCny)}
         </td>
-        <td className="whitespace-nowrap px-3 py-2 text-right font-medium tabular-nums">{row.received ? profitNode(row.profitCny) : "—"}</td>
-        <td className="px-2 py-2 text-center">
+        <td className="truncate px-1.5 py-2 text-right font-medium tabular-nums">{row.received ? profitNode(row.profitCny) : "—"}</td>
+        <td className="px-1 py-2 text-center">
           <button
             type="button"
             aria-expanded={open}
@@ -235,14 +265,16 @@ function RowGroup({ row, image, forwarder, open, onToggle }: {
       </tr>
       {open ? (
         <tr className="border-b border-stone-200 bg-stone-50/80">
-          <td colSpan={12} className="px-3 py-3">
+          <td colSpan={13} className="px-3 py-3">
             <div className="grid gap-4 lg:grid-cols-3">
               <DetailGroup title="货代支出">
                 {row.received ? (
                   <>
+                    <Detail label="货代" value={row.forwarderName} />
                     <Detail label="国际物流费" value={money(row.intlFreightCny ?? 0)} />
                     {(row.lastMileCny ?? 0) > 0 ? <Detail label="尾程面单" value={money(row.lastMileCny ?? 0)} /> : null}
-                    <Detail label="国内代打包" value={money(row.packingCny ?? 0)} />
+                    {(row.operationFeeCny ?? 0) > 0 ? <Detail label="操作费" value={money(row.operationFeeCny ?? 0)} /> : null}
+                    <Detail label="打包费" value={money(row.packingCny ?? 0)} />
                     <Detail label="小计" value={money(row.forwarderCostCny ?? 0)} strong />
                   </>
                 ) : (
@@ -252,7 +284,7 @@ function RowGroup({ row, image, forwarder, open, onToggle }: {
               <DetailGroup title={row.received ? "其他成本" : "订单"}>
                 {row.received ? (
                   <>
-                    <Detail label="采购价" value={row.supplierPriceCny === null ? "缺选品记录" : money(row.supplierPriceCny)} />
+                    <Detail label="采购价" value={row.supplierPriceCny === null ? missingPrice : money(row.supplierPriceCny)} />
                     <Detail label="国内运费" value={row.shippingCostCny === null ? "—" : money(row.shippingCostCny)} />
                     <Detail
                       label={`尾程运费${lastMileFreightSuffix(row.lastMileFreightSource)}`}
@@ -268,6 +300,7 @@ function RowGroup({ row, image, forwarder, open, onToggle }: {
                 )}
               </DetailGroup>
               <DetailGroup title="订单" columns={2}>
+                <Detail label="目标店铺" value={row.storeName} />
                 <Detail label="官方订单号" value={row.orderNumber} />
                 <Detail label="下单时间" value={row.orderCreatedAt || "—"} />
                 {row.received ? (
@@ -294,7 +327,7 @@ function RowGroup({ row, image, forwarder, open, onToggle }: {
                 收益 = 结算收入 {money(row.incomeCny ?? 0)} − 货代支出 {money(row.forwarderCostCny ?? 0)}
                 {row.totalCostCny === null ? " − 商品成本" : ` − 商品成本 ${money(row.totalCostCny)}`}
                 {" − "}尾程运费 {money(row.lastMileFreightCny ?? 0)}
-                {row.profitCny === null ? "（缺选品记录，收益留空）" : ` = ${money(row.profitCny)}`}
+                {row.profitCny === null ? `（${missingPrice}，收益留空）` : ` = ${money(row.profitCny)}`}
               </p>
             ) : null}
           </td>

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
 import { PublishingRequestError } from "./target-store.js";
 import { hashJson } from "./json-hash.js";
 import {
@@ -25,19 +25,20 @@ interface ClaimTarget {
 const defaultSkuPrice = "99";
 const defaultSkuInventory = 0;
 
-export function listPlacementTasks(database: DatabaseSync, limit = 100) {
-  return database.prepare(`
-    SELECT task.task_id AS taskId, task.source_product_id AS sourceProductId,
-      task.store_id AS storeId, task.category_id AS categoryId, task.status,
-      draft.draft_id AS draftId, task.created_at AS createdAt
+export async function listPlacementTasks(database: AsyncServiceDatabase, limit = 100) {
+  const orderColumn = "ctid";
+  return database.query(`
+    SELECT task.task_id AS "taskId", task.source_product_id AS "sourceProductId",
+      task.store_id AS "storeId", task.category_id AS "categoryId", task.status,
+      draft.draft_id AS "draftId", task.created_at AS "createdAt"
     FROM placement_tasks task
     LEFT JOIN publishing_drafts draft ON draft.task_id = task.task_id
-    ORDER BY task.created_at DESC, task.rowid DESC LIMIT ?
-  `).all(Number.isFinite(limit) ? Math.min(500, Math.max(1, limit)) : 100);
+    ORDER BY task.created_at DESC, task.${orderColumn} DESC LIMIT $1
+  `, [Number.isFinite(limit) ? Math.min(500, Math.max(1, limit)) : 100]);
 }
 
 export async function claimCollectedProducts(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   body: unknown,
   idempotencyKey: string,
   now: Date,
@@ -50,10 +51,10 @@ export async function claimCollectedProducts(
   }
   const parsed = targets.map(parseTarget);
   const requestHash = hashJson(parsed);
-  const replay = database.prepare(`
-    SELECT request_hash AS requestHash, response_json AS responseJson
-    FROM claim_idempotency WHERE idempotency_key = ?
-  `).get(idempotencyKey) as { requestHash: string; responseJson: string } | undefined;
+  const replay = await database.queryOne<{ requestHash: string; responseJson: string }>(`
+    SELECT request_hash AS "requestHash", response_json AS "responseJson"
+    FROM claim_idempotency WHERE idempotency_key = $1
+  `, [idempotencyKey]);
   if (replay) {
     if (replay.requestHash !== requestHash) {
       throw new PublishingRequestError("idempotency_key_reused", "The idempotency key was reused.", 409);
@@ -76,45 +77,71 @@ export async function claimCollectedProducts(
     }
   }));
   const createdDirectories: string[] = [];
-  database.exec("BEGIN IMMEDIATE;");
+  const orderColumn = "ctid";
   try {
-    const items = parsed.map((target, index) => {
-      const productError = productErrors.get(target.sourceProductId);
-      if (productError) {
-        return {
-          ok: false as const,
-          sourceProductId: target.sourceProductId,
-          storeId: target.storeId,
-          code: productError.code,
-          detail: productError.message,
-        };
+    return await database.transaction(async (tx) => {
+      // The remote product read above can overlap another request with the same key.
+      const concurrentReplay = await tx.queryOne<{ requestHash: string; responseJson: string }>(`
+        SELECT request_hash AS "requestHash", response_json AS "responseJson"
+        FROM claim_idempotency WHERE idempotency_key = $1
+      `, [idempotencyKey]);
+      if (concurrentReplay) {
+        if (concurrentReplay.requestHash !== requestHash) {
+          throw new PublishingRequestError("idempotency_key_reused", "The idempotency key was reused.", 409);
+        }
+        return { ...JSON.parse(concurrentReplay.responseJson), idempotent: true };
       }
-      return claimTarget(
-        database,
-        target,
-        products.get(target.sourceProductId)!,
-        index,
-        now,
-        dataDir,
-        createdDirectories,
-      );
+      const items = [];
+      for (let index = 0; index < parsed.length; index += 1) {
+        const target = parsed[index]!;
+        const productError = productErrors.get(target.sourceProductId);
+        if (productError) {
+          items.push({
+            ok: false as const,
+            sourceProductId: target.sourceProductId,
+            storeId: target.storeId,
+            code: productError.code,
+            detail: productError.message,
+          });
+          continue;
+        }
+        items.push(await claimTarget(
+          tx,
+          orderColumn,
+          target,
+          products.get(target.sourceProductId)!,
+          index,
+          now,
+          dataDir,
+          createdDirectories,
+        ));
+      }
+      const response = { items };
+      await tx.execute(`
+        INSERT INTO claim_idempotency (idempotency_key, request_hash, response_json)
+        VALUES ($1, $2, $3)
+      `, [idempotencyKey, requestHash, JSON.stringify(response)]);
+      return { ...response, idempotent: false };
     });
-    const response = { items };
-    database.prepare(`
-      INSERT INTO claim_idempotency (idempotency_key, request_hash, response_json)
-      VALUES (?, ?, ?)
-    `).run(idempotencyKey, requestHash, JSON.stringify(response));
-    database.exec("COMMIT;");
-    return { ...response, idempotent: false };
   } catch (error) {
-    database.exec("ROLLBACK;");
     cleanupDirectories(createdDirectories);
+    const concurrentReplay = await database.queryOne<{ requestHash: string; responseJson: string }>(`
+      SELECT request_hash AS "requestHash", response_json AS "responseJson"
+      FROM claim_idempotency WHERE idempotency_key = $1
+    `, [idempotencyKey]);
+    if (concurrentReplay) {
+      if (concurrentReplay.requestHash !== requestHash) {
+        throw new PublishingRequestError("idempotency_key_reused", "The idempotency key was reused.", 409);
+      }
+      return { ...JSON.parse(concurrentReplay.responseJson), idempotent: true };
+    }
     throw error;
   }
 }
 
-function claimTarget(
-  database: DatabaseSync,
+async function claimTarget(
+  tx: AsyncDatabaseQueryable,
+  orderColumn: string,
   target: ClaimTarget,
   product: CollectedProduct,
   index: number,
@@ -124,16 +151,16 @@ function claimTarget(
 ) {
   const savepoint = `claim_target_${index}`;
   const targetDirectories: string[] = [];
-  database.exec(`SAVEPOINT ${savepoint};`);
+  await tx.exec(`SAVEPOINT ${savepoint};`);
   try {
-    const result = claimOne(
-      database, target, product, now, dataDir, targetDirectories,
+    const result = await claimOne(
+      tx, orderColumn, target, product, now, dataDir, targetDirectories,
     );
-    database.exec(`RELEASE ${savepoint};`);
+    await tx.exec(`RELEASE SAVEPOINT ${savepoint};`);
     createdDirectories.push(...targetDirectories);
     return { ok: true as const, ...result };
   } catch (error) {
-    database.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint};`);
+    await tx.exec(`ROLLBACK TO SAVEPOINT ${savepoint}; RELEASE SAVEPOINT ${savepoint};`);
     cleanupDirectories(targetDirectories);
     if (!(error instanceof PublishingRequestError)) throw error;
     return {
@@ -147,7 +174,7 @@ function claimTarget(
 }
 
 export async function confirmPlacementTaskCategory(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   taskId: string,
   body: unknown,
   now: Date,
@@ -158,96 +185,94 @@ export async function confirmPlacementTaskCategory(
   if (typeof categoryId !== "string" || !categoryId) {
     throw new PublishingRequestError("invalid_request", "Category ID is required.", 400);
   }
-  const task = database.prepare(
-    "SELECT source_product_id AS sourceProductId FROM placement_tasks WHERE task_id = ?",
-  ).get(taskId) as { sourceProductId: string } | undefined;
+  const task = await database.queryOne<{ sourceProductId: string }>(
+    "SELECT source_product_id AS \"sourceProductId\" FROM placement_tasks WHERE task_id = $1",
+    [taskId],
+  );
   if (!task) throw new PublishingRequestError("not_found", "The placement task does not exist.", 404);
   const product = await readCollectedProduct(collectionService, task.sourceProductId);
   const createdDirectories: string[] = [];
-  database.exec("BEGIN IMMEDIATE;");
+  const orderColumn = "ctid";
   try {
-    const result = completePlacementTask(
-      database, taskId, categoryId, now, dataDir,
+    return await database.transaction((tx) => completePlacementTask(
+      tx, orderColumn, taskId, categoryId, now, dataDir,
       createdDirectories, product,
-    );
-    database.exec("COMMIT;");
-    return result;
+    ));
   } catch (error) {
-    database.exec("ROLLBACK;");
     cleanupDirectories(createdDirectories);
     throw error;
   }
 }
 
-function claimOne(
-  database: DatabaseSync,
+async function claimOne(
+  database: AsyncDatabaseQueryable,
+  orderColumn: string,
   target: ClaimTarget,
   product: CollectedProduct,
   now: Date,
   dataDir: string,
   createdDirectories: string[],
 ) {
-  const existing = database.prepare(`
-    SELECT t.task_id AS taskId, t.status, d.draft_id AS draftId
+  const existing = await database.queryOne<{ taskId: string; status: string; draftId: string | null }>(`
+    SELECT t.task_id AS "taskId", t.status, d.draft_id AS "draftId"
     FROM placement_tasks t LEFT JOIN publishing_drafts d ON d.task_id = t.task_id
-    WHERE t.source_product_id = ? AND t.store_id = ?
-  `).get(target.sourceProductId, target.storeId) as
-    | { taskId: string; status: string; draftId: string | null }
-    | undefined;
+    WHERE t.source_product_id = $1 AND t.store_id = $2
+  `, [target.sourceProductId, target.storeId]);
   if (existing) {
     const reusedCategory = target.categoryId
       ? undefined
-      : reusableCategory(database, product.standardCategoryId, target.storeId);
+      : await reusableCategory(database, product.standardCategoryId, target.storeId);
     const categoryId = target.categoryId ?? reusedCategory;
     if (!existing.draftId && categoryId) {
       return {
-        ...completePlacementTask(
-          database, existing.taskId, categoryId, now,
+        ...(await completePlacementTask(
+          database, orderColumn, existing.taskId, categoryId, now,
           dataDir, createdDirectories, product,
-        ),
+        )),
         categoryReused: Boolean(reusedCategory),
         existing: true,
       };
     }
     return { ...existing, sourceProductId: target.sourceProductId, existing: true };
   }
-  const store = database.prepare(`
-    SELECT connection_status AS connectionStatus FROM target_stores WHERE store_id = ?
-  `).get(target.storeId) as { connectionStatus: string } | undefined;
+  const store = await database.queryOne<{ connectionStatus: string }>(`
+    SELECT connection_status AS "connectionStatus" FROM target_stores WHERE store_id = $1
+  `, [target.storeId]);
   if (!store) throw new PublishingRequestError("not_found", "The target store does not exist.", 404);
   const reusedCategory = target.categoryId
     ? undefined
-    : reusableCategory(database, product.standardCategoryId, target.storeId);
+    : await reusableCategory(database, product.standardCategoryId, target.storeId);
   const categoryId = target.categoryId ?? reusedCategory;
   const taskId = randomUUID();
   if (store.connectionStatus !== "connected") {
-    database.prepare(`
+    await database.execute(`
       INSERT INTO placement_tasks (
         task_id, source_product_id, store_id, category_id, status, created_at
-      ) VALUES (?, ?, ?, ?, 'awaiting_connection', ?)
-    `).run(taskId, target.sourceProductId, target.storeId, categoryId ?? null, now.toISOString());
+      ) VALUES ($1, $2, $3, $4, 'awaiting_connection', $5)
+    `, [taskId, target.sourceProductId, target.storeId, categoryId ?? null, now.toISOString()]);
     return { taskId, sourceProductId: target.sourceProductId, status: "awaiting_connection", draftId: null, existing: false };
   }
-  database.prepare(`
+  await database.execute(`
     INSERT INTO placement_tasks (
       task_id, source_product_id, store_id, category_id, status, created_at
-    ) VALUES (?, ?, ?, ?, 'awaiting_category', ?)
-  `).run(taskId, target.sourceProductId, target.storeId, categoryId ?? null, now.toISOString());
+    ) VALUES ($1, $2, $3, $4, 'awaiting_category', $5)
+  `, [taskId, target.sourceProductId, target.storeId, categoryId ?? null, now.toISOString()]);
   if (!categoryId) {
     return { taskId, sourceProductId: target.sourceProductId, status: "awaiting_category", draftId: null, existing: false };
   }
   return {
-    ...completePlacementTask(
-      database, taskId, categoryId, now, dataDir,
+    ...(await completePlacementTask(
+      database, orderColumn, taskId, categoryId, now, dataDir,
       createdDirectories, product,
-    ),
+    )),
     categoryReused: Boolean(reusedCategory),
     existing: false,
   };
 }
 
-function completePlacementTask(
-  database: DatabaseSync,
+async function completePlacementTask(
+  database: AsyncDatabaseQueryable,
+  orderColumn: string,
   taskId: string,
   categoryId: string,
   now: Date,
@@ -255,25 +280,25 @@ function completePlacementTask(
   createdDirectories: string[],
   product: CollectedProduct,
 ) {
-  const task = database.prepare(`
-    SELECT t.source_product_id AS sourceProductId, t.store_id AS storeId,
-      s.connection_status AS connectionStatus, s.defaults_json AS defaultsJson,
-      d.draft_id AS draftId
+  const task = await database.queryOne<PlacementTaskContext>(`
+    SELECT t.source_product_id AS "sourceProductId", t.store_id AS "storeId",
+      s.connection_status AS "connectionStatus", s.defaults_json AS "defaultsJson",
+      d.draft_id AS "draftId"
     FROM placement_tasks t
     JOIN target_stores s ON s.store_id = t.store_id
     LEFT JOIN publishing_drafts d ON d.task_id = t.task_id
-    WHERE t.task_id = ?
-  `).get(taskId) as PlacementTaskContext | undefined;
+    WHERE t.task_id = $1
+  `, [taskId]);
   if (!task) throw new PublishingRequestError("not_found", "The placement task does not exist.", 404);
   if (task.draftId) return { taskId, sourceProductId: task.sourceProductId, status: "drafting", draftId: task.draftId };
   if (task.connectionStatus !== "connected") {
     throw new PublishingRequestError("store_connection_required", "Reconnect this store first.", 409);
   }
-  const rule = database.prepare(`
-    SELECT rule_version_id AS ruleVersionId, rules_json AS rulesJson
-    FROM platform_rule_versions WHERE store_id = ? AND category_id = ?
-    ORDER BY fetched_at DESC, rowid DESC LIMIT 1
-  `).get(task.storeId, categoryId) as { ruleVersionId: string; rulesJson: string } | undefined;
+  const rule = await database.queryOne<{ ruleVersionId: string; rulesJson: string }>(`
+    SELECT rule_version_id AS "ruleVersionId", rules_json AS "rulesJson"
+    FROM platform_rule_versions WHERE store_id = $1 AND category_id = $2
+    ORDER BY fetched_at DESC, ${orderColumn} DESC LIMIT 1
+  `, [task.storeId, categoryId]);
   if (!rule) throw new PublishingRequestError("platform_rules_required", "Read current store rules first.", 409);
   const draftId = randomUUID();
   const revisionId = randomUUID();
@@ -328,44 +353,43 @@ function completePlacementTask(
     package: resolvePackage(product),
     media: deriveStoreMedia(product),
   };
-  database.prepare(`
-    UPDATE placement_tasks SET category_id = ?, rule_version_id = ?, status = 'drafting'
-    WHERE task_id = ?
-  `).run(categoryId, rule.ruleVersionId, taskId);
+  await database.execute(`
+    UPDATE placement_tasks SET category_id = $1, rule_version_id = $2, status = 'drafting'
+    WHERE task_id = $3
+  `, [categoryId, rule.ruleVersionId, taskId]);
   if (product.standardCategoryId) {
-    database.prepare(`
+    await database.execute(`
       INSERT INTO store_category_mappings (
         store_id, standard_category_id, category_id, updated_at
-      ) VALUES (?, ?, ?, ?)
+      ) VALUES ($1, $2, $3, $4)
       ON CONFLICT(store_id, standard_category_id) DO UPDATE SET
         category_id = excluded.category_id, updated_at = excluded.updated_at
-    `).run(task.storeId, product.standardCategoryId, categoryId, now.toISOString());
+    `, [task.storeId, product.standardCategoryId, categoryId, now.toISOString()]);
   }
-  database.prepare(`
+  await database.execute(`
     INSERT INTO publishing_drafts (draft_id, task_id, status, current_revision_id, created_at)
-    VALUES (?, ?, 'needs_input', ?, ?)
-  `).run(draftId, taskId, revisionId, now.toISOString());
-  const insertMedia = database.prepare(`
-    INSERT INTO store_media (
-      store_media_id, draft_id, store_id, source_asset_ref,
-      storage_path, width, height, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+    VALUES ($1, $2, 'needs_input', $3, $4)
+  `, [draftId, taskId, revisionId, now.toISOString()]);
   for (const media of content.media) {
-    insertMedia.run(
+    await database.execute(`
+      INSERT INTO store_media (
+        store_media_id, draft_id, store_id, source_asset_ref,
+        storage_path, width, height, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    `, [
       randomUUID(), draftId, task.storeId, media.sourceAssetRef,
       media.assetRef, media.width, media.height, now.toISOString(),
-    );
+    ]);
   }
-  database.prepare(`
+  await database.execute(`
     INSERT INTO draft_revisions (
       revision_id, draft_id, version, rule_version_id,
       content_hash, content_json, created_at
-    ) VALUES (?, ?, 1, ?, ?, ?, ?)
-  `).run(
+    ) VALUES ($1, $2, 1, $3, $4, $5, $6)
+  `, [
     revisionId, draftId, rule.ruleVersionId,
     hashJson(content), JSON.stringify(content), now.toISOString(),
-  );
+  ]);
   return { taskId, sourceProductId: task.sourceProductId, status: "drafting", draftId };
 }
 
@@ -467,30 +491,30 @@ function deriveStoreMedia(product: CollectedProduct) {
     }));
 }
 
-interface PlacementTaskContext {
+type PlacementTaskContext = {
   sourceProductId: string;
   storeId: string;
   connectionStatus: string;
   defaultsJson: string;
   draftId: string | null;
-}
+};
 
-function reusableCategory(
-  database: DatabaseSync,
+async function reusableCategory(
+  database: AsyncDatabaseQueryable,
   standardCategoryId: string | undefined,
   storeId: string,
-): string | undefined {
+): Promise<string | undefined> {
   if (!standardCategoryId) return undefined;
-  const row = database.prepare(`
-    SELECT mapping.category_id AS categoryId
+  const row = await database.queryOne<{ categoryId: string }>(`
+    SELECT mapping.category_id AS "categoryId"
     FROM store_category_mappings mapping
-    WHERE mapping.store_id = ? AND mapping.standard_category_id = ?
+    WHERE mapping.store_id = $1 AND mapping.standard_category_id = $2
       AND EXISTS (
         SELECT 1 FROM platform_rule_versions rules
         WHERE rules.store_id = mapping.store_id
           AND rules.category_id = mapping.category_id
       )
-  `).get(storeId, standardCategoryId) as { categoryId: string } | undefined;
+  `, [storeId, standardCategoryId]);
   return row?.categoryId;
 }
 

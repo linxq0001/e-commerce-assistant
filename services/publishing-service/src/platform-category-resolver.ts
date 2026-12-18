@@ -19,6 +19,14 @@ export interface CategoryResolution {
   evidence: string[];
 }
 
+export interface CategoryResolutionVisualBrief {
+  productPositioning?: string;
+  tags?: string[];
+  silhouetteAndDetails?: string[];
+  wearingOccasions?: string[];
+  misleadingSourceTerms?: string[];
+}
+
 export interface CategoryResolutionEvidence {
   title: string;
   standardCategoryId?: string;
@@ -26,6 +34,10 @@ export interface CategoryResolutionEvidence {
   sourceCategoryPath?: string[];
   sourceAttributeNames?: string[];
   sourceAttributeValues?: string[];
+  /** 商品代表图的本地路径（最多取前 3 张），用于多模态视觉类目判别。 */
+  imagePaths?: string[];
+  /** 草稿已有视觉买手简报时作为高权重辅助证据传入，减少标题堆砌词干扰。 */
+  visualBrief?: CategoryResolutionVisualBrief;
 }
 
 /** 判断发布家族只看类目和标题，不要求调用方提供完整证据。 */
@@ -111,6 +123,38 @@ const subtypeTokens: Record<string, Array<{ from: string[]; to: string[] }>> = {
 };
 const genericLeafTokens = ["女士鞋", "女士服装", "女士", "女式", "女款", "女鞋", "女装",
   "women", "woman", "ladies", "lady", "apparel", "clothing"];
+const excludedAccessoryTokens = /(?:配饰|配件|鞋饰|鞋用品|鞋垫|鞋带|鞋撑|收纳|diy装饰|手套|围巾|帽子)/;
+const excludedWideFitTokens = /(?:加肥宽楦|加肥)/;
+const sportsOrWorkBranchPattern = /(?:运动户外|户外运动|运动凉鞋|硬壳登山|登山靴|徒步|雪地运动|工作安全|工作与功能)/;
+const evidenceSportsOrWorkPattern = /(?:运动|户外|跑步|健身|登山|徒步|滑雪|溯溪|涉水|工装|劳保|安全鞋|防砸|防刺)/;
+
+const evidenceKeywordRules: Array<{
+  evidence: RegExp;
+  category: RegExp;
+  guard?: RegExp;
+  exclusiveGroup?: "shoe-type";
+  bonus: number;
+  label: string;
+}> = [
+  { evidence: /(?:拖鞋|凉拖|居家鞋|居家拖|棉拖|毛毛拖|浴室拖|套趾拖)/, category: /(?:拖鞋)/, exclusiveGroup: "shoe-type", bonus: 6, label: "拖鞋" },
+  { evidence: /(?:居家|室内|毛毛|棉拖|保暖|家居)/, category: /(?:家居拖鞋)/, guard: /(?:拖鞋|凉拖|鞋)/, bonus: 4, label: "家居拖鞋" },
+  { evidence: /(?:凉鞋|凉拖|沙滩)/, category: /(?:凉鞋)/, exclusiveGroup: "shoe-type", bonus: 5, label: "凉鞋" },
+  { evidence: /(?:平底|平跟|厚底|防滑|日常)/, category: /(?:平底凉鞋|坡跟厚底凉鞋|家居拖鞋)/, guard: /(?:拖鞋|凉拖|鞋|靴)/, bonus: 2, label: "平底/居家" },
+  { evidence: /(?:高跟|细跟|粗跟|猫跟)/, category: /(?:高跟|高跟凉鞋|高跟鞋)/, exclusiveGroup: "shoe-type", bonus: 5, label: "高跟" },
+  { evidence: /(?:坡跟|厚底|松糕)/, category: /(?:坡跟|厚底)/, bonus: 4, label: "坡跟厚底" },
+  { evidence: /(?:人字拖|夹趾)/, category: /(?:人字拖)/, exclusiveGroup: "shoe-type", bonus: 5, label: "人字拖" },
+  { evidence: /(?:洞洞鞋)/, category: /(?:洞洞鞋)/, exclusiveGroup: "shoe-type", bonus: 6, label: "洞洞鞋" },
+  { evidence: /(?:运动鞋|休闲鞋|跑鞋|板鞋|老爹鞋|帆布鞋|小白鞋)/, category: /(?:运动鞋|休闲鞋|跑鞋|帆布鞋|板鞋)/, exclusiveGroup: "shoe-type", bonus: 5, label: "运动休闲鞋" },
+  { evidence: /(?:运动|户外|跑步|登山|徒步|溯溪|涉水)/, category: /(?:运动凉鞋|户外运动|运动户外)/, bonus: 6, label: "运动户外" },
+  { evidence: /(?:雪地靴|棉靴|毛毛靴)/, category: /(?:雪地靴|雪地)/, exclusiveGroup: "shoe-type", bonus: 5, label: "雪地靴" },
+  { evidence: /(?:马丁靴|短靴|踝靴|切尔西靴|长靴|过膝靴|中筒靴|及膝靴|靴)/, category: /(?:靴)/, exclusiveGroup: "shoe-type", bonus: 5, label: "靴子" },
+];
+const aiCandidateLimit = 120;
+
+function isPrimaryWomenShoesBranch(pathLabels: string[], pathText: string): boolean {
+  return pathLabels.some((segment) => normalize(segment) === "女士鞋子")
+    && !sportsOrWorkBranchPattern.test(pathText);
+}
 
 /** 当前发布范围支持自动识别并预取字段方案的类目家族。 */
 export const supportedPublicationScopes = ["women-shoes", "women-apparel"] as const;
@@ -133,12 +177,19 @@ export function scopeCatalogForStandardCategory(
  * 收敛候选范围：有标准类目时按标准类目，没有时按来源类目和标题推断的发布家族。
  * 不收敛就会拿整棵平台类目树打分，玩具、首饰这些无关末级类目会被泛化的来源参数名误命中。
  */
+/** 判断当前证据归属的发布家族（女鞋 / 女装），用于收敛候选池和切换 AI 判别策略。 */
+export function detectEvidenceScope(
+  evidence: CategoryScopeEvidence,
+): SupportedPublicationScope | undefined {
+  return supportedPublicationScopes.find((candidate) =>
+    evidence.standardCategoryId?.startsWith(candidate)) ?? evidenceScope(evidence);
+}
+
 export function scopeCatalogForEvidence(
   categories: CatalogCategory[],
   evidence: CategoryScopeEvidence,
 ): CatalogCategory[] {
-  const scope = supportedPublicationScopes.find((candidate) =>
-    evidence.standardCategoryId?.startsWith(candidate)) ?? evidenceScope(evidence);
+  const scope = detectEvidenceScope(evidence);
   if (!scope) return categories;
   const scoped = categories.filter((category) =>
     category.leaf !== false && matchesCatalogScope(category, scope));
@@ -197,10 +248,15 @@ function matchesScopeText(text: string, scope: string): boolean {
 }
 
 function matchesCatalogScope(category: CatalogCategory, scope: string): boolean {
-  return matchesScopeText(normalize([
+  const text = normalize([
     category.label,
     ...(category.path?.map((segment) => segment.label) ?? []),
-  ].join(" ")), scope);
+  ].join(" "));
+  if ((scope === "women-shoes" || scope === "women-apparel")
+    && (excludedAccessoryTokens.test(text) || excludedWideFitTokens.test(text))) {
+    return false;
+  }
+  return matchesScopeText(text, scope);
 }
 
 /** 从来源类目和标题里认发布家族；认不出来时返回 undefined，调用方保留完整目录。 */
@@ -223,10 +279,28 @@ export function resolvePlatformCategory(
   const activeSubtype = selectSubtypeRule(evidence);
   const leaves = scopeCatalogForEvidence(catalog.categories, evidence)
     .filter((category) => category.leaf !== false);
+  const activeEvidenceText = normalize([
+    evidence.title ?? "",
+    evidence.sourceCategoryName ?? "",
+    ...(evidence.sourceCategoryPath ?? []),
+    ...(evidence.sourceAttributeValues ?? []),
+  ].join(" "));
+  const isWomenShoesScope = Boolean(
+    evidence.standardCategoryId?.startsWith("women-shoes") || evidenceScope(evidence) === "women-shoes",
+  );
+  const evidenceHasSportsOrWork = evidenceSportsOrWorkPattern.test(activeEvidenceText);
+  const hasNonPrimaryWomenShoesBranch = isWomenShoesScope && leaves.some((category) => {
+    const path = (category.path?.map((segment) => segment.label) ?? []).filter(Boolean);
+    const pathLabels = path.length ? path : [category.label];
+    return !isPrimaryWomenShoesBranch(pathLabels, normalize(pathLabels.join(" ")));
+  });
+
   const candidates = leaves.flatMap((category) => {
     const path = (category.path?.map((segment) => segment.label) ?? []).filter(Boolean);
     const pathLabels = path.length ? path : [category.label];
     const pathText = normalize(pathLabels.join(" "));
+    const isSportsOrWorkBranch = sportsOrWorkBranchPattern.test(pathText);
+    const isPrimaryShoes = isPrimaryWomenShoesBranch(pathLabels, pathText);
     const hints = evidence.standardCategoryId
       ? standardCategoryHints[evidence.standardCategoryId] ?? []
       : [];
@@ -240,6 +314,25 @@ export function resolvePlatformCategory(
       .some((hint) => pathText.includes(normalize(hint)))) {
       score += 2;
       reasons.push(`标准类目:${evidence.standardCategoryId}`);
+    }
+    let bestShoeTypeRule: (typeof evidenceKeywordRules)[number] | undefined;
+    for (const rule of evidenceKeywordRules) {
+      const matched = rule.evidence.test(activeEvidenceText)
+        && rule.category.test(pathText)
+        && (!rule.guard || rule.guard.test(activeEvidenceText));
+      if (!matched) continue;
+      if (rule.exclusiveGroup === "shoe-type") {
+        if (!bestShoeTypeRule || rule.bonus > bestShoeTypeRule.bonus) {
+          bestShoeTypeRule = rule;
+        }
+        continue;
+      }
+      score += rule.bonus;
+      reasons.push(`特征词:${rule.label}`);
+    }
+    if (bestShoeTypeRule) {
+      score += bestShoeTypeRule.bonus;
+      reasons.push(`特征词:${bestShoeTypeRule.label}`);
     }
     if (activeSubtype) {
       const subtype = subtypeBonus(activeSubtype.rule, pathText);
@@ -259,15 +352,33 @@ export function resolvePlatformCategory(
       score += 5;
       reasons.push(`来源类目:${matchedSource}`);
     }
-    if (distinctive.length >= 2 && normalize(evidence.title).includes(distinctive)) {
-      score += 3;
-      reasons.push(`标题:${distinctive}`);
+    if (distinctive.length >= 2) {
+      const normalizedTitle = normalize(evidence.title);
+      if (normalizedTitle.includes(distinctive)) {
+        score += 4;
+        reasons.push(`标题:${distinctive}`);
+      } else if (!isSportsOrWorkBranch || evidenceHasSportsOrWork) {
+        const subTokens = splitChineseBigramsOrWords(distinctive);
+        const matchedTokens = subTokens.filter((token) => activeEvidenceText.includes(token));
+        if (matchedTokens.length >= 2) {
+          score += 3;
+          reasons.push(`标题词元:${matchedTokens.join("+")}`);
+        }
+      }
     }
     const attributeNames = (evidence.sourceAttributeNames ?? [])
-      .map((name) => normalize(name)).filter((name) => name.length >= 2);
+      .map((name) => normalize(name)).filter((name) => name.length >= 2 && name !== "功能");
     if (attributeNames.some((name) => pathText.includes(name))) {
       score += 1;
       reasons.push("来源参数");
+    }
+    if (isWomenShoesScope && !evidenceHasSportsOrWork) {
+      if (isPrimaryShoes && hasNonPrimaryWomenShoesBranch && score > 0) {
+        score += 3;
+        reasons.push("优先女鞋");
+      } else if (isSportsOrWorkBranch) {
+        score -= 6;
+      }
     }
     return score >= minimumCandidateScore
       ? [{
@@ -305,7 +416,7 @@ export function resolvePlatformCategory(
     ...(confidence === "high" || confidence === "medium"
       ? { selectedCategoryId: top.categoryId }
       : {}),
-    candidates: candidates.slice(0, 5),
+    candidates: candidates.slice(0, aiCandidateLimit),
     evidence: [
       ...describeEvidence(evidence),
       ...(truncated ? ["catalog-truncated"] : []),
@@ -320,39 +431,93 @@ export async function resolvePlatformCategoryWithAi(
   ai: CategoryResolutionAiBoundary | undefined,
 ): Promise<CategoryResolution> {
   const resolved = resolvePlatformCategory(catalog, evidence);
-  if (!ai || resolved.confidence === "high" || !resolved.candidates.length) return resolved;
+  const ruleTop5 = resolved.candidates.slice(0, 5);
+  if (!ai) {
+    return { ...resolved, candidates: ruleTop5 };
+  }
+  const aiCandidates = buildAiCandidatePool(catalog.categories, evidence, resolved.candidates);
+  if (!aiCandidates.length) {
+    return { ...resolved, candidates: ruleTop5 };
+  }
+  const visionTag = evidence.imagePaths?.length ? [`vision-images:${evidence.imagePaths.length}`] : [];
   try {
-    const ranking = await ai.rankCategories({ evidence, candidates: resolved.candidates });
+    const ranking = await ai.rankCategories({ evidence, candidates: aiCandidates });
     const ordered = ranking.flatMap((entry) => {
-      const candidate = resolved.candidates.find((item) => item.categoryId === entry.categoryId);
+      const candidate = aiCandidates.find((item) => item.categoryId === entry.categoryId);
       return candidate ? [{
         ...candidate,
         reason: entry.reason ?? candidate.reason,
         aiConfidence: entry.confidence,
       }] : [];
     });
-    if (!ordered.length) return resolved;
+    if (!ordered.length) {
+      return { ...resolved, candidates: ruleTop5 };
+    }
     const best = ordered[0]!;
-    // AI 只用于打破规则无法区分的候选；低于 0.75 的排序不作自动采用。
-    const confidence: CategoryConfidence = (best.aiConfidence ?? 0) >= 0.75 ? "medium" : "low";
+    const second = ordered[1];
+    const bestConfidence = best.aiConfidence ?? 0;
+    const confidenceGap = bestConfidence - (second?.aiConfidence ?? 0);
+    // 高置信度要求 AI 自身足够确定且显著领先第二名；中等置信度自动填入但标记待复核；低置信度留空强制人工选择。
+    const confidence: CategoryConfidence = bestConfidence >= 0.85
+      && confidenceGap >= 0.15
+      && catalog.truncated !== true
+      ? "high"
+      : bestConfidence >= 0.7
+        ? "medium"
+        : "low";
     return {
       confidence,
-      ...(confidence === "medium" ? { selectedCategoryId: best.categoryId } : {}),
-      candidates: [...ordered.map((entry): CategoryCandidate => ({
-        categoryId: entry.categoryId,
-        label: entry.label,
-        path: entry.path,
-        score: entry.score,
-        reason: entry.reason,
-      })),
-      ...resolved.candidates.filter((candidate) =>
-        !ordered.some((entry) => entry.categoryId === candidate.categoryId))]
-        .slice(0, 5),
-      evidence: [...resolved.evidence, "ai-ranked"],
+      ...(confidence === "high" || confidence === "medium" ? { selectedCategoryId: best.categoryId } : {}),
+      candidates: [
+        ...ordered.map((entry): CategoryCandidate => ({
+          categoryId: entry.categoryId,
+          label: entry.label,
+          path: entry.path,
+          score: entry.score,
+          reason: entry.reason,
+        })),
+        ...resolved.candidates.filter((candidate) =>
+          !ordered.some((entry) => entry.categoryId === candidate.categoryId)),
+      ].slice(0, 5),
+      evidence: [...resolved.evidence, ...visionTag, "ai-ranked"],
     };
   } catch {
-    return resolved;
+    return {
+      ...resolved,
+      candidates: ruleTop5,
+      evidence: [...resolved.evidence, ...visionTag, "ai-failed"],
+    };
   }
+}
+
+/**
+ * 构造喂给 AI 的候选池：规则命中的排在前面，随后补齐同一发布家族下的其余末级类目，
+ * 避免因标题堆砌词或未命中关键词导致正确末级类目被规则截断漏召回。
+ */
+function buildAiCandidatePool(
+  categories: CatalogCategory[],
+  evidence: CategoryResolutionEvidence,
+  ruleCandidates: CategoryCandidate[],
+): CategoryCandidate[] {
+  const pool: CategoryCandidate[] = [...ruleCandidates];
+  const seen = new Set(pool.map((candidate) => candidate.categoryId));
+  const scopedLeaves = scopeCatalogForEvidence(categories, evidence)
+    .filter((category) => category.leaf !== false);
+  for (const category of scopedLeaves) {
+    if (pool.length >= aiCandidateLimit) break;
+    if (seen.has(category.id)) continue;
+    seen.add(category.id);
+    const path = (category.path?.map((segment) => segment.label) ?? []).filter(Boolean);
+    const pathLabels = path.length ? path : [category.label];
+    pool.push({
+      categoryId: category.id,
+      label: category.label,
+      path: pathLabels,
+      score: 0,
+      reason: "家族目录候选",
+    });
+  }
+  return pool.slice(0, aiCandidateLimit);
 }
 
 /**
@@ -421,6 +586,14 @@ function describeEvidence(evidence: CategoryResolutionEvidence): string[] {
     ...(evidence.sourceCategoryPath?.length ? [`source-category-path:${evidence.sourceCategoryPath.join(">")}`] : []),
     ...(evidence.title ? [`title:${evidence.title}`] : []),
   ];
+}
+
+function splitChineseBigramsOrWords(value: string): string[] {
+  const parts: string[] = [];
+  for (let index = 0; index + 2 <= value.length; index += 2) {
+    parts.push(value.slice(index, index + 2));
+  }
+  return [...new Set(parts)];
 }
 
 function normalize(value: string): string {

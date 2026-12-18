@@ -1,51 +1,53 @@
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { openAsyncServiceDatabase, type AsyncServiceDatabase } from "@commerce/service-runtime";
 import { afterEach, describe, expect, test } from "vitest";
+import { collectionServiceDefinition } from "../src/definition.js";
 import { persistCollectedProduct, readCollectedResource } from "../src/collected-product-store.js";
 import { createCollectionBatch, getCollectionBatch, migrateCollectionStore } from "../src/collection-store.js";
 import { getSharedProduct } from "../src/shared-product-store.js";
 
-const databases: DatabaseSync[] = [];
+const databases: AsyncServiceDatabase[] = [];
 const dataDirectories: string[] = [];
+let memorySeq = 0;
 
-afterEach(() => {
-  for (const database of databases.splice(0)) database.close();
+async function openTestCollectionDb(dataDir?: string): Promise<AsyncServiceDatabase> {
+  const targetDir = dataDir ?? `/tmp/collection-store-mem-${++memorySeq}`;
+  const database = await openAsyncServiceDatabase(collectionServiceDefinition, { dataDir: targetDir });
+  databases.push(database);
+  return database;
+}
+
+afterEach(async () => {
+  for (const database of databases.splice(0)) await database.close();
   for (const directory of dataDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
 describe("collection store schema", () => {
-  test("reads progress while another connection holds the write lock", () => {
+  test("reads progress while another connection holds a write transaction", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "collection-progress-lock-"));
     dataDirectories.push(dataDir);
-    const path = join(dataDir, "collection-service.sqlite");
-    const writer = new DatabaseSync(path);
-    databases.push(writer);
-    writer.exec("PRAGMA journal_mode=WAL");
-    migrateCollectionStore(writer);
-    const batch = createCollectionBatch(writer, { urls: ["https://detail.1688.com/offer/1001.html"] }, "read-test", new Date());
-    writer.prepare("UPDATE collection_items SET status='failed' WHERE batch_id=?").run(batch.batchId);
-    const reader = new DatabaseSync(path);
-    databases.push(reader);
-    reader.exec("PRAGMA busy_timeout=1");
-    writer.exec("BEGIN IMMEDIATE");
-    try {
-      expect(getCollectionBatch(reader, batch.batchId)?.status).toBe("failed");
-    } finally {
-      writer.exec("ROLLBACK");
-    }
+    const writer = await openTestCollectionDb(dataDir);
+    await migrateCollectionStore(writer);
+    const batch = await createCollectionBatch(writer, { urls: ["https://detail.1688.com/offer/1001.html"] }, "read-test", new Date());
+    await writer.execute("UPDATE collection_items SET status='failed' WHERE batch_id=$1", [batch.batchId]);
+    const reader = await openTestCollectionDb(dataDir);
+    await expect(writer.transaction(async (tx) => {
+      await tx.execute("UPDATE collection_items SET status='collecting' WHERE batch_id=$1", [batch.batchId]);
+      expect((await getCollectionBatch(reader, batch.batchId))?.status).toBe("failed");
+      throw new Error("rollback");
+    })).rejects.toThrow("rollback");
   });
-  test("creates one explicit collected-product schema", () => {
-    const database = new DatabaseSync(":memory:");
-    databases.push(database);
+  test("creates one explicit collected-product schema", async () => {
+    const database = await openTestCollectionDb();
 
-    migrateCollectionStore(database);
+    await migrateCollectionStore(database);
 
     const columns = (
-      database.prepare("PRAGMA table_info(source_products)").all() as Array<{
-        name: string;
-      }>
+      await database.query<{ name: string }>(
+        `SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'source_products'`,
+      )
     ).map(({ name }) => name);
     expect(columns).toEqual(expect.arrayContaining([
       "source_product_id",
@@ -70,20 +72,19 @@ describe("collection store schema", () => {
     ]));
     expect(columns).not.toContain("product_json");
     expect(
-      database.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%snapshot%'",
-      ).all(),
+      await database.query(
+        `SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name LIKE '%snapshot%'`,
+      ),
     ).toEqual([]);
   });
 
-  test("does not treat a main image as an SKU image when the source provides none", () => {
+  test("does not treat a main image as an SKU image when the source provides none", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "collection-store-"));
     dataDirectories.push(dataDir);
-    const database = new DatabaseSync(join(dataDir, "collection-service.sqlite"));
-    databases.push(database);
-    migrateCollectionStore(database);
+    const database = await openTestCollectionDb(dataDir);
+    await migrateCollectionStore(database);
 
-    const stored = persistCollectedProduct(database, dataDir, {
+    const stored = await persistCollectedProduct(database, dataDir, {
       platform: "1688",
       submittedUrl: "https://detail.1688.com/offer/1001.html",
       parserVersion: "test-parser",
@@ -110,25 +111,26 @@ describe("collection store schema", () => {
       },
     });
 
-    const row = database.prepare("SELECT skus_json FROM source_products WHERE source_product_id = ?")
-      .get(stored.sourceProductId) as { skus_json: string };
+    const row = (await database.queryOne<{ skus_json: string }>(
+      "SELECT skus_json FROM source_products WHERE source_product_id = $1",
+      [stored.sourceProductId],
+    ))!;
     expect(JSON.parse(row.skus_json)).toEqual([
       expect.objectContaining({ sourceSkuId: "1001-36", imageResourceIds: [] }),
     ]);
   });
 
-  test("writes collected media under the configured media root", () => {
+  test("writes collected media under the configured media root", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "collection-store-"));
     const mediaRoot = mkdtempSync(join(tmpdir(), "collection-media-"));
     dataDirectories.push(dataDir, mediaRoot);
-    const database = new DatabaseSync(join(dataDir, "collection-service.sqlite"));
-    databases.push(database);
-    migrateCollectionStore(database);
+    const database = await openTestCollectionDb(dataDir);
+    await migrateCollectionStore(database);
 
     const body = new Uint8Array([0xff, 0xd8, 1]);
     process.env.PRODUCT_MEDIA_DIR = mediaRoot;
     try {
-      const stored = persistCollectedProduct(database, dataDir, {
+      const stored = await persistCollectedProduct(database, dataDir, {
         platform: "1688",
         submittedUrl: "https://detail.1688.com/offer/1002.html",
         parserVersion: "test-parser",
@@ -155,7 +157,7 @@ describe("collection store schema", () => {
         },
       });
 
-      const product = getSharedProduct(database, dataDir, stored.sourceProductId) as {
+      const product = (await getSharedProduct(database, dataDir, stored.sourceProductId)) as {
         resources: Array<{ storagePath: string; localPath: string; kind: string }>;
         evidence: Array<{ storagePath: string }>;
       };
@@ -171,31 +173,29 @@ describe("collection store schema", () => {
     }
   });
 
-  test("rejects an existing incompatible product schema instead of migrating it", () => {
-    const database = new DatabaseSync(":memory:");
-    databases.push(database);
-    database.exec(`
+  test("rejects an existing incompatible product schema instead of migrating it", async () => {
+    const database = await openTestCollectionDb();
+    await database.exec(`
       CREATE TABLE source_products (
         source_product_id TEXT PRIMARY KEY,
         platform TEXT NOT NULL,
         platform_product_id TEXT NOT NULL,
         product_json TEXT NOT NULL
-      ) STRICT;
+      );
     `);
 
-    expect(() => migrateCollectionStore(database)).toThrow(
+    await expect(migrateCollectionStore(database)).rejects.toThrow(
       "Start collection-service with a new COLLECTION_DATA_DIR.",
     );
   });
 
-  test("returns the source category to consumers at the top level", () => {
+  test("returns the source category to consumers at the top level", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "collection-source-category-"));
     dataDirectories.push(dataDir);
-    const database = new DatabaseSync(join(dataDir, "collection-service.sqlite"));
-    databases.push(database);
-    migrateCollectionStore(database);
+    const database = await openTestCollectionDb(dataDir);
+    await migrateCollectionStore(database);
 
-    const stored = persistCollectedProduct(database, dataDir, {
+    const stored = await persistCollectedProduct(database, dataDir, {
       platform: "1688",
       submittedUrl: "https://detail.1688.com/offer/1003.html",
       parserVersion: "test-parser",
@@ -224,19 +224,18 @@ describe("collection store schema", () => {
       },
     });
 
-    const product = getSharedProduct(database, dataDir, stored.sourceProductId);
+    const product = await getSharedProduct(database, dataDir, stored.sourceProductId);
     expect(product?.sourceCategory).toEqual({ name: "乐福鞋", path: ["女鞋", "乐福鞋"] });
     expect(product?.standardCategoryId).toBe("women-shoes.loafers");
   });
 
-  test("stores collected package parameters and reads them back", () => {
+  test("stores collected package parameters and reads them back", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "collection-package-"));
     dataDirectories.push(dataDir);
-    const database = new DatabaseSync(join(dataDir, "collection-service.sqlite"));
-    databases.push(database);
-    migrateCollectionStore(database);
+    const database = await openTestCollectionDb(dataDir);
+    await migrateCollectionStore(database);
 
-    const stored = persistCollectedProduct(database, dataDir, {
+    const stored = await persistCollectedProduct(database, dataDir, {
       platform: "1688",
       submittedUrl: "https://detail.1688.com/offer/1002.html",
       parserVersion: "test-parser",
@@ -269,7 +268,7 @@ describe("collection store schema", () => {
       },
     });
 
-    const product = getSharedProduct(database, dataDir, stored.sourceProductId);
+    const product = await getSharedProduct(database, dataDir, stored.sourceProductId);
     expect(product?.package).toEqual({
       weightGrams: 500,
       dimensionsCm: { length: 30, width: 21, height: 12 },
@@ -280,10 +279,9 @@ describe("collection store schema", () => {
     });
   });
 
-  test("adds and backfills package parameters for a data directory created before them", () => {
-    const database = new DatabaseSync(":memory:");
-    databases.push(database);
-    database.exec(`
+  test("adds and backfills package parameters for a data directory created before them", async () => {
+    const database = await openTestCollectionDb();
+    await database.exec(`
       CREATE TABLE source_products (
         source_product_id TEXT PRIMARY KEY,
         platform TEXT NOT NULL,
@@ -305,26 +303,30 @@ describe("collection store schema", () => {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         UNIQUE(platform, platform_product_id)
-      ) STRICT;
+      );
     `);
-    database.prepare(`
-      INSERT INTO source_products VALUES (
-        'source-1', '1688', '1003', 'https://detail.1688.com/offer/1003.html',
-        'https://detail.1688.com/offer/1003.html', 'test-parser', NULL, NULL,
-        'zh-CN', '历史采集商品', ?, '[]', '[]', NULL, '[]',
-        '2026-08-30T00:00:00.000Z', 0, '2026-08-30T00:00:00.000Z', '2026-08-30T00:00:00.000Z'
+    await database.execute(
+      `
+        INSERT INTO source_products VALUES (
+          'source-1', '1688', '1003', 'https://detail.1688.com/offer/1003.html',
+          'https://detail.1688.com/offer/1003.html', 'test-parser', NULL, NULL,
+          'zh-CN', '历史采集商品', $1, '[]', '[]', NULL, '[]',
+          '2026-08-30T00:00:00.000Z', 0, '2026-08-30T00:00:00.000Z', '2026-08-30T00:00:00.000Z'
+        )
+      `,
+      [JSON.stringify([{ name: "毛重", value: "0.5" }, { name: "包装体积", value: "30*21*12" }])],
+    );
+
+    await migrateCollectionStore(database);
+
+    const columns = (
+      await database.query<{ name: string }>(
+        `SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'source_products'`,
       )
-    `).run(JSON.stringify([{ name: "毛重", value: "0.5" }, { name: "包装体积", value: "30*21*12" }]));
-
-    migrateCollectionStore(database);
-
-    const columns = (database.prepare("PRAGMA table_info(source_products)").all() as Array<{ name: string }>)
-      .map(({ name }) => name);
+    ).map(({ name }) => name);
     expect(columns).toContain("package_json");
     expect(
-      (database.prepare("SELECT package_json AS packageJson FROM source_products").get() as {
-        packageJson: string;
-      }).packageJson,
+      ((await database.queryOne<{ packageJson: string }>(`SELECT package_json AS "packageJson" FROM source_products`))!).packageJson,
     ).toBe(JSON.stringify({
       weightGrams: 500,
       dimensionsCm: { length: 30, width: 21, height: 12 },

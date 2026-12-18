@@ -272,7 +272,7 @@ async function startService(
   },
 ): Promise<string> {
   const dataDir = await mkdtemp(join(tmpdir(), "publishing-store-rules-"));
-  const service = createPublishingService({
+  const service = await createPublishingService({
     dataDir,
     token: "publishing-secret",
     adapters: {
@@ -285,7 +285,7 @@ async function startService(
   resources.push({
     close: async () => {
       await close(service.server);
-      service.close();
+      await service.close();
       await rm(dataDir, { recursive: true, force: true });
     },
   });

@@ -1,3 +1,4 @@
+import { resolvePinnedChromiumVersion } from "@commerce/service-runtime";
 import { launchPersistentContext } from "cloakbrowser";
 import { basename } from "node:path";
 import type { BrowserContext, Page } from "playwright-core";
@@ -7,6 +8,7 @@ import {
   SHEIN_CATEGORY_CATALOG_PARSER_VERSION,
   sheinCategoryCatalogScript,
 } from "./shein-category-catalog.js";
+import { parseSheinCommercePage, sheinCommerceTableScript } from "./shein-commerce.js";
 import type { BrowserExecutionIdentity, PublicationStep } from "@commerce/publishing-contracts";
 
 export type BrowserProvider = "cloak" | "ziniao";
@@ -57,7 +59,12 @@ export type BrowserActionResult = (
     platformProductId?: string;
     reason?: string;
   }
-) & { identity?: BrowserExecutionIdentity };
+) & {
+  identity?: BrowserExecutionIdentity;
+  mediaUpload?: import("@commerce/publishing-contracts").MediaUploadProgress;
+  firstListingPads?: import("@commerce/publishing-contracts").FirstListingPad[];
+  firstListingGalleries?: import("@commerce/publishing-contracts").FirstListingTarget["galleries"];
+};
 
 export interface StorePlatformRuleSet {
   parserVersion: string;
@@ -173,6 +180,69 @@ export interface OnlineProductSnapshot {
   }>;
 }
 
+export interface StoreOrderLine {
+  lineId: string;
+  orderNumber: string;
+  orderStatus: string;
+  orderCreatedAt: string;
+  updatedAt: string;
+  requiredAt: string;
+  productName: string;
+  productCode: string;
+  spec: string;
+  sheinSku: string;
+  skc: string;
+  productId: string;
+  trackingNumber: string;
+  packageCode: string;
+  currency: string;
+  expectedIncome: number;
+  consumptionTaxCny: number;
+  fulfillmentServiceFeeCny: number;
+  stockMark: string;
+  state: string;
+  city: string;
+}
+
+export interface StoreReturnItem {
+  itemId: string;
+  orderLineId: string;
+  productId: string;
+  productCode: string;
+  productName: string;
+  sku: string;
+  spec: string;
+  quantity: number;
+}
+
+export interface StoreReturnCase {
+  returnId: string;
+  returnNumber: string;
+  orderNumber: string;
+  status: string;
+  returnPackageStatus?: string;
+  reason: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string;
+  currency: string;
+  refundAmount: number;
+  carrier: string;
+  trackingNumber: string;
+  items: StoreReturnItem[];
+}
+
+export interface StoreCommerceQuery {
+  from: string;
+  to: string;
+  cursor?: string;
+}
+
+export interface StoreCommercePage<T> {
+  items: T[];
+  nextCursor?: string;
+}
+
 export interface Cn46BackfillPlan {
   spu: string;
   itemCode: string;
@@ -205,6 +275,8 @@ export type MaintenanceSubmissionResult = (
 
 export const sheinSellerLoginUrl = "https://sso.geiwohuo.com/#/login";
 const sheinSellerHomeUrl = "https://www.geiwohuo.com/#/oversea-home";
+const sheinOrdersUrl = "https://sso.geiwohuo.com/#/gsp/order-management/list";
+const sheinReturnsUrl = "https://sso.geiwohuo.com/#/gsp/order-management/after-sales-list";
 
 export interface StoreBrowserSessions {
   openPersistentContext(options: {
@@ -216,13 +288,59 @@ export interface StoreBrowserSessions {
   }): Promise<BrowserContext>;
 }
 
+export interface SheinMarketKeywordEntry {
+  rank: number;
+  keyword: string;
+  translation: string;
+  category: string;
+  searchPopularity: string;
+  searchGrowthRate: string;
+  rankingType: "popular" | "fast_growing";
+}
+
+export interface SheinMarketKeywordsOptions {
+  category?: "women_shoes" | "women_apparel";
+  site?: "US";
+  limit?: number;
+}
+
+export interface SheinMarketKeywordsResult {
+  site: "US";
+  categoryLabel: string;
+  statisticsPeriod: string;
+  collectedAt: string;
+  popular: SheinMarketKeywordEntry[];
+  fastGrowing: SheinMarketKeywordEntry[];
+}
+
+export interface SheinTrendingProductEntry {
+  rank: number;
+  productId: string;
+  productUrl: string;
+  title: string;
+  mainImageUrl: string;
+  priceUsd: number | null;
+  reviewCount: number;
+  keywords: string[];
+  category: string;
+  salesTrend: string;
+}
+
+export interface SheinTrendingProductsResult {
+  site: "US";
+  categoryLabel: string;
+  statisticsPeriod: string;
+  collectedAt: string;
+  items: SheinTrendingProductEntry[];
+}
+
 export interface ManagedStoreBrowser {
   connect(input: StoreBrowserInput): Promise<"connected" | "needs_login" | "store_mismatch">;
   /**
    * 短时身份检查：只读当前店铺窗口的登录态与平台店铺身份，不等待人工登录。
    * 连接恢复流程按周期调用它，所以实现不能长时间阻塞，也不能把用户正在操作的页面导航走。
    */
-  checkConnection?(input: StoreBrowserInput): Promise<StoreConnectionCheck>;
+  checkConnection?(input: StoreBrowserInput & { openIfMissing?: boolean }): Promise<StoreConnectionCheck>;
   openPublishingPage(input: StoreBrowserInput & { title: string }): Promise<{ verified: boolean; mismatches?: string[] }>;
   listExternalStores?(): Promise<Array<{ externalStoreId: string; name: string }>>;
   readRules?(input: StoreBrowserInput & {
@@ -238,6 +356,10 @@ export interface ManagedStoreBrowser {
     spu: string;
     itemCode: string;
   }): Promise<OnlineProductSnapshot>;
+  readOrders?(input: StoreBrowserInput & StoreCommerceQuery): Promise<StoreCommercePage<StoreOrderLine>>;
+  readReturns?(input: StoreBrowserInput & StoreCommerceQuery): Promise<StoreCommercePage<StoreReturnCase>>;
+  fetchSheinMarketKeywords?(input: StoreBrowserInput & SheinMarketKeywordsOptions): Promise<SheinMarketKeywordsResult>;
+  fetchSheinTrendingProducts?(input: StoreBrowserInput & SheinMarketKeywordsOptions): Promise<SheinTrendingProductsResult>;
   submitCn46Backfill?(input: StoreBrowserInput & {
     plan: Cn46BackfillPlan;
   }): Promise<MaintenanceSubmissionResult>;
@@ -277,6 +399,11 @@ export interface ManagedStoreBrowser {
     title: string;
     submittedAt?: string;
   }): Promise<PlatformPublicationObservation>;
+  observeFirstListing?(input: StoreBrowserInput, target: import("@commerce/publishing-contracts").FirstListingTarget):
+    Promise<import("@commerce/publishing-contracts").FirstListingObservation | null>;
+  applyFirstListing?(input: StoreBrowserInput, target: import("@commerce/publishing-contracts").FirstListingTarget,
+    action: import("@commerce/publishing-contracts").FirstListingAction, quoteCents?: number): Promise<"submitted" | "not_applied" | "unknown">;
+  verifyFirstListingWarehouse?(input: StoreBrowserInput): Promise<boolean>;
   confirmAuthorization?(input: StoreBrowserInput & {
     challengeId: string;
   }): Promise<BrowserActionResult>;
@@ -317,7 +444,7 @@ export function createCloakStoreBrowserSessions(): StoreBrowserSessions {
       userDataDir: profileDirectory,
       headless: !visible,
       args: [`--fingerprint=${seed}`],
-      browserVersion: "145.0.7632.109.2",
+      browserVersion: resolvePinnedChromiumVersion(),
       releaseChannel: "stable",
       humanize: true,
       // 每个店铺一个固定的住宅 IP。geoip 让时区、语言和 WebRTC 出口跟着代理落地
@@ -333,6 +460,10 @@ export function createSheinStoreAdapter(browserSessions: StoreBrowserSessions): 
   const verifiedAttempts = new Map<string, { page: Page; content: unknown }>();
   return {
     checkConnection: async (input) => {
+      if (input.openIfMissing === false) {
+        const page = activeSessions.get(input.storeId)?.context.pages()[0];
+        return page ? expectedStoreStatus(page, input.platformStoreId) : "needs_login";
+      }
       const context = await activeContext(activeSessions, browserSessions, input);
       const page = context.pages()[0] ?? await context.newPage();
       // 窗口可能正停在用户正在操作的登录页；只有完全没打开过卖家页面时才导航，
@@ -407,6 +538,44 @@ export function createSheinStoreAdapter(browserSessions: StoreBrowserSessions): 
         );
       }
       return normalized;
+    },
+    readOrders: async (input) => {
+      const context = await activeContext(activeSessions, browserSessions, input);
+      const page = context.pages()[0] ?? await context.newPage();
+      if (!input.cursor) await page.goto(sheinOrdersUrl, { waitUntil: "domcontentloaded" });
+      if (await expectedStoreStatus(page, input.platformStoreId) !== "connected") {
+        throw new StoreRequestError("store_connection_required", "The SHEIN store session needs login.", 409);
+      }
+      try {
+        return parseSheinCommercePage<StoreOrderLine>(
+          await page.evaluate(sheinCommerceTableScript("orders", input)),
+        );
+      } catch (error) {
+        throw new StoreRequestError(
+          "platform_order_list_unrecognized",
+          error instanceof Error ? error.message : "The SHEIN order list could not be read.",
+          409,
+        );
+      }
+    },
+    readReturns: async (input) => {
+      const context = await activeContext(activeSessions, browserSessions, input);
+      const page = context.pages()[0] ?? await context.newPage();
+      if (!input.cursor) await page.goto(sheinReturnsUrl, { waitUntil: "domcontentloaded" });
+      if (await expectedStoreStatus(page, input.platformStoreId) !== "connected") {
+        throw new StoreRequestError("store_connection_required", "The SHEIN store session needs login.", 409);
+      }
+      try {
+        return parseSheinCommercePage<StoreReturnCase>(
+          await page.evaluate(sheinCommerceTableScript("returns", input)),
+        );
+      } catch (error) {
+        throw new StoreRequestError(
+          "platform_return_list_unrecognized",
+          error instanceof Error ? error.message : "The SHEIN return list could not be read.",
+          409,
+        );
+      }
     },
     runPublicationStep: async (input) => {
       let page: Page;

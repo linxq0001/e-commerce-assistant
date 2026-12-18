@@ -10,7 +10,7 @@ if (!collectionToken || !publishingToken) {
   throw new Error("COLLECTION_SERVICE_TOKEN and PUBLISHING_SERVICE_TOKEN are required.");
 }
 
-const worker = createSelectionWorker({
+const worker = await createSelectionWorker({
   dataDir: resolve(process.env.SELECTION_DATA_DIR ?? "../../data/selection-service"),
   collectionService: createCollectionServiceClient({
     baseUrl: process.env.COLLECTION_SERVICE_URL ?? "http://127.0.0.1:4101",

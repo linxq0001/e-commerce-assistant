@@ -1,49 +1,46 @@
 import { createHash } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
-import { productMediaDir } from "@commerce/service-runtime";
+import { productMediaDir, type AsyncServiceDatabase } from "@commerce/service-runtime";
 import { CollectionRequestError } from "./collection-store.js";
 import { recordCollectionOperation } from "./operation-log.js";
 
-export function listDuplicateHints(
-  database: DatabaseSync,
+export async function listDuplicateHints(
+  database: AsyncServiceDatabase,
   options: { limit?: number; offset?: number; targetHintId?: string } = {},
 ) {
-  const rows = database
-    .prepare(`
-      SELECT sp.source_product_id AS sourceProductId, sp.platform,
-        sp.standard_category_id AS standardCategoryId,
-        sp.title_text AS title,
-        (SELECT sha256 FROM collected_resources resource
-         WHERE resource.source_product_id = sp.source_product_id
-           AND resource.kind = 'image' AND resource.role = 'main'
-         ORDER BY resource.resource_id LIMIT 1) AS mainMediaSha256,
-        (SELECT resource_ref FROM collected_resources resource
-         WHERE resource.source_product_id = sp.source_product_id
-           AND resource.kind = 'image' AND resource.role = 'main'
-         ORDER BY resource.resource_id LIMIT 1) AS mainMediaResourceRef
-      FROM source_products sp
-      WHERE sp.archived = 0
-      ORDER BY sp.source_product_id
-    `)
-    .all() as Array<{
+  const rows = await database.query<{
     sourceProductId: string;
     platform: string;
     standardCategoryId: string | null;
     title: string;
     mainMediaSha256: string | null;
     mainMediaResourceRef: string | null;
-  }>;
+  }>(`
+    SELECT sp.source_product_id AS "sourceProductId", sp.platform,
+      sp.standard_category_id AS "standardCategoryId",
+      sp.title_text AS title,
+      (SELECT sha256 FROM collected_resources resource
+       WHERE resource.source_product_id = sp.source_product_id
+         AND resource.kind = 'image' AND resource.role = 'main'
+       ORDER BY resource.resource_id LIMIT 1) AS "mainMediaSha256",
+      (SELECT resource_ref FROM collected_resources resource
+       WHERE resource.source_product_id = sp.source_product_id
+         AND resource.kind = 'image' AND resource.role = 'main'
+       ORDER BY resource.resource_id LIMIT 1) AS "mainMediaResourceRef"
+    FROM source_products sp
+    WHERE sp.archived = 0
+    ORDER BY sp.source_product_id
+  `);
   const products = rows.map((row) => ({
     ...row,
     category: row.standardCategoryId ?? "uncategorized",
     tokens: titleTokens(row.title),
   }));
   const decisions = new Map(
-    (database
-      .prepare("SELECT hint_id AS hintId, decision FROM duplicate_hint_decisions")
-      .all() as Array<{ hintId: string; decision: string }>).map((row) => [
+    (await database.query<{ hintId: string; decision: string }>(
+      `SELECT hint_id AS "hintId", decision FROM duplicate_hint_decisions`,
+    )).map((row) => [
       row.hintId,
       row.decision,
     ]),
@@ -100,12 +97,12 @@ export function listDuplicateHints(
   return options.targetHintId ? hints : hints.slice(offset, offset + limit);
 }
 
-export function decideDuplicateHint(
-  database: DatabaseSync,
+export async function decideDuplicateHint(
+  database: AsyncServiceDatabase,
   hintId: string,
   decision: unknown,
   now: Date,
-) {
+): Promise<void> {
   if (decision !== "ignored" && decision !== "reviewed") {
     throw new CollectionRequestError(
       "invalid_request",
@@ -113,18 +110,19 @@ export function decideDuplicateHint(
       400,
     );
   }
-  if (!listDuplicateHints(database, { targetHintId: hintId }).length) {
+  if (!(await listDuplicateHints(database, { targetHintId: hintId })).length) {
     throw new CollectionRequestError("not_found", "The duplicate hint does not exist.", 404);
   }
-  database
-    .prepare(`
+  await database.execute(
+    `
       INSERT INTO duplicate_hint_decisions (hint_id, decision, decided_at)
-      VALUES (?, ?, ?)
+      VALUES ($1, $2, $3)
       ON CONFLICT(hint_id) DO UPDATE
       SET decision = excluded.decision, decided_at = excluded.decided_at
-    `)
-    .run(hintId, decision, now.toISOString());
-  recordCollectionOperation(
+    `,
+    [hintId, decision, now.toISOString()],
+  );
+  await recordCollectionOperation(
     database,
     "duplicate_hint_decided",
     "duplicate_hint",
@@ -167,14 +165,15 @@ function addCrossPlatformPairs<T extends { platform: string }>(
   }
 }
 
-export function archiveSharedProduct(database: DatabaseSync, sourceProductId: string) {
+export async function archiveSharedProduct(database: AsyncServiceDatabase, sourceProductId: string): Promise<boolean> {
   const archived = (
-    database
-      .prepare("UPDATE source_products SET archived = 1 WHERE source_product_id = ?")
-      .run(sourceProductId).changes === 1
-  );
+    await database.execute(
+      "UPDATE source_products SET archived = 1 WHERE source_product_id = $1",
+      [sourceProductId],
+    )
+  ).rowCount === 1;
   if (archived) {
-    recordCollectionOperation(
+    await recordCollectionOperation(
       database,
       "shared_product_archived",
       "source_product",
@@ -186,49 +185,35 @@ export function archiveSharedProduct(database: DatabaseSync, sourceProductId: st
 }
 
 // 物理删除共享商品：连同资源、证据和磁盘文件一起移除，并保留删除操作记录。
-export function deleteSharedProducts(
-  database: DatabaseSync,
+export async function deleteSharedProducts(
+  database: AsyncServiceDatabase,
   dataDir: string,
   sourceProductIds: string[],
   now: Date = new Date(),
-): { deleted: string[]; missing: string[] } {
+): Promise<{ deleted: string[]; missing: string[] }> {
   const deleted: string[] = [];
   const missing: string[] = [];
-  const findProduct = database.prepare(
-    "SELECT 1 FROM source_products WHERE source_product_id = ?",
-  );
-  const deleteResources = database.prepare(
-    "DELETE FROM collected_resources WHERE source_product_id = ?",
-  );
-  const deleteEvidence = database.prepare(
-    "DELETE FROM collected_evidence WHERE source_product_id = ?",
-  );
-  const deleteProduct = database.prepare(
-    "DELETE FROM source_products WHERE source_product_id = ?",
-  );
-  database.exec("BEGIN IMMEDIATE;");
-  try {
+  await database.transaction(async (tx) => {
     for (const sourceProductId of [...new Set(sourceProductIds)]) {
-      if (!findProduct.get(sourceProductId)) {
+      if (!(await tx.queryOne(
+        "SELECT 1 FROM source_products WHERE source_product_id = $1",
+        [sourceProductId],
+      ))) {
         missing.push(sourceProductId);
         continue;
       }
-      deleteResources.run(sourceProductId);
-      deleteEvidence.run(sourceProductId);
-      deleteProduct.run(sourceProductId);
+      await tx.execute("DELETE FROM collected_resources WHERE source_product_id = $1", [sourceProductId]);
+      await tx.execute("DELETE FROM collected_evidence WHERE source_product_id = $1", [sourceProductId]);
+      await tx.execute("DELETE FROM source_products WHERE source_product_id = $1", [sourceProductId]);
       deleted.push(sourceProductId);
     }
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
+  });
   for (const sourceProductId of deleted) {
     rmSync(join(productMediaDir(dataDir), "resources", sourceProductId), {
       recursive: true,
       force: true,
     });
-    recordCollectionOperation(
+    await recordCollectionOperation(
       database,
       "shared_product_deleted",
       "source_product",

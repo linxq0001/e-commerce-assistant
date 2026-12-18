@@ -1,7 +1,8 @@
+import { libraryPad } from "./pad-library.js";
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
 import { productMediaDir } from "@commerce/service-runtime";
 import { hashJson } from "./json-hash.js";
 import {
@@ -10,6 +11,11 @@ import {
   type CollectedProduct,
   type CollectionServiceConnection,
 } from "./collection-service-import.js";
+import {
+  readSelectionPrefill,
+  type SelectionPrefill,
+  type SelectionServiceConnection,
+} from "./selection-service-client.js";
 import {
   classifyProductMediaByColor,
   type MediaClassification,
@@ -28,13 +34,31 @@ import {
   type GeneratedSkcMedia,
 } from "./generated-skc-media.js";
 import { claimCollectedProducts } from "./publishing-claims.js";
-import { draftCopyTitleLength, maxDraftCopyTitleLength } from "./draft-copy-ai.js";
+import { draftCopyTitleLength, maxDraftCopyTitleLength, normalizeSearchKeywords } from "./draft-copy-ai.js";
 import { enqueueDraftCopyJob } from "./draft-copy-job.js";
+import type { VisualStyleTagsResult } from "./draft-copy-vision.js";
 import { enqueueCategoryResolutionJob } from "./category-resolution-job.js";
 import { getDraft, saveStoreSnapshotRevision } from "./publishing-drafts.js";
 import type { DraftContent } from "./publishing-draft-readiness.js";
 import { PublishingRequestError } from "./target-store.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
+
+export const MANUAL_DETAIL_MEDIA_PREFIX = "manual-detail:";
+export const AI_GENERATED_MEDIA_PREFIX = "ai-gen:";
+
+function safeMediaSegment(value: string): string {
+  return value.replace(/[^a-zA-Z0-9._-]+/g, "_");
+}
+
+/** 平台发布草稿本地上传详情图的存储目录；删除草稿时按同一路径清理。 */
+export function platformDraftMediaDirectory(dataDir: string, platformProductId: string): string {
+  return join(productMediaDir(dataDir, "publishing"), "platform-draft-media", safeMediaSegment(platformProductId));
+}
+
+/** AI 生成商品候选图的存储目录；删除草稿时按同一路径清理。 */
+export function aiGeneratedMediaDirectory(dataDir: string, platformProductId: string): string {
+  return join(productMediaDir(dataDir, "publishing"), "ai-generated-media", safeMediaSegment(platformProductId));
+}
 import {
   defaultPackage,
   isCompletePackage,
@@ -56,12 +80,33 @@ export type PlatformProductMedia = {
   width: number;
   height: number;
   colorValueId?: string;
+  origin?: "collected" | "manual_upload" | "ai_generated";
+  aiTemplate?: "studio_cleanup" | "model_wear";
 };
+
+export interface AiGeneratedMediaCandidate {
+  candidateId: string;
+  colorValueId: string;
+  sourceResourceId: string;
+  template: "studio_cleanup" | "model_wear";
+  targetSlot: "detail" | "square";
+  status: "queued" | "running" | "pending_review" | "applied" | "discarded" | "failed";
+  assetRef?: string;
+  width?: number;
+  height?: number;
+  provider?: string;
+  model?: string;
+  reason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export type PlatformProductContent = {
   productCode?: { value: string; source: string };
   title: { value: string; source: string };
   description: { value: string; source: string };
+  searchKeywords?: { value: string[]; source: string };
+  visualStyleTags?: VisualStyleTagsResult;
   sourceTitle: string;
   categoryId: string;
   dynamicFields: Record<string, {
@@ -103,6 +148,7 @@ export type PlatformProductContent = {
     selections?: Array<{ axisCode: string; valueId: string }>;
   }>;
   media: PlatformProductMedia[];
+  firstListingPadResourceIds?: string[];
   /** 商品级包装数据：发布时按同一组数值填进每个 SKU 的包装字段。 */
   package?: ResolvedPackage;
   mediaClassification?: MediaClassification;
@@ -128,7 +174,7 @@ export interface PlatformCopyGeneration {
 export type CategoryResolutionRecord = {
   resolvedAt: string;
   confidence: "high" | "medium" | "low" | "none";
-  source: "rules" | "ai";
+  source: "rules" | "ai" | "platform_api";
   catalogVersionId?: string;
   selectedCategoryId?: string;
   evidence: string[];
@@ -155,15 +201,17 @@ export type PlatformDraftRecord = {
   status: "ready" | "needs_input";
   validationIssues: string[];
   copyGeneration?: PlatformCopyGeneration;
+  aiGeneratedMedia?: AiGeneratedMediaCandidate[];
 };
 
 export async function claimPlatformProducts(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   body: unknown,
   idempotencyKey: string,
   now: Date,
   dataDir: string,
   collectionService: CollectionServiceConnection | undefined,
+  selectionService?: SelectionServiceConnection,
 ) {
   const input = body as { sourceProductIds?: unknown; platform?: unknown };
   if (!Array.isArray(input.sourceProductIds) || !input.sourceProductIds.length || input.sourceProductIds.length > 1_000 ||
@@ -176,9 +224,11 @@ export async function claimPlatformProducts(
     throw new PublishingRequestError("invalid_request", "Every source product ID is required.", 400);
   }
   const requestHash = hashJson({ sourceProductIds, platform: input.platform });
-  const replay = database.prepare(`SELECT request_hash AS requestHash, response_json AS responseJson
-    FROM platform_product_idempotency WHERE idempotency_key = ?`).get(idempotencyKey) as
-    | { requestHash: string; responseJson: string } | undefined;
+  const replay = await database.queryOne<{ requestHash: string; responseJson: string }>(
+    `SELECT request_hash AS "requestHash", response_json AS "responseJson"
+     FROM platform_product_idempotency WHERE idempotency_key = $1`,
+    [idempotencyKey],
+  );
   if (replay) {
     if (replay.requestHash !== requestHash) throw new PublishingRequestError("idempotency_key_reused", "The idempotency key was reused.", 409);
     return { ...JSON.parse(replay.responseJson), idempotent: true };
@@ -186,6 +236,7 @@ export async function claimPlatformProducts(
   const visionConfig = readVisionClassifierConfig();
   const products = await mapWithConcurrency(sourceProductIds, 2, async (sourceProductId) => {
     const product = await readCollectedProduct(collectionService, sourceProductId);
+    const selectionPrefill = await readSelectionPrefill(selectionService, product);
     // 云端模式认领不猜色：写入 pending，由 worker 用视觉模型精修后再派发。
     const mediaClassification = visionConfig
       ? pendingVisionMediaResult(now, visionConfig)
@@ -193,6 +244,7 @@ export async function claimPlatformProducts(
     return {
       sourceProductId,
       product,
+      selectionPrefill,
       mediaClassification,
       // 视觉模式下这时还没有颜色归属，方块图和色块图由视觉精修作业生成。
       generatedSkcMedia: mediaClassification.classification.status === "ready"
@@ -200,20 +252,22 @@ export async function claimPlatformProducts(
         : undefined,
     };
   });
-  database.exec("BEGIN IMMEDIATE;");
-  try {
-    const items = products.map(({ sourceProductId, product, mediaClassification, generatedSkcMedia }) =>
-      claimOne(database, sourceProductId, platform, product, mediaClassification, generatedSkcMedia, now));
-    // 认领时只排队，类目识别在 worker 里读平台类目目录并写入草稿，避免认领被浏览器读取阻塞。
+  return database.transaction(async (tx) => {
+    const items = [];
+    for (const { sourceProductId, product, selectionPrefill, mediaClassification, generatedSkcMedia } of products) {
+      const item = await claimOne(
+        tx, sourceProductId, platform, product, mediaClassification, generatedSkcMedia, now, selectionPrefill,
+      );
+      if (!item.existing) libraryPad(dataDir, { ...item, sourceCategory: product.sourceCategory?.name });
+      items.push(item);
+    }
+    // 认领时只排队，worker 用已保存的本地类目目录识别；目录同步须由商家显式发起。
     for (const raw of items) {
       const item = raw as unknown as { existing?: boolean; platformProductId: string; content: PlatformProductContent };
       if (item.existing || item.content.categoryId) continue;
-      enqueueCategoryResolutionJob(database, item.platformProductId, now);
+      await enqueueCategoryResolutionJob(tx, item.platformProductId, now);
     }
     if (visionConfig) {
-      const insertJob = database.prepare(`INSERT OR IGNORE INTO persisted_jobs (
-        job_id, kind, status, payload_json, created_at, updated_at
-      ) VALUES (?, ?, 'queued', ?, ?, ?)`);
       for (const raw of items) {
         const item = raw as unknown as { existing?: boolean; platformProductId: string };
         if (item.existing) continue;
@@ -223,55 +277,66 @@ export async function claimPlatformProducts(
           attempts: 0,
           nextAttemptAt: now.toISOString(),
         });
-        insertJob.run(
+        await tx.execute(`INSERT INTO persisted_jobs (
+          job_id, kind, status, payload_json, created_at, updated_at
+        ) VALUES ($1, $2, 'queued', $3, $4, $5) ON CONFLICT(job_id) DO NOTHING`, [
           visionClassifierJobId(platformProductId, visionConfig),
           VISION_CLASSIFIER_JOB_KIND,
           payload,
           now.toISOString(),
           now.toISOString(),
-        );
+        ]);
       }
     }
     const response = { items };
-    database.prepare(`INSERT INTO platform_product_idempotency (idempotency_key, request_hash, response_json)
-      VALUES (?, ?, ?)`).run(idempotencyKey, requestHash, JSON.stringify(response));
-    database.exec("COMMIT;");
+    await tx.execute(
+      `INSERT INTO platform_product_idempotency (idempotency_key, request_hash, response_json)
+       VALUES ($1, $2, $3)`,
+      [idempotencyKey, requestHash, JSON.stringify(response)],
+    );
     return { ...response, idempotent: false };
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
+  });
 }
 
-export function listPlatformProducts(database: DatabaseSync, platform?: string | null): PlatformDraftRecord[] {
-  const rows = database.prepare(`
-    SELECT p.platform_product_id AS platformProductId, p.source_product_id AS sourceProductId,
-      p.platform, p.created_at AS createdAt, r.revision_id AS revisionId, r.version,
-      r.content_hash AS contentHash, r.content_json AS contentJson, r.created_at AS revisionCreatedAt,
-      p.copy_generation_json AS copyGenerationJson
+export async function listPlatformProducts(
+  database: AsyncServiceDatabase,
+  platform?: string | null,
+): Promise<PlatformDraftRecord[]> {
+  const orderColumn = "ctid";
+  const rows = await database.query<
+    Omit<PlatformDraftRecord, "draftId" | "content" | "status" | "validationIssues">
+    & { contentJson: string; copyGenerationJson: string | null; aiGeneratedMediaJson: string | null }
+  >(`
+    SELECT p.platform_product_id AS "platformProductId", p.source_product_id AS "sourceProductId",
+      p.platform, p.created_at AS "createdAt", r.revision_id AS "revisionId", r.version,
+      r.content_hash AS "contentHash", r.content_json AS "contentJson", r.created_at AS "revisionCreatedAt",
+      p.copy_generation_json AS "copyGenerationJson",
+      p.ai_generated_media_json AS "aiGeneratedMediaJson"
     FROM platform_products p
     JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
-    ${platform ? "WHERE p.platform = ?" : ""}
-    ORDER BY p.created_at DESC, p.rowid DESC
-  `).all(...(platform ? [platform] : [])) as unknown as Array<
-    Omit<PlatformDraftRecord, "draftId" | "content" | "status" | "validationIssues">
-    & { contentJson: string; copyGenerationJson: string | null }
-  >;
-  return rows.map(({ contentJson, copyGenerationJson, ...row }) => presentPlatformDraft({
+    ${platform ? "WHERE p.platform = $1" : ""}
+    ORDER BY p.created_at DESC, p.${orderColumn} DESC
+  `, platform ? [platform] : []);
+  return rows.map(({ contentJson, copyGenerationJson, aiGeneratedMediaJson, ...row }) => presentPlatformDraft({
     ...row,
     ...optionalCopyGeneration(copyGenerationJson),
+    ...optionalAiGeneratedMedia(aiGeneratedMediaJson),
     content: normalizeStoredContent(JSON.parse(String(contentJson))),
   }));
 }
 
-export function getPlatformProduct(database: DatabaseSync, platformProductId: string): PlatformDraftRecord {
-  const [product] = listPlatformProductsById(database, platformProductId);
+export async function getPlatformProduct(
+  database: AsyncDatabaseQueryable,
+  platformProductId: string,
+): Promise<PlatformDraftRecord> {
+  const [product] = await listPlatformProductsById(database, platformProductId);
   if (!product) throw new PublishingRequestError("not_found", "The platform product does not exist.", 404);
-  const { copyGenerationJson, ...rest } = product;
+  const { copyGenerationJson, aiGeneratedMediaJson, ...rest } = product;
   return presentPlatformDraft({
     ...rest,
     content: normalizeStoredContent(product.content as PlatformProductContent),
     ...optionalCopyGeneration(copyGenerationJson),
+    ...optionalAiGeneratedMedia(aiGeneratedMediaJson),
   });
 }
 
@@ -281,81 +346,286 @@ function optionalCopyGeneration(value: unknown): { copyGeneration?: PlatformCopy
   return generation ? { copyGeneration: generation } : {};
 }
 
-export function writePlatformProductRevision(
-  database: DatabaseSync,
+function optionalAiGeneratedMedia(value: unknown): { aiGeneratedMedia?: AiGeneratedMediaCandidate[] } {
+  const items = parseAiGeneratedMedia(value);
+  return items.length ? { aiGeneratedMedia: items } : {};
+}
+
+function parseAiGeneratedMedia(value: unknown): AiGeneratedMediaCandidate[] {
+  if (typeof value !== "string" || !value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed as AiGeneratedMediaCandidate[] : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function listAiGeneratedMedia(
+  database: AsyncDatabaseQueryable,
+  platformProductId: string,
+): Promise<AiGeneratedMediaCandidate[]> {
+  const row = await database.queryOne<{ aiGeneratedMediaJson: string | null }>(
+    `SELECT ai_generated_media_json AS "aiGeneratedMediaJson" FROM platform_products WHERE platform_product_id = $1`,
+    [platformProductId],
+  );
+  return parseAiGeneratedMedia(row?.aiGeneratedMediaJson ?? null);
+}
+
+export async function upsertAiGeneratedMediaCandidate(
+  database: AsyncDatabaseQueryable,
+  platformProductId: string,
+  candidate: AiGeneratedMediaCandidate,
+): Promise<void> {
+  const current = await listAiGeneratedMedia(database, platformProductId);
+  const index = current.findIndex((item) => item.candidateId === candidate.candidateId);
+  const next = index >= 0
+    ? current.map((item, idx) => (idx === index ? candidate : item))
+    : [...current, candidate];
+  await database.execute(
+    "UPDATE platform_products SET ai_generated_media_json = $1 WHERE platform_product_id = $2",
+    [JSON.stringify(next), platformProductId],
+  );
+}
+
+export async function updateAiGeneratedMediaCandidate(
+  database: AsyncDatabaseQueryable,
+  platformProductId: string,
+  candidateId: string,
+  patch: Partial<AiGeneratedMediaCandidate>,
+): Promise<AiGeneratedMediaCandidate | undefined> {
+  const current = await listAiGeneratedMedia(database, platformProductId);
+  let updated: AiGeneratedMediaCandidate | undefined;
+  const next = current.map((item) => {
+    if (item.candidateId !== candidateId) return item;
+    updated = { ...item, ...patch };
+    return updated;
+  });
+  if (!updated) return undefined;
+  await database.execute(
+    "UPDATE platform_products SET ai_generated_media_json = $1 WHERE platform_product_id = $2",
+    [JSON.stringify(next), platformProductId],
+  );
+  return updated;
+}
+
+export async function applyAiGeneratedMediaCandidate(
+  database: AsyncServiceDatabase,
+  platformProductId: string,
+  candidateId: string,
+  now: Date,
+  options: { targetSlot?: "detail" | "square"; position?: "first" | "append" } = {},
+): Promise<PlatformDraftRecord> {
+  const current = await getPlatformProduct(database, platformProductId);
+  const candidates = await listAiGeneratedMedia(database, platformProductId);
+  const target = candidates.find((item) => item.candidateId === candidateId);
+  if (!target) throw new PublishingRequestError("not_found", "The AI image candidate does not exist.", 404);
+  if (!target.assetRef || (target.status !== "pending_review" && target.status !== "applied")) {
+    throw new PublishingRequestError(
+      "ai_image_not_ready",
+      "The AI image candidate is not ready to apply yet.",
+      409,
+    );
+  }
+  const slot = options.targetSlot ?? target.targetSlot;
+  let nextContent: PlatformProductContent = { ...current.content };
+  if (slot === "square") {
+    const existingColors = current.content.generatedSkcMedia?.colors ?? [];
+    const squareImage = {
+      assetRef: target.assetRef,
+      width: target.width ?? 1024,
+      height: target.height ?? 1024,
+      sourceResourceId: `${AI_GENERATED_MEDIA_PREFIX}${target.candidateId}`,
+    };
+    const foundColor = existingColors.some((entry) => entry.colorValueId === target.colorValueId);
+    const updatedColors = foundColor
+      ? existingColors.map((entry) =>
+          entry.colorValueId === target.colorValueId ? { ...entry, square: squareImage } : entry)
+      : [...existingColors, { colorValueId: target.colorValueId, square: squareImage }];
+    nextContent = {
+      ...nextContent,
+      generatedSkcMedia: {
+        version: current.content.generatedSkcMedia?.version ?? 1,
+        generatedAt: now.toISOString(),
+        colors: updatedColors,
+      },
+    };
+  } else {
+    const resourceId = `${AI_GENERATED_MEDIA_PREFIX}${target.candidateId}`;
+    const alreadyExists = nextContent.media.some((item) => item.sourceResourceId === resourceId);
+    if (!alreadyExists) {
+      const entry: PlatformProductMedia = {
+        assetRef: target.assetRef,
+        sourceAssetRef: `ai-generated-media/${safeMediaSegment(platformProductId)}/${target.candidateId}`,
+        sourceResourceId: resourceId,
+        sourceRole: "detail",
+        width: target.width ?? 1024,
+        height: target.height ?? 1024,
+        ...(target.colorValueId !== "default" ? { colorValueId: target.colorValueId } : {}),
+        origin: "ai_generated",
+        aiTemplate: target.template,
+      };
+      if (options.position === "first") {
+        const firstColorIdx = nextContent.media.findIndex((item) =>
+          (item.colorValueId ?? "default") === target.colorValueId);
+        nextContent.media = firstColorIdx >= 0
+          ? [
+              ...nextContent.media.slice(0, firstColorIdx),
+              entry,
+              ...nextContent.media.slice(firstColorIdx),
+            ]
+          : [entry, ...nextContent.media];
+      } else {
+        nextContent.media = [...nextContent.media, entry];
+      }
+    }
+  }
+  await writePlatformProductRevision(database, platformProductId, nextContent, Number(current.version) + 1, now);
+  await updateAiGeneratedMediaCandidate(database, platformProductId, candidateId, {
+    status: "applied",
+    targetSlot: slot,
+    updatedAt: now.toISOString(),
+  });
+  return getPlatformProduct(database, platformProductId);
+}
+
+export async function discardAiGeneratedMediaCandidate(
+  database: AsyncServiceDatabase,
+  platformProductId: string,
+  candidateId: string,
+  now: Date,
+): Promise<PlatformDraftRecord> {
+  const updated = await updateAiGeneratedMediaCandidate(database, platformProductId, candidateId, {
+    status: "discarded",
+    updatedAt: now.toISOString(),
+  });
+  if (!updated) throw new PublishingRequestError("not_found", "The AI image candidate does not exist.", 404);
+  if (updated.assetRef) rmSync(updated.assetRef, { force: true });
+  return getPlatformProduct(database, platformProductId);
+}
+
+export async function writePlatformProductRevision(
+  database: AsyncServiceDatabase,
   platformProductId: string,
   content: PlatformProductContent,
   version: number,
   now: Date,
-): string {
+): Promise<string> {
   const revisionId = randomUUID();
-  database.exec("BEGIN IMMEDIATE;");
-  try {
-    database.prepare(`INSERT INTO platform_product_revisions (
+  await database.transaction(async (tx) => {
+    await tx.execute(`INSERT INTO platform_product_revisions (
       revision_id, platform_product_id, version, content_hash, content_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?)`).run(
+    ) VALUES ($1, $2, $3, $4, $5, $6)`, [
       revisionId, platformProductId, version, hashJson(content), JSON.stringify(content), now.toISOString(),
+    ]);
+    await tx.execute(
+      "UPDATE platform_products SET current_revision_id = $1 WHERE platform_product_id = $2",
+      [revisionId, platformProductId],
     );
-    database.prepare("UPDATE platform_products SET current_revision_id = ? WHERE platform_product_id = ?")
-      .run(revisionId, platformProductId);
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
+  });
   return revisionId;
 }
 
-export function setPlatformCopyGeneration(
-  database: DatabaseSync,
+export async function setPlatformCopyGeneration(
+  database: AsyncDatabaseQueryable,
   platformProductId: string,
   generation: PlatformCopyGeneration,
   now: Date,
-): void {
-  database.prepare(`
-    UPDATE platform_products SET copy_generation_json = ? WHERE platform_product_id = ?
-  `).run(JSON.stringify({ ...generation, updatedAt: now.toISOString() }), platformProductId);
+): Promise<void> {
+  await database.execute(`
+    UPDATE platform_products SET copy_generation_json = $1 WHERE platform_product_id = $2
+  `, [JSON.stringify({ ...generation, updatedAt: now.toISOString() }), platformProductId]);
 }
 
 /**
- * 迟到的 AI 结果只能落在它开始时的那个修订上：修订已经变化、或者标题描述已经
- * 成为人工编辑值时，作业不许覆盖当前内容，只记录一条过期候选。
+ * 判断延迟返回的 AI 文案是否还能应用到当前草稿：
+ * 类目识别、AI 补属性、图片视觉分色和手动上传细节图也会递增 revisionId，
+ * 只要标题和描述文本本身相对起算修订没有变化，且未被人工接管（除非强制重新生成），
+ * 就把 AI 生成的英文标题与描述合并到最新修订上，而不是整份标记为 stale。
  */
-export function applyGeneratedPlatformCopy(
-  database: DatabaseSync,
+export async function canApplyGeneratedPlatformCopy(
+  database: AsyncDatabaseQueryable,
+  current: PlatformDraftRecord,
+  baseRevisionId: string,
+  options: { force?: boolean } = {},
+): Promise<{ ok: true } | { ok: false; reason: "draft_revision_changed" | "human_edited" }> {
+  const humanEdited = current.content.title.source === "manual" || current.content.description.source === "manual";
+  if (current.revisionId === baseRevisionId) {
+    if (!options.force && humanEdited) return { ok: false, reason: "human_edited" };
+    return { ok: true };
+  }
+  const baseRow = await database.queryOne<{ contentJson: string }>(`
+    SELECT content_json AS "contentJson" FROM platform_product_revisions
+    WHERE revision_id = $1 AND platform_product_id = $2
+  `, [baseRevisionId, current.platformProductId]);
+  if (!baseRow) return { ok: false, reason: "draft_revision_changed" };
+  let baseContent: PlatformProductContent | undefined;
+  try {
+    baseContent = JSON.parse(String(baseRow.contentJson)) as PlatformProductContent;
+  } catch {
+    return { ok: false, reason: "draft_revision_changed" };
+  }
+  const baseTitle = baseContent.title?.value ?? "";
+  const baseDescription = baseContent.description?.value ?? "";
+  if (
+    current.content.title.value !== baseTitle
+    || current.content.description.value !== baseDescription
+    || (!options.force && humanEdited)
+  ) {
+    return { ok: false, reason: "draft_revision_changed" };
+  }
+  return { ok: true };
+}
+
+/**
+ * 迟到的 AI 结果合并到最新修订上：只有标题/描述被改写或变成人工编辑值时，
+ * 作业才不覆盖当前内容，并记录一条过期候选。
+ */
+export async function applyGeneratedPlatformCopy(
+  database: AsyncServiceDatabase,
   platformProductId: string,
-  copy: { title: string; description: string; provider: string; model: string; promptVersion: string },
+  copy: {
+    title: string;
+    description: string;
+    searchKeywords?: string[];
+    provider: string;
+    model: string;
+    promptVersion: string;
+  },
   baseRevisionId: string,
   now: Date,
-): { applied: boolean; revisionId?: string; reason?: string } {
-  const current = getPlatformProduct(database, platformProductId);
-  if (current.revisionId !== baseRevisionId) {
-    setPlatformCopyGeneration(database, platformProductId, {
+  options: {
+    force?: boolean;
+    visualStyleTags?: PlatformProductContent["visualStyleTags"];
+  } = {},
+): Promise<{ applied: boolean; revisionId?: string; reason?: string }> {
+  const current = await getPlatformProduct(database, platformProductId);
+  const eligibility = await canApplyGeneratedPlatformCopy(database, current, baseRevisionId, options);
+  if (!eligibility.ok) {
+    await setPlatformCopyGeneration(database, platformProductId, {
       status: "stale",
       provider: copy.provider,
       model: copy.model,
       promptVersion: copy.promptVersion,
       baseRevisionId,
-      reason: "draft_revision_changed",
+      reason: eligibility.reason,
     }, now);
-    return { applied: false, reason: "draft_revision_changed" };
-  }
-  if (current.content.title.source === "manual" || current.content.description.source === "manual") {
-    setPlatformCopyGeneration(database, platformProductId, {
-      status: "stale",
-      provider: copy.provider,
-      model: copy.model,
-      promptVersion: copy.promptVersion,
-      baseRevisionId,
-      reason: "human_edited",
-    }, now);
-    return { applied: false, reason: "human_edited" };
+    return { applied: false, reason: eligibility.reason };
   }
   const generatedAt = now.toISOString();
+  const normalizedKeywords = normalizeSearchKeywords(copy.searchKeywords ?? []);
+  const preserveManualKeywords = !options.force && current.content.searchKeywords?.source === "manual";
+  const nextSearchKeywords = preserveManualKeywords
+    ? current.content.searchKeywords
+    : normalizedKeywords.length
+      ? { value: normalizedKeywords, source: "ai_suggestion" }
+      : current.content.searchKeywords;
   const content: PlatformProductContent = {
     ...current.content,
     title: { value: copy.title, source: "ai_suggestion" },
     description: { value: copy.description, source: "ai_suggestion" },
+    ...(nextSearchKeywords ? { searchKeywords: nextSearchKeywords } : {}),
+    ...(options.visualStyleTags ? { visualStyleTags: options.visualStyleTags } : {}),
     copyGeneration: {
       status: "pending_confirmation",
       provider: copy.provider,
@@ -365,8 +635,8 @@ export function applyGeneratedPlatformCopy(
       baseRevisionId,
     },
   };
-  const revisionId = writePlatformProductRevision(database, platformProductId, content, Number(current.version) + 1, now);
-  setPlatformCopyGeneration(database, platformProductId, {
+  const revisionId = await writePlatformProductRevision(database, platformProductId, content, Number(current.version) + 1, now);
+  await setPlatformCopyGeneration(database, platformProductId, {
     status: "pending_confirmation",
     provider: copy.provider,
     model: copy.model,
@@ -378,12 +648,12 @@ export function applyGeneratedPlatformCopy(
 }
 
 /** 运营人员确认 AI 文案后才形成新的修订；字段来源保持 ai_suggestion，确认状态另行记录。 */
-export function confirmPlatformDraftCopy(
-  database: DatabaseSync,
+export async function confirmPlatformDraftCopy(
+  database: AsyncServiceDatabase,
   platformProductId: string,
   now: Date,
 ) {
-  const current = getPlatformProduct(database, platformProductId);
+  const current = await getPlatformProduct(database, platformProductId);
   const generation = current.content.copyGeneration;
   if (!generation || generation.status !== "pending_confirmation") {
     throw new PublishingRequestError(
@@ -396,13 +666,63 @@ export function confirmPlatformDraftCopy(
     ...current.content,
     copyGeneration: { ...generation, status: "confirmed", confirmedAt: now.toISOString() },
   };
-  writePlatformProductRevision(database, platformProductId, content, Number(current.version) + 1, now);
-  setPlatformCopyGeneration(database, platformProductId, {
+  await writePlatformProductRevision(database, platformProductId, content, Number(current.version) + 1, now);
+  await setPlatformCopyGeneration(database, platformProductId, {
     ...generation,
     status: "confirmed",
     confirmedAt: now.toISOString(),
   }, now);
   return getPlatformProduct(database, platformProductId);
+}
+
+/** 批量确认处于 pending_confirmation 且正文合格的 AI 文案。 */
+export async function batchConfirmPlatformDraftCopy(
+  database: AsyncServiceDatabase,
+  body: unknown,
+  now: Date,
+): Promise<{
+  items: Array<{ draftId: string; ok: boolean; code?: string; detail?: string }>;
+  summary: { confirmed: number; skipped: number; total: number };
+}> {
+  const input = (body && typeof body === "object" ? body : {}) as { draftIds?: unknown };
+  if (!Array.isArray(input.draftIds) || !input.draftIds.length || input.draftIds.length > 100) {
+    throw new PublishingRequestError("invalid_request", "Choose between one and 100 publishing drafts.", 400);
+  }
+  const draftIds = [...new Set(input.draftIds
+    .filter((id): id is string => typeof id === "string" && Boolean(id.trim()))
+    .map((id) => id.trim()))];
+  if (!draftIds.length) {
+    throw new PublishingRequestError("invalid_request", "Choose between one and 100 publishing drafts.", 400);
+  }
+  const items: Array<{ draftId: string; ok: boolean; code?: string; detail?: string }> = [];
+  for (const draftId of draftIds) {
+    try {
+      const current = await getPlatformProduct(database, draftId);
+      if (!current.content.title.value || draftCopyTitleLength(current.content.title.value) > maxDraftCopyTitleLength) {
+        items.push({ draftId, ok: false, code: "title_invalid", detail: "The title is empty or exceeds the length limit." });
+        continue;
+      }
+      if (!current.content.description.value) {
+        items.push({ draftId, ok: false, code: "description_required", detail: "The description is empty." });
+        continue;
+      }
+      const status = current.copyGeneration?.status ?? current.content.copyGeneration?.status;
+      if (status === "confirmed") {
+        items.push({ draftId, ok: true });
+        continue;
+      }
+      await confirmPlatformDraftCopy(database, draftId, now);
+      items.push({ draftId, ok: true });
+    } catch (error) {
+      if (error instanceof PublishingRequestError) {
+        items.push({ draftId, ok: false, code: error.code, detail: error.message });
+      } else {
+        items.push({ draftId, ok: false, code: "confirm_failed", detail: "Could not confirm AI copy." });
+      }
+    }
+  }
+  const confirmed = items.filter((item) => item.ok).length;
+  return { items, summary: { confirmed, skipped: items.length - confirmed, total: items.length } };
 }
 
 export function readCopyGeneration(value: unknown): PlatformCopyGeneration | undefined {
@@ -414,100 +734,136 @@ export function readCopyGeneration(value: unknown): PlatformCopyGeneration | und
   }
 }
 
-export function savePlatformProductRevision(database: DatabaseSync, platformProductId: string, body: unknown, now: Date) {
-  const current = getPlatformProduct(database, platformProductId);
+export async function savePlatformProductRevision(
+  database: AsyncServiceDatabase,
+  platformProductId: string,
+  body: unknown,
+  now: Date,
+) {
+  const current = await getPlatformProduct(database, platformProductId);
   const content = normalizeContent(body, current.content);
   content.dynamicFields = { ...content.dynamicFields, ...merchantDeclarations(current.platform) };
+  // 商家已经改写了全部 AI 文案：待确认状态随之解除，列表不再显示「AI 文案待确认」。
+  let confirmedGeneration: PlatformCopyGeneration | undefined;
+  const pendingGeneration = content.copyGeneration;
+  if (pendingGeneration?.status === "pending_confirmation" &&
+    content.title.source !== "ai_suggestion" && content.description.source !== "ai_suggestion") {
+    confirmedGeneration = { ...pendingGeneration, status: "confirmed", confirmedAt: now.toISOString() };
+    content.copyGeneration = confirmedGeneration;
+  }
   const revisionId = randomUUID();
-  database.exec("BEGIN IMMEDIATE;");
-  try {
-    database.prepare(`INSERT INTO platform_product_revisions (
+  await database.transaction(async (tx) => {
+    await tx.execute(`INSERT INTO platform_product_revisions (
       revision_id, platform_product_id, version, content_hash, content_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?)`).run(
+    ) VALUES ($1, $2, $3, $4, $5, $6)`, [
       revisionId, platformProductId, Number(current.version) + 1,
       hashJson(content), JSON.stringify(content), now.toISOString(),
+    ]);
+    await tx.execute(
+      "UPDATE platform_products SET current_revision_id = $1 WHERE platform_product_id = $2",
+      [revisionId, platformProductId],
     );
-    database.prepare("UPDATE platform_products SET current_revision_id = ? WHERE platform_product_id = ?")
-      .run(revisionId, platformProductId);
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
+  });
+  if (confirmedGeneration) await setPlatformCopyGeneration(database, platformProductId, confirmedGeneration, now);
   return getPlatformProduct(database, platformProductId);
 }
 
-export function deletePlatformProduct(database: DatabaseSync, platformProductId: string, dataDir?: string) {
+export async function deletePlatformProduct(
+  database: AsyncServiceDatabase,
+  platformProductId: string,
+  dataDir?: string,
+) {
   // getPlatformProduct 同时负责不存在时抛 not_found，并给出清理生成图需要的来源商品 ID。
-  const platformProduct = getPlatformProduct(database, platformProductId);
-  if (database.prepare("SELECT 1 FROM placement_tasks WHERE platform_product_id = ? LIMIT 1").get(platformProductId)) {
-    throw new PublishingRequestError(
-      "platform_product_has_placements",
-      "Remove every pre-publish store before deleting the platform product.",
-      409,
-    );
-  }
-  database.exec("BEGIN IMMEDIATE;");
-  try {
-    database.prepare("DELETE FROM persisted_jobs WHERE json_extract(payload_json, '$.platformProductId') = ?").run(platformProductId);
-    database.prepare("DELETE FROM platform_product_revisions WHERE platform_product_id = ?").run(platformProductId);
-    database.prepare("DELETE FROM platform_products WHERE platform_product_id = ?").run(platformProductId);
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
-  if (dataDir) {
-    rmSync(generatedSkcMediaDirectory(dataDir, platformProduct.sourceProductId), { recursive: true, force: true });
+  const platformProduct = await getPlatformProduct(database, platformProductId);
+  const deleteJobSql = "DELETE FROM persisted_jobs WHERE (payload_json::jsonb ->> 'platformProductId') = $1";
+  const { mediaPaths, retained } = await database.transaction(async (tx) => {
+    const placements = await tx.query<Placement>(`
+      SELECT task.task_id AS "taskId", draft.draft_id AS "draftId"
+      FROM placement_tasks task LEFT JOIN publishing_drafts draft ON draft.task_id = task.task_id
+      WHERE task.platform_product_id = $1
+    `, [platformProductId]);
+    const mediaPaths: string[] = [];
+    let retained = false;
+    for (const placement of placements) {
+      const paths = await removeUnusedPlacement(tx, placement);
+      if (paths) mediaPaths.push(...paths);
+      else {
+        // 发布任务仍需使用店铺快照和图片，只解除与草稿池的关联。
+        retained = true;
+        await tx.execute(`
+          UPDATE placement_tasks SET platform_product_id = NULL, platform_product_revision_id = NULL
+          WHERE task_id = $1
+        `, [placement.taskId]);
+      }
+    }
+    await tx.execute(deleteJobSql, [platformProductId]);
+    await tx.execute("DELETE FROM platform_product_revisions WHERE platform_product_id = $1", [platformProductId]);
+    await tx.execute("DELETE FROM platform_products WHERE platform_product_id = $1", [platformProductId]);
+    return { mediaPaths, retained };
+  });
+  if (dataDir) removeStoreMediaFiles(dataDir, mediaPaths);
+  if (dataDir && !retained) {
+    if (!await database.queryOne("SELECT 1 FROM platform_products WHERE source_product_id = $1", [platformProduct.sourceProductId])) {
+      rmSync(generatedSkcMediaDirectory(dataDir, platformProduct.sourceProductId), { recursive: true, force: true });
+    }
+    rmSync(platformDraftMediaDirectory(dataDir, platformProductId), { recursive: true, force: true });
+    rmSync(aiGeneratedMediaDirectory(dataDir, platformProductId), { recursive: true, force: true });
   }
   return { deleted: true, platformProductId };
 }
 
-export function deletePlatformProductPlacement(
-  database: DatabaseSync,
+export async function deletePlatformProductPlacement(
+  database: AsyncServiceDatabase,
   dataDir: string,
   platformProductId: string,
   storeId: string,
 ) {
-  const placement = database.prepare(`
-    SELECT task.task_id AS taskId, draft.draft_id AS draftId
+  const placement = await database.queryOne<Placement>(`
+    SELECT task.task_id AS "taskId", draft.draft_id AS "draftId"
     FROM placement_tasks task
     LEFT JOIN publishing_drafts draft ON draft.task_id = task.task_id
-    WHERE task.platform_product_id = ? AND task.store_id = ?
-  `).get(platformProductId, storeId) as { taskId: string; draftId: string | null } | undefined;
+    WHERE task.platform_product_id = $1 AND task.store_id = $2
+  `, [platformProductId, storeId]);
   if (!placement) throw new PublishingRequestError("not_found", "The pre-publish store does not exist.", 404);
-  if (placement.draftId && database.prepare("SELECT 1 FROM publication_attempts WHERE draft_id = ? LIMIT 1").get(placement.draftId)) {
+  const mediaPaths = await database.transaction(tx => removeUnusedPlacement(tx, placement));
+  if (!mediaPaths) {
     throw new PublishingRequestError(
       "placement_has_publication_history",
       "A store draft with publication history cannot be removed.",
       409,
     );
   }
-  const mediaPaths = placement.draftId
-    ? (database.prepare("SELECT storage_path AS storagePath FROM store_media WHERE draft_id = ?").all(placement.draftId) as Array<{ storagePath: string }>).map(({ storagePath }) => storagePath)
-    : [];
-  database.exec("BEGIN IMMEDIATE;");
-  try {
-    if (placement.draftId) {
-      database.prepare("DELETE FROM ai_suggestions WHERE draft_id = ?").run(placement.draftId);
-      database.prepare("DELETE FROM store_media WHERE draft_id = ?").run(placement.draftId);
-      database.prepare("DELETE FROM draft_revisions WHERE draft_id = ?").run(placement.draftId);
-      database.prepare("DELETE FROM publishing_drafts WHERE draft_id = ?").run(placement.draftId);
-    }
-    database.prepare("DELETE FROM placement_tasks WHERE task_id = ?").run(placement.taskId);
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
-  for (const storagePath of mediaPaths) {
-    rmSync(join(productMediaDir(dataDir, "publishing"), storagePath), { force: true });
-  }
+  removeStoreMediaFiles(dataDir, mediaPaths);
   return { deleted: true, platformProductId, storeId };
 }
 
+type Placement = { taskId: string; draftId: string | null };
+
+async function removeUnusedPlacement(tx: AsyncDatabaseQueryable, placement: Placement) {
+  if (placement.draftId && await tx.queryOne("SELECT 1 FROM publication_attempts WHERE draft_id = $1 LIMIT 1", [placement.draftId])) {
+    return null;
+  }
+  const mediaPaths = placement.draftId
+    ? (await tx.query<{ storagePath: string }>("SELECT storage_path AS \"storagePath\" FROM store_media WHERE draft_id = $1", [placement.draftId])).map(({ storagePath }) => storagePath)
+    : [];
+  if (placement.draftId) {
+    await tx.execute("DELETE FROM ai_suggestions WHERE draft_id = $1", [placement.draftId]);
+    await tx.execute("DELETE FROM store_media WHERE draft_id = $1", [placement.draftId]);
+    await tx.execute("DELETE FROM draft_revisions WHERE draft_id = $1", [placement.draftId]);
+    await tx.execute("DELETE FROM publishing_drafts WHERE draft_id = $1", [placement.draftId]);
+  }
+  await tx.execute("DELETE FROM placement_tasks WHERE task_id = $1", [placement.taskId]);
+  return mediaPaths;
+}
+
+function removeStoreMediaFiles(dataDir: string, mediaPaths: string[]) {
+  for (const storagePath of mediaPaths) {
+    rmSync(join(productMediaDir(dataDir, "publishing"), storagePath), { force: true });
+  }
+}
+
 export async function dispatchPlatformProduct(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   platformProductId: string,
   body: unknown,
   idempotencyKey: string,
@@ -519,7 +875,7 @@ export async function dispatchPlatformProduct(
   if (typeof input.storeId !== "string" || !input.storeId) {
     throw new PublishingRequestError("invalid_request", "Target store ID is required.", 400);
   }
-  const platformProduct = getPlatformProduct(database, platformProductId) as {
+  const platformProduct = await getPlatformProduct(database, platformProductId) as {
     sourceProductId: string; platform: string; revisionId: string; content: PlatformProductContent;
   };
   if (typeof input.revisionId === "string" && input.revisionId !== platformProduct.revisionId) {
@@ -529,7 +885,7 @@ export async function dispatchPlatformProduct(
       409,
     );
   }
-  const store = database.prepare("SELECT platform FROM target_stores WHERE store_id = ?").get(input.storeId) as { platform: string } | undefined;
+  const store = await database.queryOne<{ platform: string }>("SELECT platform FROM target_stores WHERE store_id = $1", [input.storeId]);
   if (!store) throw new PublishingRequestError("not_found", "The target store does not exist.", 404);
   if (store.platform !== platformProduct.platform) {
     throw new PublishingRequestError("platform_mismatch", "A platform product can only be dispatched to a store on the same platform.", 409);
@@ -547,7 +903,7 @@ export async function dispatchPlatformProduct(
       ...(typeof input.categoryId === "string" && input.categoryId ? { categoryId: input.categoryId } : {}) }],
   }, idempotencyKey, now, dataDir, collectionService);
   if (typeof input.revisionId === "string" &&
-    getPlatformProduct(database, platformProductId).revisionId !== input.revisionId) {
+    (await getPlatformProduct(database, platformProductId)).revisionId !== input.revisionId) {
     throw new PublishingRequestError(
       "draft_revision_changed",
       "The publishing draft changed after preflight. Run preflight again before publishing.",
@@ -556,28 +912,32 @@ export async function dispatchPlatformProduct(
   }
   const item = result.items[0] as { ok: boolean; taskId?: string; draftId?: string; code?: string; detail?: string };
   if (!item.ok || !item.taskId) return result;
-  const previousPlacement = database.prepare(`
-    SELECT platform_product_revision_id AS platformProductRevisionId
-    FROM placement_tasks WHERE task_id = ?
-  `).get(item.taskId) as { platformProductRevisionId: string | null } | undefined;
-  database.prepare(`
+  const previousPlacement = await database.queryOne<{ platformProductRevisionId: string | null }>(`
+    SELECT platform_product_revision_id AS "platformProductRevisionId"
+    FROM placement_tasks WHERE task_id = $1
+  `, [item.taskId]);
+  await database.execute(`
     UPDATE placement_tasks
-    SET platform_product_id = ?, platform_product_revision_id = ?, category_id = ?
-    WHERE task_id = ?
-  `).run(
+    SET platform_product_id = $1, category_id = $2
+    WHERE task_id = $3
+  `, [
     platformProductId,
-    platformProduct.revisionId,
     platformProduct.content.categoryId || (typeof input.categoryId === "string" ? input.categoryId : ""),
     item.taskId,
-  );
+  ]);
   if (item.draftId && previousPlacement?.platformProductRevisionId !== platformProduct.revisionId) {
-    applyPlatformContentToDraft(database, item.draftId, platformProduct.content, now);
+    await applyPlatformContentToDraft(database, item.draftId, platformProduct.content, now);
   }
   if (item.draftId) {
     await completeStoreSnapshotPackage(
       database, item.draftId, platformProduct.sourceProductId, collectionService, now,
     );
   }
+  // 修订标记最后写：前面任一步中断后，重试仍会重新同步内容，不会留下「标记已更新、快照未更新」的半成品。
+  await database.execute(
+    "UPDATE placement_tasks SET platform_product_revision_id = $1 WHERE task_id = $2",
+    [platformProduct.revisionId, item.taskId],
+  );
   return { ...result, platformProductId };
 }
 
@@ -590,19 +950,19 @@ export async function dispatchPlatformProduct(
  * 来自同一份持久数据；已经有完整件重尺时不动它。
  */
 async function completeStoreSnapshotPackage(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   draftId: string,
   sourceProductId: string,
   collectionService: CollectionServiceConnection | undefined,
   now: Date,
 ): Promise<void> {
-  const draft = getDraft(database, draftId);
+  const draft = await getDraft(database, draftId);
   const content = draft.revision.content as Record<string, unknown>;
   if (isCompletePackage(content.package)) return;
   const product = collectionService
     ? await readCollectedProduct(collectionService, sourceProductId).catch(() => undefined)
     : undefined;
-  saveStoreSnapshotRevision(
+  await saveStoreSnapshotRevision(
     database,
     draftId,
     { ...content, package: resolveSnapshotPackage(content.package, product) } as DraftContent,
@@ -610,54 +970,64 @@ async function completeStoreSnapshotPackage(
   );
 }
 
-function claimOne(
-  database: DatabaseSync,
+async function claimOne(
+  database: AsyncDatabaseQueryable,
   sourceProductId: string,
   platform: string,
   product: CollectedProduct,
   mediaClassification: MediaColorClassificationResult,
   generatedSkcMedia: GeneratedSkcMedia | undefined,
   now: Date,
+  selectionPrefill?: SelectionPrefill,
 ) {
-  const existing = database.prepare(`SELECT platform_product_id AS platformProductId FROM platform_products
-    WHERE source_product_id = ? AND platform = ?`).get(sourceProductId, platform) as { platformProductId: string } | undefined;
-  if (existing) return { ...getPlatformProduct(database, existing.platformProductId), existing: true };
+  const existing = await database.queryOne<{ platformProductId: string }>(
+    `SELECT platform_product_id AS "platformProductId" FROM platform_products
+     WHERE source_product_id = $1 AND platform = $2`,
+    [sourceProductId, platform],
+  );
+  if (existing) return { ...(await getPlatformProduct(database, existing.platformProductId)), existing: true };
   const platformProductId = randomUUID();
   const revisionId = randomUUID();
-  const content = initialContent(product, mediaClassification, generatedSkcMedia);
+  const content = initialContent(product, mediaClassification, generatedSkcMedia, selectionPrefill);
   content.dynamicFields = { ...content.dynamicFields, ...merchantDeclarations(platform) };
-  database.prepare(`INSERT INTO platform_products (
+  await database.execute(`INSERT INTO platform_products (
     platform_product_id, source_product_id, platform, current_revision_id, created_at
-  ) VALUES (?, ?, ?, ?, ?)`).run(platformProductId, sourceProductId, platform, revisionId, now.toISOString());
-  database.prepare(`INSERT INTO platform_product_revisions (
+  ) VALUES ($1, $2, $3, $4, $5)`, [platformProductId, sourceProductId, platform, revisionId, now.toISOString()]);
+  await database.execute(`INSERT INTO platform_product_revisions (
     revision_id, platform_product_id, version, content_hash, content_json, created_at
-  ) VALUES (?, ?, 1, ?, ?, ?)`).run(revisionId, platformProductId, hashJson(content), JSON.stringify(content), now.toISOString());
+  ) VALUES ($1, $2, 1, $3, $4, $5)`, [revisionId, platformProductId, hashJson(content), JSON.stringify(content), now.toISOString()]);
   // 新认领的 SHEIN 草稿立刻排队生成英文文案，但领取请求本身不等模型。
   if (platform === "shein-us-marketplace") {
-    enqueueDraftCopyJob(database, platformProductId, revisionId, now);
+    await enqueueDraftCopyJob(database, platformProductId, revisionId, now);
   }
-  return { ...getPlatformProduct(database, platformProductId), existing: false };
+  return { ...(await getPlatformProduct(database, platformProductId)), existing: false };
 }
 
-function listPlatformProductsById(
-  database: DatabaseSync,
+async function listPlatformProductsById(
+  database: AsyncDatabaseQueryable,
   platformProductId: string,
-): Array<Omit<PlatformDraftRecord, "draftId" | "status" | "validationIssues"> & { copyGenerationJson: string | null }> {
-  return database.prepare(`
-    SELECT p.platform_product_id AS platformProductId, p.source_product_id AS sourceProductId,
-      p.platform, p.created_at AS createdAt, r.revision_id AS revisionId, r.version,
-      r.content_hash AS contentHash, r.content_json AS contentJson, r.created_at AS revisionCreatedAt,
-      p.copy_generation_json AS copyGenerationJson
+): Promise<Array<
+  Omit<PlatformDraftRecord, "draftId" | "status" | "validationIssues">
+  & { copyGenerationJson: string | null; aiGeneratedMediaJson: string | null }
+>> {
+  const rows = await database.query<Record<string, unknown>>(`
+    SELECT p.platform_product_id AS "platformProductId", p.source_product_id AS "sourceProductId",
+      p.platform, p.created_at AS "createdAt", r.revision_id AS "revisionId", r.version,
+      r.content_hash AS "contentHash", r.content_json AS "contentJson", r.created_at AS "revisionCreatedAt",
+      p.copy_generation_json AS "copyGenerationJson",
+      p.ai_generated_media_json AS "aiGeneratedMediaJson"
     FROM platform_products p JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
-    WHERE p.platform_product_id = ?
-  `).all(platformProductId).map((row: Record<string, unknown>) => {
-    const { contentJson, copyGenerationJson, ...rest } = row;
+    WHERE p.platform_product_id = $1
+  `, [platformProductId]);
+  return rows.map((row) => {
+    const { contentJson, copyGenerationJson, aiGeneratedMediaJson, ...rest } = row;
     return {
       ...rest,
       content: JSON.parse(String(contentJson)),
       copyGenerationJson: (copyGenerationJson ?? null) as string | null,
+      aiGeneratedMediaJson: (aiGeneratedMediaJson ?? null) as string | null,
     } as Omit<PlatformDraftRecord, "draftId" | "status" | "validationIssues">
-      & { copyGenerationJson: string | null };
+      & { copyGenerationJson: string | null; aiGeneratedMediaJson: string | null };
   });
 }
 
@@ -665,7 +1035,12 @@ function initialContent(
   product: CollectedProduct,
   result: MediaColorClassificationResult,
   generatedSkcMedia?: GeneratedSkcMedia,
+  selectionPrefill?: SelectionPrefill,
 ): PlatformProductContent {
+  const resolvedPkg = resolvePackage(product);
+  const effectivePackage = selectionPrefill?.weightGrams && resolvedPkg.weightSource === "generated"
+    ? { ...resolvedPkg, weightGrams: selectionPrefill.weightGrams }
+    : resolvedPkg;
   return {
     productCode: { value: collectedProductCode(product), source: "collected_product" },
     title: { value: product.title.text, source: "collected_product" },
@@ -695,7 +1070,7 @@ function initialContent(
       selections: sku.selections ?? [],
     })),
     media: classifiedMedia(product, result),
-    package: resolvePackage(product),
+    package: effectivePackage,
     mediaClassification: result.classification,
     ...(generatedSkcMedia ? { generatedSkcMedia } : {}),
   };
@@ -722,8 +1097,11 @@ function normalizeStoredContent(content: PlatformProductContent): PlatformProduc
 // 售价和库存按商品统一填写：各行一致时沿用，否则回到草稿默认值。
 // 商品池的售价/库存列和草稿页读的是同一份内容，这里归一后两边显示同一组数值。
 function normalizeStoredSkus(skus: PlatformProductContent["skus"]): PlatformProductContent["skus"] {
-  const price = agreedSkuValue(skus.map((sku) => sku.price?.amount));
-  const inventory = agreedSkuValue(skus.map((sku) => sku.inventory));
+  // 只以参与发布的规格判断是否一致：被停用的规格有不同取值不应把全部规格重置回默认值。
+  const enabled = skus.filter((sku) => sku.enabled);
+  const basis = enabled.length ? enabled : skus;
+  const price = agreedSkuValue(basis.map((sku) => sku.price?.amount));
+  const inventory = agreedSkuValue(basis.map((sku) => sku.inventory));
   return skus.map((sku) => ({
     ...sku,
     inventory: inventory ?? defaultSkuInventory,
@@ -787,6 +1165,8 @@ function normalizeContent(value: unknown, current: PlatformProductContent): Plat
   const field = (name: "title" | "description") => {
     const next = candidate[name];
     if (!next || typeof next.value !== "string") return current[name];
+    // 值没有变化时保留原字段来源：只是保存表单不能把 AI 文案悄悄变成「人工已确认」。
+    if (next.value.trim() === current[name].value) return current[name];
     if (name === "title" && draftCopyTitleLength(next.value.trim()) > maxDraftCopyTitleLength) {
       throw new PublishingRequestError(
         "title_too_long",
@@ -848,7 +1228,12 @@ function normalizeContent(value: unknown, current: PlatformProductContent): Plat
           : current.productCode?.source ?? "manual",
       }
     : current.productCode;
+  const searchKeywords = normalizeDraftSearchKeywords(candidate.searchKeywords, current.searchKeywords);
   const media = normalizeMediaSelection(candidate.media, current.media);
+  const padResourceIds = candidate.firstListingPadResourceIds ?? current.firstListingPadResourceIds;
+  const firstListingPadResourceIds = Array.isArray(padResourceIds)
+    ? [...new Set(padResourceIds.filter((id) => media.some((item) => item.sourceResourceId === id)))].slice(0, 3)
+    : [];
   const variantAxes = normalizeVariantAxisMapping(candidate.variantAxes, current.variantAxes);
   const providedCategoryId = typeof candidate.categoryId === "string"
     ? candidate.categoryId.trim()
@@ -867,10 +1252,12 @@ function normalizeContent(value: unknown, current: PlatformProductContent): Plat
     ...(productCode ? { productCode } : {}),
     title: field("title"),
     description: field("description"),
+    ...(searchKeywords ? { searchKeywords } : {}),
     categoryId,
     ...(categoryResolution ? { categoryResolution } : {}),
     dynamicFields,
     media,
+    ...(padResourceIds !== undefined ? { firstListingPadResourceIds } : {}),
     ...(packageContent ? { package: packageContent } : {}),
     ...(variantAxes ? { variantAxes } : {}),
     defaults,
@@ -940,6 +1327,26 @@ function stringOrEmpty(value: unknown, fallback: string | undefined): string {
   return typeof value === "string" ? value.trim() : fallback ?? "";
 }
 
+function normalizeDraftSearchKeywords(
+  submitted: unknown,
+  current: PlatformProductContent["searchKeywords"],
+): PlatformProductContent["searchKeywords"] {
+  if (!submitted || typeof submitted !== "object" || !("value" in submitted)) return current;
+  const rawValue = (submitted as { value?: unknown }).value;
+  const rawList = Array.isArray(rawValue)
+    ? rawValue
+    : typeof rawValue === "string"
+      ? rawValue.split(/[\r\n,，]+/)
+      : undefined;
+  if (!rawList) return current;
+  const next = normalizeSearchKeywords(rawList);
+  const previous = current?.value ?? [];
+  if (next.length === previous.length && next.every((item, index) => item === previous[index])) {
+    return current;
+  }
+  return { value: next, source: "manual" };
+}
+
 function normalizeMediaSelection(value: unknown, current: PlatformProductMedia[]): PlatformProductMedia[] {
   if (!Array.isArray(value)) return current;
   const currentByResourceId = new Map(current.map((media) => [media.sourceResourceId, media]));
@@ -955,18 +1362,24 @@ function normalizeMediaSelection(value: unknown, current: PlatformProductMedia[]
   });
 }
 
-function applyPlatformContentToDraft(database: DatabaseSync, draftId: string, content: PlatformProductContent, now: Date) {
-  const draft = getDraft(database, draftId);
+async function applyPlatformContentToDraft(
+  database: AsyncServiceDatabase,
+  draftId: string,
+  content: PlatformProductContent,
+  now: Date,
+): Promise<void> {
+  const draft = await getDraft(database, draftId);
   const current = draft.revision.content as Record<string, unknown>;
   const currentDynamicFields = current.dynamicFields && typeof current.dynamicFields === "object"
     ? current.dynamicFields as Record<string, unknown>
     : {};
   const skuBySourceId = new Map(content.skus.map((sku) => [sku.sourceSkuId, sku]));
-  saveStoreSnapshotRevision(database, draftId, {
+  await saveStoreSnapshotRevision(database, draftId, {
     ...current,
     productCode: content.productCode ?? current.productCode,
     title: content.title,
     description: content.description,
+    ...(content.searchKeywords ? { searchKeywords: content.searchKeywords } : {}),
     sourceTitle: content.sourceTitle,
     dynamicFields: { ...currentDynamicFields, ...content.dynamicFields },
     // 包装数据是商品级的一组数值，平台草稿是它的来源；草稿里已有的取值不被空值覆盖。
@@ -1066,74 +1479,70 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-export function savePlatformProductMediaClassification(
-  database: DatabaseSync,
+export async function savePlatformProductMediaClassification(
+  database: AsyncServiceDatabase,
   platformProductId: string,
   product: CollectedProduct,
   result: MediaColorClassificationResult,
   generatedSkcMedia: GeneratedSkcMedia | undefined,
   now: Date,
 ) {
-  database.exec("BEGIN IMMEDIATE;");
-  try {
-    const current = getPlatformProduct(database, platformProductId);
+  await database.transaction(async (tx) => {
+    const current = await getPlatformProduct(tx, platformProductId);
+    const manualMedia = current.content.media.filter((item) =>
+      item.sourceResourceId.startsWith(MANUAL_DETAIL_MEDIA_PREFIX));
     const content: PlatformProductContent = {
       ...current.content,
-      media: classifiedMedia(product, result),
+      media: [...classifiedMedia(product, result), ...manualMedia],
       mediaClassification: result.classification,
     };
     // 生成图必须跟着当前颜色归属走：新一轮分类没有产出时清掉旧图，避免上传出错色方块图。
     if (generatedSkcMedia) content.generatedSkcMedia = generatedSkcMedia;
     else delete content.generatedSkcMedia;
     const revisionId = randomUUID();
-    database.prepare(`INSERT INTO platform_product_revisions (
+    await tx.execute(`INSERT INTO platform_product_revisions (
       revision_id, platform_product_id, version, content_hash, content_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?)`).run(
+    ) VALUES ($1, $2, $3, $4, $5, $6)`, [
       revisionId,
       platformProductId,
       Number(current.version) + 1,
       hashJson(content),
       JSON.stringify(content),
       now.toISOString(),
+    ]);
+    await tx.execute(
+      "UPDATE platform_products SET current_revision_id = $1 WHERE platform_product_id = $2",
+      [revisionId, platformProductId],
     );
-    database.prepare("UPDATE platform_products SET current_revision_id = ? WHERE platform_product_id = ?")
-      .run(revisionId, platformProductId);
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
+  });
   return getPlatformProduct(database, platformProductId);
 }
 
-export function savePlatformProductMediaClassificationStatus(
-  database: DatabaseSync,
+export async function savePlatformProductMediaClassificationStatus(
+  database: AsyncServiceDatabase,
   platformProductId: string,
   classification: MediaClassification,
   now: Date,
 ) {
-  database.exec("BEGIN IMMEDIATE;");
-  try {
-    const current = getPlatformProduct(database, platformProductId);
+  await database.transaction(async (tx) => {
+    const current = await getPlatformProduct(tx, platformProductId);
     const content = { ...current.content, mediaClassification: classification };
     const revisionId = randomUUID();
-    database.prepare(`INSERT INTO platform_product_revisions (
+    await tx.execute(`INSERT INTO platform_product_revisions (
       revision_id, platform_product_id, version, content_hash, content_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?)`).run(
+    ) VALUES ($1, $2, $3, $4, $5, $6)`, [
       revisionId,
       platformProductId,
       Number(current.version) + 1,
       hashJson(content),
       JSON.stringify(content),
       now.toISOString(),
+    ]);
+    await tx.execute(
+      "UPDATE platform_products SET current_revision_id = $1 WHERE platform_product_id = $2",
+      [revisionId, platformProductId],
     );
-    database.prepare("UPDATE platform_products SET current_revision_id = ? WHERE platform_product_id = ?")
-      .run(revisionId, platformProductId);
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
+  });
   return getPlatformProduct(database, platformProductId);
 }
 

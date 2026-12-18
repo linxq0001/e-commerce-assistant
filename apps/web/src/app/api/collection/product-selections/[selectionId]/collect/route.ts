@@ -1,6 +1,6 @@
 import { selectionServiceFetch } from "@/lib/selection-service-client";
 import { loadSelectionProductImages } from "@/lib/collection-service-client";
-import { selectionRedirect } from "@/app/api/collection/product-selections/route";
+import { selectionRedirect } from "@/lib/selection-route-response";
 
 export const runtime = "nodejs";
 

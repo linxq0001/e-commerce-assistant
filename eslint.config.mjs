@@ -10,5 +10,13 @@ export default defineConfig([
       "@next/next/no-html-link-for-pages": "off",
     },
   },
-  globalIgnores(["**/.next/**", "**/dist/**", "**/coverage/**", "**/data/**"]),
+  globalIgnores([
+    "**/.next/**",
+    "**/dist/**",
+    "**/coverage/**",
+    "**/data/**",
+    ".scratch/**",
+    "outputs/**",
+    "product/**",
+  ]),
 ]);

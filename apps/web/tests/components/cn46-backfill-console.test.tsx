@@ -13,8 +13,8 @@ describe("CN46 backfill console", () => {
     const html = renderToStaticMarkup(<Cn46BackfillConsole />);
 
     expect(html).toContain("鞋05、鞋04、鞋03、鞋02、鞋01");
-    expect(html).toContain("复制同颜色 CN32");
-    expect(html).toContain("复制含包装重量和长宽高");
+    expect(html).toContain("固定填写 99");
+    expect(html).toContain("复制 CN32 或已有完整尺码的含包装重量和长宽高");
     expect(html).toContain("CN32 库存最多仓，并列取首个");
     expect(html).toContain("允许系统逐款提交符合条件的 CN46");
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>开始补码<\/button>/);
@@ -24,6 +24,57 @@ describe("CN46 backfill console", () => {
     const html = renderToStaticMarkup(<Cn46BackfillConsole initialTask={taskFixture("waiting_connection")} />);
 
     expect(html).toContain("继续任务");
+  });
+
+  test("allows starting another task after a previous task finished and renders sizePackages details", () => {
+    const finished = taskFixture("completed");
+    finished.stores = [{
+      storeId: "store-05",
+      name: "鞋05",
+      order: 0,
+      status: "completed",
+      expectedCount: 1,
+      scannedAt: "2026-10-07T00:01:00.000Z",
+      reason: null,
+      totals: { total: 1, succeeded: 1, reviewing: 0, skipped: 0, failed: 0, resultUnknown: 0, stopped: 0, pending: 0 },
+    }];
+    finished.products = [{
+      storeId: "store-05",
+      spu: "SPU-1",
+      itemCode: "ITEM-1",
+      title: "Shoes",
+      status: "succeeded",
+      reasonCode: null,
+      reason: "完成",
+      receipt: null,
+      submittedAt: "2026-10-07T00:02:00.000Z",
+      source: {
+        colors: [{
+          color: "黑色",
+          skc: "SKC-1",
+          cn32: { price: "18.20" },
+          sizePackages: [{
+            size: "CN36",
+            package: { weightGrams: 630, dimensionsCm: { length: 29, width: 17, height: 12 }, unit: "cm" },
+          }],
+        }],
+      },
+      target: {
+        colors: [{
+          color: "黑色",
+          skc: "SKC-1",
+          price: "99",
+          package: { weightGrams: 630, dimensionsCm: { length: 29, width: 17, height: 12 }, unit: "cm" },
+          warehouse: { name: "西仓", inventory: 1 },
+        }],
+      },
+      verification: null,
+    }];
+    const html = renderToStaticMarkup(<Cn46BackfillConsole initialTask={finished} />);
+
+    expect(html).toContain(">开始补码</button>");
+    expect(html).toContain("CN36 包装 630g / 29×17×12cm");
+    expect(html).toContain("已停止 0 · 结果未知 0 · 待处理 0");
   });
 
   test("starts the five stores in order with one idempotency key and reads later progress", async () => {

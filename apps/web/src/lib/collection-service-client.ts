@@ -1,4 +1,11 @@
 import "server-only";
+import { readServiceConnection, serviceFetch } from "@/lib/service-client";
+
+const collectionService = {
+  urlEnv: "COLLECTION_SERVICE_URL",
+  tokenEnv: "COLLECTION_SERVICE_TOKEN",
+  defaultUrl: "http://127.0.0.1:4101",
+} as const;
 
 export interface CollectionConnection {
   platform: "1688" | "shein" | "aliexpress";
@@ -36,6 +43,7 @@ export interface SharedProduct {
   };
   title: { language: string; text: string };
   standardCategoryId?: string | null;
+  standardCategoryLabel?: string;
   attributes?: Array<{ name: string; value: string }>;
   purchasePrice: { money: { amount: string; currency: string } } | null;
   package?: PackageParameters | null;
@@ -118,22 +126,11 @@ export interface SharedProductDetails extends Omit<SharedProduct, "purchasePrice
 }
 
 export function collectionServiceConnection() {
-  return {
-    baseUrl: (process.env.COLLECTION_SERVICE_URL ?? "http://127.0.0.1:4101").replace(/\/$/, ""),
-    token: process.env.COLLECTION_SERVICE_TOKEN ?? "",
-  };
+  return readServiceConnection(collectionService);
 }
 
 export async function collectionServiceFetch(path: string, init?: RequestInit) {
-  const connection = collectionServiceConnection();
-  return fetch(`${connection.baseUrl}${path}`, {
-    ...init,
-    headers: {
-      authorization: `Bearer ${connection.token}`,
-      ...init?.headers,
-    },
-    cache: "no-store",
-  });
+  return serviceFetch(collectionService, path, init);
 }
 
 export async function loadCollectionWorkspace() {
@@ -173,19 +170,21 @@ export async function loadCollectionWorkspace() {
 
 export async function loadSharedProductPool(filters: CollectionWorkspaceFilters = {}) {
   try {
-    // 入选状态由选品服务判断，所以整池一次读回，再由页面过滤和分页。
-    const productQuery = new URLSearchParams({ limit: "1000" });
+    const query = new URLSearchParams({ limit: "200", view: "pool" });
     for (const key of ["platform", "standardCategoryId"] as const) {
       const value = filters[key];
-      if (value) productQuery.set(key, value);
+      if (value) query.set(key, value);
     }
-    const response = await collectionServiceFetch(`/v1/shared-products?${productQuery}`);
-    if (!response.ok) throw new Error("Collection service unavailable.");
-    const body = await response.json() as { items?: unknown };
-    return {
-      available: true as const,
-      products: Array.isArray(body.items) ? body.items as SharedProduct[] : [],
-    };
+    const products: SharedProduct[] = [];
+    for (;;) {
+      query.set("offset", String(products.length));
+      const response = await collectionServiceFetch(`/v1/shared-products?${query}`);
+      if (!response.ok) throw new Error("Collection service unavailable.");
+      const { items } = await response.json() as { items: SharedProduct[] };
+      products.push(...items);
+      if (items.length < 200) break;
+    }
+    return { available: true as const, products };
   } catch {
     return { available: false as const, products: [] };
   }

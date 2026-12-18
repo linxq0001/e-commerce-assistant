@@ -1,8 +1,9 @@
 import { mkdtemp, rm } from "node:fs/promises";
-import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { openAsyncServiceDatabase } from "@commerce/service-runtime";
+import { maintenanceServiceDefinition } from "../src/definition.js";
 import { close, listen } from "../../../tests/support/http-service.js";
 import {
   createMaintenanceService,
@@ -18,6 +19,7 @@ import { MaintenanceRequestError } from "../src/maintenance-errors.js";
 import {
   createTask,
   listPendingProducts,
+  listTasks,
   migrateMaintenance,
   recordStoreScan,
   requestTaskStop,
@@ -37,96 +39,96 @@ afterEach(async () => {
 });
 
 describe("CN46 backfill HTTP API", () => {
-  test("stops unfinished tasks on service startup instead of resuming browser work", () => {
-    const database = new DatabaseSync(":memory:");
+  test("stops unfinished tasks on service startup instead of resuming browser work", async () => {
+    const database = await openMaintenanceTestDb();
     try {
-      migrateMaintenance(database);
+      await migrateMaintenance(database);
       const store05 = store("store-05", "鞋05", "鞋05");
-      const task = createTask(database, "startup-unattended", [store05], new Date());
-      recordStoreScan(database, task.taskId, store05.storeId, {
+      const task = await createTask(database, "startup-unattended", [store05], new Date());
+      await recordStoreScan(database, task.taskId, store05.storeId, {
         expectedCount: 1,
         scannedAt: "2026-10-07T00:00:00.000Z",
         items: [product("SPU-STARTUP", "ITEM-STARTUP")],
       }, new Date());
 
-      stopUnattendedTasks(database, new Date());
+      await stopUnattendedTasks(database, new Date());
 
-      expect(taskStatus(database, task.taskId)).toBe("stopped");
-      expect(listPendingProducts(database, task.taskId, store05.storeId)).toEqual([]);
+      expect(await taskStatus(database, task.taskId)).toBe("stopped");
+      expect(await listPendingProducts(database, task.taskId, store05.storeId)).toEqual([]);
     } finally {
-      database.close();
+      await database.close();
     }
   });
 
-  test("stopping a task also stops legacy active tasks for the same store", () => {
-    const database = new DatabaseSync(":memory:");
+  test("stopping a task also stops legacy active tasks for the same store", async () => {
+    const database = await openMaintenanceTestDb();
     try {
-      migrateMaintenance(database);
+      await migrateMaintenance(database);
       const store05 = store("store-05", "鞋05", "鞋05");
       const store04 = store("store-04", "鞋04", "鞋04");
-      const first = createTask(database, "stop-overlap-first", [store05], new Date());
-      const legacy = createTask(database, "stop-overlap-legacy", [store04], new Date());
-      database.prepare(`
+      const first = await createTask(database, "stop-overlap-first", [store05], new Date());
+      const legacy = await createTask(database, "stop-overlap-legacy", [store04], new Date());
+      await database.execute(`
         INSERT INTO maintenance_task_stores (task_id, store_id, name, store_order, status)
-        VALUES (?, ?, ?, 1, 'queued')
-      `).run(legacy.taskId, store05.storeId, store05.name);
+        VALUES ($1, $2, $3, 1, 'queued')
+      `, [legacy.taskId, store05.storeId, store05.name]);
 
-      expect(requestTaskStop(database, first.taskId, new Date())).toBe("stop_requested");
-      expect(taskStatus(database, first.taskId)).toBe("stop_requested");
-      expect(taskStatus(database, legacy.taskId)).toBe("stop_requested");
+      expect(await requestTaskStop(database, first.taskId, new Date())).toBe("stop_requested");
+      expect(await taskStatus(database, first.taskId)).toBe("stop_requested");
+      expect(await taskStatus(database, legacy.taskId)).toBe("stop_requested");
     } finally {
-      database.close();
+      await database.close();
     }
   });
 
-  test("allows different stores to run while reusing an active task for the same store", () => {
-    const database = new DatabaseSync(":memory:");
+  test("allows different stores to run while reusing an active task for the same store", async () => {
+    const database = await openMaintenanceTestDb();
     try {
-      migrateMaintenance(database);
+      await migrateMaintenance(database);
       const store05 = store("store-05", "鞋05", "鞋05");
       const store04 = store("store-04", "鞋04", "鞋04");
 
-      const first = createTask(database, "store-lock-first", [store05], new Date());
-      const sameStore = createTask(database, "store-lock-same", [store05], new Date());
-      const otherStore = createTask(database, "store-lock-other", [store04], new Date());
+      const first = await createTask(database, "store-lock-first", [store05], new Date());
+      const sameStore = await createTask(database, "store-lock-same", [store05], new Date());
+      const otherStore = await createTask(database, "store-lock-other", [store04], new Date());
 
       expect(sameStore.taskId).toBe(first.taskId);
       expect(otherStore.taskId).not.toBe(first.taskId);
 
-      setStoreStatus(database, first.taskId, store05.storeId, "completed");
-      const nextSameStore = createTask(database, "store-lock-next", [store05], new Date());
+      await setStoreStatus(database, first.taskId, store05.storeId, "completed");
+      const nextSameStore = await createTask(database, "store-lock-next", [store05], new Date());
       expect(nextSameStore.taskId).not.toBe(first.taskId);
     } finally {
-      database.close();
+      await database.close();
     }
   });
 
   test.each<TaskStatus>(["completed", "failed", "stopped"])(
     "ignores stale queued products left by a %s task",
-    (terminalStatus) => {
-      const database = new DatabaseSync(":memory:");
+    async (terminalStatus) => {
+      const database = await openMaintenanceTestDb();
       try {
-        migrateMaintenance(database);
+        await migrateMaintenance(database);
         const maintenanceStore = store("store-05", "鞋05", "鞋05");
-        const first = createTask(database, `stale-${terminalStatus}-first`, [maintenanceStore], new Date());
-        recordStoreScan(database, first.taskId, maintenanceStore.storeId, {
+        const first = await createTask(database, `stale-${terminalStatus}-first`, [maintenanceStore], new Date());
+        await recordStoreScan(database, first.taskId, maintenanceStore.storeId, {
           expectedCount: 1,
           scannedAt: "2026-10-06T02:00:00.000Z",
           items: [product("SPU-STALE", "ITEM-STALE")],
         }, new Date());
-        setTaskStatus(database, first.taskId, terminalStatus, new Date());
+        await setTaskStatus(database, first.taskId, terminalStatus, new Date());
 
-        const second = createTask(database, `stale-${terminalStatus}-second`, [maintenanceStore], new Date());
-        recordStoreScan(database, second.taskId, maintenanceStore.storeId, {
+        const second = await createTask(database, `stale-${terminalStatus}-second`, [maintenanceStore], new Date());
+        await recordStoreScan(database, second.taskId, maintenanceStore.storeId, {
           expectedCount: 1,
           scannedAt: "2026-10-06T02:01:00.000Z",
           items: [product("SPU-STALE", "ITEM-STALE")],
         }, new Date());
 
-        expect(listPendingProducts(database, second.taskId, maintenanceStore.storeId))
+        expect(await listPendingProducts(database, second.taskId, maintenanceStore.storeId))
           .toEqual([expect.objectContaining({ spu: "SPU-STALE", status: "queued" })]);
       } finally {
-        database.close();
+        await database.close();
       }
     },
   );
@@ -722,7 +724,32 @@ describe("CN46 backfill HTTP API", () => {
     });
     expect(submit).not.toHaveBeenCalled();
   });
+
+  test("lists recent tasks newest first so the CN46 console can recover after reload", async () => {
+    const database = await openMaintenanceTestDb();
+    try {
+      await migrateMaintenance(database);
+      const store05 = store("store-05", "鞋05", "鞋05");
+      const first = await createTask(database, "list-first", [store05], new Date("2026-10-06T01:00:00.000Z"));
+      await setTaskStatus(database, first.taskId, "completed", new Date("2026-10-06T01:05:00.000Z"));
+      const second = await createTask(database, "list-second", [store05], new Date("2026-10-06T02:00:00.000Z"));
+
+      const tasks = await listTasks(database, 10);
+      expect(tasks.map((item) => item.taskId)).toEqual([second.taskId, first.taskId]);
+    } finally {
+      await database.close();
+    }
+  });
 });
+
+let maintenanceDbSeq = 0;
+
+async function openMaintenanceTestDb() {
+  maintenanceDbSeq += 1;
+  return openAsyncServiceDatabase(maintenanceServiceDefinition, {
+    dataDir: `/tmp/maintenance-http-test-${maintenanceDbSeq}`,
+  });
+}
 
 function gatewayFixture(options: {
   products: Record<string, Array<{ spu: string; itemCode: string }>>;
@@ -805,7 +832,7 @@ function store(storeId: string, name: string, browserStoreName: string) {
 
 async function startService(gateway: StoreMaintenanceGateway) {
   const dataDir = await mkdtemp(join(tmpdir(), "maintenance-service-"));
-  const service = createMaintenanceService({
+  const service = await createMaintenanceService({
     dataDir,
     token: "maintenance-secret",
     storeGateway: gateway,
@@ -814,7 +841,7 @@ async function startService(gateway: StoreMaintenanceGateway) {
   const baseUrl = await listen(service.server);
   resources.push({ close: async () => {
     await close(service.server);
-    service.close();
+    await service.close();
     await rm(dataDir, { recursive: true, force: true });
   } });
   return { baseUrl };

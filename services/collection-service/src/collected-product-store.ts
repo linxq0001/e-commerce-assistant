@@ -8,8 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
-import { productMediaDir } from "@commerce/service-runtime";
+import { productMediaDir, type AsyncServiceDatabase } from "@commerce/service-runtime";
 import type {
   CapturedMediaCandidate,
   CapturedProduct,
@@ -99,18 +98,19 @@ interface StoredEvidence {
   byteSize: number;
 }
 
-export function persistCollectedProduct(
-  database: DatabaseSync,
+export async function persistCollectedProduct(
+  database: AsyncServiceDatabase,
   dataDir: string,
   input: PersistCollectedProductInput,
-): { sourceProductId: string; duplicate: boolean } {
+): Promise<{ sourceProductId: string; duplicate: boolean }> {
   validateCapturedProduct(input.captured);
-  const existing = database.prepare(`
-    SELECT source_product_id AS sourceProductId
-    FROM source_products WHERE platform = ? AND platform_product_id = ?
-  `).get(input.platform, input.captured.productId) as
-    | { sourceProductId: string }
-    | undefined;
+  const existing = await database.queryOne<{ sourceProductId: string }>(
+    `
+      SELECT source_product_id AS "sourceProductId"
+      FROM source_products WHERE platform = $1 AND platform_product_id = $2
+    `,
+    [input.platform, input.captured.productId],
+  );
   if (existing && !input.replaceSourceProductId) {
     return { sourceProductId: existing.sourceProductId, duplicate: true };
   }
@@ -181,85 +181,93 @@ export function persistCollectedProduct(
     collectedAt: timestamp,
   };
   const previousPaths = input.replaceSourceProductId
-    ? (database.prepare(`
-        SELECT storage_path AS storagePath FROM collected_resources
-        WHERE source_product_id = ?
-        UNION ALL
-        SELECT storage_path AS storagePath FROM collected_evidence
-        WHERE source_product_id = ?
-      `).all(sourceProductId, sourceProductId) as Array<{ storagePath: string }>).map(({ storagePath }) => storagePath)
+    ? (await database.query<{ storagePath: string }>(
+        `
+          SELECT storage_path AS "storagePath" FROM collected_resources
+          WHERE source_product_id = $1
+          UNION ALL
+          SELECT storage_path AS "storagePath" FROM collected_evidence
+          WHERE source_product_id = $2
+        `,
+        [sourceProductId, sourceProductId],
+      )).map(({ storagePath }) => storagePath)
     : [];
 
-  database.exec("BEGIN IMMEDIATE;");
-  try {
+  await database.transaction(async (tx) => {
     if (existing) {
-      database.prepare(`
-        UPDATE source_products SET
-          canonical_url = ?, submitted_url = ?, parser_version = ?,
-          source_category_json = ?, standard_category_id = ?,
-          title_language = ?, title_text = ?, attributes_json = ?,
-          variant_axes_json = ?, skus_json = ?, purchase_price_json = ?,
-          package_json = ?, quality_issues_json = ?, collected_at = ?, updated_at = ?
-        WHERE source_product_id = ?
-      `).run(...productValues(product), timestamp, sourceProductId);
-      database.prepare("DELETE FROM collected_resources WHERE source_product_id = ?")
-        .run(sourceProductId);
-      database.prepare("DELETE FROM collected_evidence WHERE source_product_id = ?")
-        .run(sourceProductId);
+      await tx.execute(
+        `
+          UPDATE source_products SET
+            canonical_url = $1, submitted_url = $2, parser_version = $3,
+            source_category_json = $4, standard_category_id = $5,
+            title_language = $6, title_text = $7, attributes_json = $8,
+            variant_axes_json = $9, skus_json = $10, purchase_price_json = $11,
+            package_json = $12, quality_issues_json = $13, collected_at = $14, updated_at = $15
+          WHERE source_product_id = $16
+        `,
+        [...productValues(product), timestamp, sourceProductId],
+      );
+      await tx.execute("DELETE FROM collected_resources WHERE source_product_id = $1", [sourceProductId]);
+      await tx.execute("DELETE FROM collected_evidence WHERE source_product_id = $1", [sourceProductId]);
     } else {
-      database.prepare(`
-        INSERT INTO source_products (
-          source_product_id, platform, platform_product_id, canonical_url,
-          submitted_url, parser_version, source_category_json,
-          standard_category_id, title_language, title_text, attributes_json,
-          variant_axes_json, skus_json, purchase_price_json,
-          package_json, quality_issues_json, collected_at, archived, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-      `).run(
-        sourceProductId, input.platform, input.captured.productId,
-        ...productValues(product), timestamp, timestamp,
+      await tx.execute(
+        `
+          INSERT INTO source_products (
+            source_product_id, platform, platform_product_id, canonical_url,
+            submitted_url, parser_version, source_category_json,
+            standard_category_id, title_language, title_text, attributes_json,
+            variant_axes_json, skus_json, purchase_price_json,
+            package_json, quality_issues_json, collected_at, archived, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 0, $18, $19)
+        `,
+        [
+          sourceProductId, input.platform, input.captured.productId,
+          ...productValues(product), timestamp, timestamp,
+        ],
       );
     }
-    const insertResource = database.prepare(`
+    const insertResourceSql = `
       INSERT INTO collected_resources (
         source_product_id, resource_id, kind, role, skc_id, source_url,
         resource_ref, storage_path, mime_type, sha256, byte_size, width, height
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+    `;
     for (const resource of resources) {
-      insertResource.run(
+      await tx.execute(insertResourceSql, [
         sourceProductId, resource.resourceId, resource.kind, resource.role,
         resource.skcId, resource.sourceUrl, resource.resourceRef,
         resource.storagePath, resource.mimeType, resource.sha256,
         resource.byteSize, resource.width, resource.height,
-      );
+      ]);
     }
-    database.prepare(`
-      INSERT INTO collected_evidence (
-        source_product_id, evidence_id, kind, source_url, evidence_ref,
-        storage_path, mime_type, sha256, byte_size
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      sourceProductId, evidence.evidenceId, evidence.kind, evidence.sourceUrl,
-      evidence.evidenceRef, evidence.storagePath, evidence.mimeType,
-      evidence.sha256, evidence.byteSize,
+    await tx.execute(
+      `
+        INSERT INTO collected_evidence (
+          source_product_id, evidence_id, kind, source_url, evidence_ref,
+          storage_path, mime_type, sha256, byte_size
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      `,
+      [
+        sourceProductId, evidence.evidenceId, evidence.kind, evidence.sourceUrl,
+        evidence.evidenceRef, evidence.storagePath, evidence.mimeType,
+        evidence.sha256, evidence.byteSize,
+      ],
     );
     if (input.itemId) {
-      database.prepare(`
-        UPDATE collection_items
-        SET platform_product_id = ?, canonical_url = ?, status = 'succeeded',
-          source_product_id = ?, error_code = NULL, error_detail = NULL,
-          updated_at = ? WHERE item_id = ?
-      `).run(
-        input.captured.productId, input.captured.canonicalUrl,
-        sourceProductId, timestamp, input.itemId,
+      await tx.execute(
+        `
+          UPDATE collection_items
+          SET platform_product_id = $1, canonical_url = $2, status = 'succeeded',
+            source_product_id = $3, error_code = NULL, error_detail = NULL,
+            updated_at = $4 WHERE item_id = $5
+        `,
+        [
+          input.captured.productId, input.captured.canonicalUrl,
+          sourceProductId, timestamp, input.itemId,
+        ],
       );
     }
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
+  });
 
   const currentPaths = new Set([
     ...resources.map(({ storagePath }) => storagePath),
@@ -268,7 +276,7 @@ export function persistCollectedProduct(
   for (const storagePath of previousPaths) {
     if (!currentPaths.has(storagePath)) rmSync(join(mediaDir, storagePath), { force: true });
   }
-  recordCollectionOperation(
+  await recordCollectionOperation(
     database,
     existing ? "product_recollected" : "product_collected",
     "source_product",

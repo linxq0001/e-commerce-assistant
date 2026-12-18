@@ -1,15 +1,13 @@
 "use client";
 
-import { useRouter } from "next/navigation";
 import { useState } from "react";
 
-/**
- * 删除发布历史只是一次本地重新发布授权：平台商品不会被删除或下架。
- * 这两句风险说明是确认面板必须展示的内容，写在一处避免文案走样。
- */
+import type { PublicationTaskSummary } from "@/lib/publication-console-client";
+import { platformLabel } from "./publishing-ui-labels";
+
 export const publicationHistoryRemovalRisks = [
-  "这只会解除本地的重复发布限制，不会删除、下架或修改目标平台上的商品。",
-  "移除后同一货号可以再次发布到这家店铺，可能在平台产生重复商品。",
+  "将停止本地任务、删除发布记录并允许重新发布。保留发布草稿，不会删除、下架或修改目标平台上的商品。",
+  "已提交的请求仍可能成功，重新发布可能在平台产生重复商品。",
 ] as const;
 
 /**
@@ -29,111 +27,79 @@ export function publicationHistoryRemovalFields(input: {
   ];
 }
 
-export function PublicationHistoryDelete({
-  historyId,
-  productCode,
-  storeName,
-  platformLabel,
-  platformProductId,
-  deletable,
-  result,
-}: {
-  historyId: string;
-  productCode: string;
-  storeName: string;
-  platformLabel: string;
-  platformProductId: string | null;
-  deletable: boolean;
-  result: string;
+export function PublicationDelete({ task, scope, onDeleted }: {
+  task: PublicationTaskSummary;
+  scope: "record" | "store" | "product";
+  onDeleted: () => void;
 }) {
-  const router = useRouter();
-  const [confirming, setConfirming] = useState(false);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | undefined>();
+  const product = task.productCode || task.title || "无货号";
+  const label = scope === "product" ? "删除商品的全部发布记录"
+    : scope === "store" ? "删除本店的全部该商品发布记录" : "删除本次发布记录";
+  const target = scope === "record"
+    ? publicationHistoryRemovalFields({
+        platformLabel: platformLabel(task.platform), storeName: task.storeName,
+        productCode: task.productCode || "", platformProductId: task.history?.platformProductId ?? null,
+      }).map(field => field.label + " " + field.value).join("\n")
+    : product + " · " + (scope === "product" ? "所有店铺（含筛选外的店铺）" : task.storeName) + " · 全部历史";
 
-  if (!deletable) {
-    return (
-      <div className="lg:col-start-4 lg:text-right">
-        <button
-          type="button"
-          disabled
-          title={`${result} 的记录还不能删除：先同步平台状态或先在调度台结束任务。`}
-          className="rounded-full border border-[#e2cfd0] px-4 py-2 text-xs font-semibold text-[#a9999f]"
-        >
-          不可删除
-        </button>
-        <p className="mt-2 max-w-56 text-xs leading-5 text-[#835c71] lg:ml-auto">
-          {result} 还没有明确结果，先同步平台状态或先在调度台结束任务。
-        </p>
-      </div>
-    );
+  async function remove() {
+    if (!window.confirm(["确定" + label + "？", target, ...publicationHistoryRemovalRisks].join("\n"))) return;
+    setPending(true);
+    try {
+      const response = await fetch(
+        `/api/publishing/publication-history/${encodeURIComponent(task.attemptId)}?scope=${scope}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        window.alert(body.detail || "删除失败，请稍后重试。");
+        return;
+      }
+      onDeleted();
+    } catch {
+      window.alert("发布服务暂不可用，请稍后重试。");
+    } finally {
+      setPending(false);
+    }
   }
 
-  return (
-    <div className={confirming ? "lg:col-span-full" : "lg:col-start-4 lg:text-right"}>
-      {confirming ? (
-        <div className="rounded-2xl border border-[#cbaeb5] bg-[#fffaf7] p-4 text-left">
-          <h3 className="text-sm font-semibold">删除前请确认这条记录</h3>
-          <dl className="mt-3 grid gap-x-6 gap-y-1 text-xs text-[#835c71] sm:grid-cols-2 lg:grid-cols-4">
-            {publicationHistoryRemovalFields({ platformLabel, storeName, productCode, platformProductId })
-              .map((field) => (
-                <div key={field.label} className="flex gap-2 sm:block">
-                  <dt className="shrink-0 sm:text-[11px]">{field.label}</dt>
-                  <dd className="min-w-0 break-all text-[#351b35]">{field.value}</dd>
-                </div>
-              ))}
-          </dl>
-          {publicationHistoryRemovalRisks.map((risk) => (
-            <p key={risk} className="mt-2 text-xs leading-5 text-[#7b283a]">{risk}</p>
-          ))}
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={pending}
-              onClick={async () => {
-                setPending(true);
-                setError(undefined);
-                try {
-                  const response = await fetch(
-                    `/api/publishing/publication-history/${encodeURIComponent(historyId)}`,
-                    { method: "DELETE" },
-                  );
-                  if (!response.ok) {
-                    const body = await response.json().catch(() => ({})) as { detail?: string; code?: string };
-                    setError(body.detail ?? body.code ?? "删除失败，请稍后重试。");
-                    return;
-                  }
-                  router.refresh();
-                } catch {
-                  setError("发布服务暂不可用，请稍后重试。");
-                } finally {
-                  setPending(false);
-                }
-              }}
-              className="rounded-full bg-[#7b283a] px-4 py-2 text-xs font-semibold text-white disabled:opacity-60"
-            >
-              {pending ? "正在删除…" : "确认删除历史"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setConfirming(false)}
-              className="rounded-full border border-[#cbaeb5] px-4 py-2 text-xs font-semibold text-[#351b35]"
-            >
-              取消
-            </button>
-            <span className="text-xs text-[#835c71]">原发布尝试与平台商品 ID 会保留在审计里。</span>
-          </div>
-          {error ? <p role="alert" className="mt-2 text-xs leading-5 text-[#7b283a]">{error}</p> : null}
-        </div>
-      ) : (
-        <button
-          type="button"
-          onClick={() => setConfirming(true)}
-          className="rounded-full border border-[#7b283a] px-4 py-2 text-xs font-semibold text-[#7b283a]"
-        >
-          删除历史
-        </button>
-      )}
-    </div>
-  );
+  return <button type="button" className="shrink-0 px-2 py-2 text-xs font-medium text-red-800 disabled:opacity-60"
+    aria-label={label} disabled={pending} onClick={remove}>{pending ? "删除中…" : "删除"}</button>;
+}
+
+export async function deletePublicationHistories(
+  targets: Array<{ key: string; attemptId: string; scope: "record" | "product" }>,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
+  succeededKeys: string[];
+  failed: Array<{ key: string; attemptId: string; detail: string }>;
+}> {
+  const succeededKeys: string[] = [];
+  const failed: Array<{ key: string; attemptId: string; detail: string }> = [];
+  for (const target of targets) {
+    try {
+      const response = await fetchImpl(
+        `/api/publishing/publication-history/${encodeURIComponent(target.attemptId)}?scope=${target.scope}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({})) as { detail?: string };
+        failed.push({
+          key: target.key,
+          attemptId: target.attemptId,
+          detail: body.detail || "删除失败，请稍后重试。",
+        });
+        continue;
+      }
+      succeededKeys.push(target.key);
+    } catch {
+      failed.push({
+        key: target.key,
+        attemptId: target.attemptId,
+        detail: "发布服务暂不可用，请稍后重试。",
+      });
+    }
+  }
+  return { succeededKeys, failed };
 }

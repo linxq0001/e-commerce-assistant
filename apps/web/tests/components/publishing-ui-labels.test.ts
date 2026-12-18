@@ -9,7 +9,10 @@ import {
   publicationStepLabel,
   publicationTaskEventLabel,
   publicationTaskStatusLabel,
+  statusLabel,
   storeConnectionProblemLabel,
+  storeManagementProblemLabel,
+  storeRecoveryBannerLabel,
 } from "../../src/components/publishing-ui-labels.js";
 
 describe("publication task console labels", () => {
@@ -35,7 +38,7 @@ describe("publication task console labels", () => {
     expect(publicationStepLabel("editor_binding")).toBe("浏览器绑定");
     expect(publicationStepLabel("sku_verification")).toBe("校验 SKU");
     expect(publicationStepLabel("media_upload")).toBe("上传图片");
-    expect(publicationStepLabel("status_sync")).toBe("状态同步");
+    expect(publicationStepLabel("status_sync")).toBe("查询商品审核结果");
     expect(publicationStepLabel("future_step")).toBe("future_step（未知步骤）");
     expect(publicationStepLabel(null)).toBe("尚未开始");
   });
@@ -161,5 +164,19 @@ describe("store connection labels", () => {
     expect(storeConnectionProblemLabel({ detail: "The SHEIN store session needs login." }))
       .toBe("SHEIN 店铺登录已失效，请重新登录。");
     expect(storeConnectionProblemLabel({})).toBe("发布服务未能完成操作。");
+  });
+
+  test("translates store management statuses, recovery banners, and CRUD error codes to Chinese", () => {
+    expect(statusLabel("not_connected")).toBe("未连接");
+    expect(statusLabel("waiting_login")).toBe("等待店铺登录");
+    expect(storeRecoveryBannerLabel({ status: "waiting_login", detailCode: null })).toContain("等待完成 SHEIN 卖家登录");
+    expect(storeRecoveryBannerLabel({ status: "needs_attention", detailCode: "connection_recovery_expired", endedAt: "2026-09-10T00:05:00Z" }))
+      .toContain("超过 5 分钟");
+    expect(storeManagementProblemLabel({ code: "store_proxy_already_bound", detail: "This proxy is already assigned." }))
+      .toContain("已被其他店铺占用");
+    expect(storeManagementProblemLabel({ code: "store_has_publishing_history", detail: "Has history." }))
+      .toContain("发布历史");
+    expect(storeManagementProblemLabel({ code: "store_connection_needs_login" }, { fromStoresPage: true }))
+      .not.toContain("当前步骤继续");
   });
 });

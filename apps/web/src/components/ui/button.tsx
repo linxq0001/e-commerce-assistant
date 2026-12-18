@@ -3,20 +3,30 @@ import type { ComponentProps } from "react";
 import { cn } from "@/lib/utils";
 
 export const buttonVariants = cva(
-  "inline-flex min-h-10 items-center justify-center rounded-lg px-4 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--garden-peach)] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-45",
+  "inline-flex items-center justify-center gap-2 rounded-md font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring-focus)] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-45",
   {
     variants: {
       variant: {
         default:
-          "bg-[var(--garden-plum)] text-[var(--garden-cream)] hover:bg-[#4b2c4b] active:bg-[var(--garden-plum)]",
+          "bg-[var(--accent-ink)] text-white shadow-xs hover:bg-[var(--accent-ink-hover)] active:bg-[var(--accent-ink)]",
         primary:
-          "bg-[var(--garden-rose)] text-white hover:bg-[var(--garden-rose-hover)] active:bg-[var(--garden-rose)]",
+          "bg-[var(--accent-brand)] text-white shadow-xs hover:bg-[var(--accent-brand-hover)] active:bg-[var(--accent-brand)]",
         outline:
-          "border border-[var(--garden-border-strong)] bg-transparent text-[var(--garden-plum)] hover:border-[var(--garden-rose)] hover:bg-[var(--garden-cream)]",
+          "border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-subtle)]",
+        ghost:
+          "bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]",
+        danger:
+          "border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-text)] hover:bg-red-100",
+      },
+      size: {
+        sm: "min-h-9 px-3.5 text-sm",
+        md: "min-h-10 px-4 text-[15px]",
+        lg: "min-h-11 px-5 text-base",
       },
     },
     defaultVariants: {
       variant: "default",
+      size: "md",
     },
   },
 );
@@ -24,12 +34,13 @@ export const buttonVariants = cva(
 export function Button({
   className,
   variant,
+  size,
   ...props
 }: ComponentProps<"button"> & VariantProps<typeof buttonVariants>) {
   return (
     <button
       data-slot="button"
-      className={cn(buttonVariants({ variant }), className)}
+      className={cn(buttonVariants({ variant, size }), className)}
       {...props}
     />
   );

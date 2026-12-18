@@ -23,7 +23,9 @@ describe("forwarder receipts page", () => {
     expect(html).toContain("1 件");
     const headers = [...html.matchAll(/<th[^>]*>([\s\S]*?)<\/th>/g)]
       .map((match) => match[1]!.replace(/<[^>]+>/g, "").trim());
-    expect(headers.slice(0, 4)).toEqual(["商品图", "订单号", "收货日", "商品"]);
+    expect(headers.slice(0, 5)).toEqual(["商品图", "订单号", "店铺", "收货日", "商品"]);
+    expect(headers).toContain("货代");
+    expect(html).toContain("弘联");
     expect(headers).toContain("结算收入");
     expect(headers).not.toContain("货代签收");
     expect(headers).not.toContain("订单时间");

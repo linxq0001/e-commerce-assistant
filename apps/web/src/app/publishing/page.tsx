@@ -1,16 +1,17 @@
 import { PublishingWorkspace } from "@/components/publishing-workspace";
-import { loadPublicationConsole } from "@/lib/publication-console-client";
+import { loadPublicationConsole, type ManagementParams } from "@/lib/publication-console-client";
 
 export const dynamic = "force-dynamic";
 
 export default async function PublishingPage({
   searchParams,
 }: {
-  searchParams?: Promise<{ success?: string; error?: string; draftStoreId?: string }>;
-} = {}) {
-  const params = await (searchParams ?? Promise.resolve<{ success?: string; error?: string }>({}));
+  searchParams?: Promise<ManagementParams>;
+}) {
+  const params = await searchParams ?? {};
   return <PublishingWorkspace
-    data={await loadPublicationConsole()}
+    data={await loadPublicationConsole(params)} params={params}
+    {...(params.attemptId ? { attemptId: params.attemptId } : {})}
     {...(params.success ? { success: params.success } : {})}
     {...(params.error ? { error: params.error } : {})}
   />;

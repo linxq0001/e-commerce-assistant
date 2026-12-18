@@ -1,5 +1,5 @@
 import {
-  createLocalService,
+  createAsyncLocalService,
   type LocalService,
   type LocalServiceOptions,
 } from "@commerce/service-runtime";
@@ -19,13 +19,13 @@ export interface CollectionServiceOptions extends LocalServiceOptions {
   now?: () => Date;
 }
 
-export function createCollectionService(
+export async function createCollectionService(
   options: CollectionServiceOptions,
-): LocalService {
+): Promise<LocalService> {
   const browserSessions =
     options.browserSessions ?? createCloakBrowserSessionBoundary();
   const adapters = options.adapters ?? createSourceAdapters();
-  return createLocalService(
+  return await createAsyncLocalService(
     collectionServiceDefinition,
     options,
     createCollectionServiceExtension({

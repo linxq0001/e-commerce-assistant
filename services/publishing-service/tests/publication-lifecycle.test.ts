@@ -1,6 +1,9 @@
+import { openAsyncServiceDatabase } from "@commerce/service-runtime";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { publishingServiceDefinition } from "../src/definition.js";
 import type { PublishingPlatformAdapter } from "../src/publishing-browser.js";
 import {
+  addPlatformStore, readyPlatformDrafts,
   attempt,
   closePublicationFixtures,
   confirmDraft,
@@ -17,6 +20,81 @@ import {
 afterEach(closePublicationFixtures);
 
 describe("publication lifecycle", () => {
+  test("SHEIN API 一次确认即提交，每15分钟同步一次并在审核通过后停止", async () => {
+    const { adapter, steps } = durableStepAdapter();
+    const run = adapter.runPublicationStep!;
+    let clock = Date.parse("2026-12-14T01:00:00Z");
+    let queries = 0;
+    adapter.readRules = async () => ({ ...rules(), parserVersion: "shein-openapi-rules-1" });
+    adapter.runPublicationStep = async (input) => {
+      if (input.step === "automatic_submission" || input.step === "status_sync") {
+        steps.push(input.step);
+        expect(input.openApiTarget).toBe("openapi:shop");
+        if (input.step === "status_sync") queries++;
+        return { state: queries >= 2 ? "published" : "platform_processing", verified: true, platformProductId: "spu" };
+      }
+      if (input.step === "editor_binding") {
+        expect(input.openApiTarget).toBeUndefined();
+      } else {
+        expect(input.openApiTarget).toBe("openapi:shop");
+      }
+      const result = await run(input);
+      if (result.binding) result.binding = { ...result.binding, externalStoreId: "openapi", targetId: "openapi:shop" };
+      return result;
+    };
+    const harness = await startHarness(adapter, { now: () => new Date(clock) });
+    const shop = await addPlatformStore(harness.baseUrl, "auto", "shein-us-marketplace");
+    const [draft] = await readyPlatformDrafts(harness.baseUrl, "shein-us-marketplace", ["auto-product"], "auto");
+    const response = await request(harness.baseUrl, `/v1/platform-drafts/${draft!.platformProductId}/publish`, {
+      method: "POST", headers: { "content-type": "application/json", "idempotency-key": "auto-confirm" },
+      body: JSON.stringify({ storeIds: [shop], confirmed: true, revisionId: draft!.revisionId }),
+    });
+    const id = (await response.json() as { items: Array<{ attemptId: string }> }).items[0]!.attemptId;
+    await harness.worker.runUntilIdle();
+    expect(steps).not.toContain("manual_review");
+    expect(await attempt(harness.baseUrl, id)).toMatchObject({ status: "platform_processing" });
+    for (const [minutes, expected] of [[5, 0], [9, 0], [1, 1], [14, 1], [1, 2], [60, 2]] as const) {
+      clock += minutes * 60000;
+      await harness.worker.runUntilIdle();
+      expect(queries).toBe(expected);
+    }
+    expect(steps.filter((step) => step === "automatic_submission")).toHaveLength(1);
+    expect(await attempt(harness.baseUrl, id)).toMatchObject({ status: "published" });
+  });
+
+  test("OpenAPI 人工确认只排队一次，不能用浏览器回执跳过确认", async () => {
+    const { adapter, steps } = durableStepAdapter();
+    const run = adapter.runPublicationStep!;
+    adapter.runPublicationStep = async (input) => {
+      if (input.step === "automatic_submission") {
+        steps.push(input.step);
+        return { state: "platform_processing", verified: true, platformProductId: "api-spu" };
+      }
+      const result = await run(input);
+      return { ...result, binding: {
+        externalStoreId: "openapi", targetId: "openapi:shop", platformStoreId: input.platformStoreId,
+        revisionId: input.revisionId, productCode: input.productCode,
+      } };
+    };
+    const harness = await startHarness(adapter);
+    const { draftId } = await readyDraft(harness.baseUrl);
+    const id = await confirmDraft(harness.baseUrl, draftId, "api-review");
+    await harness.worker.runUntilIdle();
+    expect(await attempt(harness.baseUrl, id)).toMatchObject({ status: "awaiting_manual_submit" });
+    const consoleResponse = await request(harness.baseUrl, "/v1/publication-tasks");
+    expect(await consoleResponse.json()).toMatchObject({ items: [{ attemptId: id, openApiReview: true }] });
+    expect(steps).not.toContain("automatic_submission");
+    const submit = (state: string) => request(harness.baseUrl, `/v1/publication-attempts/${id}/manual-result`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ state }),
+    });
+    expect((await submit("platform_processing")).status).toBe(409);
+    expect((await submit("submit_openapi")).status).toBe(200);
+    expect((await submit("submit_openapi")).status).toBe(409);
+    await harness.worker.runUntilIdle();
+    expect(steps.filter((step) => step === "automatic_submission")).toHaveLength(1);
+    expect(await attempt(harness.baseUrl, id)).toMatchObject({ status: "platform_processing" });
+  });
+
   test("refuses to delete a store that already submitted a publication", async () => {
     const adapter: PublishingPlatformAdapter = {
       platform: "aliexpress-global",
@@ -539,7 +617,7 @@ describe("publication lifecycle", () => {
     const { draftId } = await readyDraft(harness.baseUrl, "race");
     const attemptId = await confirmDraft(harness.baseUrl, draftId, "race");
 
-    const second = harness.startWorker();
+    const second = await harness.startWorker();
     await Promise.all([harness.worker.runOnce(), second.runOnce()]);
     expect(adapter.fillAndVerify).toHaveBeenCalledOnce();
 
@@ -1173,6 +1251,221 @@ describe("publication lifecycle", () => {
       weightSource: "collected_product",
       dimensionsSource: "collected_product",
     });
+  });
+
+  test("refuses to requeue a rejected attempt on the same revision without editing", async () => {
+    const adapter = recordingAdapter();
+    adapter.syncStatus = vi.fn(async () => ({ state: "rejected" as const, reason: "Missing heel height" }));
+    const harness = await startHarness(adapter);
+    const { draftId } = await readyDraft(harness.baseUrl, "rejected-immutable");
+    const attemptId = await confirmDraft(harness.baseUrl, draftId, "rejected-immutable-1");
+    await harness.worker.runUntilIdle();
+
+    await request(harness.baseUrl, `/v1/publication-attempts/${attemptId}/manual-result`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ state: "platform_processing" }),
+    });
+    await request(harness.baseUrl, `/v1/publication-attempts/${attemptId}/sync`, { method: "POST" });
+    expect(await attempt(harness.baseUrl, attemptId)).toMatchObject({
+      status: "rejected",
+      platformReason: "Missing heel height",
+    });
+
+    const retried = await request(harness.baseUrl, `/v1/drafts/${draftId}/confirm`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "rejected-immutable-2" },
+      body: JSON.stringify({ confirmed: true }),
+    });
+    expect(retried.status).toBe(409);
+    expect(await retried.json()).toMatchObject({ code: "publication_rejected_requires_revision" });
+    expect(await attempt(harness.baseUrl, attemptId)).toMatchObject({
+      status: "rejected",
+      platformReason: "Missing heel height",
+    });
+  });
+
+  test("marks automatic_submission non-identity failures as result_unknown rather than failed", async () => {
+    const { adapter: base } = durableStepAdapter();
+    const adapter: PublishingPlatformAdapter = {
+      ...base,
+      runPublicationStep: vi.fn(async (input) => {
+        if (input.step === "status_sync") {
+          return {
+            state: "published" as const,
+            verified: true as const,
+            platformProductId: "p-gate",
+            identity: {
+              storeId: input.storeId,
+              attemptId: input.attemptId,
+              step: "status_sync" as const,
+              externalStoreId: input.storeId,
+              platformStoreId: input.platformStoreId,
+              targetId: "target-A",
+              revisionId: input.revisionId,
+              productCode: input.productCode ?? "",
+            },
+          };
+        }
+        if (input.step === "automatic_submission") {
+          return { state: "mismatch" as const, verified: false, mismatches: ["timeout during submit"] };
+        }
+        return await base.runPublicationStep!(input);
+      }),
+    };
+    const harness = await startHarness(adapter);
+    const { storeId, draftId } = await readyDraft(harness.baseUrl, "auto-submit-unknown");
+    const firstAttempt = await confirmDraft(harness.baseUrl, draftId, "auto-submit-gate");
+    await harness.worker.runUntilIdle();
+    const manualRes = await request(harness.baseUrl, `/v1/publication-attempts/${firstAttempt}/manual-result`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ state: "platform_processing", platformProductId: "p-gate" }),
+    });
+    expect(manualRes.status).toBe(200);
+    const syncRes = await request(harness.baseUrl, `/v1/publication-attempts/${firstAttempt}/sync`, { method: "POST" });
+    expect(syncRes.status).toBe(200);
+    const modeRes = await request(harness.baseUrl, `/v1/target-stores/${storeId}/submission-mode`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "automatic", confirmed: true }),
+    });
+    expect(modeRes.status).toBe(200);
+
+    const autoDraft = await createReadyDraft(harness.baseUrl, storeId, "auto-submit-2", "auto-submit-2");
+    const autoAttempt = await confirmDraft(harness.baseUrl, autoDraft, "auto-submit-2");
+    await harness.worker.runUntilIdle();
+
+    expect(await attempt(harness.baseUrl, autoAttempt)).toMatchObject({
+      status: "result_unknown",
+      platformReason: "timeout during submit",
+    });
+  });
+
+  test("syncDueApiPublications backs off repeated failures, short-circuits IP whitelist errors, and migration cancels stale rule prefetch jobs", async () => {
+    const { adapter } = durableStepAdapter();
+    const run = adapter.runPublicationStep!;
+    let clock = Date.parse("2026-12-16T01:00:00Z");
+    let syncError: string | undefined;
+    let syncCalls = 0;
+    adapter.readRules = async () => ({ ...rules(), parserVersion: "shein-openapi-rules-1" });
+    adapter.runPublicationStep = async (input) => {
+      if (input.step === "automatic_submission") {
+        return { state: "result_unknown" as const, verified: false, reason: "missing spu" };
+      }
+      if (input.step === "status_sync") {
+        syncCalls += 1;
+        if (syncError) throw new Error(syncError);
+        return { state: "platform_processing" as const, verified: true, platformProductId: "spu-recovered" };
+      }
+      const result = await run(input);
+      if (result.binding) result.binding = { ...result.binding, externalStoreId: "openapi", targetId: "openapi:shop" };
+      return result;
+    };
+
+    const harness = await startHarness(adapter, { now: () => new Date(clock) });
+    const shopA = await addPlatformStore(harness.baseUrl, "sync-a", "shein-us-marketplace");
+    const shopB = await addPlatformStore(harness.baseUrl, "sync-b", "shein-us-marketplace");
+    const [draftA, draftB] = await readyPlatformDrafts(harness.baseUrl, "shein-us-marketplace", ["sync-p1", "sync-p2"], "sync-batch");
+
+    const pubA = await request(harness.baseUrl, `/v1/platform-drafts/${draftA!.platformProductId}/publish`, {
+      method: "POST", headers: { "content-type": "application/json", "idempotency-key": "sync-a" },
+      body: JSON.stringify({ storeIds: [shopA], confirmed: true, revisionId: draftA!.revisionId }),
+    });
+    const pubB = await request(harness.baseUrl, `/v1/platform-drafts/${draftB!.platformProductId}/publish`, {
+      method: "POST", headers: { "content-type": "application/json", "idempotency-key": "sync-b" },
+      body: JSON.stringify({ storeIds: [shopB], confirmed: true, revisionId: draftB!.revisionId }),
+    });
+    const attemptA = (await pubA.json() as { items: Array<{ attemptId: string }> }).items[0]!.attemptId;
+    const attemptB = (await pubB.json() as { items: Array<{ attemptId: string }> }).items[0]!.attemptId;
+    await harness.worker.runUntilIdle();
+
+    const db = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: harness.dataDir });
+    try {
+      // 验证迁移幂等取消已废弃的 platform_rule_prefetch 僵尸任务，不影响其他任务。
+      await db.execute(
+        "INSERT INTO persisted_jobs (job_id, kind, status, payload_json, created_at, updated_at) VALUES ($1, $2, 'queued', '{}', $3, $3)",
+        ["legacy-prefetch-1", "platform_rule_prefetch", new Date(clock).toISOString()],
+      );
+      await db.execute(
+        "INSERT INTO persisted_jobs (job_id, kind, status, payload_json, created_at, updated_at) VALUES ($1, $2, 'queued', '{}', $3, $3)",
+        ["active-collection-1", "platform_category_field_collection", new Date(clock).toISOString()],
+      );
+      const { migratePublishingWorkflow } = await import("../src/publishing-migrations.js");
+      await migratePublishingWorkflow(db);
+      expect(await db.queryOne("SELECT status FROM persisted_jobs WHERE job_id = 'legacy-prefetch-1'"))
+        .toEqual({ status: "cancelled" });
+      expect(await db.queryOne("SELECT status FROM persisted_jobs WHERE job_id = 'active-collection-1'"))
+        .toEqual({ status: "queued" });
+
+      // 连续同步失败按 15m -> 30m 退避；先把 attemptB 暂移到未来，验证单条指数退避。
+      await db.execute("UPDATE publication_attempts SET next_status_sync_at = $1 WHERE attempt_id = $2",
+        [new Date(clock + 180 * 60_000).toISOString(), attemptB]);
+      syncError = "This operation was aborted";
+      clock += 15 * 60_000;
+      await harness.worker.runUntilIdle();
+      expect(syncCalls).toBe(1);
+
+      clock += 15 * 60_000;
+      await harness.worker.runUntilIdle();
+      expect(syncCalls).toBe(2);
+
+      // 第 2 次失败后应退避 30 分钟，所以只过 15 分钟不会触发第 3 次。
+      clock += 15 * 60_000;
+      await harness.worker.runUntilIdle();
+      expect(syncCalls).toBe(2);
+      clock += 15 * 60_000;
+      await harness.worker.runUntilIdle();
+      expect(syncCalls).toBe(3);
+
+      // 白名单错误应在当前周期立即短路，不继续撞同批次下一条任务。
+      await db.execute("UPDATE publication_attempts SET next_status_sync_at = $1 WHERE attempt_id IN ($2, $3)",
+        [new Date(clock).toISOString(), attemptA, attemptB]);
+      syncError = "IP is not in the whitelist: 14.19.22.101";
+      const beforeWhitelist = syncCalls;
+      clock += 120 * 60_000;
+      await harness.worker.runOnce();
+      expect(syncCalls - beforeWhitelist).toBe(1);
+    } finally {
+      await db.close();
+    }
+  });
+
+  test("OpenAPI publication completes all steps in a single runOnce without dropping back to queued", async () => {
+    const { adapter, steps } = durableStepAdapter();
+    const run = adapter.runPublicationStep!;
+    adapter.readRules = async () => ({ ...rules(), parserVersion: "shein-openapi-rules-1" });
+    adapter.runPublicationStep = async (input) => {
+      if (input.step === "automatic_submission") {
+        steps.push(input.step);
+        return { state: "platform_processing", verified: true, platformProductId: "spu-single-run" };
+      }
+      const result = await run(input);
+      if (result.binding) result.binding = { ...result.binding, externalStoreId: "openapi", targetId: "openapi:shop" };
+      return result;
+    };
+    const harness = await startHarness(adapter);
+    const shop1 = await addPlatformStore(harness.baseUrl, "open-1", "shein-us-marketplace");
+    const shop2 = await addPlatformStore(harness.baseUrl, "open-2", "shein-us-marketplace");
+    const shop3 = await addPlatformStore(harness.baseUrl, "open-3", "shein-us-marketplace");
+    const [draft] = await readyPlatformDrafts(harness.baseUrl, "shein-us-marketplace", ["open-prod"], "open-single");
+    const response = await request(harness.baseUrl, `/v1/platform-drafts/${draft!.platformProductId}/publish`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "open-single-confirm" },
+      body: JSON.stringify({ storeIds: [shop1, shop2, shop3], confirmed: true, revisionId: draft!.revisionId }),
+    });
+    expect(response.status).toBe(202);
+    const items = (await response.json() as { items: Array<{ attemptId: string }> }).items;
+    expect(items).toHaveLength(3);
+
+    // 3 家 OpenAPI 店铺在单次 runOnce 内同时起步并连续完成所有步骤，不中途释放为 queued。
+    await harness.worker.runOnce();
+    for (const item of items) {
+      expect(await attempt(harness.baseUrl, item.attemptId)).toMatchObject({
+        status: "platform_processing",
+      });
+    }
+    expect(steps.filter((step) => step === "automatic_submission")).toHaveLength(3);
   });
 });
 

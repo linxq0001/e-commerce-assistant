@@ -6,6 +6,7 @@ import {
   commandTimeoutDefaultMs,
   createZiniaoCommandRunner,
   createZiniaoStoreAdapter,
+  fillCn46DraftStockScript,
   listOnlineProductsScript,
   prepareCn46BackfillScript,
   readAttributeTemplatesScript,
@@ -61,6 +62,72 @@ async function stubCli(script: string[]): Promise<string> {
 }
 
 describe("Ziniao store browser adapter", () => {
+  test("无议价单或议价单不可读时，不能把商品编辑页的成本当作平台核定价", async () => {
+    const target = {
+      spu: "SPU-1", productCode: "PRODUCT-1", submittedAt: "2026-12-13T06:00:00Z",
+      warehouse: "零界限-美东JFK", requiresQuote: true, pads: [],
+      galleries: [{ color: "红色", platformImageIds: ["/original"] }],
+      skus: [{ storeSku: "SKU-1", color: "红色", size: 35, priceCents: 2000, inventory: 1 }],
+    };
+    const run = vi.fn(async (args: string[]) => {
+      if (args[1] === "visit") {
+        if (args.some((arg) => arg.includes("skc_name="))) throw new Error("Negotiation page unavailable");
+        return { ok: true, data: { targetId: "target-1" } };
+      }
+      const script = args[args.indexOf("--script") + 1] ?? "";
+      if (script.includes("const quoteSkcs")) {
+        if (script.includes('const page = "待上线"')) return pageResult({ spu: target.spu, pendingListing: true });
+        return pageResult({ spu: target.spu, quoteStatus: "accepted",
+          ...(script.includes('"quoteTicketId":"ticket"') ? { quoteSkcs: ["SKC-RED"] } : {}),
+        });
+      }
+      if (script.includes("data-commerce-first-listing-tab")) return pageResult({ found: !script.includes('["已上架"]') });
+      if (script.includes("skuMatchesOriginal")) return pageResult({ confirmedProduct: true, approvedQuoteCents: 2700 });
+      return pageResult({ url: "https://sellerhub.shein.com/", bodyText: "GS10001" });
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0 });
+
+    const unavailable = await adapter.observeFirstListing!(connectInput, { ...target, quoteTicketId: "ticket" });
+    expect(unavailable).toMatchObject({ quoteBlockedReason: expect.any(String) });
+    expect(unavailable).not.toHaveProperty("quoteCents");
+    const withoutTicket = await adapter.observeFirstListing!(connectInput, target);
+    expect(withoutTicket).toMatchObject({ quoteStatus: "accepted" });
+    expect(withoutTicket).not.toHaveProperty("quoteCents");
+  });
+
+  test("does not click a quote ticket when another ticket already has the opposite outcome", async () => {
+    const target = {
+      spu: "SPU-1", productCode: "PRODUCT-1", submittedAt: "2026-12-13T06:00:00Z",
+      warehouse: "零界限-美东JFK", quoteTicketId: "ticket-red", pads: [], galleries: [],
+      skus: ["红色", "白色"].map((color) => ({ storeSku: color, color, size: 35, priceCents: 2000, inventory: 1 })),
+    };
+    let url = "https://sellerhub.shein.com/";
+    const run = vi.fn(async (args: string[]) => {
+      if (args[1] === "visit") {
+        url = args[args.indexOf("--url") + 1]!;
+        return { ok: true, data: { targetId: "target-1" } };
+      }
+      const script = args[args.indexOf("--script") + 1] ?? "";
+      if (script.includes("const infoColumn")) {
+        const skc = new URLSearchParams(url.split("?")[1]).get("skc_name");
+        const isRed = skc === "SKC-RED";
+        return pageResult({ spu: target.spu, skc, id: isRed ? "ticket-red" : "ticket-white",
+          color: isRed ? "红色" : "白色", status: isRed ? "actionable" : "rejected",
+          items: [{ skuId: isRed ? "sku-red" : "sku-white", size: 35, amountCents: 2700 }],
+        });
+      }
+      if (script.includes("const quoteSkcs")) return pageResult({ spu: target.spu, quoteSkcs: ["SKC-RED", "SKC-WHITE"] });
+      if (script.includes("data-commerce-first-listing-tab")) return pageResult({ found: true });
+      return pageResult({ url, bodyText: "GS10001" });
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0 });
+
+    await expect(adapter.applyFirstListing!(connectInput, target, "accept_quote", 2700)).resolves.toBe("not_applied");
+    const calls = run.mock.calls.map(([args]) => args);
+    expect(calls.filter((args) => args[1] === "visit" && args.some((arg) => arg.includes("skc_name=")))).toHaveLength(2);
+    expect(calls.some((args) => args[1] === "click")).toBe(false);
+  });
+
   test("keeps the target returned by page visit when another store tab is also open", async () => {
     const calls: string[][] = [];
     const commands = {
@@ -93,6 +160,49 @@ describe("Ziniao store browser adapter", () => {
     expect(calls[1]).toContain("target-editor");
     expect(calls[2]).toContain("target-editor");
     expect(calls[2]).not.toContain("target-list");
+  });
+
+  test("waits for a replacement target when rediscovery briefly reports TARGET_NOT_FOUND", async () => {
+    let discoveryCount = 0;
+    const commands = {
+      run: vi.fn(async (args: string[]) => {
+        const script = String(args[args.indexOf("--script") + 1] ?? "");
+        const targetId = args[args.indexOf("--target-id") + 1];
+        const isDiscovery = script === browserTargetIdentityScript();
+        if (isDiscovery) {
+          discoveryCount += 1;
+          if (discoveryCount === 2) {
+            throw new StoreRequestError(
+              "ziniao_cli_failed",
+              "ZClaw 工具调用失败 [TARGET_NOT_FOUND]: Browser target was not found",
+              409,
+            );
+          }
+          return pageEnvelope(
+            { url: "https://sellerhub.shein.com/", bodyText: "GS10001" },
+            discoveryCount === 1 ? "target-old" : "target-new",
+          );
+        }
+        if (targetId === "target-old") {
+          throw new StoreRequestError(
+            "ziniao_cli_failed",
+            "ZClaw 工具调用失败 [TARGET_NOT_FOUND]: Browser target was not found",
+            409,
+          );
+        }
+        return pageEnvelope({ ok: true }, targetId);
+      }),
+    };
+    const runner = createBoundPageRunner(commands);
+
+    await runner.run([
+      "page", "exec", "--store-id", "store-1", "--script", browserTargetIdentityScript(),
+    ]);
+
+    await expect(runner.run([
+      "page", "exec", "--store-id", "store-1", "--script", "JSON.stringify({ok:true})",
+    ])).resolves.toMatchObject({ data: { targetId: "target-new" } });
+    expect(discoveryCount).toBe(3);
   });
 
   test("builds syntactically valid CN46 maintenance scripts around stable product identities", () => {
@@ -278,6 +388,85 @@ describe("Ziniao store browser adapter", () => {
 
     try {
       const result = await new Function(`return ${prepareCn46BackfillScript(plan)}`)();
+      expect(JSON.parse(result)).toEqual({ ok: true, missing: [] });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("confirms complete CN46 stock when the inventory table cannot confirm its bottom", async () => {
+    const plan = {
+      spu: "SPU-1",
+      itemCode: "ITEM-1",
+      sourceSize: "CN32" as const,
+      targetSize: "CN46" as const,
+      colors: [cn46Color("黑色", "SKC-BLACK")],
+    };
+    class FakeInput {
+      private currentValue = "";
+      get value() { return this.currentValue; }
+      set value(value: string) { this.currentValue = value; }
+      dispatchEvent() { return true; }
+    }
+    class FakeEvent {
+      constructor(readonly type: string) {}
+    }
+    const input = new FakeInput();
+    let modalWidth = 500;
+    const edit = { textContent: "编辑库存", click: () => undefined };
+    const supplierRow = {
+      innerText: "黑色 SKC: SKC-BLACK CN46",
+      children: [
+        { innerText: "黑色 SKC: SKC-BLACK" },
+        { innerText: "CN46" },
+      ],
+      querySelectorAll: () => [edit],
+    };
+    const stockRow = {
+      innerText: "黑色 SKC: SKC-BLACK CN46 西仓",
+      children: [
+        { innerText: "黑色 SKC: SKC-BLACK" },
+        { innerText: "CN46" },
+        { innerText: "西仓" },
+      ],
+      querySelector: () => input,
+    };
+    const scroller = {
+      scrollHeight: 1_000,
+      clientHeight: 500,
+      get scrollTop() { return 0; },
+      set scrollTop(_value: number) {},
+      getAttribute: (name: string) => name === "data-soui-role" ? "scroll" : null,
+      dispatchEvent: () => true,
+    };
+    const supplierRoot = {
+      scrollHeight: 0,
+      clientHeight: 0,
+      querySelectorAll: (selector: string) => selector === "*" ? [] : [supplierRow],
+    };
+    const modal = {
+      get offsetWidth() { return modalWidth; },
+      offsetHeight: 0,
+      scrollHeight: 0,
+      clientHeight: 0,
+      querySelectorAll: (selector: string) => {
+        if (selector === "*") return [scroller];
+        if (selector === "tbody tr") return [stockRow];
+        if (selector === "button") {
+          return [{ textContent: "确定", disabled: false, click: () => { modalWidth = 0; } }];
+        }
+        return [];
+      },
+    };
+    vi.stubGlobal("HTMLInputElement", FakeInput);
+    vi.stubGlobal("Event", FakeEvent);
+    vi.stubGlobal("document", {
+      querySelector: (selector: string) => selector === ".supplier_info" ? supplierRoot : null,
+      querySelectorAll: (selector: string) => selector === ".so-modal-panel" ? [modal] : [],
+    });
+
+    try {
+      const result = await new Function(`return ${fillCn46DraftStockScript(plan)}`)();
       expect(JSON.parse(result)).toEqual({ ok: true, missing: [] });
     } finally {
       vi.unstubAllGlobals();
@@ -2122,6 +2311,51 @@ describe("Ziniao store browser adapter", () => {
     expect(visit).toEqual(expect.arrayContaining(["--store-id", "zn-1", "--target-id", "target-A"]));
   });
 
+  test.each([
+    { account: "GS10001", challenge: false, observedStore: "GS10001", clicked: true, state: "verified" },
+    { account: "GS10001", challenge: true, observedStore: "GS10001", clicked: false, state: "connection_required" },
+    { account: "GS20002", challenge: false, observedStore: "GS10001", clicked: false, state: "connection_required" },
+    { account: "GS10001", challenge: false, observedStore: "GS20002", clicked: true, state: "connection_required" },
+  ])("checks SellerHub login before binding the editor ($account, $challenge, $observedStore)", async ({
+    account, challenge, observedStore, clicked, state,
+  }) => {
+    const editor = targetAwareRunner({ "zn-1": { targetId: "target-1", platformStoreId: observedStore } });
+    const location = new URL("https://sellerhub.shein.com/#/login/account");
+    const body = { innerText: challenge ? "账号登录 安全验证" : "账号登录 忘记密码" };
+    const visible = { offsetWidth: 1 };
+    const submit = { ...visible, disabled: false, getAttribute: () => null };
+    const document = {
+      body,
+      documentElement: { dataset: {} },
+      querySelectorAll: (selector: string) => selector === "input"
+        ? [{ ...visible, type: "text", value: account }, { ...visible, type: "password", value: "" }]
+        : [submit],
+    };
+    let submitted = false;
+    const run = vi.fn(async (args: string[]) => {
+      const script = args[args.indexOf("--script") + 1] ?? "";
+      if (script === browserTargetIdentityScript() && !submitted) {
+        return pageResult({ url: location.href, bodyText: body.innerText });
+      }
+      if (script.includes("commerceAssistantAutoLoginAttempted")) {
+        const result = new Function("location", "document", `return ${script}`)(location, document) as string;
+        return { ok: true, data: { result, targetId: "target-1" } };
+      }
+      if (args[0] === "page" && args[1] === "click") {
+        submitted = true;
+        return { ok: true, data: { clicked: true, targetId: "target-1" } };
+      }
+      return editor.run(args);
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0 });
+
+    await expect(adapter.runPublicationStep!({
+      ...packageEditorInput, step: "editor_binding", content: {},
+    })).resolves.toMatchObject({ state });
+    expect(run.mock.calls.filter(([args]) => args[0] === "page" && args[1] === "click"))
+      .toHaveLength(clicked ? 1 : 0);
+  });
+
   test("runs one named publication section and returns its bound execution identity", async () => {
     const { run, calls } = targetAwareRunner({
       "zn-1": { targetId: "target-A", platformStoreId: "GS10001" },
@@ -2460,11 +2694,11 @@ describe("Ziniao store browser adapter", () => {
     };
     const uploads = () => calls.filter((args) => args[0] === "page" && args[1] === "upload");
 
-    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0, maxFilesPerStep: 1 });
     await adapter.runPublicationStep!({ ...editorInput, step: "editor_binding", content: {} });
     const first = await adapter.runPublicationStep!({ ...editorInput, step: "media_upload", content });
 
-    // 一个 worker 周期只推进一步：上传、裁剪、回读之后把步骤交回调度重排。
+    // 限制 maxFilesPerStep=1 时一个周期只推进一步：上传、裁剪、回读之后交回调度重排。
     expect(first).toMatchObject({ state: "progressed", verified: false });
     // 进度单元带稳定身份：颜色、槽位、已落位张数，以及这次真正上传的本地文件。
     expect(first).toMatchObject({ reason: "media:progressed:color-1:detail:2/3:b.jpg" });
@@ -2473,7 +2707,7 @@ describe("Ziniao store browser adapter", () => {
     expect(mediaSlots[0]).toEqual([0, 0, 2, 1, 1]);
 
     // 新进程只知道页面槽位：已经落位的 2 张不再重传，只继续剩下的 1 张。
-    const resumed = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const resumed = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0, maxFilesPerStep: 1 });
     const second = await resumed.runPublicationStep!({ ...editorInput, step: "media_upload", content });
     expect(second).toMatchObject({ state: "verified", verified: true });
     expect(uploads()).toHaveLength(2);
@@ -2482,6 +2716,107 @@ describe("Ziniao store browser adapter", () => {
     const third = await resumed.runPublicationStep!({ ...editorInput, step: "media_upload", content });
     expect(third).toMatchObject({ state: "verified", verified: true });
     expect(uploads()).toHaveLength(2);
+  });
+
+  test("uploads multiple files within one color group per media_upload step and yields at color boundaries", async () => {
+    const mediaSlots = [[0, 0, 0, 1, 1], [0, 0, 0, 1, 1]];
+    const { run, calls } = targetAwareRunner(
+      { "zn-1": { targetId: "target-A", platformStoreId: "GS10001" } },
+      { mediaSlots, mediaColors: ["米白色", "黑色"] },
+    );
+    const editorInput = {
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-media-batch", categoryId: "women-shoes", submissionMode: "automatic" as const,
+      revisionId: "revision-1", productCode: "PRODUCT-1",
+    };
+    const content = {
+      variantAxes: [{
+        axisCode: "color",
+        values: [
+          { valueId: "color-1", sourceLabel: "米白色" },
+          { valueId: "color-2", sourceLabel: "黑色" },
+        ],
+      }],
+      media: [
+        { assetRef: "/data/a.jpg", colorValueId: "color-1", sourceRole: "sku" },
+        { assetRef: "/data/b.jpg", colorValueId: "color-1", sourceRole: "detail" },
+        { assetRef: "/data/c.jpg", colorValueId: "color-1", sourceRole: "detail" },
+        { assetRef: "/data/d.jpg", colorValueId: "color-2", sourceRole: "sku" },
+      ],
+    };
+    const uploads = () => calls.filter((args) => args[0] === "page" && args[1] === "upload");
+
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    await adapter.runPublicationStep!({ ...editorInput, step: "editor_binding", content: {} });
+    const first = await adapter.runPublicationStep!({ ...editorInput, step: "media_upload", content });
+
+    // 默认 maxFilesPerStep=5：单个颜色组内 3 张在一次步骤内连续传完，跨颜色边界再让步。
+    expect(first).toMatchObject({
+      state: "progressed",
+      verified: false,
+      reason: "media:progressed:color-1:detail:3/3:c.jpg",
+    });
+    expect(uploads()).toHaveLength(3);
+    expect(mediaSlots).toEqual([[0, 0, 3, 1, 1], [0, 0, 0, 1, 1]]);
+
+    const second = await adapter.runPublicationStep!({ ...editorInput, step: "media_upload", content });
+    expect(second).toMatchObject({ state: "verified", verified: true });
+    expect(uploads()).toHaveLength(4);
+    expect(mediaSlots).toEqual([[0, 0, 3, 1, 1], [0, 0, 1, 1, 1]]);
+  });
+
+  test("completes crop dialogs after confirming an upload authorization challenge from media_upload", async () => {
+    const mediaSlots = [[0, 0, 0, 1, 1]];
+    const { run: baseRun, calls } = targetAwareRunner(
+      { "zn-1": { targetId: "target-A", platformStoreId: "GS10001" } },
+      { mediaSlots, mediaColors: ["米白色"] },
+    );
+    let uploadCalls = 0;
+    const run = vi.fn(async (args: string[]) => {
+      if (args[0] === "page" && args[1] === "upload") {
+        uploadCalls += 1;
+        calls.push(args);
+        if (uploadCalls === 1) {
+          return {
+            ok: true,
+            data: {
+              confirmationRequired: true,
+              confirmationToken: "crop-token-1",
+              confirmationMessage: "允许上传图片",
+            },
+          };
+        }
+        return { ok: true, data: { confirmationRequired: false, attached: true } };
+      }
+      return await baseRun(args);
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    const editorInput = {
+      storeId: "store-1", platformStoreId: "GS10001", profileDirectory: "/unused",
+      visible: false, externalStoreId: "zn-1", externalStoreName: "紫鸟女鞋一店",
+      attemptId: "attempt-media-crop", categoryId: "women-shoes", submissionMode: "automatic" as const,
+      revisionId: "revision-1", productCode: "PRODUCT-1",
+    };
+    await adapter.runPublicationStep!({ ...editorInput, step: "editor_binding", content: {} });
+    const stepResult = await adapter.runPublicationStep!({
+      ...editorInput,
+      step: "media_upload",
+      content: {
+        variantAxes: [{ axisCode: "color", values: [{ valueId: "color-1", sourceLabel: "米白色" }] }],
+        media: [{ assetRef: "/data/a.jpg", colorValueId: "color-1", sourceRole: "detail" }],
+      },
+    });
+    expect(stepResult.state).toBe("authorization_required");
+    if (stepResult.state !== "authorization_required" || !stepResult.challenge) {
+      throw new Error("Expected authorization challenge");
+    }
+    calls.length = 0;
+    await expect(adapter.confirmAuthorization!({
+      ...editorInput,
+      challengeId: stepResult.challenge.challengeId,
+    })).resolves.toMatchObject({ state: "verified", verified: true });
+    expect(calls.some((args) => args[0] === "page" && args[1] === "exec" && args.some((part) => part.includes("so-modal-panel")))).toBe(true);
   });
 
   test("uploads into the row whose colour identity matches the draft, not the row number", async () => {

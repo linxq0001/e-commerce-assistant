@@ -23,7 +23,11 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
     <html lang="zh-CN" suppressHydrationWarning>
       <body className={`${geist.variable} ${geistMono.variable}`}>
         <AppNavigation />
-        <div id="main-content" tabIndex={-1} className="min-h-[100dvh] pt-16 outline-none xl:pl-64 xl:pt-0">
+        <div
+          id="main-content"
+          tabIndex={-1}
+          className="min-h-[100dvh] pt-12 outline-none transition-[padding] duration-200 xl:pl-[var(--app-sidebar-width,15.5rem)]"
+        >
           {children}
         </div>
       </body>

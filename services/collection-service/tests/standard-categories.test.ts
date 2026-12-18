@@ -23,6 +23,16 @@ describe("standard category inference", () => {
       .toBe("women-shoes.sandals");
   });
 
+  test("prefers slippers over sandals when slipper attributes match despite mixed sandal keywords", () => {
+    expect(inferStandardCategory({
+      title: "居家鞋毛毛拖鞋大码柔软舒适外穿凉拖夏季沙滩凉鞋防滑2026新款",
+      attributes: [
+        { name: "拖鞋种类", value: "套趾拖鞋" },
+        { name: "功能", value: "防滑" },
+      ],
+    })).toBe("women-shoes.slippers");
+  });
+
   test("falls back to the women shoes parent when types conflict", () => {
     expect(inferStandardCategory({ title: "女士乐福鞋单鞋两穿" })).toBe("women-shoes");
   });
@@ -32,6 +42,14 @@ describe("standard category inference", () => {
       .toBeUndefined();
     expect(inferStandardCategory({ title: "男士商务皮鞋" })).toBeUndefined();
     expect(inferStandardCategory({ title: "居家鞋柜收纳架" })).toBeUndefined();
+    expect(inferStandardCategory({ title: "加厚透气增高鞋垫" })).toBeUndefined();
+  });
+
+  test("ignores gift or pairing accessory mentions in otherwise valid footwear titles", () => {
+    expect(inferStandardCategory({ title: "春秋复古乐福鞋女鞋送鞋垫配袜子" }))
+      .toBe("women-shoes.loafers");
+    expect(inferStandardCategory({ title: "法式连衣裙配围巾显瘦长裙" }))
+      .toBe("women-apparel.dresses");
   });
 
   test("keeps the existing jewelry vocabulary working", () => {

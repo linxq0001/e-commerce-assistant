@@ -1,10 +1,11 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { openAsyncServiceDatabase } from "@commerce/service-runtime";
 import type { BrowserContext } from "playwright-core";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { close, listen } from "../../../tests/support/http-service.js";
+import { collectionServiceDefinition } from "../src/definition.js";
 import type {
   BrowserSessionBoundary,
   CapturedProduct,
@@ -83,39 +84,39 @@ describe("collection service hardening", () => {
 
   test("filters and paginates a ten-thousand-product pool before applying the limit", async () => {
     const harness = await startHarness();
-    const database = new DatabaseSync(join(harness.dataDir, "collection-service.sqlite"));
-    const insertProduct = database.prepare(`
+    const database = await openAsyncServiceDatabase(collectionServiceDefinition, { dataDir: harness.dataDir });
+    const collectedAt = "2026-08-20T00:00:00.000Z";
+    await database.execute(`
       INSERT INTO source_products (
         source_product_id, platform, platform_product_id, canonical_url,
         submitted_url, parser_version, source_category_json,
         standard_category_id, title_language, title_text, attributes_json,
         variant_axes_json, skus_json, purchase_price_json,
         quality_issues_json, collected_at, archived, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'fixture-1.0.0', NULL, ?, 'en', ?, '[]',
-        '[]', ?, NULL, '[]', ?, 0, ?, ?)
-    `);
-    database.exec("BEGIN IMMEDIATE;");
-    const insert = (index: number, platform: SourcePlatform) => {
-      const sourceProductId = `product-${index}`;
-      const collectedAt = "2026-08-20T00:00:00.000Z";
-      insertProduct.run(
-        sourceProductId,
-        platform,
-        String(index),
-        `https://example.com/products/${index}`,
-        `https://example.com/products/${index}`,
-        "adult-fashion-jewelry.necklace",
-        `Necklace ${index}`,
-        JSON.stringify([{ sourceSkuId: `${index}-sku`, enabled: true }]),
-        collectedAt,
-        collectedAt,
-        collectedAt,
-      );
-    };
-    insert(0, "shein");
-    for (let index = 1; index < 10_000; index += 1) insert(index, "1688");
-    database.exec("COMMIT;");
-    database.close();
+      )
+      SELECT
+        'product-' || g,
+        CASE WHEN g = 0 THEN 'shein' ELSE '1688' END,
+        g::text,
+        'https://example.com/products/' || g,
+        'https://example.com/products/' || g,
+        'fixture-1.0.0',
+        NULL,
+        'adult-fashion-jewelry.necklace',
+        'en',
+        'Necklace ' || g,
+        '[]',
+        '[]',
+        json_build_array(json_build_object('sourceSkuId', g::text || '-sku', 'enabled', true))::text,
+        NULL,
+        '[]',
+        $1,
+        0,
+        $1,
+        $1
+      FROM generate_series(0, 9999) AS g
+    `, [collectedAt]);
+    await database.close();
 
     const response = await request(
       harness.baseUrl,
@@ -218,12 +219,12 @@ describe("collection service hardening", () => {
       headers: { "content-type": "application/json", "idempotency-key": "lease-conflict" },
       body: JSON.stringify({ urls: ["https://detail.1688.com/offer/1001.html"] }),
     });
-    const database = new DatabaseSync(join(harness.dataDir, "collection-service.sqlite"));
-    database.prepare(`
+    const database = await openAsyncServiceDatabase(collectionServiceDefinition, { dataDir: harness.dataDir });
+    await database.execute(`
       UPDATE collection_connections SET lease_owner = 'other-worker',
         lease_expires_at = '2999-01-01T00:00:00.000Z' WHERE platform = '1688'
-    `).run();
-    database.close();
+    `);
+    await database.close();
 
     const result = await Promise.race([
       harness.worker.runUntilIdle().then(() => "returned"),
@@ -356,8 +357,8 @@ describe("collection service hardening", () => {
     await harness.worker.runOnce();
     expect(visibility).toEqual([true]);
 
-    harness.worker.close();
-    const restartedWorker = createCollectionWorker({
+    await harness.worker.close();
+    const restartedWorker = await createCollectionWorker({
       dataDir: harness.dataDir,
       browserSessions: boundary,
       adapters,
@@ -366,7 +367,7 @@ describe("collection service hardening", () => {
       await restartedWorker.runOnce();
       expect(visibility).toEqual([true, true]);
     } finally {
-      restartedWorker.close();
+      await restartedWorker.close();
     }
   });
 
@@ -446,18 +447,22 @@ describe("collection service hardening", () => {
       }),
     });
     const { batchId } = (await created.json()) as { batchId: string };
-    const database = new DatabaseSync(
-      join(harness.dataDir, "collection-service.sqlite"),
-    );
-    database.exec(`
+    const database = await openAsyncServiceDatabase(collectionServiceDefinition, { dataDir: harness.dataDir });
+    await database.exec(`
+      CREATE OR REPLACE FUNCTION fail_collection_checkpoint_fn() RETURNS trigger AS $$
+      BEGIN
+        IF NEW.discovered_count > OLD.discovered_count THEN
+          RAISE EXCEPTION 'checkpoint failed';
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
       CREATE TRIGGER fail_collection_checkpoint
       BEFORE UPDATE OF discovered_count ON collection_batches
-      WHEN NEW.discovered_count > OLD.discovered_count
-      BEGIN
-        SELECT RAISE(ABORT, 'checkpoint failed');
-      END;
+      FOR EACH ROW
+      EXECUTE FUNCTION fail_collection_checkpoint_fn();
     `);
-    database.close();
+    await database.close();
 
     await harness.worker.runOnce();
 
@@ -484,13 +489,13 @@ async function startHarness(
 ) {
   const dataDir = await mkdtemp(join(tmpdir(), "collection-hardening-test-"));
   const actualAdapters = adapters ?? defaultAdapters();
-  const service = createCollectionService({
+  const service = await createCollectionService({
     dataDir,
     token: "collection-secret",
     browserSessions: boundary,
     adapters: actualAdapters,
   });
-  const worker = createCollectionWorker({
+  const worker = await createCollectionWorker({
     dataDir,
     browserSessions: boundary,
     adapters: actualAdapters,
@@ -498,9 +503,9 @@ async function startHarness(
   const baseUrl = await listen(service.server);
   resources.push({
     close: async () => {
-      worker.close();
+      await worker.close();
       await close(service.server);
-      service.close();
+      await service.close();
       await rm(dataDir, { recursive: true, force: true });
     },
   });

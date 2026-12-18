@@ -15,12 +15,12 @@ afterEach(async () => {
 describe("collection service HTTP API", () => {
   test("reports its own ready state through the authenticated v1 health endpoint", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "collection-service-test-"));
-    const service = createCollectionService({ dataDir, token: "collection-secret" });
+    const service = await createCollectionService({ dataDir, token: "collection-secret" });
     const baseUrl = await listen(service.server);
     resources.push({
       close: async () => {
         await close(service.server);
-        service.close();
+        await service.close();
         await rm(dataDir, { recursive: true, force: true });
       },
     });
@@ -42,12 +42,12 @@ describe("collection service HTTP API", () => {
 
   test("rejects missing credentials with a stable problem response", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "collection-auth-test-"));
-    const service = createCollectionService({ dataDir, token: "collection-secret" });
+    const service = await createCollectionService({ dataDir, token: "collection-secret" });
     const baseUrl = await listen(service.server);
     resources.push({
       close: async () => {
         await close(service.server);
-        service.close();
+        await service.close();
         await rm(dataDir, { recursive: true, force: true });
       },
     });
@@ -70,7 +70,7 @@ describe("collection service HTTP API", () => {
 
   test("publishes its own versioned OpenAPI contract", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "collection-openapi-test-"));
-    const service = createCollectionService({
+    const service = await createCollectionService({
       dataDir,
       token: "collection-secret",
     });
@@ -78,7 +78,7 @@ describe("collection service HTTP API", () => {
     resources.push({
       close: async () => {
         await close(service.server);
-        service.close();
+        await service.close();
         await rm(dataDir, { recursive: true, force: true });
       },
     });
@@ -99,14 +99,14 @@ describe("collection service HTTP API", () => {
 
   test("reports its own persistent worker when that worker is running", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "collection-worker-test-"));
-    const service = createCollectionService({ dataDir, token: "collection-secret" });
-    const worker = createCollectionWorker({ dataDir });
+    const service = await createCollectionService({ dataDir, token: "collection-secret" });
+    const worker = await createCollectionWorker({ dataDir });
     const baseUrl = await listen(service.server);
     resources.push({
       close: async () => {
-        worker.close();
+        await worker.close();
         await close(service.server);
-        service.close();
+        await service.close();
         await rm(dataDir, { recursive: true, force: true });
       },
     });

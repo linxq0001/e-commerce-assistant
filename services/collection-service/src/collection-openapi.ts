@@ -210,6 +210,8 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
       {
         parameters: [
           queryParameter("platform", { enum: ["1688", "shein", "aliexpress"] }),
+          queryParameter("view", { enum: ["pool"] }),
+          queryParameter("platformProductId", { type: "string" }),
           queryParameter("standardCategoryId", { type: "string" }),
           queryParameter("qualityIssue", { type: "string" }),
           queryParameter("archived", { type: "boolean" }),
@@ -382,6 +384,51 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
             maximum: 500,
           }),
         ],
+      },
+    ),
+  );
+  setOperation(
+    paths,
+    "discoverSheinSearch",
+    operation(
+      "discoverSheinSearch",
+      {
+        "200": { description: "SHEIN search competitor candidates returned." },
+        "409": { description: "SHEIN profile busy or login/CAPTCHA required." },
+      },
+      {
+        requestBody: jsonBody({
+          type: "object",
+          properties: {
+            keyword: { type: "string" },
+            channel: { enum: ["keyword", "new_arrivals", "promotions", "bestsellers"] },
+            category: { enum: ["women_shoes", "women_apparel"] },
+            sort: { enum: ["newest", "recommend", "bestselling"] },
+            page: { type: "integer", minimum: 1, maximum: 20 },
+            limit: { type: "integer", minimum: 1, maximum: 100 },
+          },
+        }),
+      },
+    ),
+  );
+  setOperation(
+    paths,
+    "discover1688ImageSearch",
+    operation(
+      "discover1688ImageSearch",
+      {
+        "200": { description: "1688 image search supplier candidates returned." },
+        "409": { description: "1688 profile busy or login/CAPTCHA required." },
+      },
+      {
+        requestBody: jsonBody({
+          type: "object",
+          required: ["imageUrl"],
+          properties: {
+            imageUrl: { type: "string" },
+            limit: { type: "integer", minimum: 1, maximum: 20 },
+          },
+        }),
       },
     ),
   );

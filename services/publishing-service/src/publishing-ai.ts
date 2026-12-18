@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import { getDraft, saveDraftRevision } from "./publishing-drafts.js";
 import { PublishingRequestError } from "./target-store.js";
 
@@ -13,8 +13,8 @@ export interface PublishingAiBoundary {
   }): Promise<{ title?: string; description?: string }>;
 }
 
-export function migratePublishingAi(database: DatabaseSync): void {
-  database.exec(`
+export async function migratePublishingAi(database: AsyncServiceDatabase): Promise<void> {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS ai_suggestions (
       suggestion_id TEXT PRIMARY KEY,
       draft_id TEXT NOT NULL REFERENCES publishing_drafts(draft_id),
@@ -22,33 +22,35 @@ export function migratePublishingAi(database: DatabaseSync): void {
       suggestion_json TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'pending',
       created_at TEXT NOT NULL
-    ) STRICT;
+    );
   `);
 }
 
-export function listAiSuggestions(database: DatabaseSync, draftId: string) {
-  if (!database.prepare("SELECT 1 FROM publishing_drafts WHERE draft_id = ?").get(draftId)) {
+export async function listAiSuggestions(database: AsyncServiceDatabase, draftId: string) {
+  if (!await database.queryOne("SELECT 1 FROM publishing_drafts WHERE draft_id = $1", [draftId])) {
     throw new PublishingRequestError("not_found", "The publishing draft does not exist.", 404);
   }
-  return (database.prepare(`
-    SELECT suggestion_id AS suggestionId, base_revision_version AS baseRevisionVersion,
-      suggestion_json AS suggestionJson, status, created_at AS createdAt
-    FROM ai_suggestions WHERE draft_id = ?
-    ORDER BY created_at DESC, rowid DESC
-  `).all(draftId) as Array<{
+  const orderColumn = "ctid";
+  const rows = await database.query<{
     suggestionId: string;
     baseRevisionVersion: number;
     suggestionJson: string;
     status: string;
     createdAt: string;
-  }>).map(({ suggestionJson, ...row }) => ({
+  }>(`
+    SELECT suggestion_id AS "suggestionId", base_revision_version AS "baseRevisionVersion",
+      suggestion_json AS "suggestionJson", status, created_at AS "createdAt"
+    FROM ai_suggestions WHERE draft_id = $1
+    ORDER BY created_at DESC, ${orderColumn} DESC
+  `, [draftId]);
+  return rows.map(({ suggestionJson, ...row }) => ({
     ...row,
     suggestion: JSON.parse(suggestionJson) as { title?: string; description?: string },
   }));
 }
 
 export async function createAiSuggestion(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   ai: PublishingAiBoundary | undefined,
   draftId: string,
   body: unknown,
@@ -62,11 +64,14 @@ export async function createAiSuggestion(
     fields.some((field) => field !== "title" && field !== "description")) {
     throw new PublishingRequestError("invalid_request", "Choose title or description fields.", 400);
   }
-  const draft = getDraft(database, draftId);
+  const draft = await getDraft(database, draftId);
   const content = draft.revision.content as DraftContent;
-  const ruleRow = database.prepare(`
-    SELECT rules_json AS rulesJson FROM platform_rule_versions WHERE rule_version_id = ?
-  `).get(String(draft.revision.ruleVersionId)) as { rulesJson: string };
+  const ruleRow = await database.queryOne<{ rulesJson: string }>(`
+    SELECT rules_json AS "rulesJson" FROM platform_rule_versions WHERE rule_version_id = $1
+  `, [String(draft.revision.ruleVersionId)]);
+  if (!ruleRow) {
+    throw new PublishingRequestError("not_found", "The platform rule version does not exist.", 404);
+  }
   const ruleSet = JSON.parse(ruleRow.rulesJson) as {
     fields?: Array<{ id: string; required: boolean }>;
   };
@@ -112,32 +117,32 @@ export async function createAiSuggestion(
   }
   const suggestionId = randomUUID();
   const baseRevisionVersion = Number(draft.revision.version);
-  database.prepare(`
+  await database.execute(`
     INSERT INTO ai_suggestions (
       suggestion_id, draft_id, base_revision_version, suggestion_json, created_at
-    ) VALUES (?, ?, ?, ?, ?)
-  `).run(suggestionId, draftId, baseRevisionVersion, JSON.stringify(suggestion), now.toISOString());
+    ) VALUES ($1, $2, $3, $4, $5)
+  `, [suggestionId, draftId, baseRevisionVersion, JSON.stringify(suggestion), now.toISOString()]);
   return { suggestionId, draftId, baseRevisionVersion, suggestion };
 }
 
-export function acceptAiSuggestion(
-  database: DatabaseSync,
+export async function acceptAiSuggestion(
+  database: AsyncServiceDatabase,
   draftId: string,
   suggestionId: string,
   now: Date,
 ) {
-  const row = database.prepare(`
-    SELECT suggestion_json AS suggestionJson,
-      base_revision_version AS baseRevisionVersion, status
-    FROM ai_suggestions WHERE suggestion_id = ? AND draft_id = ?
-  `).get(suggestionId, draftId) as {
+  const row = await database.queryOne<{
     suggestionJson: string; baseRevisionVersion: number; status: string;
-  } | undefined;
+  }>(`
+    SELECT suggestion_json AS "suggestionJson",
+      base_revision_version AS "baseRevisionVersion", status
+    FROM ai_suggestions WHERE suggestion_id = $1 AND draft_id = $2
+  `, [suggestionId, draftId]);
   if (!row) throw new PublishingRequestError("not_found", "The AI suggestion does not exist.", 404);
   if (row.status !== "pending") {
     throw new PublishingRequestError("suggestion_already_decided", "The suggestion was already decided.", 409);
   }
-  const draft = getDraft(database, draftId);
+  const draft = await getDraft(database, draftId);
   if (Number(draft.revision.version) !== row.baseRevisionVersion) {
     throw new PublishingRequestError(
       "ai_suggestion_stale",
@@ -151,22 +156,24 @@ export function acceptAiSuggestion(
   if (suggestion.description) {
     content.description = { value: suggestion.description, source: "ai_suggestion" };
   }
-  const updated = saveDraftRevision(database, draftId, content, now);
-  database.prepare("UPDATE ai_suggestions SET status = 'accepted' WHERE suggestion_id = ?")
-    .run(suggestionId);
+  const updated = await saveDraftRevision(database, draftId, content, now);
+  await database.execute(
+    "UPDATE ai_suggestions SET status = 'accepted' WHERE suggestion_id = $1",
+    [suggestionId],
+  );
   return updated;
 }
 
-export function rejectAiSuggestion(
-  database: DatabaseSync,
+export async function rejectAiSuggestion(
+  database: AsyncServiceDatabase,
   draftId: string,
   suggestionId: string,
 ) {
-  const result = database.prepare(`
+  const result = await database.execute(`
     UPDATE ai_suggestions SET status = 'rejected'
-    WHERE suggestion_id = ? AND draft_id = ? AND status = 'pending'
-  `).run(suggestionId, draftId);
-  if (result.changes !== 1) {
+    WHERE suggestion_id = $1 AND draft_id = $2 AND status = 'pending'
+  `, [suggestionId, draftId]);
+  if (result.rowCount !== 1) {
     throw new PublishingRequestError(
       "suggestion_not_pending",
       "The AI suggestion does not exist or was already decided.",

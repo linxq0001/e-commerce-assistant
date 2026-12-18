@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
 import { PublishingRequestError } from "./target-store.js";
 import { hashJson } from "./json-hash.js";
 import {
@@ -11,17 +11,17 @@ import {
 } from "./publishing-draft-readiness.js";
 import { normalizePackageSnapshot } from "./package-field-defaults.js";
 
-export function getDraft(database: DatabaseSync, draftId: string) {
-  const row = database.prepare(`
-    SELECT d.draft_id AS draftId, d.status, t.store_id AS storeId,
-      t.source_product_id AS sourceProductId, t.category_id AS categoryId,
-      r.version, r.content_hash AS contentHash, r.content_json AS contentJson,
-      r.rule_version_id AS ruleVersionId, r.created_at AS revisionCreatedAt
+export async function getDraft(database: AsyncDatabaseQueryable, draftId: string) {
+  const row = await database.queryOne<Record<string, unknown>>(`
+    SELECT d.draft_id AS "draftId", d.status, t.store_id AS "storeId",
+      t.source_product_id AS "sourceProductId", t.category_id AS "categoryId",
+      r.version, r.content_hash AS "contentHash", r.content_json AS "contentJson",
+      r.rule_version_id AS "ruleVersionId", r.created_at AS "revisionCreatedAt"
     FROM publishing_drafts d
     JOIN placement_tasks t ON t.task_id = d.task_id
     JOIN draft_revisions r ON r.revision_id = d.current_revision_id
-    WHERE d.draft_id = ?
-  `).get(draftId) as Record<string, unknown> | undefined;
+    WHERE d.draft_id = $1
+  `, [draftId]);
   if (!row) throw new PublishingRequestError("not_found", "The publishing draft does not exist.", 404);
   return {
     draftId: row.draftId,
@@ -39,8 +39,8 @@ export function getDraft(database: DatabaseSync, draftId: string) {
   };
 }
 
-export function listDrafts(
-  database: DatabaseSync,
+export async function listDrafts(
+  database: AsyncServiceDatabase,
   filters: {
     storeId?: string | null;
     status?: string | null;
@@ -49,70 +49,80 @@ export function listDrafts(
     limit?: number;
   },
 ) {
+  const orderColumn = "ctid";
   const clauses: string[] = [];
   const values: Array<string | number> = [];
-  if (filters.storeId) { clauses.push("t.store_id = ?"); values.push(filters.storeId); }
-  if (filters.status) { clauses.push("d.status = ?"); values.push(filters.status); }
-  if (filters.categoryId) { clauses.push("t.category_id = ?"); values.push(filters.categoryId); }
+  if (filters.storeId) {
+    values.push(filters.storeId);
+    clauses.push(`t.store_id = $${values.length}`);
+  }
+  if (filters.status) {
+    values.push(filters.status);
+    clauses.push(`d.status = $${values.length}`);
+  }
+  if (filters.categoryId) {
+    values.push(filters.categoryId);
+    clauses.push(`t.category_id = $${values.length}`);
+  }
   if (filters.issue === "rule_changed") clauses.push(`r.rule_version_id <> (
     SELECT latest.rule_version_id FROM platform_rule_versions latest
     WHERE latest.store_id = t.store_id AND latest.category_id = t.category_id
-    ORDER BY latest.fetched_at DESC, latest.rowid DESC LIMIT 1
+    ORDER BY latest.fetched_at DESC, latest.${orderColumn} DESC LIMIT 1
   )`);
   if (filters.issue === "needs_input") clauses.push("d.status = 'needs_input'");
   const requestedLimit = filters.limit ?? 100;
   values.push(Number.isFinite(requestedLimit)
     ? Math.min(500, Math.max(1, requestedLimit))
     : 100);
-  const rows = database.prepare(`
-    SELECT d.draft_id AS draftId, d.status, t.store_id AS storeId,
-      t.source_product_id AS sourceProductId, t.category_id AS categoryId,
-      r.version, r.content_hash AS contentHash, r.content_json AS contentJson,
-      r.rule_version_id AS currentRuleVersionId,
-      suggestion.suggestion_id AS suggestionId,
-      suggestion.suggestion_json AS suggestionJson,
-      d.created_at AS createdAt
+  const rows = await database.query<Record<string, unknown>>(`
+    SELECT d.draft_id AS "draftId", d.status, t.store_id AS "storeId",
+      t.source_product_id AS "sourceProductId", t.category_id AS "categoryId",
+      r.version, r.content_hash AS "contentHash", r.content_json AS "contentJson",
+      r.rule_version_id AS "currentRuleVersionId",
+      suggestion.suggestion_id AS "suggestionId",
+      suggestion.suggestion_json AS "suggestionJson",
+      d.created_at AS "createdAt"
     FROM publishing_drafts d
     JOIN placement_tasks t ON t.task_id = d.task_id
     JOIN draft_revisions r ON r.revision_id = d.current_revision_id
     LEFT JOIN ai_suggestions suggestion ON suggestion.suggestion_id = (
       SELECT candidate.suggestion_id FROM ai_suggestions candidate
       WHERE candidate.draft_id = d.draft_id AND candidate.status = 'pending'
-      ORDER BY candidate.created_at DESC, candidate.rowid DESC LIMIT 1
+      ORDER BY candidate.created_at DESC, candidate.${orderColumn} DESC LIMIT 1
     )
     ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
-    ORDER BY d.created_at DESC, d.rowid DESC LIMIT ?
-  `).all(...values) as Array<Record<string, unknown>>;
-  const revisionHistory = database.prepare(`
-    SELECT version, content_hash AS contentHash, content_json AS contentJson,
-      rule_version_id AS ruleVersionId, created_at AS createdAt
-    FROM draft_revisions WHERE draft_id = ? ORDER BY version DESC LIMIT 10
-  `);
-  const latestRules = database.prepare(`
-    SELECT rule_version_id AS ruleVersionId, rules_json AS rulesJson
-    FROM platform_rule_versions WHERE store_id = ? AND category_id = ?
-    ORDER BY fetched_at DESC, rowid DESC LIMIT 1
-  `);
-  const rulesByVersion = database.prepare(`
-    SELECT rules_json AS rulesJson FROM platform_rule_versions WHERE rule_version_id = ?
-  `);
-  return rows.map(({ contentJson, suggestionJson, suggestionId, ...row }) => {
-    const latest = latestRules.get(String(row.storeId), String(row.categoryId)) as
-      | { ruleVersionId: string; rulesJson: string }
-      | undefined;
-    const current = rulesByVersion.get(String(row.currentRuleVersionId)) as
-      | { rulesJson: string }
-      | undefined;
+    ORDER BY d.created_at DESC, d.${orderColumn} DESC LIMIT $${values.length}
+  `, values);
+  return Promise.all(rows.map(async ({ contentJson, suggestionJson, suggestionId, ...row }) => {
+    const latest = await database.queryOne<{ ruleVersionId: string; rulesJson: string }>(`
+      SELECT rule_version_id AS "ruleVersionId", rules_json AS "rulesJson"
+      FROM platform_rule_versions WHERE store_id = $1 AND category_id = $2
+      ORDER BY fetched_at DESC, ${orderColumn} DESC LIMIT 1
+    `, [String(row.storeId), String(row.categoryId)]);
+    const current = await database.queryOne<{ rulesJson: string }>(`
+      SELECT rules_json AS "rulesJson" FROM platform_rule_versions WHERE rule_version_id = $1
+    `, [String(row.currentRuleVersionId)]);
     const enriched = enrichContentWithCurrentRules(
       JSON.parse(String(contentJson)) as Record<string, unknown>,
       latest,
       String(row.currentRuleVersionId),
       current?.rulesJson,
     );
+    const revisions = await database.query<{
+      version: number;
+      contentHash: string;
+      contentJson: string;
+      ruleVersionId: string;
+      createdAt: string;
+    }>(`
+      SELECT version, content_hash AS "contentHash", content_json AS "contentJson",
+        rule_version_id AS "ruleVersionId", created_at AS "createdAt"
+      FROM draft_revisions WHERE draft_id = $1 ORDER BY version DESC LIMIT 10
+    `, [String(row.draftId)]);
     return {
       ...row,
       ...enriched,
-      validationIssues: evaluateDraftIssues(
+      validationIssues: await evaluateDraftIssues(
         database,
         String(row.draftId),
         enriched.content as DraftContent,
@@ -122,18 +132,12 @@ export function listDrafts(
         suggestionId,
         suggestion: JSON.parse(String(suggestionJson)),
       }] : [],
-      revisions: (revisionHistory.all(String(row.draftId)) as Array<{
-        version: number;
-        contentHash: string;
-        contentJson: string;
-        ruleVersionId: string;
-        createdAt: string;
-      }>).map(({ contentJson: revisionContent, ...revision }) => ({
+      revisions: revisions.map(({ contentJson: revisionContent, ...revision }) => ({
         ...revision,
         content: JSON.parse(revisionContent),
       })),
     };
-  });
+  }));
 }
 
 function enrichContentWithCurrentRules(
@@ -176,91 +180,91 @@ function enrichContentWithCurrentRules(
   };
 }
 
-export function listDraftRevisions(database: DatabaseSync, draftId: string) {
-  if (!database.prepare("SELECT 1 FROM publishing_drafts WHERE draft_id = ?").get(draftId)) {
+export async function listDraftRevisions(database: AsyncServiceDatabase, draftId: string) {
+  if (!await database.queryOne("SELECT 1 FROM publishing_drafts WHERE draft_id = $1", [draftId])) {
     throw new PublishingRequestError("not_found", "The publishing draft does not exist.", 404);
   }
-  return (database.prepare(`
-    SELECT revision_id AS revisionId, version, rule_version_id AS ruleVersionId,
-      content_hash AS contentHash, content_json AS contentJson, created_at AS createdAt
-    FROM draft_revisions WHERE draft_id = ? ORDER BY version DESC
-  `).all(draftId) as Array<{
+  const rows = await database.query<{
     revisionId: string; version: number; ruleVersionId: string;
     contentHash: string; contentJson: string; createdAt: string;
-  }>).map(({ contentJson, ...revision }) => ({ ...revision, content: JSON.parse(contentJson) }));
+  }>(`
+    SELECT revision_id AS "revisionId", version, rule_version_id AS "ruleVersionId",
+      content_hash AS "contentHash", content_json AS "contentJson", created_at AS "createdAt"
+    FROM draft_revisions WHERE draft_id = $1 ORDER BY version DESC
+  `, [draftId]);
+  return rows.map(({ contentJson, ...revision }) => ({ ...revision, content: JSON.parse(contentJson) }));
 }
 
-export function saveDraftRevision(
-  database: DatabaseSync,
+export async function saveDraftRevision(
+  database: AsyncServiceDatabase,
   draftId: string,
   body: unknown,
   now: Date,
 ) {
-  const current = getDraft(database, draftId);
-  const content = prepareDraftContent(database, draftId, body);
+  const current = await getDraft(database, draftId);
+  const content = await prepareDraftContent(database, draftId, body);
   const packageSnapshot = normalizePackageSnapshot(
     content.package,
     (current.revision.content as { package?: unknown }).package,
   );
   if (packageSnapshot) content.package = packageSnapshot;
-  enforceSubmittedSkuLock(database, draftId, current.revision.content, content);
+  await enforceSubmittedSkuLock(database, draftId, current.revision.content, content);
   return persistDraftRevision(database, draftId, current, content, now);
 }
 
-export function saveStoreSnapshotRevision(
-  database: DatabaseSync,
+export async function saveStoreSnapshotRevision(
+  database: AsyncServiceDatabase,
   draftId: string,
   content: DraftContent,
   now: Date,
 ) {
-  const current = getDraft(database, draftId);
-  enforceSubmittedSkuLock(database, draftId, current.revision.content, content);
+  const current = await getDraft(database, draftId);
+  await enforceSubmittedSkuLock(database, draftId, current.revision.content, content);
   return persistDraftRevision(database, draftId, current, structuredClone(content), now);
 }
 
-function persistDraftRevision(
-  database: DatabaseSync,
+async function persistDraftRevision(
+  database: AsyncServiceDatabase,
   draftId: string,
-  current: ReturnType<typeof getDraft>,
+  current: Awaited<ReturnType<typeof getDraft>>,
   content: DraftContent,
   now: Date,
 ) {
-  const rules = database.prepare(`
-    SELECT rules.rule_version_id AS ruleVersionId, rules.rules_json AS rulesJson
+  const orderColumn = "ctid";
+  const rules = await database.queryOne<{ ruleVersionId: string; rulesJson: string }>(`
+    SELECT rules.rule_version_id AS "ruleVersionId", rules.rules_json AS "rulesJson"
     FROM publishing_drafts d
     JOIN placement_tasks t ON t.task_id = d.task_id
     JOIN platform_rule_versions rules
       ON rules.store_id = t.store_id AND rules.category_id = t.category_id
-    WHERE d.draft_id = ?
-    ORDER BY rules.fetched_at DESC, rules.rowid DESC LIMIT 1
-  `).get(draftId) as { ruleVersionId: string; rulesJson: string };
+    WHERE d.draft_id = $1
+    ORDER BY rules.fetched_at DESC, rules.${orderColumn} DESC LIMIT 1
+  `, [draftId]);
+  if (!rules) {
+    throw new PublishingRequestError("not_found", "The platform rules for this draft do not exist.", 404);
+  }
   const parsedRules = JSON.parse(rules.rulesJson) as Parameters<typeof evaluateDraftStatus>[3];
-  const status = evaluateDraftStatus(database, draftId, content, parsedRules);
+  const status = await evaluateDraftStatus(database, draftId, content, parsedRules);
   const version = Number(current.revision.version) + 1;
   const revisionId = randomUUID();
-  database.exec("BEGIN IMMEDIATE;");
-  try {
-    database.prepare(`
+  await database.transaction(async (tx) => {
+    await tx.execute(`
       INSERT INTO draft_revisions (
         revision_id, draft_id, version, rule_version_id,
         content_hash, content_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+    `, [
       revisionId, draftId, version, rules.ruleVersionId,
       hashJson(content), JSON.stringify(content), now.toISOString(),
-    );
-    database.prepare(`
-      UPDATE publishing_drafts SET current_revision_id = ?, status = ? WHERE draft_id = ?
-    `).run(revisionId, status, draftId);
-    database.prepare(`
-      UPDATE placement_tasks SET rule_version_id = ?
-      WHERE task_id = (SELECT task_id FROM publishing_drafts WHERE draft_id = ?)
-    `).run(rules.ruleVersionId, draftId);
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
+    ]);
+    await tx.execute(`
+      UPDATE publishing_drafts SET current_revision_id = $1, status = $2 WHERE draft_id = $3
+    `, [revisionId, status, draftId]);
+    await tx.execute(`
+      UPDATE placement_tasks SET rule_version_id = $1
+      WHERE task_id = (SELECT task_id FROM publishing_drafts WHERE draft_id = $2)
+    `, [rules.ruleVersionId, draftId]);
+  });
   return getDraft(database, draftId);
 }
 
@@ -269,41 +273,45 @@ function persistDraftRevision(
  * 草稿内容没变时不能一律标成 needs_input：在新规则下它可能仍然可发布，
  * 一律标成待补充会让商家反复补齐同一个字段，也会挡掉确认发布。
  */
-export function refreshDraftStatuses(
-  database: DatabaseSync,
+export async function refreshDraftStatuses(
+  database: AsyncServiceDatabase,
   storeId: string,
   categoryId?: string,
-): string[] {
-  const drafts = database.prepare(`
-    SELECT draft.draft_id AS draftId
+): Promise<string[]> {
+  const drafts = await database.query<{ draftId: string }>(`
+    SELECT draft.draft_id AS "draftId"
     FROM publishing_drafts draft
     JOIN placement_tasks task ON task.task_id = draft.task_id
-    WHERE task.store_id = ?${categoryId ? " AND task.category_id = ?" : ""}
-  `).all(...(categoryId ? [storeId, categoryId] : [storeId])) as Array<{ draftId: string }>;
+    WHERE task.store_id = $1${categoryId ? " AND task.category_id = $2" : ""}
+  `, categoryId ? [storeId, categoryId] : [storeId]);
   const changed: string[] = [];
   for (const { draftId } of drafts) {
-    const rules = latestDraftRuleJson(database, draftId);
+    const rules = await latestDraftRuleJson(database, draftId);
     if (!rules) continue;
-    const draft = getDraft(database, draftId);
-    const status = evaluateDraftStatus(
+    const draft = await getDraft(database, draftId);
+    const status = await evaluateDraftStatus(
       database, draftId, draft.revision.content, JSON.parse(rules),
     );
     if (status === draft.status) continue;
-    database.prepare("UPDATE publishing_drafts SET status = ? WHERE draft_id = ?").run(status, draftId);
+    await database.execute(
+      "UPDATE publishing_drafts SET status = $1 WHERE draft_id = $2",
+      [status, draftId],
+    );
     changed.push(draftId);
   }
   return changed;
 }
 
-function latestDraftRuleJson(database: DatabaseSync, draftId: string): string | undefined {
-  const row = database.prepare(`
-    SELECT rules.rules_json AS rulesJson
+async function latestDraftRuleJson(database: AsyncServiceDatabase, draftId: string): Promise<string | undefined> {
+  const orderColumn = "ctid";
+  const row = await database.queryOne<{ rulesJson: string }>(`
+    SELECT rules.rules_json AS "rulesJson"
     FROM publishing_drafts draft
     JOIN placement_tasks task ON task.task_id = draft.task_id
     JOIN platform_rule_versions rules
       ON rules.store_id = task.store_id AND rules.category_id = task.category_id
-    WHERE draft.draft_id = ?
-    ORDER BY rules.fetched_at DESC, rules.rowid DESC LIMIT 1
-  `).get(draftId) as { rulesJson: string } | undefined;
+    WHERE draft.draft_id = $1
+    ORDER BY rules.fetched_at DESC, rules.${orderColumn} DESC LIMIT 1
+  `, [draftId]);
   return row?.rulesJson;
 }

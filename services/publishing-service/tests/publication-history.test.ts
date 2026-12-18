@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   addPlatformStore,
   closePublicationFixtures,
@@ -13,6 +13,17 @@ import {
 afterEach(closePublicationFixtures);
 
 describe("publication history", () => {
+  test("deleting a platform draft keeps the store snapshot usable by a queued publication", async () => {
+    const harness = await startHarness(publishingAdapter());
+    const draft = await readyPlatformDraft(harness.baseUrl, "delete-pool");
+    const id = await publishPlatformDraft(harness.baseUrl, draft, "delete-pool-1");
+    const path = `/v1/platform-products/${draft.platformProductId}`;
+    expect((await request(harness.baseUrl, path, { method: "DELETE" })).status).toBe(200);
+    expect((await request(harness.baseUrl, path)).status).toBe(404);
+    await completePublication(harness, id);
+    expect((await history(harness.baseUrl, "")).items[0]).toMatchObject({ historyId: id, result: "published" });
+  });
+
   test("lists one record per store publication with the product code, title and result", async () => {
     const harness = await startHarness(publishingAdapter());
     const first = await readyPlatformDraft(harness.baseUrl, "history-a");
@@ -97,6 +108,15 @@ describe("publication history", () => {
     });
     await request(harness.baseUrl, `/v1/publication-tasks/${cancelled!.attemptId}/cancel`, { method: "POST" });
 
+    const blocks = await request(harness.baseUrl, `/v1/publication-history/blocks?draftId=${draft.platformProductId}`);
+    expect(blocks.status).toBe(200);
+    const blocked = (await blocks.json() as { items: unknown[] }).items;
+    expect(blocked).toHaveLength(3);
+    expect(blocked).toEqual(expect.arrayContaining([
+      { draftId: draft.platformProductId, storeId: draft.storeId, status: "published" },
+      { draftId: draft.platformProductId, storeId: storeIds[1], status: "result_unknown" },
+      { draftId: draft.platformProductId, storeId: storeIds[2], status: "publishing" },
+    ]));
     const body = await eligibility(harness.baseUrl, "source-elig", [...storeIds, extraStore]);
     expect(body.items).toEqual([
       expect.objectContaining({
@@ -185,35 +205,59 @@ describe("publication history", () => {
       .toEqual([republished[0]!.attemptId]);
   });
 
-  test("refuses to remove history that still has an unresolved result", async () => {
+  test("deletes pending and processing attempts and permits immediate republication", async () => {
     const harness = await startHarness(publishingAdapter());
-    const draft = await readyPlatformDraft(harness.baseUrl, "remove-blocked");
-    const attemptId = await publishPlatformDraft(harness.baseUrl, draft, "remove-blocked-1");
+    const draft = await readyPlatformDraft(harness.baseUrl, "remove-active");
+    const remove = (id: string, scope: string) => request(harness.baseUrl,
+      `/v1/publication-history/${id}?scope=${scope}`, { method: "DELETE" });
+    const first = await publishPlatformDraft(harness.baseUrl, draft, "remove-active-1");
     await harness.worker.runUntilIdle();
-
-    const waiting = await request(harness.baseUrl, `/v1/publication-history/${attemptId}`, {
-      method: "DELETE",
-    });
-    expect(waiting.status).toBe(409);
-    expect(await waiting.json()).toMatchObject({ code: "publication_history_not_deletable" });
-
-    await request(harness.baseUrl, `/v1/publication-attempts/${attemptId}/manual-result`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
+    expect((await remove(first, "record")).status).toBe(200);
+    const second = await publishPlatformDraft(harness.baseUrl, draft, "remove-active-2");
+    await harness.worker.runUntilIdle();
+    await request(harness.baseUrl, `/v1/publication-attempts/${second}/manual-result`, {
+      method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ state: "platform_processing", platformProductId: "p-1" }),
     });
-    const processing = await request(harness.baseUrl, `/v1/publication-history/${attemptId}`, {
-      method: "DELETE",
-    });
-    expect(processing.status).toBe(409);
-    expect(await processing.json()).toMatchObject({ code: "publication_history_not_deletable" });
-    const listed = await history(harness.baseUrl, "");
-    expect(listed.total).toBe(1);
-    // 界面的“不可删除”说明直接来自服务端判定，不再抄一份终态清单。
-    expect(listed.items[0]!.deletable).toBe(false);
+    expect((await history(harness.baseUrl, "")).items[0]).toMatchObject({ deletable: true, result: "platform_processing" });
+    expect((await remove(second, "store")).status).toBe(200);
+    expect((await history(harness.baseUrl, "")).total).toBe(0);
+    const other = await addPlatformStore(harness.baseUrl, "remove-other");
+    const items = await publishPlatformDraftTo(harness.baseUrl, draft, [draft.storeId, other], "remove-active-3");
+    expect(items).toMatchObject([{ ok: true }, { ok: true }]);
+    expect((await remove(items[0]!.attemptId, "invalid")).status).toBe(400);
+    expect((await remove(items[0]!.attemptId, "product")).status).toBe(200);
+    await harness.worker.runUntilIdle();
+    expect(await request(harness.baseUrl, "/v1/publication-tasks").then(r => r.json())).toMatchObject({ items: [] });
+    const next = await publishPlatformDraft(harness.baseUrl, draft, "remove-active-4");
+    expect(await remove(items[0]!.attemptId, "product").then(r => r.json())).toMatchObject({ alreadyRemoved: true });
+    expect(await request(harness.baseUrl, "/v1/publication-tasks").then(r => r.json()))
+      .toMatchObject({ items: [{ attemptId: next }] });
   });
 
-  test("removing one store's history leaves the other store untouched and repeats idempotently", async () => {
+  test("a late browser result cannot revive a deleted task", async () => {
+    const adapter = publishingAdapter();
+    const harness = await startHarness(adapter);
+    const draft = await readyPlatformDraft(harness.baseUrl, "remove-running");
+    const id = await publishPlatformDraft(harness.baseUrl, draft, "remove-running-1");
+    const remove = vi.fn(async () => {
+      const response = await request(harness.baseUrl, `/v1/publication-history/${id}`, { method: "DELETE" });
+      return response.status;
+    });
+    adapter.fillAndVerify = async () => {
+      await remove();
+      return { verified: true };
+    };
+    await harness.worker.runUntilIdle();
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(await remove.mock.results[0]!.value).toBe(200);
+    expect((await request(harness.baseUrl, `/v1/publication-tasks/${id}`)).status).toBe(404);
+    expect(await request(harness.baseUrl, `/v1/publication-attempts/${id}`).then(r => r.json()))
+      .toMatchObject({ status: "cancelled" });
+    expect(await request(harness.baseUrl, "/v1/publication-tasks").then(r => r.json())).toMatchObject({ items: [] });
+  });
+
+  test.each(["record", "store"])("removing a %s leaves the other store untouched and repeats idempotently", async (scope) => {
     const harness = await startHarness(publishingAdapter());
     const draft = await readyPlatformDraft(harness.baseUrl, "isolate");
     const otherStore = await addPlatformStore(harness.baseUrl, "isolate-b");
@@ -225,12 +269,12 @@ describe("publication history", () => {
     );
     for (const item of items) await completePublication(harness, item.attemptId);
 
-    const first = await request(harness.baseUrl, `/v1/publication-history/${items[0]!.attemptId}`, {
+    const first = await request(harness.baseUrl, `/v1/publication-history/${items[0]!.attemptId}?scope=${scope}`, {
       method: "DELETE",
     });
     expect(first.status).toBe(200);
     const firstBody = await first.json() as { removedAt: string };
-    const repeated = await request(harness.baseUrl, `/v1/publication-history/${items[0]!.attemptId}`, {
+    const repeated = await request(harness.baseUrl, `/v1/publication-history/${items[0]!.attemptId}?scope=${scope}`, {
       method: "DELETE",
     });
     expect(repeated.status).toBe(200);
@@ -251,6 +295,90 @@ describe("publication history", () => {
     ]);
     expect((await history(harness.baseUrl, "")).items.map((item) => item.historyId))
       .toEqual([items[1]!.attemptId]);
+  });
+
+  test("treats awaiting_connection attempts as active when checking duplicate eligibility", async () => {
+    const adapter = publishingAdapter();
+    adapter.runPublicationStep = vi.fn(async () => ({
+      state: "connection_required" as const,
+      verified: false as const,
+      reason: "store_connection_required",
+    }));
+    const harness = await startHarness(adapter);
+    const draft = await readyPlatformDraft(harness.baseUrl, "awaiting-conn-eligibility");
+    const attemptId = await publishPlatformDraft(harness.baseUrl, draft, "awaiting-conn-1");
+    await harness.worker.runUntilIdle();
+
+    const current = await request(harness.baseUrl, `/v1/publication-attempts/${attemptId}`);
+    expect(await current.json()).toMatchObject({ status: "awaiting_connection" });
+
+    const checked = await eligibility(harness.baseUrl, "source-awaiting-conn-eligibility", [draft.storeId]);
+    expect(checked.items).toEqual([
+      expect.objectContaining({
+        storeId: draft.storeId,
+        state: "publishing",
+        code: "publication_already_active",
+        historyId: attemptId,
+      }),
+    ]);
+  });
+
+  test("skips prepended library pads and picks collected sourceAssetRef for thumbnail", async () => {
+    const harness = await startHarness(publishingAdapter());
+    const draft = await readyPlatformDraft(harness.baseUrl, "pad-thumb");
+    const currentRes = await request(harness.baseUrl, `/v1/platform-products/${draft.platformProductId}`);
+    expect(currentRes.status).toBe(200);
+    const current = await currentRes.json() as {
+      content: {
+        title: unknown;
+        description: unknown;
+        categoryId: unknown;
+        dynamicFields: unknown;
+        defaults: unknown;
+        skus: unknown;
+        media: Array<Record<string, unknown>>;
+      };
+    };
+    const padMedia = [
+      {
+        sourceResourceId: "library:0:0",
+        assetRef: "/tmp/pad-library/pad.png",
+        width: 1000,
+        height: 1000,
+        sourceRole: "detail",
+      },
+      ...current.content.media,
+    ];
+    const updatedRes = await request(harness.baseUrl, `/v1/platform-drafts/${draft.platformProductId}/revisions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: current.content.title,
+        description: current.content.description,
+        categoryId: current.content.categoryId,
+        dynamicFields: current.content.dynamicFields,
+        defaults: current.content.defaults,
+        skus: current.content.skus,
+        media: padMedia,
+      }),
+    });
+    expect(updatedRes.status).toBe(201);
+    const { revisionId } = await updatedRes.json() as { revisionId: string };
+    const attemptId = await publishPlatformDraft(
+      harness.baseUrl,
+      { storeId: draft.storeId, platformProductId: draft.platformProductId, revisionId },
+      "pad-thumb-1",
+    );
+    await completePublication(harness, attemptId);
+
+    const listed = await history(harness.baseUrl, "?platform=aliexpress-global");
+    expect(listed.items).toEqual([
+      expect.objectContaining({
+        historyId: attemptId,
+        sourceProductId: "collected-product-pad-thumb",
+        imageResourceRef: "skc/default/images/classic-necklace.jpg",
+      }),
+    ]);
   });
 
   async function eligibility(baseUrl: string, productCode: string, storeIds: string[]) {

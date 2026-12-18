@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { libraryPad, libraryPath } from "./pad-library.js";
 import { sendJson, sendProblem } from "@commerce/service-runtime";
 import {
   acceptAiSuggestion,
@@ -11,9 +13,12 @@ import {
   listPlacementTasks,
 } from "./publishing-claims.js";
 import {
+  applyAiGeneratedMediaCandidate,
+  batchConfirmPlatformDraftCopy,
   claimPlatformProducts,
   deletePlatformProduct,
   deletePlatformProductPlacement,
+  discardAiGeneratedMediaCandidate,
   dispatchPlatformProduct,
   getPlatformProduct,
   listPlatformProducts,
@@ -21,6 +26,10 @@ import {
   confirmPlatformDraftCopy,
 } from "./platform-products.js";
 import { requestDraftCopyRegeneration } from "./draft-copy-job.js";
+import {
+  batchRequestDraftImageGeneration,
+  requestDraftImageGeneration,
+} from "./image-gen-job.js";
 import {
   preflightPlatformDraft,
   preparePlatformDraftFieldSchema,
@@ -36,9 +45,17 @@ import {
   listDrafts,
   saveDraftRevision,
 } from "./publishing-drafts.js";
+import { fillMissingRequiredFieldsWithAi } from "./platform-attribute-resolution.js";
 import { resolveCategoryForPlatformProduct } from "./platform-category-resolution.js";
-import { addDraftMedia } from "./publishing-draft-media.js";
+import {
+  addDraftMedia,
+  addPlatformDraftDetailMedia,
+  readPlatformDraftAiMediaFile,
+  readPlatformDraftGeneratedMediaFile,
+  readPlatformDraftMediaFile,
+} from "./publishing-draft-media.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
+import { syncTargetStoreConnections } from "./store-connection-recovery.js";
 import {
   readRequestJson,
   readRequestBody,
@@ -51,11 +68,14 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
   request, response, database, url, dependencies,
 }) => {
   if (request.method === "GET" && ["/v1/platform-products", "/v1/platform-drafts"].includes(url.pathname)) {
-    sendJson(response, 200, { items: listPlatformProducts(database, url.searchParams.get("platform")) });
+    sendJson(response, 200, { items: await listPlatformProducts(database, url.searchParams.get("platform")) });
     return true;
   }
   if (request.method === "POST" && url.pathname === "/v1/platform-drafts/batch-preflight") {
     try {
+      if (dependencies.storeService) {
+        await syncTargetStoreConnections(database, dependencies.storeService, { onlyDisconnected: true }).catch(() => 0);
+      }
       sendJson(response, 200, await batchPreflightPlatformDrafts(
         database,
         dependencies.dataDir,
@@ -63,6 +83,8 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
         await readRequestJson(request),
         dependencies.now(),
         dependencies.collectionService,
+        dependencies.selectionService,
+        dependencies.storeService,
       ));
     } catch (error) { sendPublishingError(response, error); }
     return true;
@@ -74,6 +96,9 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
       return true;
     }
     try {
+      if (dependencies.storeService) {
+        await syncTargetStoreConnections(database, dependencies.storeService, { onlyDisconnected: true }).catch(() => 0);
+      }
       const result = await batchPublishPlatformDrafts(
         database,
         dependencies.dataDir,
@@ -82,6 +107,8 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
         await readRequestJson(request),
         idempotencyKey,
         dependencies.now(),
+        dependencies.selectionService,
+        dependencies.storeService,
       );
       sendJson(response, result.idempotent ? 200 : 202, {
         ...result.response,
@@ -104,40 +131,236 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
         dependencies.now(),
         dependencies.dataDir,
         dependencies.collectionService,
+        dependencies.selectionService,
       );
       const isDraftRoute = url.pathname === "/v1/platform-drafts/claims";
-      recordPublishingOperation(database, isDraftRoute ? "platform_drafts_claimed" : "platform_products_claimed", isDraftRoute ? "platform_draft_batch" : "platform_product_batch", idempotencyKey, {
+      await recordPublishingOperation(database, isDraftRoute ? "platform_drafts_claimed" : "platform_products_claimed", isDraftRoute ? "platform_draft_batch" : "platform_product_batch", idempotencyKey, {
         itemCount: result.items.length, idempotent: result.idempotent,
       }, dependencies.now());
       sendJson(response, result.idempotent ? 200 : 201, result);
     } catch (error) { sendPublishingError(response, error); }
     return true;
   }
+  if (url.pathname === "/v1/pad-library" && (request.method === "GET" || request.method === "POST")) {
+    try {
+      const path = request.method === "POST" ? String((await readRequestJson(request) as { path?: string }).path ?? "").trim() : undefined;
+      sendJson(response, 200, { path: libraryPath(dependencies.dataDir, path) });
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  const padRoute = /^\/v1\/platform-drafts\/([^/]+)\/pad$/.exec(url.pathname);
+  if (padRoute && (request.method === "GET" || request.method === "POST")) {
+    try {
+      const draft = await getPlatformProduct(database, decodeURIComponent(padRoute[1]!));
+      const choice = request.method === "POST" ? String((await readRequestJson(request) as { choice: string }).choice) : undefined;
+      const { pad, ...status } = libraryPad(dependencies.dataDir, draft, choice, url.searchParams.get("category") || undefined);
+      if (pad && url.searchParams.has("preview")) {
+        const bytes = readFileSync(pad.assetRef);
+        response.writeHead(200, { "content-type": pad.mimeType, "cache-control": "no-store" });
+        response.end(bytes);
+      } else sendJson(response, 200, { ...status, name: pad?.name });
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  const platformDraftMediaUpload = /^\/v1\/platform-drafts\/([^/]+)\/media$/.exec(url.pathname);
+  if (request.method === "POST" && platformDraftMediaUpload) {
+    try {
+      const draftId = decodeURIComponent(platformDraftMediaUpload[1]!);
+      const result = await addPlatformDraftDetailMedia(database, dependencies.dataDir, draftId, {
+        colorValueId: url.searchParams.get("colorValueId") ?? "",
+        body: await readRequestBody(request),
+        declaredMimeType: typeof request.headers["content-type"] === "string"
+          ? request.headers["content-type"].split(";")[0]
+          : undefined,
+        now: dependencies.now(),
+      });
+      await recordPublishingOperation(database, "platform_draft_media_uploaded", "platform_draft", draftId, {
+        colorValueId: result.media.colorValueId ?? "",
+        sourceResourceId: result.media.sourceResourceId,
+        version: Number(result.draft.version),
+      }, dependencies.now());
+      sendJson(response, 201, result);
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  const platformDraftMediaFile = /^\/v1\/platform-drafts\/([^/]+)\/media\/([^/]+)$/.exec(url.pathname);
+  if (request.method === "GET" && platformDraftMediaFile) {
+    try {
+      const draftId = decodeURIComponent(platformDraftMediaFile[1]!);
+      const resourceId = decodeURIComponent(platformDraftMediaFile[2]!);
+      const file = await readPlatformDraftMediaFile(database, dependencies.dataDir, draftId, resourceId);
+      response.writeHead(200, {
+        "content-type": file.contentType,
+        "cache-control": "private, max-age=3600",
+      });
+      response.end(file.bytes);
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  const platformDraftGeneratedMedia = /^\/v1\/platform-drafts\/([^/]+)\/generated-media$/.exec(url.pathname);
+  if (request.method === "GET" && platformDraftGeneratedMedia) {
+    try {
+      const draftId = decodeURIComponent(platformDraftGeneratedMedia[1]!);
+      const file = await readPlatformDraftGeneratedMediaFile(
+        database,
+        dependencies.dataDir,
+        draftId,
+        url.searchParams.get("colorValueId") ?? "",
+        url.searchParams.get("slot") ?? "",
+      );
+      response.writeHead(200, {
+        "content-type": file.contentType,
+        "cache-control": "private, max-age=3600",
+      });
+      response.end(file.bytes);
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  if (request.method === "POST" && url.pathname === "/v1/platform-drafts/batch-confirm-copy") {
+    try {
+      const result = await batchConfirmPlatformDraftCopy(
+        database,
+        await readRequestJson(request),
+        dependencies.now(),
+      );
+      await recordPublishingOperation(database, "platform_drafts_copy_batch_confirmed", "platform_draft_batch", "batch-confirm-copy", {
+        confirmed: result.summary.confirmed,
+        skipped: result.summary.skipped,
+      }, dependencies.now());
+      sendJson(response, 200, result);
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  if (request.method === "POST" && url.pathname === "/v1/platform-drafts/batch-ai-images") {
+    try {
+      const result = await batchRequestDraftImageGeneration(
+        database,
+        await readRequestJson(request),
+        dependencies.now(),
+      );
+      sendJson(response, 202, result);
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  const platformDraftAiImagesRequest = /^\/v1\/platform-drafts\/([^/]+)\/ai-images$/.exec(url.pathname);
+  if (request.method === "POST" && platformDraftAiImagesRequest) {
+    try {
+      const draftId = decodeURIComponent(platformDraftAiImagesRequest[1]!);
+      const result = await requestDraftImageGeneration(
+        database,
+        draftId,
+        await readRequestJson(request),
+        dependencies.now(),
+        { requireConfigured: dependencies.imageGenConfigured !== true },
+      );
+      sendJson(response, 202, {
+        draft: await getPlatformProduct(database, draftId),
+        candidates: result.candidates,
+        jobIds: result.jobIds,
+      });
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  const platformDraftAiImageFile = /^\/v1\/platform-drafts\/([^/]+)\/ai-images\/([^/]+)$/.exec(url.pathname);
+  if (request.method === "GET" && platformDraftAiImageFile) {
+    try {
+      const draftId = decodeURIComponent(platformDraftAiImageFile[1]!);
+      const candidateId = decodeURIComponent(platformDraftAiImageFile[2]!);
+      const file = await readPlatformDraftAiMediaFile(database, dependencies.dataDir, draftId, candidateId);
+      response.writeHead(200, {
+        "content-type": file.contentType,
+        "cache-control": "private, max-age=3600",
+      });
+      response.end(file.bytes);
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  const platformDraftAiImageApply = /^\/v1\/platform-drafts\/([^/]+)\/ai-images\/([^/]+)\/apply$/.exec(url.pathname);
+  if (request.method === "POST" && platformDraftAiImageApply) {
+    try {
+      const draftId = decodeURIComponent(platformDraftAiImageApply[1]!);
+      const candidateId = decodeURIComponent(platformDraftAiImageApply[2]!);
+      const body = await readRequestJson(request) as { targetSlot?: unknown; position?: unknown };
+      const draft = await applyAiGeneratedMediaCandidate(
+        database,
+        draftId,
+        candidateId,
+        dependencies.now(),
+        {
+          ...(body.targetSlot === "detail" || body.targetSlot === "square" ? { targetSlot: body.targetSlot } : {}),
+          ...(body.position === "first" || body.position === "append" ? { position: body.position } : {}),
+        },
+      );
+      await recordPublishingOperation(database, "platform_draft_ai_image_applied", "platform_draft", draftId, {
+        candidateId,
+        version: Number(draft.version),
+      }, dependencies.now());
+      sendJson(response, 200, draft);
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  const platformDraftAiImageDiscard = /^\/v1\/platform-drafts\/([^/]+)\/ai-images\/([^/]+)\/discard$/.exec(url.pathname);
+  if (request.method === "POST" && platformDraftAiImageDiscard) {
+    try {
+      const draftId = decodeURIComponent(platformDraftAiImageDiscard[1]!);
+      const candidateId = decodeURIComponent(platformDraftAiImageDiscard[2]!);
+      const draft = await discardAiGeneratedMediaCandidate(database, draftId, candidateId, dependencies.now());
+      await recordPublishingOperation(database, "platform_draft_ai_image_discarded", "platform_draft", draftId, {
+        candidateId,
+      }, dependencies.now());
+      sendJson(response, 200, draft);
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
   const platformDraftMatch = /^\/v1\/platform-drafts\/([^/]+)$/.exec(url.pathname);
   if (request.method === "GET" && platformDraftMatch) {
-    try { sendJson(response, 200, getPlatformProduct(database, decodeURIComponent(platformDraftMatch[1]!))); }
+    try { sendJson(response, 200, await getPlatformProduct(database, decodeURIComponent(platformDraftMatch[1]!))); }
     catch (error) { sendPublishingError(response, error); }
     return true;
   }
   const platformDraftFieldSchema = /^\/v1\/platform-drafts\/([^/]+)\/field-schema$/.exec(url.pathname);
   if (request.method === "POST" && platformDraftFieldSchema) {
-    const body = await readRequestJson(request) as { categoryId?: unknown; localOnly?: unknown };
+    const body = await readRequestJson(request) as {
+      categoryId?: unknown;
+      localOnly?: unknown;
+      apiOnly?: unknown;
+      fillWithAi?: unknown;
+    };
     if (body.categoryId !== undefined && typeof body.categoryId !== "string") {
       sendProblem(response, requestProblem("invalid_request", "Choose one terminal category.", 400));
       return true;
     }
     try {
       const draftId = decodeURIComponent(platformDraftFieldSchema[1]!);
-      sendJson(response, 200, await preparePlatformDraftFieldSchema(
+      const requestedCategoryId = typeof body.categoryId === "string" ? body.categoryId : undefined;
+      const schemaOptions = { localOnly: body.localOnly === true, apiOnly: body.apiOnly === true };
+      let aiFill: { filledFieldIds: string[]; candidateCount: number; error?: string } | undefined;
+      if (body.fillWithAi === true) {
+        aiFill = await fillMissingRequiredFieldsWithAi(
+          database,
+          dependencies.dataDir,
+          dependencies.adapters,
+          dependencies.collectionService,
+          draftId,
+          dependencies.now(),
+          dependencies.categoryAi,
+          {
+            ...schemaOptions,
+            ...(requestedCategoryId ? { categoryId: requestedCategoryId } : {}),
+          },
+        );
+      }
+      const schema = await preparePlatformDraftFieldSchema(
         database,
         dependencies.dataDir,
         dependencies.adapters,
         draftId,
-        typeof body.categoryId === "string" ? body.categoryId : undefined,
+        requestedCategoryId,
         dependencies.now(),
         dependencies.collectionService,
-        { localOnly: body.localOnly === true },
-      ));
+        schemaOptions,
+      );
+      sendJson(response, 200, aiFill ? { ...schema, aiFill } : schema);
     } catch (error) { sendPublishingError(response, error); }
     return true;
   }
@@ -146,8 +369,8 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
   if (request.method === "POST" && platformDraftCopyConfirm) {
     try {
       const draftId = decodeURIComponent(platformDraftCopyConfirm[1]!);
-      const result = confirmPlatformDraftCopy(database, draftId, dependencies.now());
-      recordPublishingOperation(database, "platform_draft_copy_confirmed", "platform_draft", draftId, {}, dependencies.now());
+      const result = await confirmPlatformDraftCopy(database, draftId, dependencies.now());
+      await recordPublishingOperation(database, "platform_draft_copy_confirmed", "platform_draft", draftId, {}, dependencies.now());
       sendJson(response, 200, result);
     } catch (error) { sendPublishingError(response, error); }
     return true;
@@ -156,14 +379,19 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
   if (request.method === "POST" && platformDraftCopyRegenerate) {
     try {
       const draftId = decodeURIComponent(platformDraftCopyRegenerate[1]!);
-      const { jobId } = requestDraftCopyRegeneration(database, draftId, dependencies.now());
-      recordPublishingOperation(database, "platform_draft_copy_requested", "platform_draft", draftId, { jobId }, dependencies.now());
-      sendJson(response, 202, { ...getPlatformProduct(database, draftId), jobId });
+      const { jobId } = await requestDraftCopyRegeneration(database, draftId, dependencies.now());
+      await recordPublishingOperation(database, "platform_draft_copy_requested", "platform_draft", draftId, { jobId }, dependencies.now());
+      sendJson(response, 202, { ...(await getPlatformProduct(database, draftId)), jobId });
     } catch (error) { sendPublishingError(response, error); }
     return true;
   }
   if (request.method === "POST" && platformDraftCategoryResolution) {
-    const body = await readRequestJson(request) as { refreshCatalog?: unknown; rerun?: unknown };
+    const body = await readRequestJson(request) as {
+      refreshCatalog?: unknown;
+      localOnly?: unknown;
+      rerun?: unknown;
+      force?: unknown;
+    };
     try {
       const draftId = decodeURIComponent(platformDraftCategoryResolution[1]!);
       const result = await resolveCategoryForPlatformProduct(
@@ -176,10 +404,12 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
         dependencies.categoryAi,
         {
           ...(body.refreshCatalog === true ? { refreshCatalog: true } : {}),
+          ...(body.localOnly === true ? { syncCatalog: false } : {}),
           ...(body.rerun === true ? { rerun: true } : {}),
+          ...(body.force === true ? { force: true } : {}),
         },
       );
-      recordPublishingOperation(database, "platform_draft_category_resolved", "platform_draft", draftId, {
+      await recordPublishingOperation(database, "platform_draft_category_resolved", "platform_draft", draftId, {
         confidence: result.resolution.confidence,
         selectedCategoryId: result.resolution.selectedCategoryId ?? null,
         candidateCount: result.resolution.candidates.length,
@@ -191,6 +421,9 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
   const platformDraftPreflight = /^\/v1\/platform-drafts\/([^/]+)\/preflight$/.exec(url.pathname);
   if (request.method === "POST" && platformDraftPreflight) {
     try {
+      if (dependencies.storeService) {
+        await syncTargetStoreConnections(database, dependencies.storeService, { onlyDisconnected: true }).catch(() => 0);
+      }
       const draftId = decodeURIComponent(platformDraftPreflight[1]!);
       const result = await preflightPlatformDraft(
         database,
@@ -200,8 +433,9 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
         await readRequestJson(request),
         dependencies.now(),
         dependencies.collectionService,
+        { selectionService: dependencies.selectionService, storeService: dependencies.storeService },
       );
-      recordPublishingOperation(database, "platform_draft_preflighted", "platform_draft", draftId, {
+      await recordPublishingOperation(database, "platform_draft_preflighted", "platform_draft", draftId, {
         storeCount: result.items.length,
         successCount: result.items.filter((item) => item.ok).length,
       }, dependencies.now(), result.items.some((item) => !item.ok) ? "failed" : "succeeded");
@@ -217,6 +451,9 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
       return true;
     }
     try {
+      if (dependencies.storeService) {
+        await syncTargetStoreConnections(database, dependencies.storeService, { onlyDisconnected: true }).catch(() => 0);
+      }
       const draftId = decodeURIComponent(platformDraftPublish[1]!);
       const result = await publishPlatformDraft(
         database,
@@ -227,8 +464,10 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
         await readRequestJson(request),
         idempotencyKey,
         dependencies.now(),
+        dependencies.selectionService,
+        dependencies.storeService,
       );
-      recordPublishingOperation(database, "platform_draft_published", "platform_draft", draftId, {
+      await recordPublishingOperation(database, "platform_draft_published", "platform_draft", draftId, {
         storeCount: result.response.items.length,
         successCount: result.response.items.filter((item: { ok: boolean }) => item.ok).length,
         idempotent: result.idempotent,
@@ -248,7 +487,7 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
       const platformProductId = decodeURIComponent(platformProductDispatch[1]!);
       const result = await dispatchPlatformProduct(database, platformProductId, await readRequestJson(request), idempotencyKey,
         dependencies.now(), dependencies.dataDir, dependencies.collectionService);
-      recordPublishingOperation(database, "platform_product_dispatched", "platform_product", platformProductId, {}, dependencies.now());
+      await recordPublishingOperation(database, "platform_product_dispatched", "platform_product", platformProductId, {}, dependencies.now());
       sendJson(response, result.idempotent ? 200 : 201, result);
     } catch (error) { sendPublishingError(response, error); }
     return true;
@@ -258,8 +497,8 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
     try {
       const platformProductId = decodeURIComponent(platformProductPlacementDelete[1]!);
       const storeId = decodeURIComponent(platformProductPlacementDelete[2]!);
-      const result = deletePlatformProductPlacement(database, dependencies.dataDir, platformProductId, storeId);
-      recordPublishingOperation(database, "platform_product_placement_deleted", "platform_product", platformProductId, { storeId }, dependencies.now());
+      const result = await deletePlatformProductPlacement(database, dependencies.dataDir, platformProductId, storeId);
+      await recordPublishingOperation(database, "platform_product_placement_deleted", "platform_product", platformProductId, { storeId }, dependencies.now());
       sendJson(response, 200, result);
     } catch (error) { sendPublishingError(response, error); }
     return true;
@@ -268,9 +507,9 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
   if (request.method === "POST" && platformProductRevision) {
     try {
       const platformProductId = decodeURIComponent(platformProductRevision[1]!);
-      const result = savePlatformProductRevision(database, platformProductId, await readRequestJson(request), dependencies.now());
+      const result = await savePlatformProductRevision(database, platformProductId, await readRequestJson(request), dependencies.now());
       const isDraftRoute = url.pathname.startsWith("/v1/platform-drafts/");
-      recordPublishingOperation(database, isDraftRoute ? "platform_draft_revision_saved" : "platform_product_revision_saved", isDraftRoute ? "platform_draft" : "platform_product", platformProductId, { version: (result as { version?: number }).version ?? 0 }, dependencies.now());
+      await recordPublishingOperation(database, isDraftRoute ? "platform_draft_revision_saved" : "platform_product_revision_saved", isDraftRoute ? "platform_draft" : "platform_product", platformProductId, { version: (result as { version?: number }).version ?? 0 }, dependencies.now());
       sendJson(response, 201, result);
     } catch (error) { sendPublishingError(response, error); }
     return true;
@@ -279,19 +518,19 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
   if (request.method === "DELETE" && platformProductMatch) {
     try {
       const platformProductId = decodeURIComponent(platformProductMatch[1]!);
-      const result = deletePlatformProduct(database, platformProductId, dependencies.dataDir);
-      recordPublishingOperation(database, "platform_product_deleted", "platform_product", platformProductId, {}, dependencies.now());
+      const result = await deletePlatformProduct(database, platformProductId, dependencies.dataDir);
+      await recordPublishingOperation(database, "platform_product_deleted", "platform_product", platformProductId, {}, dependencies.now());
       sendJson(response, 200, result);
     } catch (error) { sendPublishingError(response, error); }
     return true;
   }
   if (request.method === "GET" && platformProductMatch) {
-    try { sendJson(response, 200, getPlatformProduct(database, decodeURIComponent(platformProductMatch[1]!))); }
+    try { sendJson(response, 200, await getPlatformProduct(database, decodeURIComponent(platformProductMatch[1]!))); }
     catch (error) { sendPublishingError(response, error); }
     return true;
   }
   if (request.method === "GET" && url.pathname === "/v1/drafts") {
-    sendJson(response, 200, { items: listDrafts(database, {
+    sendJson(response, 200, { items: await listDrafts(database, {
       storeId: url.searchParams.get("storeId"),
       status: url.searchParams.get("status"),
       categoryId: url.searchParams.get("categoryId"),
@@ -301,7 +540,7 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
     return true;
   }
   if (request.method === "GET" && url.pathname === "/v1/placement-tasks") {
-    sendJson(response, 200, { items: listPlacementTasks(
+    sendJson(response, 200, { items: await listPlacementTasks(
       database,
       Number(url.searchParams.get("limit") ?? "100"),
     ) });
@@ -323,7 +562,7 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
         dependencies.collectionService,
       );
       const failureCount = result.items.filter((item: { ok: boolean }) => !item.ok).length;
-      recordPublishingOperation(database, "products_claimed", "claim_batch", idempotencyKey, {
+      await recordPublishingOperation(database, "products_claimed", "claim_batch", idempotencyKey, {
         itemCount: result.items.length,
         successCount: result.items.length - failureCount,
         failureCount,
@@ -344,7 +583,7 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
         dependencies.dataDir,
         dependencies.collectionService,
       );
-      recordPublishingOperation(database, "placement_category_confirmed", "placement_task", taskCategoryMatch[1]!, {
+      await recordPublishingOperation(database, "placement_category_confirmed", "placement_task", taskCategoryMatch[1]!, {
         draftId: result.draftId,
       }, dependencies.now());
       sendJson(response, 201, result);
@@ -358,9 +597,9 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
       const suggestionId = decodeURIComponent(aiDecision[2]!);
       const accepted = aiDecision[3] === "accept";
       const result = accepted
-        ? acceptAiSuggestion(database, draftId, suggestionId, dependencies.now())
-        : rejectAiSuggestion(database, draftId, suggestionId);
-      recordPublishingOperation(
+        ? await acceptAiSuggestion(database, draftId, suggestionId, dependencies.now())
+        : await rejectAiSuggestion(database, draftId, suggestionId);
+      await recordPublishingOperation(
         database,
         accepted ? "ai_suggestion_accepted" : "ai_suggestion_rejected",
         "draft",
@@ -375,7 +614,7 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
   const aiMatch = /^\/v1\/drafts\/([^/]+)\/ai-suggestions$/.exec(url.pathname);
   if (request.method === "GET" && aiMatch) {
     try {
-      sendJson(response, 200, { items: listAiSuggestions(
+      sendJson(response, 200, { items: await listAiSuggestions(
         database,
         decodeURIComponent(aiMatch[1]!),
       ) });
@@ -392,7 +631,7 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
         await readRequestJson(request),
         dependencies.now(),
       );
-      recordPublishingOperation(database, "ai_suggestion_created", "draft", draftId, {}, dependencies.now());
+      await recordPublishingOperation(database, "ai_suggestion_created", "draft", draftId, {}, dependencies.now());
       sendJson(response, 201, result);
     } catch (error) { sendPublishingError(response, error); }
     return true;
@@ -400,7 +639,7 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
   const revisionMatch = /^\/v1\/drafts\/([^/]+)\/revisions$/.exec(url.pathname);
   if (request.method === "GET" && revisionMatch) {
     try {
-      sendJson(response, 200, { items: listDraftRevisions(
+      sendJson(response, 200, { items: await listDraftRevisions(
         database,
         decodeURIComponent(revisionMatch[1]!),
       ) });
@@ -411,7 +650,7 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
   if (request.method === "POST" && mediaMatch) {
     try {
       const draftId = decodeURIComponent(mediaMatch[1]!);
-      const result = addDraftMedia(
+      const result = await addDraftMedia(
         database,
         dependencies.dataDir,
         draftId,
@@ -421,7 +660,7 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
           : undefined,
         dependencies.now(),
       );
-      recordPublishingOperation(database, "draft_media_uploaded", "draft", draftId, {
+      await recordPublishingOperation(database, "draft_media_uploaded", "draft", draftId, {
         version: Number(result.revision.version),
       }, dependencies.now());
       sendJson(response, 201, result);
@@ -431,8 +670,8 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
   if (request.method === "POST" && revisionMatch) {
     try {
       const draftId = decodeURIComponent(revisionMatch[1]!);
-      const result = saveDraftRevision(database, draftId, await readRequestJson(request), dependencies.now());
-      recordPublishingOperation(database, "draft_revision_saved", "draft", draftId, {
+      const result = await saveDraftRevision(database, draftId, await readRequestJson(request), dependencies.now());
+      await recordPublishingOperation(database, "draft_revision_saved", "draft", draftId, {
         version: Number((result.revision as { version?: unknown }).version ?? 0),
         status: String(result.status),
       }, dependencies.now());
@@ -442,7 +681,7 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
   }
   const draftMatch = /^\/v1\/drafts\/([^/]+)$/.exec(url.pathname);
   if (request.method === "GET" && draftMatch) {
-    try { sendJson(response, 200, getDraft(database, decodeURIComponent(draftMatch[1]!))); }
+    try { sendJson(response, 200, await getDraft(database, decodeURIComponent(draftMatch[1]!))); }
     catch (error) { sendPublishingError(response, error); }
     return true;
   }

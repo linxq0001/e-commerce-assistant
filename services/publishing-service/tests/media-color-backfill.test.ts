@@ -2,7 +2,7 @@ import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openServiceDatabase } from "@commerce/service-runtime";
+import { type AsyncServiceDatabase, openAsyncServiceDatabase } from "@commerce/service-runtime";
 import { afterEach, describe, expect, test } from "vitest";
 import sharp from "sharp";
 import type { CollectedProduct } from "../src/collection-service-import.js";
@@ -30,14 +30,14 @@ describe("media color backfill", () => {
     await sharp({ create: { width: 64, height: 64, channels: 3, background: "#c82020" } })
       .png().toFile(join(directory, "red-main.png"));
     const fixture = await startProductServer(collectedProduct(directory));
-    const database = openServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
     cleanups.push(async () => {
-      database.close();
+      await database.close();
       await fixture.close();
       await rm(directory, { recursive: true, force: true });
     });
-    migrateTargetStores(database);
-    migratePublishingWorkflow(database);
+    await migrateTargetStores(database);
+    await migratePublishingWorkflow(database);
 
     const claimed = await claimPlatformProducts(database, {
       sourceProductIds: ["source-1"],
@@ -63,9 +63,9 @@ describe("media color backfill", () => {
       }),
     ]);
 
-    const edited = savePlatformProductRevision(database, claimed.items[0]!.platformProductId, {
+    const edited = (await savePlatformProductRevision(database, claimed.items[0]!.platformProductId, {
       title: { value: "人工编辑标题" },
-    }, new Date("2026-09-08T00:00:01.000Z")) as unknown as {
+    }, new Date("2026-09-08T00:00:01.000Z"))) as unknown as {
       content: { title: { value: string }; mediaClassification: { status: string } };
     };
     expect(edited.content).toMatchObject({
@@ -83,23 +83,23 @@ describe("media color backfill", () => {
     await sharp({ create: { width: 64, height: 64, channels: 3, background: "#c82020" } })
       .png().toFile(join(directory, "red-main.png"));
     const fixture = await startProductServer(collectedProduct(directory));
-    const database = openServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
     cleanups.push(async () => {
-      database.close();
+      await database.close();
       await fixture.close();
       await rm(directory, { recursive: true, force: true });
     });
-    migrateTargetStores(database);
-    migratePublishingWorkflow(database);
-    migratePublicationLifecycle(database);
+    await migrateTargetStores(database);
+    await migratePublishingWorkflow(database);
+    await migratePublicationLifecycle(database);
     const now = new Date("2026-09-08T00:00:00.000Z");
-    database.prepare(`INSERT INTO target_stores (
+    await database.execute(`INSERT INTO target_stores (
       store_id, name, platform, connection_status, created_at
-    ) VALUES ('store-1', 'SHEIN 女鞋一店', 'shein-us-marketplace', 'connected', ?)`).run(now.toISOString());
-    database.prepare(`INSERT INTO platform_rule_versions (
+    ) VALUES ('store-1', 'SHEIN 女鞋一店', 'shein-us-marketplace', 'connected', $1)`, [now.toISOString()]);
+    await database.execute(`INSERT INTO platform_rule_versions (
       rule_version_id, store_id, category_id, parser_version, content_hash, rules_json, fetched_at
-    ) VALUES ('rule-1', 'store-1', 'necklaces', 'fixture-1', 'hash-1', '{"fields":[],"variantAxes":[]}', ?)`)
-      .run(now.toISOString());
+    ) VALUES ('rule-1', 'store-1', 'necklaces', 'fixture-1', 'hash-1', '{"fields":[],"variantAxes":[]}', $1)`,
+      [now.toISOString()]);
 
     const claimed = await claimPlatformProducts(database, {
       sourceProductIds: ["source-1"],
@@ -117,7 +117,7 @@ describe("media color backfill", () => {
       fixture.connection,
     ) as { items: Array<{ draftId?: string }> };
 
-    const storeDraft = getDraft(database, dispatched.items[0]!.draftId!) as unknown as {
+    const storeDraft = (await getDraft(database, dispatched.items[0]!.draftId!)) as unknown as {
       revision: { content: { generatedSkcMedia?: { colors: Array<{ colorValueId: string; swatch?: { assetRef: string } }> } } };
     };
     const swatchPath = storeDraft.revision.content.generatedSkcMedia?.colors
@@ -134,23 +134,23 @@ describe("media color backfill", () => {
       .png().toFile(join(directory, "red-main.png"));
     const product = collectedProduct(directory);
     const fixture = await startProductServer(product);
-    const database = openServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
     cleanups.push(async () => {
-      database.close();
+      await database.close();
       await fixture.close();
       await rm(directory, { recursive: true, force: true });
     });
-    migrateTargetStores(database);
-    migratePublishingWorkflow(database);
-    insertLegacyProduct(database);
-    enqueueMissingMediaColorJobs(database, new Date("2026-09-08T00:00:00.000Z"));
-    insertManualRevision(database);
+    await migrateTargetStores(database);
+    await migratePublishingWorkflow(database);
+    await insertLegacyProduct(database);
+    await enqueueMissingMediaColorJobs(database, new Date("2026-09-08T00:00:00.000Z"));
+    await insertManualRevision(database);
 
     expect(await processMediaColorBackfill(
       database, fixture.connection, directory, new Date("2026-09-08T00:00:01.000Z"),
     )).toBe(true);
 
-    const platformProduct = getPlatformProduct(database, "platform-1") as unknown as {
+    const platformProduct = (await getPlatformProduct(database, "platform-1")) as unknown as {
       version: number;
       content: { title: { value: string }; media: Array<{ sourceResourceId: string; colorValueId?: string }>; mediaClassification: { status: string } };
     };
@@ -197,22 +197,22 @@ function collectedProduct(directory: string): CollectedProduct {
   };
 }
 
-function insertLegacyProduct(database: ReturnType<typeof openServiceDatabase>) {
-  database.prepare(`INSERT INTO platform_products (
+async function insertLegacyProduct(database: AsyncServiceDatabase) {
+  await database.execute(`INSERT INTO platform_products (
     platform_product_id, source_product_id, platform, current_revision_id, created_at
-  ) VALUES ('platform-1', 'source-1', 'shein-us-marketplace', 'revision-1', '2026-09-08T00:00:00.000Z')`).run();
-  database.prepare(`INSERT INTO platform_product_revisions (
+  ) VALUES ('platform-1', 'source-1', 'shein-us-marketplace', 'revision-1', '2026-09-08T00:00:00.000Z')`);
+  await database.execute(`INSERT INTO platform_product_revisions (
     revision_id, platform_product_id, version, content_hash, content_json, created_at
-  ) VALUES ('revision-1', 'platform-1', 1, 'hash-1', ?, '2026-09-08T00:00:00.000Z')`).run(JSON.stringify({
+  ) VALUES ('revision-1', 'platform-1', 1, 'hash-1', $1, '2026-09-08T00:00:00.000Z')`, [JSON.stringify({
     title: { value: "来源标题", source: "collected_product" },
     description: { value: "", source: "collected_product" },
     sourceTitle: "来源标题",
     skus: [{ sourceSkuId: "red-sku", name: "", nameSource: "collected_product", enabled: true }],
     media: [],
-  }));
+  })]);
 }
 
-function insertManualRevision(database: ReturnType<typeof openServiceDatabase>) {
+async function insertManualRevision(database: AsyncServiceDatabase) {
   const content = {
     title: { value: "人工编辑标题", source: "manual" },
     description: { value: "", source: "collected_product" },
@@ -220,10 +220,10 @@ function insertManualRevision(database: ReturnType<typeof openServiceDatabase>) 
     skus: [{ sourceSkuId: "red-sku", name: "", nameSource: "collected_product", enabled: true }],
     media: [],
   };
-  database.prepare(`INSERT INTO platform_product_revisions (
+  await database.execute(`INSERT INTO platform_product_revisions (
     revision_id, platform_product_id, version, content_hash, content_json, created_at
-  ) VALUES ('revision-2', 'platform-1', 2, 'hash-2', ?, '2026-09-08T00:00:00.500Z')`).run(JSON.stringify(content));
-  database.prepare("UPDATE platform_products SET current_revision_id = 'revision-2' WHERE platform_product_id = 'platform-1'").run();
+  ) VALUES ('revision-2', 'platform-1', 2, 'hash-2', $1, '2026-09-08T00:00:00.500Z')`, [JSON.stringify(content)]);
+  await database.execute("UPDATE platform_products SET current_revision_id = 'revision-2' WHERE platform_product_id = 'platform-1'");
 }
 
 async function startProductServer(product: CollectedProduct): Promise<{

@@ -1,29 +1,33 @@
-import { openServiceDatabase } from "./service-database.js";
+import { openAsyncServiceDatabase } from "./async-database.js";
 import type {
   LocalServiceDefinition,
   LocalWorker,
   LocalWorkerOptions,
 } from "./types.js";
 
-export function createLocalWorker(
+export async function createAsyncLocalWorker(
   definition: LocalServiceDefinition,
   options: LocalWorkerOptions,
-): LocalWorker {
-  const database = openServiceDatabase(definition, options);
-  const updateHeartbeat = database.prepare(`
-    INSERT INTO worker_state (worker_id, heartbeat_at)
-    VALUES ('primary', ?)
-    ON CONFLICT(worker_id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at
-  `);
+): Promise<LocalWorker> {
+  const database = await openAsyncServiceDatabase(definition, options);
+  const heartbeat = () =>
+    database.execute(
+      `
+        INSERT INTO worker_state (worker_id, heartbeat_at)
+        VALUES ('primary', $1)
+        ON CONFLICT(worker_id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at
+      `,
+      [new Date().toISOString()],
+    );
 
-  const heartbeat = () => updateHeartbeat.run(new Date().toISOString());
-  heartbeat();
-  const interval = setInterval(heartbeat, 2_000);
+  await heartbeat();
+  const interval = setInterval(() => void heartbeat().catch(() => undefined), 2_000);
+  interval.unref?.();
 
   return {
-    close: () => {
+    close: async () => {
       clearInterval(interval);
-      database.close();
+      await database.close();
     },
   };
 }

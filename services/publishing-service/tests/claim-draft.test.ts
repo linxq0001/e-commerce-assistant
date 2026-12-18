@@ -383,7 +383,7 @@ describe("claim and draft revisions", () => {
 
   test("prepares one category field schema without exposing a store choice", async () => {
     const baseUrl = await startService();
-    const storeId = await createReadyStore(baseUrl, "shein-us-marketplace", "field-schema");
+    await createReadyStore(baseUrl, "shein-us-marketplace", "field-schema");
     const claimed = await request(baseUrl, "/v1/platform-drafts/claims", {
       method: "POST",
       headers: { "content-type": "application/json", "idempotency-key": "field-schema-claim" },
@@ -710,23 +710,12 @@ describe("claim and draft revisions", () => {
       title: { value: "Edited SHEIN title" }, description: { value: "Edited SHEIN description" },
     });
 
-    const blockedDelete = await request(baseUrl, `/v1/platform-products/${platformProductId}`, { method: "DELETE" });
-    expect(blockedDelete.status).toBe(409);
-    expect(await blockedDelete.json()).toMatchObject({ code: "platform_product_has_placements" });
-
-    const removedPlacement = await request(
-      baseUrl,
-      `/v1/platform-products/${platformProductId}/placements/${sheinStore}`,
-      { method: "DELETE" },
-    );
-    expect(removedPlacement.status).toBe(200);
-    expect(await removedPlacement.json()).toEqual({ deleted: true, platformProductId, storeId: sheinStore });
-    expect((await (await request(baseUrl, "/v1/placement-tasks")).json() as { items: unknown[] }).items).toHaveLength(0);
-    expect((await request(baseUrl, `/v1/drafts/${dispatchBody.items[0]!.draftId}`)).status).toBe(404);
-
     const deletedProduct = await request(baseUrl, `/v1/platform-products/${platformProductId}`, { method: "DELETE" });
     expect(deletedProduct.status).toBe(200);
     expect(await deletedProduct.json()).toEqual({ deleted: true, platformProductId });
+    expect((await (await request(baseUrl, "/v1/placement-tasks")).json() as { items: unknown[] }).items).toHaveLength(0);
+    expect((await request(baseUrl, `/v1/drafts/${dispatchBody.items[0]!.draftId}`)).status).toBe(404);
+
     expect((await (await request(baseUrl, "/v1/platform-products")).json() as { items: unknown[] }).items).toHaveLength(0);
   });
 
@@ -1367,7 +1356,7 @@ async function startService() {
       syncStatus: vi.fn(async () => ({ state: "not_found" as const })),
     };
   };
-  const service = createPublishingService({
+  const service = await createPublishingService({
     dataDir,
     token: "publishing-secret",
     adapters: {
@@ -1378,7 +1367,7 @@ async function startService() {
   });
   const baseUrl = await listen(service.server);
   resources.push({ close: async () => {
-    await close(service.server); service.close();
+    await close(service.server); await service.close();
     await rm(dataDir, { recursive: true, force: true });
   } });
   return baseUrl;

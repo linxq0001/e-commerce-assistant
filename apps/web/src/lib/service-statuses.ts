@@ -11,39 +11,54 @@ export interface ServiceConnections {
   collection: ServiceConnection;
   selection?: ServiceConnection;
   publishing: ServiceConnection;
+  store?: ServiceConnection;
+  settlement?: ServiceConnection;
+  maintenance?: ServiceConnection;
+  logistics?: ServiceConnection;
 }
 
 export interface ServiceStatuses {
   collection: ServiceAvailability;
   selection: ServiceAvailability;
   publishing: ServiceAvailability;
+  store: ServiceAvailability;
+  settlement: ServiceAvailability;
+  maintenance: ServiceAvailability;
+  logistics: ServiceAvailability;
 }
+
+const defaultServiceSpecs = [
+  { key: "collection", expectedService: "collection-service", label: "采集服务", defaultUrl: "http://127.0.0.1:4101" },
+  { key: "selection", expectedService: "selection-service", label: "选品服务", defaultUrl: "http://127.0.0.1:4103" },
+  { key: "publishing", expectedService: "publishing-service", label: "发布服务", defaultUrl: "http://127.0.0.1:4102" },
+  { key: "store", expectedService: "store-service", label: "店铺服务", defaultUrl: "http://127.0.0.1:4104" },
+  { key: "settlement", expectedService: "settlement-service", label: "结算服务", defaultUrl: "http://127.0.0.1:4105" },
+  { key: "maintenance", expectedService: "maintenance-service", label: "平台商品维护服务", defaultUrl: "http://127.0.0.1:4106" },
+  { key: "logistics", expectedService: "logistics-service", label: "采购物流服务", defaultUrl: "http://127.0.0.1:4107" },
+] as const;
 
 export async function loadServiceStatuses(
   connections: ServiceConnections,
 ): Promise<ServiceStatuses> {
-  const [collection, selection, publishing] = await Promise.all([
-    probeService(
-      connections.collection,
-      "collection-service",
-      "采集服务",
+  const results = await Promise.all(
+    defaultServiceSpecs.map((spec) =>
+      probeService(
+        connections[spec.key] ?? { baseUrl: spec.defaultUrl, token: "" },
+        spec.expectedService,
+        spec.label,
+      ),
     ),
-    probeService(
-      connections.selection ?? {
-        baseUrl: "http://127.0.0.1:4103",
-        token: "",
-      },
-      "selection-service",
-      "选品服务",
-    ),
-    probeService(
-      connections.publishing,
-      "publishing-service",
-      "发布服务",
-    ),
-  ]);
+  );
 
-  return { collection, selection, publishing };
+  return {
+    collection: results[0]!,
+    selection: results[1]!,
+    publishing: results[2]!,
+    store: results[3]!,
+    settlement: results[4]!,
+    maintenance: results[5]!,
+    logistics: results[6]!,
+  };
 }
 
 async function probeService(

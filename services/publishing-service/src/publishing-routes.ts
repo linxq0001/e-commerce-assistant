@@ -1,4 +1,4 @@
-import type { LocalServiceExtension } from "@commerce/service-runtime";
+import type { AsyncLocalServiceExtension } from "@commerce/service-runtime";
 import { migrateTargetStores } from "./target-store.js";
 import { migratePublishingWorkflow } from "./publishing-migrations.js";
 import { migratePublicationLifecycle } from "./publication-lifecycle.js";
@@ -8,9 +8,11 @@ import { extendPublishingOpenApi } from "./publishing-openapi.js";
 import { handlePublishingAdmin } from "./publishing-admin-http.js";
 import { handlePublishingDrafts } from "./publishing-draft-http.js";
 import { handlePublications } from "./publication-http.js";
+import { handleFirstListing } from "./first-listing-http.js";
 import type { PublishingRouteDependencies } from "./publishing-http.js";
 
 const routeHandlers = [
+  handleFirstListing,
   handlePublishingAdmin,
   handlePublishingDrafts,
   handlePublications,
@@ -18,14 +20,14 @@ const routeHandlers = [
 
 export function createPublishingServiceExtension(
   dependencies: PublishingRouteDependencies,
-): LocalServiceExtension {
+): AsyncLocalServiceExtension {
   return {
-    migrateDatabase: (database) => {
-      migrateTargetStores(database);
-      migratePublishingWorkflow(database);
-      migratePublicationLifecycle(database);
-      migratePublishingAi(database);
-      migratePublishingOperationLog(database);
+    migrateDatabase: async (database) => {
+      await migrateTargetStores(database);
+      await migratePublishingWorkflow(database);
+      await migratePublicationLifecycle(database);
+      await migratePublishingAi(database);
+      await migratePublishingOperationLog(database);
     },
     extendOpenApi: extendPublishingOpenApi,
     handleRequest: async (request, response, database) => {

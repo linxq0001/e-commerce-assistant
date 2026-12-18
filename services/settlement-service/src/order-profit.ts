@@ -8,19 +8,18 @@ import type { SelectionPricing } from "./selection-pricing.js";
  * 汇率与选品评估使用的口径一致（人民币 / 美元）。
  */
 export const settlementParameters = {
-  exchangeRateCnyPerUsd: 7,
+  exchangeRateCnyPerUsd: 6.6,
   /** 尾程运费按包裹计。台账「运费运补」列没有值时用这个缺省值补上。 */
   lastMileFreightCny: 21,
 } as const;
 
-export interface ReceivedOrderRow {
-  receivedOn: string;
-  receivedLabel: string;
-  internalOrderId: string;
-  ledgerOrderNumber: string;
-  forwarderProductCode: string;
+/** 尾程费用的三个来源，按可靠性排序。 */
+export type LastMileFreightSource = "official_fulfillment_fee" | "forwarder_ledger" | "default";
+
+interface OrderIdentity {
+  storeId: string;
+  storeName: string;
   orderNumber: string;
-  /** 官方订单导出里的行序，供「按官方订单顺序」展示。 */
   officialRow: number;
   orderStatus: string;
   orderCreatedAt: string;
@@ -28,24 +27,30 @@ export interface ReceivedOrderRow {
   productCode: string;
   productName: string;
   productId: string;
-  /** 选品记录对应的采集商品；页面用它取商品图。 */
   sourceProductId: string;
-  /** 选品记录 ID，页面用它触发采集。 */
   selectionId: string;
   spec: string;
   size: string;
   trackingNumber: string;
   packageCode: string;
-  /** 货代台账「订单备注」记录的实收重量（kg）。 */
-  weightKg: number;
   expectedIncomeUsd: number;
+}
+
+export interface ReceivedOrderRow extends OrderIdentity {
+  receivedOn: string;
+  receivedLabel: string;
+  forwarderCode: string;
+  forwarderName: string;
+  internalOrderId: string;
+  ledgerOrderNumber: string;
+  forwarderProductCode: string;
+  weightKg: number;
   incomeCny: number;
-  /** 尾程运费，按包裹记在承担物流费的那一行，同一包裹后续行为 0。 */
   lastMileFreightCny: number;
-  /** 尾程运费的取值来源，用于解释报表里的数字。 */
   lastMileFreightSource: LastMileFreightSource;
   intlFreightCny: number;
   lastMileCny: number;
+  operationFeeCny: number;
   packingCny: number;
   forwarderCostCny: number;
   supplierPriceCny: number | null;
@@ -55,109 +60,29 @@ export interface ReceivedOrderRow {
   priceSource: "selection" | "missing";
 }
 
-export interface UnreceivedOrderRow {
-  orderNumber: string;
-  officialRow: number;
-  orderStatus: string;
-  orderCreatedAt: string;
-  requiredAt: string;
-  productCode: string;
-  productName: string;
-  productId: string;
-  sourceProductId: string;
-  /** 选品记录 ID，页面用它触发采集。 */
-  selectionId: string;
-  spec: string;
-  size: string;
-  trackingNumber: string;
-  packageCode: string;
+export interface UnreceivedOrderRow extends OrderIdentity {
   hasTrackingNumber: boolean;
-  expectedIncomeUsd: number;
   reason: "tracking_created_without_receipt" | "not_shipped";
   state: string;
   city: string;
 }
 
-/**
- * 官方订单列表的一行：无论货代是否已签收都在同一张表里。已签收的行带上收货事实、
- * 货代支出与收益，未签收的行只给原因。
- */
-/**
- * 尾程费用的三个来源，按可靠性排序：
- * 官方订单的履约服务费 → 货代台账的尾程费用列 → 服务级缺省值。
- */
-export type LastMileFreightSource = "official_fulfillment_fee" | "forwarder_ledger" | "default";
-
-export interface OfficialOrderRow {
-  orderNumber: string;
-  /** 官方订单导出里的行序，用于同一分钟内保持平台顺序。 */
-  officialRow: number;
-  orderStatus: string;
-  orderCreatedAt: string;
-  requiredAt: string;
-  productCode: string;
-  productName: string;
-  productId: string;
-  sourceProductId: string;
-  selectionId: string;
-  spec: string;
-  size: string;
-  trackingNumber: string;
-  packageCode: string;
-  expectedIncomeUsd: number;
+/** 同一张表承载各店铺的有效官方订单，并补充货代收货与收益事实。 */
+export interface OfficialOrderRow extends OrderIdentity {
   received: boolean;
   receivedOn: string;
   receivedLabel: string;
+  forwarderCode: string;
+  forwarderName: string;
   internalOrderId: string;
   forwarderProductCode: string;
   weightKg: number;
   incomeCny: number | null;
   lastMileFreightCny: number | null;
-  /** 尾程运费的取值来源，用于解释报表里的数字。 */
   lastMileFreightSource: LastMileFreightSource | null;
   intlFreightCny: number | null;
   lastMileCny: number | null;
-  packingCny: number | null;
-  forwarderCostCny: number | null;
-  supplierPriceCny: number | null;
-  shippingCostCny: number | null;
-  totalCostCny: number | null;
-  profitCny: number | null;
-  priceSource: "selection" | "missing" | "none";
-  pendingReason: "tracking_created_without_receipt" | "not_shipped" | null;
-}
-
-/**
- * 官方订单列表的一行：无论货代是否已签收都在同一张表里，签收的行带上收货事实、
- * 货代支出与收益，未签收的行只给原因。
- */
-export interface OfficialOrderRow {
-  orderNumber: string;
-  /** 官方订单导出里的行序，用于同分钟内保持平台顺序。 */
-  officialRow: number;
-  orderStatus: string;
-  orderCreatedAt: string;
-  requiredAt: string;
-  productCode: string;
-  productName: string;
-  productId: string;
-  sourceProductId: string;
-  spec: string;
-  size: string;
-  trackingNumber: string;
-  packageCode: string;
-  expectedIncomeUsd: number;
-  received: boolean;
-  receivedOn: string;
-  receivedLabel: string;
-  internalOrderId: string;
-  forwarderProductCode: string;
-  /** 货代台账「订单备注」记录的实收重量（kg）。 */
-  weightKg: number;
-  incomeCny: number | null;
-  lastMileFreightCny: number | null;
-  intlFreightCny: number | null;
-  lastMileCny: number | null;
+  operationFeeCny: number | null;
   packingCny: number | null;
   forwarderCostCny: number | null;
   supplierPriceCny: number | null;
@@ -169,6 +94,8 @@ export interface OfficialOrderRow {
 }
 
 export interface InvalidOrderRow {
+  storeId: string;
+  storeName: string;
   orderNumber: string;
   orderStatus: string;
   orderCreatedAt: string;
@@ -207,6 +134,7 @@ export interface OrderProfitReport {
   byReceivedDay: Array<{
     receivedLabel: string;
     receivedOn: string;
+    forwarderNames: string[];
     packageCount: number;
     lineCount: number;
     forwarderCostCny: number;
@@ -220,7 +148,18 @@ export interface OrderProfitReport {
     productCostCny: number;
     profitCny: number;
   }>;
-  imports: Array<{ importId: string; kind: string; fileName: string; rowCount: number; receivedLabel: string; importedAt: string }>;
+  imports: Array<{
+    importId: string;
+    kind: string;
+    fileName: string;
+    rowCount: number;
+    receivedLabel: string;
+    storeId: string;
+    storeName: string;
+    forwarderCode: string;
+    forwarderName: string;
+    importedAt: string;
+  }>;
 }
 
 export function buildOrderProfitReport(input: {
@@ -234,7 +173,7 @@ export function buildOrderProfitReport(input: {
 
   const invalidLines = input.officialLines.filter(isInvalidOfficialOrder);
   const validLines = input.officialLines.filter((line) => !isInvalidOfficialOrder(line));
-  const linesByOrder = groupBy(validLines, (line) => line.orderNumber);
+  const linesByOrder = groupBy(validLines, (line) => `${line.storeId}|${line.orderNumber}`);
 
   const receiptsByOrder = new Map<string, ForwarderReceiptRow[]>();
   const receiptsByTracking = new Map<string, ForwarderReceiptRow[]>();
@@ -245,12 +184,15 @@ export function buildOrderProfitReport(input: {
 
   const received: ReceivedOrderRow[] = [];
   const unreceived: UnreceivedOrderRow[] = [];
-  for (const [orderNumber, lines] of linesByOrder) {
+  for (const lines of linesByOrder.values()) {
+    const orderNumber = lines[0]!.orderNumber;
     const matched = matchReceipts(lines, receiptsByOrder, receiptsByTracking);
     if (matched.length === 0) {
       for (const line of lines) {
         const pricing = priceByCode.get(line.productCode);
         unreceived.push({
+          storeId: line.storeId,
+          storeName: line.storeName,
           orderNumber,
           officialRow: line.sourceRow,
           orderStatus: line.orderStatus,
@@ -276,19 +218,29 @@ export function buildOrderProfitReport(input: {
     }
     for (const [index, line] of lines.entries()) {
       const receipt = matched[index]!;
+      const carriesPackageCost = index === 0 || matched[index - 1]!.receiptId !== receipt.receiptId;
       const pricing = priceByCode.get(line.productCode);
       const incomeCny = round(line.expectedIncomeUsd * rate);
-      const { amount: lastMileFreightCny, source: lastMileFreightSource } = resolveLastMileFreightCny(line, receipt);
+      const resolvedLastMile = resolveLastMileFreightCny(line, receipt);
+      const lastMileFreightCny = carriesPackageCost ? resolvedLastMile.amount : 0;
+      const lastMileFreightSource = resolvedLastMile.source;
       const cost = round(forwarderCostCny({
-        intlFreightCny: receipt.intlFreightCny,
+        intlFreightCny: carriesPackageCost ? receipt.intlFreightCny : 0,
         // 台账「尾程面单」与「运费运补」是同一项：哪一列被当成尾程运费，就不再计入货代支出。
-        lastMileCny: receipt.lastMileCny > 0 && receipt.lastMileFreightCny === 0 ? 0 : receipt.lastMileCny,
-        packingCny: receipt.packingCny,
+        lastMileCny: carriesPackageCost && !(receipt.lastMileCny > 0 && receipt.lastMileFreightCny === 0)
+          ? receipt.lastMileCny
+          : 0,
+        operationFeeCny: carriesPackageCost ? receipt.operationFeeCny : 0,
+        packingCny: carriesPackageCost ? receipt.packingCny : 0,
       }));
       const totalCostCny = pricing ? round(pricing.supplierPriceCny + pricing.shippingCostCny) : null;
       received.push({
+        storeId: line.storeId,
+        storeName: line.storeName,
         receivedOn: receipt.receivedOn,
         receivedLabel: receipt.receivedLabel,
+        forwarderCode: receipt.forwarderCode,
+        forwarderName: receipt.forwarderName,
         internalOrderId: receipt.internalOrderId,
         ledgerOrderNumber: receipt.onlineOrderNumber,
         forwarderProductCode: receipt.forwarderProductCode,
@@ -311,9 +263,12 @@ export function buildOrderProfitReport(input: {
         incomeCny,
         lastMileFreightCny,
         lastMileFreightSource,
-        intlFreightCny: round(receipt.intlFreightCny),
-        lastMileCny: round(receipt.lastMileCny > 0 && receipt.lastMileFreightCny === 0 ? 0 : receipt.lastMileCny),
-        packingCny: round(receipt.packingCny),
+        intlFreightCny: round(carriesPackageCost ? receipt.intlFreightCny : 0),
+        lastMileCny: round(carriesPackageCost && !(receipt.lastMileCny > 0 && receipt.lastMileFreightCny === 0)
+          ? receipt.lastMileCny
+          : 0),
+        operationFeeCny: round(carriesPackageCost ? receipt.operationFeeCny : 0),
+        packingCny: round(carriesPackageCost ? receipt.packingCny : 0),
         forwarderCostCny: cost,
         supplierPriceCny: pricing ? round(pricing.supplierPriceCny) : null,
         shippingCostCny: pricing ? round(pricing.shippingCostCny) : null,
@@ -329,6 +284,8 @@ export function buildOrderProfitReport(input: {
 
   const invalid: InvalidOrderRow[] = invalidLines
     .map((line) => ({
+      storeId: line.storeId,
+      storeName: line.storeName,
       orderNumber: line.orderNumber,
       orderStatus: line.orderStatus,
       orderCreatedAt: line.orderCreatedAt,
@@ -391,11 +348,11 @@ function summarize(
   return {
     officialOrderCount,
     officialLineCount: received.length + unreceived.length + invalid.length,
-    receivedOrderCount: new Set(received.map((row) => row.orderNumber)).size,
+    receivedOrderCount: new Set(received.map((row) => `${row.storeId}|${row.orderNumber}`)).size,
     receivedLineCount: received.length,
-    packageCount: new Set(received.map((row) => row.internalOrderId)).size,
-    unreceivedOrderCount: new Set(unreceived.map((row) => row.orderNumber)).size,
-    invalidOrderCount: new Set(invalid.map((row) => row.orderNumber)).size,
+    packageCount: new Set(received.map((row) => `${row.forwarderCode}|${row.internalOrderId}`)).size,
+    unreceivedOrderCount: new Set(unreceived.map((row) => `${row.storeId}|${row.orderNumber}`)).size,
+    invalidOrderCount: new Set(invalid.map((row) => `${row.storeId}|${row.orderNumber}`)).size,
     incomeCny: round(sum(received, (row) => row.incomeCny)),
     lastMileFreightCny: round(sum(received, (row) => row.lastMileFreightCny)),
     forwarderCostCny: round(sum(received, (row) => row.forwarderCostCny)),
@@ -410,7 +367,8 @@ function summarizeByDay(received: ReceivedOrderRow[]): OrderProfitReport["byRece
     .map(([receivedLabel, rows]) => ({
       receivedLabel,
       receivedOn: rows[0]!.receivedOn,
-      packageCount: new Set(rows.map((row) => row.internalOrderId)).size,
+      forwarderNames: [...new Set(rows.map((row) => row.forwarderName).filter(Boolean))],
+      packageCount: new Set(rows.map((row) => `${row.forwarderCode}|${row.internalOrderId}`)).size,
       lineCount: rows.length,
       forwarderCostCny: round(sum(rows, (row) => row.forwarderCostCny)),
       profitCny: round(sum(rows, (row) => row.profitCny ?? 0)),
@@ -432,13 +390,16 @@ function summarizeByProductCode(received: ReceivedOrderRow[]): OrderProfitReport
 }
 
 function compareReceived(left: ReceivedOrderRow, right: ReceivedOrderRow): number {
-  return left.officialRow - right.officialRow
+  return left.storeId.localeCompare(right.storeId)
+    || left.officialRow - right.officialRow
     || left.orderNumber.localeCompare(right.orderNumber)
     || left.spec.localeCompare(right.spec);
 }
 
 function toOfficialOrderRow(row: ReceivedOrderRow | UnreceivedOrderRow): OfficialOrderRow {
   const base = {
+    storeId: row.storeId,
+    storeName: row.storeName,
     orderNumber: row.orderNumber,
     officialRow: row.officialRow,
     orderStatus: row.orderStatus,
@@ -461,6 +422,8 @@ function toOfficialOrderRow(row: ReceivedOrderRow | UnreceivedOrderRow): Officia
       received: true,
       receivedOn: row.receivedOn,
       receivedLabel: row.receivedLabel,
+      forwarderCode: row.forwarderCode,
+      forwarderName: row.forwarderName,
       internalOrderId: row.internalOrderId,
       forwarderProductCode: row.forwarderProductCode,
       weightKg: row.weightKg,
@@ -469,6 +432,7 @@ function toOfficialOrderRow(row: ReceivedOrderRow | UnreceivedOrderRow): Officia
       lastMileFreightSource: row.lastMileFreightSource,
       intlFreightCny: row.intlFreightCny,
       lastMileCny: row.lastMileCny,
+      operationFeeCny: row.operationFeeCny,
       packingCny: row.packingCny,
       forwarderCostCny: row.forwarderCostCny,
       supplierPriceCny: row.supplierPriceCny,
@@ -484,6 +448,8 @@ function toOfficialOrderRow(row: ReceivedOrderRow | UnreceivedOrderRow): Officia
     received: false,
     receivedOn: "",
     receivedLabel: "",
+    forwarderCode: "",
+    forwarderName: "",
     internalOrderId: "",
     forwarderProductCode: "",
     weightKg: 0,
@@ -492,6 +458,7 @@ function toOfficialOrderRow(row: ReceivedOrderRow | UnreceivedOrderRow): Officia
     lastMileFreightSource: null,
     intlFreightCny: null,
     lastMileCny: null,
+    operationFeeCny: null,
     packingCny: null,
     forwarderCostCny: null,
     supplierPriceCny: null,
@@ -506,6 +473,7 @@ function toOfficialOrderRow(row: ReceivedOrderRow | UnreceivedOrderRow): Officia
 /** 官方订单创建顺序：下单时间倒序，同一分钟内保持官方导出的行序。 */
 function compareOfficialOrder(left: OfficialOrderRow, right: OfficialOrderRow): number {
   return right.orderCreatedAt.localeCompare(left.orderCreatedAt)
+    || left.storeId.localeCompare(right.storeId)
     || left.officialRow - right.officialRow
     || left.orderNumber.localeCompare(right.orderNumber)
     || left.spec.localeCompare(right.spec);
@@ -521,7 +489,13 @@ export function round(value: number): number {
  */
 function resolveLastMileFreightCny(
   line: { fulfillmentServiceFeeCny: number },
-  receipt: { lastMileFreightCny: number; lastMileCny: number; intlFreightCny: number; packingCny: number },
+  receipt: {
+    lastMileFreightCny: number;
+    lastMileCny: number;
+    intlFreightCny: number;
+    operationFeeCny: number;
+    packingCny: number;
+  },
 ): { amount: number; source: LastMileFreightSource } {
   // 官方订单把实际尾程费用填在「履约服务费」，有值就以它为准。
   if (line.fulfillmentServiceFeeCny > 0) {
@@ -530,7 +504,9 @@ function resolveLastMileFreightCny(
   if (receipt.lastMileFreightCny > 0) return { amount: round(receipt.lastMileFreightCny), source: "forwarder_ledger" };
   if (receipt.lastMileCny > 0) return { amount: round(receipt.lastMileCny), source: "forwarder_ledger" };
   return {
-    amount: receipt.intlFreightCny + receipt.packingCny > 0 ? round(settlementParameters.lastMileFreightCny) : 0,
+    amount: receipt.intlFreightCny + receipt.operationFeeCny + receipt.packingCny > 0
+      ? round(settlementParameters.lastMileFreightCny)
+      : 0,
     source: "default",
   };
 }

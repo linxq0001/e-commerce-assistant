@@ -4,6 +4,10 @@ import { collectionServiceFetch } from "./collection-service-client";
 
 /** 发布任务的对外投影：字段与发布服务 /v1/publication-tasks 一致。 */
 export interface PublicationTaskSummary {
+  history?: PublicationHistoryRecord;
+  archived?: boolean;
+  attention?: boolean;
+  bucket?: "attention" | "active" | "done" | "ended";
   attemptId: string;
   draftId: string;
   revisionId: string;
@@ -15,7 +19,17 @@ export interface PublicationTaskSummary {
   status: string;
   controlState: string;
   executionState: string | null;
-  group: "running" | "queued" | "paused";
+  group: "running" | "queued" | "paused" | "failed" | "completed";
+  mediaUpload?: { total: number; completed: number; current: string; resourceId?: string };
+  listingSchedule?: ListingSchedule;
+  listingStage?: string;
+  listingQuoteCents?: number;
+  listingPlanQuoteCents?: number;
+  listingPendingAction?: string;
+  listingReason?: string;
+  canRetryUpload?: boolean;
+  openApi?: boolean;
+  openApiReview?: boolean;
   currentStep: string | null;
   nextStep: string | null;
   platformReason: string | null;
@@ -30,6 +44,10 @@ export interface PublicationTaskSummary {
   } | null;
   steps: Array<{ step: string; status: "completed" | "current" | "upcoming"; completedAt: string | null }>;
   events: Array<{
+    quoteUsd?: string;
+    status?: string;
+    stage?: string;
+    count?: number;
     action: string;
     result: string;
     occurredAt: string;
@@ -39,6 +57,7 @@ export interface PublicationTaskSummary {
 }
 
 export interface PublicationHistoryRecord {
+  openApi?: boolean;
   historyId: string;
   sourceProductId: string;
   imageResourceRef: string | null;
@@ -58,6 +77,10 @@ export interface PublicationHistoryRecord {
   lastSyncedAt: string | null;
   createdAt: string;
   deletable: boolean;
+  firstListing?: {
+    schedule?: ListingSchedule;
+    stage: string; pendingAction?: string; quoteCents: number | null; planQuoteCents: number; reason: string | null; canList: boolean; spu: string | null;
+  };
 }
 
 export interface StorePublicationEligibility {
@@ -72,6 +95,14 @@ export interface StorePublicationEligibility {
 export interface PublicationConsoleData {
   available: boolean;
   tasks: PublicationTaskSummary[];
+  selected?: PublicationTaskSummary;
+  timeline?: Array<{ id: string; created: string; status: string; stage: string | null }>;
+  counts?: Record<string, number>;
+  stores?: PublishingStoreOption[];
+  eligibility?: PublicationEligibility | null;
+  page?: number;
+  total?: number;
+  hasMore?: boolean;
 }
 
 export interface PublicationHistoryFilters {
@@ -82,76 +113,42 @@ export interface PublicationHistoryFilters {
   page?: string;
 }
 
-export interface PublicationHistoryData {
-  available: boolean;
-  records: PublicationHistoryRecord[];
-  stores: PublishingStoreOption[];
-  page: number;
-  pageSize: number;
-  total: number;
-  hasMore: boolean;
-  eligibility: {
-    productCode: string;
-    platform: string;
-    items: StorePublicationEligibility[];
-  } | null;
+interface PublicationEligibility {
+  productCode: string;
+  platform: string;
+  items: StorePublicationEligibility[];
 }
 
-export async function loadPublicationConsole(): Promise<PublicationConsoleData> {
-  try {
-    const response = await publishingServiceFetch("/v1/publication-tasks?limit=200");
-    if (!response.ok) return { available: false, tasks: [] };
-    const body = await response.json() as { items?: unknown };
-    return {
-      available: true,
-      tasks: Array.isArray(body.items) ? body.items as PublicationTaskSummary[] : [],
-    };
-  } catch {
-    return { available: false, tasks: [] };
+export type ManagementParams = PublicationHistoryFilters & {
+  view?: string; stage?: string; range?: string; tab?: string; attemptId?: string;
+  success?: string; error?: string;
+};
+
+export async function loadPublicationConsole(params: ManagementParams): Promise<PublicationConsoleData> {
+  const empty = { available: false, tasks: [] };
+  const query = new URLSearchParams({ view: params.view === "records" ? "records" : "products" });
+  for (const key of ["platform", "storeId", "productCode", "result", "page", "stage", "range", "tab", "attemptId"] as const) {
+    const value = params[key];
+    if (value) query.set(key, value);
   }
-}
-
-export async function loadPublicationHistory(
-  filters: PublicationHistoryFilters = {},
-): Promise<PublicationHistoryData> {
-  const empty: PublicationHistoryData = {
-    available: false, records: [], stores: [], page: 1, pageSize: 20, total: 0, hasMore: false,
-    eligibility: null,
-  };
   try {
-    const query = new URLSearchParams({ page: filters.page ?? "1", pageSize: "20" });
-    for (const key of ["platform", "storeId", "productCode", "result"] as const) {
-      const value = filters[key];
-      if (value) query.set(key, value);
-    }
-    const [history, stores] = await Promise.all([
-      publishingServiceFetch(`/v1/publication-history?${query}`),
-      publishingServiceFetch("/v1/target-stores"),
+    const [response, stores] = await Promise.all([
+      publishingServiceFetch(`/v1/publication-tasks?${query}`),
+      publishingServiceFetch("/v1/target-stores").catch(() => null),
     ]);
-    if (!history.ok) return empty;
-    const body = await history.json() as {
-      items?: PublicationHistoryRecord[];
-      page?: number;
-      pageSize?: number;
-      total?: number;
-      hasMore?: boolean;
-    };
-    const storeBody = stores.ok
-      ? await stores.json() as { items?: PublishingStoreOption[] }
-      : { items: [] };
-    const allStores = Array.isArray(storeBody.items) ? storeBody.items : [];
-    const platform = filters.platform ?? "";
-    return {
-      available: true,
-      records: await enrichHistorySources(Array.isArray(body.items) ? body.items : []),
-      // 选平台后只列出该平台的店铺，避免出现无效组合。
-      stores: storesForPlatform(allStores, platform),
-      page: body.page ?? 1,
-      pageSize: body.pageSize ?? 20,
-      total: body.total ?? 0,
-      hasMore: body.hasMore === true,
-      eligibility: await loadEligibility(filters, allStores),
-    };
+    if (!response.ok) return empty;
+    const { items, ...data } = await response.json() as PublicationConsoleData & { items: PublicationTaskSummary[] };
+    if (!Array.isArray(items) || !data.counts) return empty;
+    const allStores: PublishingStoreOption[] = stores?.ok ? (await stores.json()).items ?? [] : [];
+    const records = items.flatMap(task => task.history ? [task.history] : []);
+    if (data.selected?.history) records.push(data.selected.history);
+    const [sources, eligibility] = await Promise.all([enrichHistorySources(records), loadEligibility(params, allStores)]);
+    const byId = new Map(sources.map(record => [record.historyId, record]));
+    for (const task of [...items, data.selected]) {
+      const record = task && byId.get(task.attemptId);
+      if (task && record) task.history = record;
+    }
+    return { ...data, available: true, tasks: items, stores: storesForPlatform(allStores, params.platform ?? ""), eligibility };
   } catch {
     return empty;
   }
@@ -199,7 +196,7 @@ async function enrichHistorySources(
 async function loadEligibility(
   filters: PublicationHistoryFilters,
   stores: PublishingStoreOption[],
-): Promise<PublicationHistoryData["eligibility"]> {
+): Promise<PublicationEligibility | null> {
   const productCode = filters.productCode?.trim();
   if (!productCode || !filters.platform) return null;
   const storeIds = storesForPlatform(stores, filters.platform).map((store) => store.storeId);
@@ -226,4 +223,15 @@ async function loadEligibility(
 /** 选了平台就只列出该平台的店铺；没有选平台时保持全部。 */
 function storesForPlatform(stores: PublishingStoreOption[], platform: string) {
   return platform ? stores.filter((store) => store.platform === platform) : stores;
+}
+
+export interface ListingSchedule {
+  enteredAt: string;
+  waitingMinutes: number;
+  manualRequired: boolean;
+  paused: boolean;
+  nextStep: string;
+  timedOut: boolean;
+  lastCheckedAt: string | null;
+  nextCheckAt: string | null;
 }

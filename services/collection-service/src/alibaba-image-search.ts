@@ -1,0 +1,579 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { BrowserContext, Page } from "playwright-core";
+import {
+  SourceLoginRequiredError,
+  type CapturedProduct,
+  type CollectionSourceAdapter,
+} from "./browser-session.js";
+
+export const WOMEN_SHOES_CORE_SIZES = ["36", "37", "38", "39", "40"] as const;
+
+export interface CoreSizeCoverage {
+  covered: number;
+  total: number;
+  missingSizes: string[];
+}
+
+export interface AlibabaImageSearchInput {
+  imageUrl: string;
+  limit?: number;
+}
+
+export interface AlibabaSupplierCandidate {
+  productId: string;
+  canonicalUrl: string;
+  title: string;
+  mainImageUrl: string;
+  supplierPriceCny: number;
+  shippingCostCny: number | null;
+  weightKg: number | null;
+  moq: number | null;
+  salesHint: string | null;
+  availableSizes: string[];
+  coreSizeCoverage: CoreSizeCoverage;
+}
+
+export interface SearchCardHint {
+  url: string;
+  offerId?: string;
+  title?: string;
+  mainImageUrl?: string;
+  freeShipping?: boolean;
+  shippingCostCny?: number | null;
+  moq?: number | null;
+  salesHint?: string | null;
+  priceCny?: number | null;
+}
+
+export function extractCoreShoeSizeCoverage(availableSizes: readonly string[]): CoreSizeCoverage {
+  const normalized = availableSizes.map((s) => s.toUpperCase());
+  const missingSizes: string[] = [];
+  for (const core of WOMEN_SHOES_CORE_SIZES) {
+    const matched = normalized.some((size) => {
+      const match = size.match(/(?:CN|EU|码)?\s*(\d{2})(?:\b|[^\d])/i);
+      if (match?.[1] === core) return true;
+      return size === core;
+    });
+    if (!matched) missingSizes.push(`CN${core}`);
+  }
+  return {
+    covered: WOMEN_SHOES_CORE_SIZES.length - missingSizes.length,
+    total: WOMEN_SHOES_CORE_SIZES.length,
+    missingSizes,
+  };
+}
+
+export function parse1688SearchCandidateLinks(
+  rawCards: unknown,
+  limit = 5,
+): SearchCardHint[] {
+  if (!Array.isArray(rawCards)) return [];
+  const bounded = Math.max(1, Math.min(20, Math.trunc(limit)));
+  const seen = new Set<string>();
+  const hints: SearchCardHint[] = [];
+  for (const item of rawCards) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const rawUrl = String(rec.url ?? rec.href ?? "").trim();
+    const rawOfferId = String(rec.offerId ?? "").trim();
+    const offerId =
+      rawUrl.match(/detail\.1688\.com\/offer\/(\d+)\.html/i)?.[1] ??
+      rawUrl.match(/[?&]offerId=(\d+)/i)?.[1] ??
+      (/^\d+$/.test(rawOfferId) ? rawOfferId : undefined);
+    if (!offerId) continue;
+    const canonical = `https://detail.1688.com/offer/${offerId}.html`;
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    const moqNum = Number(rec.moq);
+    const priceNum = Number(rec.priceCny);
+    const rawImg = String(rec.mainImageUrl ?? rec.imageUrl ?? rec.img ?? "").trim();
+    const mainImageUrl = rawImg.startsWith("//")
+      ? `https:${rawImg}`
+      : /^https?:\/\//i.test(rawImg)
+        ? rawImg
+        : "";
+    const rawShipping = rec.shippingCostCny === null || rec.shippingCostCny === undefined
+      ? Number.NaN
+      : Number(rec.shippingCostCny);
+    hints.push({
+      url: canonical,
+      offerId,
+      ...(typeof rec.title === "string" && rec.title.trim() ? { title: rec.title.trim() } : {}),
+      ...(mainImageUrl ? { mainImageUrl } : {}),
+      ...(typeof rec.freeShipping === "boolean" ? { freeShipping: rec.freeShipping } : {}),
+      ...(Number.isFinite(rawShipping) && rawShipping >= 0 && rawShipping <= 100
+        ? { shippingCostCny: rawShipping }
+        : {}),
+      moq: Number.isFinite(moqNum) && moqNum >= 1 ? Math.trunc(moqNum) : null,
+      salesHint: typeof rec.salesHint === "string" && rec.salesHint.trim() ? rec.salesHint.trim() : null,
+      priceCny: Number.isFinite(priceNum) && priceNum > 0 ? priceNum : null,
+    });
+    if (hints.length >= bounded) break;
+  }
+  return hints;
+}
+
+export function build1688CandidateFromSearchCard(
+  hint: SearchCardHint,
+): AlibabaSupplierCandidate | null {
+  const offerId =
+    (typeof hint.offerId === "string" && /^\d+$/.test(hint.offerId.trim()) ? hint.offerId.trim() : undefined) ??
+    hint.url.match(/detail\.1688\.com\/offer\/(\d+)\.html/i)?.[1];
+  if (!offerId) return null;
+  if (hint.priceCny === null || hint.priceCny === undefined || !Number.isFinite(hint.priceCny) || hint.priceCny <= 0) {
+    return null;
+  }
+  const canonicalUrl = `https://detail.1688.com/offer/${offerId}.html`;
+  const shippingCostCny =
+    typeof hint.shippingCostCny === "number" && Number.isFinite(hint.shippingCostCny) && hint.shippingCostCny >= 0
+      ? hint.shippingCostCny
+      : hint.freeShipping
+        ? 0
+        : null;
+  return {
+    productId: offerId,
+    canonicalUrl,
+    title: hint.title?.trim() || offerId,
+    mainImageUrl: hint.mainImageUrl ?? "",
+    supplierPriceCny: Number(hint.priceCny),
+    shippingCostCny,
+    weightKg: null,
+    moq: hint.moq ?? null,
+    salesHint: hint.salesHint ?? null,
+    availableSizes: [],
+    coreSizeCoverage: {
+      covered: 0,
+      total: WOMEN_SHOES_CORE_SIZES.length,
+      missingSizes: WOMEN_SHOES_CORE_SIZES.map((s) => `CN${s}`),
+    },
+  };
+}
+
+export function extract1688SupplierDetailsFromProduct(
+  captured: CapturedProduct,
+  hint?: SearchCardHint,
+): AlibabaSupplierCandidate | null {
+  const executablePrices = captured.priceCandidates
+    .filter((candidate) => candidate.executable)
+    .map((candidate) => Number(candidate.amount))
+    .filter((amount) => Number.isFinite(amount) && amount > 0);
+  const allPrices = captured.priceCandidates
+    .map((candidate) => Number(candidate.amount))
+    .filter((amount) => Number.isFinite(amount) && amount > 0);
+  const supplierPriceCny = executablePrices.length > 0
+    ? Math.max(...executablePrices)
+    : allPrices.length > 0
+      ? Math.max(...allPrices)
+      : (hint?.priceCny ?? null);
+  if (supplierPriceCny === null || supplierPriceCny <= 0) return null;
+
+  const weightGrams = captured.package?.weightGrams
+    ?? captured.variants.skus.find((sku) => sku.package?.weightGrams)?.package?.weightGrams
+    ?? null;
+  const weightKg = weightGrams && weightGrams > 0
+    ? Number((weightGrams / 1000).toFixed(3))
+    : null;
+
+  const rawHtml = Buffer.from(captured.rawEvidence).toString("utf8");
+  const shippingCostCny = extractDomesticShippingCny(rawHtml);
+  const moq = hint?.moq ?? extractMoqFromHtml(rawHtml);
+
+  const sizeAxis = captured.variants.axes.find((axis) =>
+    axis.code === "size" || /尺码|鞋码|码数|size/i.test(axis.name ?? ""),
+  );
+  const availableSizes = sizeAxis ? sizeAxis.values.map((v) => v.label) : [];
+  const coreSizeCoverage = extractCoreShoeSizeCoverage(availableSizes);
+  const mainImageUrl =
+    captured.mediaCandidates.find((media) => media.role === "main")?.url ??
+    captured.mediaCandidates[0]?.url ??
+    "";
+
+  return {
+    productId: captured.productId,
+    canonicalUrl: captured.canonicalUrl,
+    title: captured.title.text || hint?.title || captured.productId,
+    mainImageUrl,
+    supplierPriceCny,
+    shippingCostCny,
+    weightKg,
+    moq,
+    salesHint: hint?.salesHint ?? null,
+    availableSizes,
+    coreSizeCoverage,
+  };
+}
+
+export async function search1688ByImage(
+  context: BrowserContext,
+  _adapter: CollectionSourceAdapter,
+  input: AlibabaImageSearchInput,
+): Promise<AlibabaSupplierCandidate[]> {
+  const limit = Math.max(1, Math.min(20, Math.trunc(input.limit ?? 5)));
+  const tempDir = await mkdtemp(join(tmpdir(), "1688-img-search-"));
+  const page = await context.newPage();
+  let resultPage: Page = page;
+  try {
+    const imgResponse = await page.request.get(input.imageUrl, { timeout: 15_000, maxRetries: 2 });
+    if (!imgResponse.ok()) {
+      throw new Error(`Could not download competitor image (${imgResponse.status()}).`);
+    }
+    const contentType = (imgResponse.headers()["content-type"]?.split(";")[0] ?? "image/jpeg").trim();
+    const ext = contentType.includes("png") ? "png" : contentType.includes("webp") ? "webp" : "jpg";
+    const imagePath = join(tempDir, `seed.${ext}`);
+    await writeFile(imagePath, await imgResponse.body());
+
+    await page.goto("https://air.1688.com/kapp/1688-search/pc-image-search/", {
+      waitUntil: "domcontentloaded",
+      timeout: 30_000,
+    });
+    await page.waitForTimeout(1000);
+    if (await is1688AuthOrCaptchaPage(page)) {
+      throw new SourceLoginRequiredError("1688", page.url());
+    }
+
+    // 直达 1688 以图搜款应用页，消除已登录态与未登录态首页 DOM 差异
+    const fileInput = page
+      .locator("input[type='file'].image-file-reader-wrapper, input[type='file'][accept*='jpg']")
+      .first();
+    await fileInput.waitFor({ state: "attached", timeout: 15_000 });
+    await fileInput.setInputFiles(imagePath);
+
+    const searchPicTrigger = page.getByText("搜索图片", { exact: true }).first();
+    await searchPicTrigger.waitFor({ state: "visible", timeout: 10_000 }).catch(() => undefined);
+    const newPagePromise = context.waitForEvent("page", { timeout: 15_000 }).catch(() => null);
+    const samePageResultPromise = page
+      .locator(".searchOffer, a[href*='offerId='], a[href*='detail.1688.com/offer/']")
+      .first()
+      .waitFor({ state: "attached", timeout: 15_000 })
+      .then(() => null)
+      .catch(() => null);
+    if (await searchPicTrigger.isVisible().catch(() => false)) {
+      await searchPicTrigger.click();
+    }
+    const openedPage = await Promise.race([newPagePromise, samePageResultPromise]);
+    if (openedPage) {
+      resultPage = openedPage;
+    }
+
+    await resultPage.waitForLoadState("domcontentloaded").catch(() => undefined);
+    await resultPage
+      .locator(".searchOffer, a[href*='offerId='], a[href*='detail.1688.com/offer/']")
+      .first()
+      .waitFor({ state: "attached", timeout: 15_000 })
+      .catch(() => undefined);
+    await resultPage.waitForTimeout(1500);
+    if (await is1688AuthOrCaptchaPage(resultPage)) {
+      throw new SourceLoginRequiredError("1688", resultPage.url());
+    }
+
+    const rawCards = await resultPage.evaluate(`(() => {
+      const pickCardImage = (container) => {
+        if (!container) return "";
+        const imgs = Array.from(container.querySelectorAll("img"));
+        const normalizeSrc = (img) => {
+          const candidates = [
+            img.getAttribute("src"),
+            img.getAttribute("data-src"),
+            img.getAttribute("data-lazy-src"),
+            img.currentSrc,
+          ];
+          for (const raw of candidates) {
+            const val = (raw || "").trim();
+            if (!val || val.startsWith("data:")) continue;
+            return val.startsWith("//") ? "https:" + val : val;
+          }
+          return "";
+        };
+        const scored = imgs
+          .map((img) => {
+            const src = normalizeSrc(img);
+            if (!src) return null;
+            const rect = img.getBoundingClientRect();
+            const w = Math.max(rect.width || 0, img.naturalWidth || 0);
+            const h = Math.max(rect.height || 0, img.naturalHeight || 0);
+            const isSmallBadge = (w > 0 && w < 45) || (h > 0 && h < 45) || /icon|logo|badge|avatar|emoji/i.test(src);
+            const isAlibabaCdn = /alicdn\\.com\\/img\\/|cbu\\d+\\.alicdn\\.com/i.test(src);
+            const score = (isSmallBadge ? -100 : 0) + (isAlibabaCdn ? 50 : 0) + Math.min(w, 300);
+            return { src, score };
+          })
+          .filter(Boolean)
+          .sort((a, b) => b.score - a.score);
+        return scored[0]?.src || "";
+      };
+
+      const parseCardText = (text) => {
+        const moqMatch = text.match(/(\\d+)\\s*(?:双|件|个)?起批/);
+        const priceMatch = text.match(/¥\\s*(\\d+(?:\\s*\\.\\s*\\d+)?)/);
+        const salesMatch = text.match(/(?:已售|成交)\\s*[\\d.+万元件双]+|\\d+(?:\\.\\d+)?\\+?[万]?[件双]|回头率\\s*\\d+%/);
+        const feeMatch = text.match(/(?:运费|快递|物流)[^\\d¥￥\\n]{0,16}[¥￥]?\\s*(\\d+(?:\\.\\d{1,2})?)\\s*(?:元|起)?/);
+        const feeVal = feeMatch ? Number(feeMatch[1]) : NaN;
+        const strippedFree = text.replace(/满\\s*\\d+(?:\\.\\d+)?\\s*(?:元|件|双|kg|公斤)?\\s*包邮/gi, "");
+        return {
+          moq: moqMatch ? Number(moqMatch[1]) : null,
+          priceCny: priceMatch ? Number(priceMatch[1].replace(/\\s+/g, "")) : null,
+          salesHint: salesMatch ? salesMatch[0] : null,
+          freeShipping: /(?:包邮|免运费|免邮)/.test(strippedFree),
+          shippingCostCny: Number.isFinite(feeVal) && feeVal >= 0 && feeVal <= 100 ? feeVal : null,
+        };
+      };
+
+      const offerCards = Array.from(document.querySelectorAll(".searchOffer, [class*='searchOfferItem']"));
+      if (offerCards.length > 0) {
+        return offerCards.map((card) => {
+          const text = (card.innerText || card.textContent || "").replace(/\\s+/g, " ").trim();
+          const detailAnchor = card.querySelector("a[href*='detail.1688.com/offer/']");
+          const offerIdAnchor = card.querySelector("a[href*='offerId=']");
+          const rawHref = detailAnchor?.href || offerIdAnchor?.href || "";
+          const dataEl = card.hasAttribute("data-offer-id") || card.hasAttribute("data-offerid") || card.hasAttribute("offer-id")
+            ? card
+            : card.querySelector("[data-offer-id], [data-offerid], [offer-id]");
+          const attrId = dataEl?.getAttribute("data-offer-id") || dataEl?.getAttribute("data-offerid") || dataEl?.getAttribute("offer-id") || "";
+          const hrefId = rawHref.match(/detail\\.1688\\.com\\/offer\\/(\\d+)\\.html/i)?.[1]
+            || rawHref.match(/[?&]offerId=(\\d+)/i)?.[1]
+            || "";
+          const offerId = /^\\d+$/.test(hrefId) ? hrefId : (/^\\d+$/.test(attrId) ? attrId : "");
+          const titleRaw = (card.querySelector("[class*='title'], [class*='subject']")?.textContent || text)
+            .replace(/\\s+/g, " ")
+            .replace(/^找相似\\s*/, "")
+            .trim();
+          const title = titleRaw.split("¥")[0]?.trim() || titleRaw;
+          return {
+            url: detailAnchor?.href || (offerId ? "https://detail.1688.com/offer/" + offerId + ".html" : rawHref),
+            offerId,
+            title,
+            mainImageUrl: pickCardImage(card),
+            ...parseCardText(text),
+          };
+        });
+      }
+
+      const anchors = Array.from(document.querySelectorAll("a[href*='detail.1688.com/offer/']"));
+      return anchors.map((anchor) => {
+        const card = anchor.closest("[class*='offer'], [class*='card'], li, div") ?? anchor.parentElement;
+        const text = ((card?.innerText ?? card?.textContent) ?? anchor.textContent ?? "").replace(/\\s+/g, " ").trim();
+        return {
+          url: anchor.href,
+          title: anchor.getAttribute("title") || anchor.textContent?.trim() || "",
+          mainImageUrl: pickCardImage(card),
+          ...parseCardText(text),
+        };
+      });
+    })()`);
+
+    const hints = parse1688SearchCandidateLinks(rawCards, limit);
+    const candidates = hints
+      .map((hint) => build1688CandidateFromSearchCard(hint))
+      .filter((item): item is AlibabaSupplierCandidate => item !== null);
+    // 仅对最匹配的首位候选打开详情页补充真实国内运费、尺码与重量，避免逐个访问触发反爬与耗时膨胀
+    if (candidates.length > 0) {
+      candidates[0] = await enrich1688CandidateFromDetailPage(context, candidates[0]!);
+    }
+    return candidates;
+  } finally {
+    if (resultPage !== page) {
+      await resultPage.close().catch(() => undefined);
+    }
+    await page.close().catch(() => undefined);
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+export async function enrich1688CandidateFromDetailPage(
+  context: BrowserContext,
+  candidate: AlibabaSupplierCandidate,
+): Promise<AlibabaSupplierCandidate> {
+  const detailPage = await context.newPage();
+  const capturedPayloads: string[] = [];
+  detailPage.on("response", async (res) => {
+    try {
+      const url = res.url();
+      const ct = res.headers()["content-type"] || "";
+      if (ct.includes("json") && /freight|logistics|shipping|offer|detail|mtop/i.test(url)) {
+        const text = await res.text().catch(() => "");
+        if (text && /freight|totalCost|shipping|skuProps|weight/i.test(text)) {
+          capturedPayloads.push(text.slice(0, 20_000));
+        }
+      }
+    } catch {
+      // ignore background response read failures
+    }
+  });
+  try {
+    await detailPage.goto(candidate.canonicalUrl, {
+      waitUntil: "domcontentloaded",
+      timeout: 15_000,
+    });
+    await detailPage.waitForTimeout(1500);
+    if (await is1688AuthOrCaptchaPage(detailPage)) {
+      return candidate;
+    }
+
+    const detailSnapshot = await detailPage.evaluate(`(() => {
+      const collectTexts = (selector) => Array.from(document.querySelectorAll(selector))
+        .map((el) => (el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim())
+        .filter(Boolean);
+      const logisticsText = collectTexts(
+        "[class*='logistics'], [class*='freight'], [class*='shipping'], [class*='delivery'], [class*='express']",
+      ).join(" | ");
+      const skuDomText = collectTexts("[class*='sku'], [class*='prop'], [class*='size']")
+        .filter((t) => t.length < 600)
+        .join(" | ");
+      const bodyText = (document.body?.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 5000);
+      const initData = window.__INIT_DATA ?? window.__GLOBAL_DATA ?? window.__STORE_DATA__ ?? null;
+
+      let availableSizes = [];
+      let freightJsonText = "";
+      let weightText = "";
+      const walk = (node, depth = 0) => {
+        if (!node || typeof node !== "object" || depth > 7) return;
+        if (Array.isArray(node)) {
+          for (const item of node.slice(0, 30)) walk(item, depth + 1);
+          return;
+        }
+        if (Array.isArray(node.skuProps)) {
+          for (const prop of node.skuProps) {
+            const propName = String(prop?.prop || "");
+            if (/尺码|鞋码|码数|size/i.test(propName) && Array.isArray(prop?.value)) {
+              for (const val of prop.value) {
+                const name = String(val?.name || "").trim();
+                if (name && !availableSizes.includes(name)) availableSizes.push(name);
+              }
+            }
+          }
+        }
+        for (const [key, val] of Object.entries(node)) {
+          if (/freight|shippingFee|expressFee|postFee/i.test(key) && val != null) {
+            freightJsonText += " " + JSON.stringify({ [key]: val });
+          }
+          if (/weight|suttle/i.test(key) && (typeof val === "number" || typeof val === "string")) {
+            weightText += " " + key + ":" + String(val);
+          }
+          if (val && typeof val === "object") walk(val, depth + 1);
+        }
+      };
+      if (initData) walk(initData);
+
+      return {
+        logisticsText,
+        skuDomText,
+        bodyText,
+        availableSizes,
+        freightJsonText,
+        weightText,
+      };
+    })()`) as {
+      logisticsText?: string;
+      skuDomText?: string;
+      bodyText?: string;
+      availableSizes?: string[];
+      freightJsonText?: string;
+      weightText?: string;
+    };
+
+    const parsedShipping =
+      extractDomesticShippingCny(detailSnapshot.logisticsText ?? "") ??
+      extractDomesticShippingCny(detailSnapshot.freightJsonText ?? "") ??
+      extractDomesticShippingCny(detailSnapshot.bodyText ?? "") ??
+      extractDomesticShippingCny(capturedPayloads.join("\n"));
+
+    const resolvedShipping = parsedShipping !== null ? parsedShipping : candidate.shippingCostCny;
+    const resolvedWeight =
+      candidate.weightKg ??
+      extractWeightKgFromText(`${detailSnapshot.weightText ?? ""} ${detailSnapshot.bodyText ?? ""}`);
+
+    const domSizes = extractShoeSizesFromSkuText(detailSnapshot.skuDomText || detailSnapshot.bodyText || "");
+    const initSizes = Array.isArray(detailSnapshot.availableSizes)
+      ? detailSnapshot.availableSizes.filter((s) => typeof s === "string" && s.trim().length > 0)
+      : [];
+    const availableSizes = initSizes.length > 0
+      ? initSizes
+      : domSizes.length > 0
+        ? domSizes
+        : candidate.availableSizes;
+    const coreSizeCoverage = availableSizes.length > 0
+      ? extractCoreShoeSizeCoverage(availableSizes)
+      : candidate.coreSizeCoverage;
+
+    return {
+      ...candidate,
+      shippingCostCny: resolvedShipping,
+      weightKg: resolvedWeight,
+      availableSizes,
+      coreSizeCoverage,
+    };
+  } catch {
+    return candidate;
+  } finally {
+    await detailPage.close().catch(() => undefined);
+  }
+}
+
+export function extractShoeSizesFromSkuText(text: string): string[] {
+  if (!text) return [];
+  const sectionMatch = text.match(/(?:尺码|鞋码|码数|Size)\s*[:：]?\s*([\s\S]{0,400})/i);
+  const target = sectionMatch?.[1] ?? "";
+  if (!target) return [];
+  const sizes: string[] = [];
+  // 匹配独立鞋码（如 35..44，或 CN36/EU38），排除价格 ¥29 和库存数字 9933
+  const matches = target.matchAll(/(?:^|[\s|/])((?:CN|EU)?(?:3[4-9]|4[0-5]))(?=\s*(?:码|¥|￥|库存|$|[\s|/]))/gi);
+  for (const m of matches) {
+    const val = m[1]?.trim();
+    if (val && !sizes.includes(val)) sizes.push(val);
+  }
+  return sizes;
+}
+
+export function extractWeightKgFromText(text: string): number | null {
+  if (!text) return null;
+  const kgMatch = text.match(/(?:重量|毛重|净重|单重|weight)\s*[:：]?\s*(\d+(?:\.\d{1,3})?)\s*(?:kg|千克|公斤)/i);
+  if (kgMatch?.[1]) {
+    const val = Number(kgMatch[1]);
+    if (Number.isFinite(val) && val >= 0.05 && val <= 5) return Number(val.toFixed(3));
+  }
+  const gMatch = text.match(/(?:重量|毛重|净重|单重|weight)\s*[:：]?\s*(\d+(?:\.\d{1,2})?)\s*(?:g|克)\b/i);
+  if (gMatch?.[1]) {
+    const val = Number(gMatch[1]) / 1000;
+    if (Number.isFinite(val) && val >= 0.05 && val <= 5) return Number(val.toFixed(3));
+  }
+  return null;
+}
+
+async function is1688AuthOrCaptchaPage(page: Page): Promise<boolean> {
+  const currentUrl = page.url().toLowerCase();
+  if (
+    currentUrl.includes("login.1688.com") ||
+    currentUrl.includes("login.taobao.com") ||
+    currentUrl.includes("baxia") ||
+    currentUrl.includes("sec.1688.com")
+  ) {
+    return true;
+  }
+  const text = await page.locator("body").innerText().catch(() => "");
+  return /请拖动滑块|滑动验证|安全验证|亲，请登录|扫码登录/.test(text.slice(0, 2000));
+}
+
+export function extractDomesticShippingCny(html: string): number | null {
+  if (!html) return null;
+  const feeMatch = html.match(/(?:运费|快递|物流)[^\d¥￥\n]{0,16}[¥￥]?\s*(\d+(?:\.\d{1,2})?)\s*(?:元|起)?/);
+  if (feeMatch?.[1]) {
+    const val = Number(feeMatch[1]);
+    if (Number.isFinite(val) && val >= 0 && val <= 100) return val;
+  }
+  const jsonFeeMatch = html.match(/"(?:totalCost|freight|shippingFee|expressFee|postFee)"\s*:\s*"?(\d+(?:\.\d{1,2})?)"?/);
+  if (jsonFeeMatch?.[1]) {
+    const val = Number(jsonFeeMatch[1]);
+    if (Number.isFinite(val) && val >= 0 && val <= 100) return val;
+  }
+  const stripped = html.replace(/满\s*\d+(?:\.\d+)?\s*(?:元|件|双|kg|公斤)?\s*包邮/gi, "");
+  if (/(?:包邮|免运费|免邮)/.test(stripped)) return 0;
+  return null;
+}
+
+function extractMoqFromHtml(html: string): number | null {
+  const match = html.match(/(\d+)\s*(?:双|件|个)?起批/);
+  if (!match?.[1]) return null;
+  const val = Number(match[1]);
+  return Number.isInteger(val) && val >= 1 ? val : null;
+}

@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import { PublishingRequestError } from "./target-store.js";
 
 export interface DraftContent {
@@ -15,6 +15,7 @@ export interface DraftContent {
   }>;
   defaults?: Record<string, unknown>;
   media?: Array<{
+    restoreAfterPads?: boolean;
     assetRef?: unknown;
     sourceAssetRef?: unknown;
     sourceResourceId?: unknown;
@@ -31,6 +32,7 @@ export interface DraftContent {
       platformValueId?: unknown;
       platformValueLabel?: unknown;
       platformValueSource?: unknown;
+      sourceLabel?: unknown;
     }>;
   }>;
   [key: string]: unknown;
@@ -55,32 +57,35 @@ interface RuleContent {
   media?: { minimumWidth?: number; minimumHeight?: number; maximumCount?: number };
 }
 
-export function prepareDraftContent(
-  database: DatabaseSync,
+export async function prepareDraftContent(
+  database: AsyncServiceDatabase,
   draftId: string,
   value: unknown,
-): DraftContent {
+): Promise<DraftContent> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new PublishingRequestError("invalid_request", "Draft content is required.", 400);
   }
   const content = structuredClone(value as DraftContent);
-  const store = database.prepare(`
-    SELECT store.defaults_json AS defaultsJson
+  const store = await database.queryOne<{ defaultsJson: string }>(`
+    SELECT store.defaults_json AS "defaultsJson"
     FROM publishing_drafts draft
     JOIN placement_tasks task ON task.task_id = draft.task_id
     JOIN target_stores store ON store.store_id = task.store_id
-    WHERE draft.draft_id = ?
-  `).get(draftId) as { defaultsJson: string };
+    WHERE draft.draft_id = $1
+  `, [draftId]);
+  if (!store) {
+    throw new PublishingRequestError("not_found", "The publishing draft does not exist.", 404);
+  }
   content.defaults = JSON.parse(store.defaultsJson) as Record<string, unknown>;
-  const storedMedia = database.prepare(`
-    SELECT source_asset_ref AS sourceAssetRef, storage_path AS assetRef, width, height
-    FROM store_media WHERE draft_id = ?
-  `).all(draftId) as Array<{
+  const storedMedia = await database.query<{
     sourceAssetRef: string;
     assetRef: string;
     width: number;
     height: number;
-  }>;
+  }>(`
+    SELECT source_asset_ref AS "sourceAssetRef", storage_path AS "assetRef", width, height
+    FROM store_media WHERE draft_id = $1
+  `, [draftId]);
   const mediaByPath = new Map(storedMedia.map((media) => [media.assetRef, media]));
   const mediaBySource = new Map(storedMedia.map((media) => [media.sourceAssetRef, media]));
   content.media = (content.media ?? []).map((media) => {
@@ -103,21 +108,21 @@ export function prepareDraftContent(
   return content;
 }
 
-export function evaluateDraftStatus(
-  database: DatabaseSync,
+export async function evaluateDraftStatus(
+  database: AsyncServiceDatabase,
   draftId: string,
   content: DraftContent,
   rules: RuleContent,
-): "ready" | "needs_input" {
-  return evaluateDraftIssues(database, draftId, content, rules).length ? "needs_input" : "ready";
+): Promise<"ready" | "needs_input"> {
+  return (await evaluateDraftIssues(database, draftId, content, rules)).length ? "needs_input" : "ready";
 }
 
-export function evaluateDraftIssues(
-  database: DatabaseSync,
+export async function evaluateDraftIssues(
+  database: AsyncServiceDatabase,
   draftId: string,
   content: DraftContent,
   rules: RuleContent,
-): string[] {
+): Promise<string[]> {
   const issues: string[] = [];
   if (!content.title?.value) issues.push("title:required");
   if (!content.description?.value) issues.push("description:required");
@@ -180,8 +185,9 @@ export function evaluateDraftIssues(
   if (!media.length || media.some((asset) =>
     (asset.width ?? 0) < (rules.media?.minimumWidth ?? 1) ||
     (asset.height ?? 0) < (rules.media?.minimumHeight ?? 1))) issues.push("media:dimensions");
-  if (rules.media?.maximumCount !== undefined && media.length > rules.media.maximumCount) issues.push("media:maximum-count");
-  if (!storeSkusAreUnique(database, draftId, content)) issues.push("skus:not-unique");
+  if (rules.media?.maximumCount !== undefined && (media.some(m => String(m.sourceResourceId).startsWith("library:"))
+    ? exceedsColorLimit(media, rules.media.maximumCount) : media.length > rules.media.maximumCount)) issues.push("media:maximum-count");
+  if (!await storeSkusAreUnique(database, draftId, content)) issues.push("skus:not-unique");
   return [...new Set(issues)];
 }
 
@@ -215,15 +221,15 @@ function skuSelectionsAreComplete(
   return true;
 }
 
-export function enforceSubmittedSkuLock(
-  database: DatabaseSync,
+export async function enforceSubmittedSkuLock(
+  database: AsyncServiceDatabase,
   draftId: string,
   previous: unknown,
   next: DraftContent,
-): void {
-  if (!database.prepare(`
-    SELECT 1 FROM publication_attempts WHERE draft_id = ? AND submitted_at IS NOT NULL LIMIT 1
-  `).get(draftId)) return;
+): Promise<void> {
+  if (!await database.queryOne(`
+    SELECT 1 FROM publication_attempts WHERE draft_id = $1 AND submitted_at IS NOT NULL LIMIT 1
+  `, [draftId])) return;
   if (JSON.stringify(skuIdentity(previous)) !== JSON.stringify(skuIdentity(next))) {
     throw new PublishingRequestError(
       "submitted_sku_locked",
@@ -283,30 +289,36 @@ function isComplianceField(fieldId: string, label?: string, labelEn?: string): b
     .test(`${fieldId} ${label ?? ""} ${labelEn ?? ""}`);
 }
 
-function storeSkusAreUnique(
-  database: DatabaseSync,
+async function storeSkusAreUnique(
+  database: AsyncServiceDatabase,
   draftId: string,
   content: DraftContent,
-): boolean {
+): Promise<boolean> {
   const storeSkus = (content.skus ?? []).map(({ storeSku }) => String(storeSku ?? ""));
   if (storeSkus.some((storeSku) => !storeSku) || new Set(storeSkus).size !== storeSkus.length) {
     return false;
   }
-  const store = database.prepare(`
-    SELECT task.store_id AS storeId FROM publishing_drafts draft
+  const store = await database.queryOne<{ storeId: string }>(`
+    SELECT task.store_id AS "storeId" FROM publishing_drafts draft
     JOIN placement_tasks task ON task.task_id = draft.task_id
-    WHERE draft.draft_id = ?
-  `).get(draftId) as { storeId: string };
-  const conflict = database.prepare(`
+    WHERE draft.draft_id = $1
+  `, [draftId]);
+  if (!store) return false;
+  const conflictSql = `
     SELECT 1 FROM publishing_drafts other_draft
     JOIN placement_tasks other_task ON other_task.task_id = other_draft.task_id
     JOIN draft_revisions revision ON revision.revision_id = other_draft.current_revision_id
-    JOIN json_each(revision.content_json, '$.skus') sku
-    WHERE other_task.store_id = ? AND other_draft.draft_id <> ?
-      AND json_extract(sku.value, '$.storeSku') = ?
+    JOIN jsonb_array_elements(revision.content_json::jsonb -> 'skus') AS sku ON true
+    WHERE other_task.store_id = $1 AND other_draft.draft_id <> $2
+      AND (sku ->> 'storeSku') = $3
     LIMIT 1
-  `);
-  return storeSkus.every((storeSku) => !conflict.get(store.storeId, draftId, storeSku));
+  `;
+  for (const storeSku of storeSkus) {
+    if (await database.queryOne(conflictSql, [store.storeId, draftId, storeSku])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function skuIdentity(content: unknown): Array<{ sourceSkuId: string; storeSku: string }> {
@@ -316,4 +328,20 @@ function skuIdentity(content: unknown): Array<{ sourceSkuId: string; storeSku: s
     sourceSkuId: String((sku as { sourceSkuId?: unknown }).sourceSkuId ?? ""),
     storeSku: String((sku as { storeSku?: unknown }).storeSku ?? ""),
   }));
+}
+
+export function isGalleryMediaRole(role: unknown): boolean {
+  const normalized = String(role ?? "").trim().toLowerCase();
+  return normalized !== "swatch" && normalized !== "square";
+}
+
+export function exceedsColorLimit(media: NonNullable<DraftContent["media"]>, limit: number) {
+  const counts = new Map<unknown, number>();
+  for (const m of media) {
+    if (m.restoreAfterPads || !isGalleryMediaRole(m.sourceRole)) continue;
+    const n = (counts.get(m.colorValueId) ?? 0) + 1;
+    if (n > limit) return true;
+    counts.set(m.colorValueId, n);
+  }
+  return false;
 }

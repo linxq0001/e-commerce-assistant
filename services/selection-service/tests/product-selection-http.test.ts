@@ -6,6 +6,7 @@ import { close, listen } from "../../../tests/support/http-service.js";
 import type { CollectionServiceClient } from "../src/collection-service-client.js";
 import type { PublishingServiceClient } from "../src/collection-service-client.js";
 import { createSelectionService } from "../src/service.js";
+import type { changeProductSelectionPricingPlans } from "../src/product-selection.js";
 import { createSelectionWorker } from "../src/worker-runtime.js";
 
 const resources: Array<{ close: () => Promise<void> }> = [];
@@ -21,12 +22,12 @@ describe("selection service HTTP API", () => {
       async createBatch() { return { batchId: "batch-1" }; },
       async getBatch() { return { batchId: "batch-1", status: "queued", items: [{ status: "queued" }] }; },
     };
-    const service = createSelectionService({ dataDir, token: "selection-secret", collectionService: client });
+    const service = await createSelectionService({ dataDir, token: "selection-secret", collectionService: client });
     const baseUrl = await listen(service.server);
     resources.push({
       close: async () => {
         await close(service.server);
-        service.close();
+        await service.close();
         await rm(dataDir, { recursive: true, force: true });
       },
     });
@@ -53,6 +54,7 @@ describe("selection service HTTP API", () => {
     expect(await json(request(baseUrl, "/v1/product-selections?productCode=001"))).toMatchObject({ page: { total: 1 } });
     expect(await json(request(baseUrl, "/v1/selected-supplier-product-ids"))).toEqual({ productIds: ["1001"] });
 
+
     const updated = await request(baseUrl, `/v1/product-selections/${createdBody.item.selectionId}`, {
       method: "PATCH",
       body: JSON.stringify({
@@ -70,9 +72,9 @@ describe("selection service HTTP API", () => {
         weightKg: 0.5,
         competitorProductUrl: "https://us.shein.com/product-p-3003.html",
       },
-      parameters: { discountRate: 0.6, marketingDiscountRate: 0.5 },
-      calculations: { totalCostCny: 157, suggestedSalePriceUsd: 64.133987, targetProductRevenueCny: 261.666667 },
-      marketingPricing: { quoteUsd: 50, discountRate: 0.9, productRevenueCny: 306, grossProfitCny: 149 },
+      parameters: { discountRate: 0.8, marketingDiscountRate: 0.5 },
+      calculations: { totalCostCny: 157, suggestedSalePriceUsd: 49.558081, targetProductRevenueCny: 261.666667 },
+      marketingPricing: { quoteUsd: 50, discountRate: 0.9, productRevenueCny: 297, grossProfitCny: 140 },
     });
 
     const collected = await request(baseUrl, `/v1/product-selections/${createdBody.item.selectionId}/collection`, { method: "POST" });
@@ -90,21 +92,85 @@ describe("selection service HTTP API", () => {
     });
   });
 
-  test("documents selection endpoints in OpenAPI", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "selection-service-openapi-"));
-    const service = createSelectionService({
+  test("manages pricing plans without changing the current quote until activation", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "selection-service-pricing-plans-"));
+    const service = await createSelectionService({
       dataDir,
       token: "selection-secret",
       collectionService: { async createBatch() { return { batchId: "batch-1" }; }, async getBatch() { return undefined; } },
     });
     const baseUrl = await listen(service.server);
-    resources.push({ close: async () => { await close(service.server); service.close(); await rm(dataDir, { recursive: true, force: true }); } });
+    resources.push({ close: async () => { await close(service.server); await service.close(); await rm(dataDir, { recursive: true, force: true }); } });
+    type PricingResult = Awaited<ReturnType<typeof changeProductSelectionPricingPlans>>;
+    const save = async (key: string) => {
+      const response = await request(baseUrl, "/v1/product-selections", {
+        method: "POST", headers: { "idempotency-key": key }, body: JSON.stringify(input()),
+      });
+      expect(response.status).toBe(201);
+      return (await response.json() as Pick<PricingResult, "item">).item;
+    };
+    const product = await save("pricing-product");
+    const otherProduct = await save("different-pricing-product");
+    const path = `/v1/product-selections/${product.selectionId}/pricing-plans/${product.forwarder.forwarderId}`;
+    const change = (body: object, url = path) => request(baseUrl, url, { method: "POST", body: JSON.stringify(body) });
+    const activity = { action: "create", name: " 活动 ", quoteUsd: 60, discountRate: 0.65 };
+    const created = await change(activity);
+    expect(created.status).toBe(200);
+    const { item, planId } = await created.json() as PricingResult;
+    expect(item.marketingPricing).toEqual(product.marketingPricing);
+    expect(item.pricingPlans).toContainEqual(expect.objectContaining({
+      name: "活动", quoteUsd: 60, discountRate: 0.65, isCurrent: false,
+    }));
+    expect((await change(activity)).status).toBe(409);
+    expect((await change({ ...activity, name: "无效", discountRate: 1.01 })).status).toBe(400);
+    expect((await change({ action: "activate", planId }, path.replace(product.selectionId, otherProduct.selectionId))).status).toBe(404);
+
+    const renamed = await change({ action: "update", planId, name: "周末活动", quoteUsd: 62, discountRate: 0.7 });
+    expect(renamed.status).toBe(200);
+    expect((await renamed.json() as PricingResult).item.marketingPricing).toEqual(product.marketingPricing);
+    const initialId = product.pricingPlans[0]!.planId;
+    const switches = await Promise.all([
+      change({ action: "activate", planId }),
+      change({ action: "activate", planId: initialId }),
+    ]);
+    expect(switches.map((result) => result.status)).toEqual([200, 200]);
+    const concurrent = await (await request(baseUrl, path)).json() as { plans: Array<{ isCurrent: boolean }> };
+    expect(concurrent.plans.filter((plan) => plan.isCurrent)).toHaveLength(1);
+
+    const activated = await change({ action: "activate", planId });
+    expect(await activated.json()).toMatchObject({
+      item: {
+        marketingPricing: { quoteUsd: 62, discountRate: 0.7 },
+        calculations: { suggestedSalePriceUsd: product.calculations.suggestedSalePriceUsd },
+      },
+    });
+    expect((await change({ action: "delete", planId })).status).toBe(409);
+    expect((await change({ action: "delete", planId: initialId })).status).toBe(200);
+    expect(await json(request(baseUrl, path))).toMatchObject({
+      plans: [
+        { planId, name: "周末活动", isCurrent: true },
+        { name: "65% 折扣 · 10% 毛利", discountRate: 0.65, isCurrent: false },
+        { name: "75% 折扣 · 10% 毛利", discountRate: 0.75, isCurrent: false },
+      ],
+    });
+  });
+
+  test("documents selection endpoints in OpenAPI", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "selection-service-openapi-"));
+    const service = await createSelectionService({
+      dataDir,
+      token: "selection-secret",
+      collectionService: { async createBatch() { return { batchId: "batch-1" }; }, async getBatch() { return undefined; } },
+    });
+    const baseUrl = await listen(service.server);
+    resources.push({ close: async () => { await close(service.server); await service.close(); await rm(dataDir, { recursive: true, force: true }); } });
     expect(await json(request(baseUrl, "/v1/openapi.json"))).toMatchObject({ paths: {
       "/v1/product-selection-previews": { post: expect.any(Object) },
       "/v1/product-selections": { get: expect.any(Object), post: expect.any(Object) },
       "/v1/selected-supplier-product-ids": { get: expect.any(Object) },
       "/v1/product-selections/bulk-delete": { post: expect.any(Object) },
       "/v1/product-selections/{selectionId}": { delete: expect.any(Object), patch: expect.any(Object) },
+      "/v1/product-selections/{selectionId}/pricing-plans/{forwarderId}": { get: expect.any(Object), post: expect.any(Object) },
       "/v1/product-selections/{selectionId}/backup-links": { put: expect.any(Object) },
       "/v1/product-selections/{selectionId}/collection": { post: expect.any(Object) },
       "/v1/product-selections/{selectionId}/publish": { post: expect.any(Object) },
@@ -116,13 +182,13 @@ describe("selection service HTTP API", () => {
 
   test("deletes selected records in one request", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "selection-service-delete-"));
-    const service = createSelectionService({
+    const service = await createSelectionService({
       dataDir,
       token: "selection-secret",
       collectionService: { async createBatch() { return { batchId: "batch-1" }; }, async getBatch() { return undefined; } },
     });
     const baseUrl = await listen(service.server);
-    resources.push({ close: async () => { await close(service.server); service.close(); await rm(dataDir, { recursive: true, force: true }); } });
+    resources.push({ close: async () => { await close(service.server); await service.close(); await rm(dataDir, { recursive: true, force: true }); } });
     const created = await request(baseUrl, "/v1/product-selections", {
       method: "POST",
       headers: { "idempotency-key": "selection-1" },
@@ -158,14 +224,14 @@ describe("selection service HTTP API", () => {
         return { items: [{ sourceProductId, platform, draftId: "draft-1", platformProductId: "draft-1", existing: false }] };
       },
     };
-    const service = createSelectionService({ dataDir, token: "selection-secret", collectionService, publishingService });
-    const worker = createSelectionWorker({ dataDir, collectionService, publishingService });
+    const service = await createSelectionService({ dataDir, token: "selection-secret", collectionService, publishingService });
+    const worker = await createSelectionWorker({ dataDir, collectionService, publishingService });
     const baseUrl = await listen(service.server);
     resources.push({
       close: async () => {
-        worker.close();
+        await worker.close();
         await close(service.server);
-        service.close();
+        await service.close();
         await rm(dataDir, { recursive: true, force: true });
       },
     });
@@ -191,13 +257,13 @@ describe("selection service HTTP API", () => {
 
   test("manages forwarder quotes and recalculates stored selections", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "selection-service-forwarders-"));
-    const service = createSelectionService({
+    const service = await createSelectionService({
       dataDir,
       token: "selection-secret",
       collectionService: { async createBatch() { return { batchId: "batch-1" }; }, async getBatch() { return undefined; } },
     });
     const baseUrl = await listen(service.server);
-    resources.push({ close: async () => { await close(service.server); service.close(); await rm(dataDir, { recursive: true, force: true }); } });
+    resources.push({ close: async () => { await close(service.server); await service.close(); await rm(dataDir, { recursive: true, force: true }); } });
 
     const directory = await json(request(baseUrl, "/v1/forwarders")) as {
       primaryForwarderId: string;
@@ -319,6 +385,43 @@ describe("selection service HTTP API", () => {
     });
     expect(primaryDefault.status).toBe(200);
     expect(await primaryDefault.json()).toMatchObject({ primaryForwarderId: directory.primaryForwarderId });
+  });
+
+  test("filters by exactProductCode and decision without substring false positives", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "selection-exact-code-"));
+    const service = await createSelectionService({
+      dataDir,
+      token: "selection-secret",
+      collectionService: { async createBatch() { return { batchId: "batch-1" }; }, async getBatch() { return undefined; } },
+    });
+    const baseUrl = await listen(service.server);
+    resources.push({ close: async () => { await close(service.server); await service.close(); await rm(dataDir, { recursive: true, force: true }); } });
+
+    await request(baseUrl, "/v1/product-selections", {
+      method: "POST",
+      headers: { "idempotency-key": "exact-1" },
+      body: JSON.stringify({ ...input(), supplierProductUrl: "https://detail.1688.com/offer/123.html" }),
+    });
+    await request(baseUrl, "/v1/product-selections", {
+      method: "POST",
+      headers: { "idempotency-key": "exact-2" },
+      body: JSON.stringify({ ...input(), supplierProductUrl: "https://detail.1688.com/offer/1234.html" }),
+    });
+
+    const exact = await json(request(baseUrl, "/v1/product-selections?exactProductCode=123&decision=selected")) as {
+      items: Array<{ input: { productCode: string }; decision: string }>;
+      page: { total: number };
+    };
+    expect(exact.page.total).toBe(1);
+    expect(exact.items).toHaveLength(1);
+    expect(exact.items[0]?.input.productCode).toBe("123");
+
+    const dropped = await json(request(baseUrl, "/v1/product-selections?exactProductCode=123&decision=rejected")) as {
+      items: unknown[];
+      page: { total: number };
+    };
+    expect(dropped.page.total).toBe(0);
+    expect(dropped.items).toEqual([]);
   });
 });
 

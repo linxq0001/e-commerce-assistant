@@ -1,21 +1,37 @@
-import { DatabaseSync } from "node:sqlite";
+import { openAsyncServiceDatabase, type AsyncServiceDatabase } from "@commerce/service-runtime";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   createForwarder,
   readForwarderDirectory,
   seedForwarderQuote,
-  setPrimaryForwarder,
   updateForwarder,
   type ForwarderRecord,
 } from "../src/forwarders.js";
+import { setPrimaryForwarderAndSelections, updateForwarderAndSelections } from "../src/forwarder-changes.js";
 import {
+  LEGACY_PRESET_65_10_PLAN_NAME,
+  PRESET_65_10_COST_PLUS_MIGRATION_SEED_KEY,
+  PRESET_65_10_DISCOUNT_RATE,
+  PRESET_65_10_GROSS_MARGIN,
+  PRESET_65_10_PLAN_NAME,
+  PRESET_65_10_PLAN_SEED_KEY,
+  PRESET_65_10_PROFIT_RATE,
+  PRESET_65_10_RENAME_SEED_KEY,
+  PRESET_75_10_DISCOUNT_RATE,
+  PRESET_75_10_PLAN_NAME,
+  PRESET_75_10_PLAN_SEED_KEY,
+  PRESET_75_10_PROFIT_RATE,
+  calculateQuoteUsdForProfitRate,
+  calculateQuoteUsdForTargetMargin,
+} from "../src/product-selection-pricing-plans.js";
+import {
+  changeProductSelectionPricingPlans,
   evaluateWithForwarder,
   evaluateProductSelection,
   getProductSelection,
   listProductSelections,
   listSelectedSupplierProductIds,
   migrateProductSelections,
-  recalculateStoredSelections,
   saveSelectedProduct,
   startProductSelectionCollection,
   updateProductSelectionBackupLinks,
@@ -24,19 +40,21 @@ import {
 import type { ProductSelectionEvaluation } from "../src/product-selection.js";
 import type { CollectionServiceClient } from "../src/collection-service-client.js";
 
-const databases: DatabaseSync[] = [];
+const databases: AsyncServiceDatabase[] = [];
 
-afterEach(() => {
-  for (const database of databases.splice(0)) database.close();
+afterEach(async () => {
+  for (const database of databases.splice(0)) await database.close();
 });
 
 describe("product selection service", () => {
-  test("uses category-specific original product discounts", () => {
+  test("uses an 80% original product discount without applying the marketing discount", () => {
     const apparel = evaluateProductSelection(input({ category: "women_apparel" }));
     const shoes = evaluateProductSelection(input({ category: "women_shoes" }));
 
-    expect(apparel.parameters.discountRate).toBe(0.6);
-    expect(apparel.calculations.suggestedListPriceCny).toBe(333.333333);
+    expect(apparel.parameters.discountRate).toBe(0.8);
+    expect(apparel.parameters.effectiveDiscountRate).toBe(1);
+    expect(apparel.parameters.marketingDiscountRate).toBe(0.5);
+    expect(apparel.calculations.suggestedListPriceCny).toBe(250);
     expect(shoes.parameters.discountRate).toBe(0.8);
     expect(shoes.calculations.suggestedListPriceCny).toBe(250);
   });
@@ -49,11 +67,11 @@ describe("product selection service", () => {
       totalCostCny: 120,
       targetRevenueCny: 200,
       targetProductRevenueCny: 200,
-      suggestedListPriceCny: 333.333333,
-      suggestedSalePriceUsd: 49.019608,
-      competitorMargin: 0.432356,
+      suggestedListPriceCny: 250,
+      suggestedSalePriceUsd: 37.878788,
+      competitorMargin: 0.41691,
     });
-    expect(evaluation.parameters).toMatchObject({ discountRate: 0.6, marketingDiscountRate: 0.5 });
+    expect(evaluation.parameters).toMatchObject({ discountRate: 0.8, effectiveDiscountRate: 1, marketingDiscountRate: 0.5 });
     expect(evaluation.recommendation).toEqual({ recommended: true, failedChecks: [] });
 
     const subsidized = evaluateProductSelection(input({ supplierPriceCny: 1, weightKg: 0.05 }));
@@ -70,6 +88,67 @@ describe("product selection service", () => {
       subsidized.calculations.suggestedListPriceCny / subsidized.parameters.exchangeRateCnyPerUsd,
       5,
     );
+    expect(subsidized.calculations.unsubsidizedSuggestedSalePriceUsd).toBeCloseTo(
+      subsidized.calculations.targetRevenueCny
+        / subsidized.parameters.discountRate
+        / subsidized.parameters.effectiveDiscountRate
+        / subsidized.parameters.exchangeRateCnyPerUsd,
+      5,
+    );
+    expect(subsidized.calculations.unsubsidizedSuggestedSalePriceUsd)
+      .toBeGreaterThan(subsidized.calculations.suggestedSalePriceUsd);
+  });
+
+  test("prices a PP size to break even with ordinary freight", () => {
+    const evaluation = evaluateProductSelection(input({ category: "women_shoes" }));
+
+    expect(evaluation.parameters.ppCodeInternationalFreightCnyPerKg).toBe(72);
+    expect(evaluation.calculations).toMatchObject({
+      ppCodeTotalCostCny: 108.6,
+      ppCodeShippingSubsidyCny: 21,
+      ppCodeBreakEvenPriceUsd: 26.55,
+      ppCodeHalfPriceUsd: 18.94,
+      ppCodeHalfPriceRevenueCny: 83.502,
+      ppCodeHalfPriceProfitCny: -25.098,
+      ppCodePriceUsd: 26.55,
+    });
+
+    const ppCodeRevenueCny = evaluation.calculations.ppCodeBreakEvenPriceUsd
+      * evaluation.parameters.exchangeRateCnyPerUsd
+      * evaluation.parameters.marketingDiscountRate
+      + evaluation.calculations.ppCodeShippingSubsidyCny;
+    expect(ppCodeRevenueCny).toBeGreaterThanOrEqual(evaluation.calculations.ppCodeTotalCostCny);
+    expect(ppCodeRevenueCny - evaluation.calculations.ppCodeTotalCostCny).toBeLessThan(0.01 * 6.6 * 0.5);
+  });
+
+  test("calculates the PP break-even price from the ordinary-logistics cost without repeating the original discount", () => {
+    const evaluation = evaluateProductSelection(input({
+      category: "women_shoes",
+      supplierPriceCny: 35,
+      weightKg: 0.5,
+    }));
+
+    expect(evaluation.calculations.suggestedSalePriceUsd).toBe(43.244949);
+    expect(evaluation.calculations.ppCodeTotalCostCny).toBe(118);
+    expect(evaluation.calculations.ppCodeHalfPriceUsd).toBe(21.62);
+    expect(evaluation.calculations.ppCodeBreakEvenPriceUsd).toBe(29.4);
+    expect(evaluation.calculations.ppCodeHalfPriceProfitCny).toBe(-25.654);
+    expect(evaluation.calculations.ppCodePriceUsd).toBe(29.4);
+  });
+
+  test("uses ordinary freight for the PP price shown in the product editor", () => {
+    const evaluation = evaluateProductSelection(input({
+      category: "women_shoes",
+      supplierPriceCny: 69,
+      weightKg: 1.1,
+    }));
+
+    expect(evaluation.calculations.suggestedSalePriceUsd).toBe(74.810606);
+    expect(evaluation.calculations.ppCodeTotalCostCny).toBe(195.2);
+    expect(evaluation.calculations.ppCodeHalfPriceUsd).toBe(37.41);
+    expect(evaluation.calculations.ppCodeHalfPriceProfitCny).toBe(-50.747);
+    expect(evaluation.calculations.ppCodeBreakEvenPriceUsd).toBe(59.16);
+    expect(evaluation.calculations.ppCodePriceUsd).toBe(59.16);
   });
 
   test("only deducts target shipping subsidy below ¥150 target revenue", () => {
@@ -78,10 +157,12 @@ describe("product selection service", () => {
     expect(evaluation.calculations.targetRevenueCny).toBe(160);
     expect(evaluation.calculations.targetShippingSubsidyCny).toBe(0);
     expect(evaluation.calculations.targetProductRevenueCny).toBe(160);
-    expect(evaluation.calculations.suggestedSalePriceUsd).toBeCloseTo(39.215686, 5);
+    expect(evaluation.calculations.suggestedSalePriceUsd).toBeCloseTo(30.30303, 5);
+    expect(evaluation.calculations.unsubsidizedSuggestedSalePriceUsd)
+      .toBeCloseTo(evaluation.calculations.suggestedSalePriceUsd, 5);
   });
 
-  test("allows link-free previews and permits a competitor URL to be added later", () => {
+  test("allows link-free previews and permits a competitor URL to be added later", async () => {
     const preview = evaluateProductSelection(input({
       productCode: "DRAFT-1",
       supplierProductUrl: "",
@@ -93,30 +174,30 @@ describe("product selection service", () => {
       competitorProductUrl: "",
     });
 
-    const database = createDatabase();
-    expect(() => saveSelectedProduct(database, input({
+    const database = await createDatabase();
+    await expect(saveSelectedProduct(database, input({
       productCode: "DRAFT-1",
       supplierProductUrl: "",
       competitorProductUrl: "",
-    }), "links-required", new Date())).toThrow("1688 supplier product URL");
+    }), "links-required", new Date())).rejects.toThrow("1688 supplier product URL");
 
-    const saved = saveSelectedProduct(database, input({ competitorProductUrl: "" }), "competitor-url-later", new Date());
+    const saved = await saveSelectedProduct(database, input({ competitorProductUrl: "" }), "competitor-url-later", new Date());
     expect(saved.item.input.competitorProductUrl).toBe("");
   });
 
   test("preserves explicit product code and searches it literally", async () => {
-    const database = createDatabase();
-    saveSelectedProduct(database, input({ productCode: "STYLE_001" }), "underscore", new Date());
-    saveSelectedProduct(database, input({ productCode: "STYLEA001" }), "letter", new Date());
+    const database = await createDatabase();
+    await saveSelectedProduct(database, input({ productCode: "STYLE_001" }), "underscore", new Date());
+    await saveSelectedProduct(database, input({ productCode: "STYLEA001" }), "letter", new Date());
     expect((await listProductSelections(database, { productCode: "style_" })).items).toHaveLength(1);
     expect((await listProductSelections(database, { productCode: "style_" })).items[0]?.input.productCode).toBe("STYLE_001");
     expect(evaluateProductSelection(input({ productCode: "STYLE-001" })).input.productCode).toBe("STYLE-001");
   });
 
   test("filters selected products by creation date", async () => {
-    const database = createDatabase();
-    saveSelectedProduct(database, input({ productCode: "DATE-1" }), "date-1", new Date("2026-08-27T23:30:00.000Z"));
-    saveSelectedProduct(database, input({ productCode: "DATE-2" }), "date-2", new Date("2026-08-28T01:00:00.000Z"));
+    const database = await createDatabase();
+    await saveSelectedProduct(database, input({ productCode: "DATE-1" }), "date-1", new Date("2026-08-27T23:30:00.000Z"));
+    await saveSelectedProduct(database, input({ productCode: "DATE-2" }), "date-2", new Date("2026-08-28T01:00:00.000Z"));
 
     const page = await listProductSelections(database, { createdDate: "2026-08-28" });
     expect(page.page.total).toBe(1);
@@ -124,45 +205,49 @@ describe("product selection service", () => {
   });
 
   test("keeps a requested page size of 200", async () => {
-    const database = createDatabase();
-    saveSelectedProduct(database, input(), "page-size", new Date());
+    const database = await createDatabase();
+    await saveSelectedProduct(database, input(), "page-size", new Date());
     const page = await listProductSelections(database, { limit: 200 });
     expect(page.page.limit).toBe(200);
   });
 
-  test("lists the supplier product IDs of saved selections once each", () => {
-    const database = createDatabase();
-    expect(listSelectedSupplierProductIds(database)).toEqual([]);
-    saveSelectedProduct(database, input(), "supplier-ids-1", new Date());
-    saveSelectedProduct(database, input({ supplierPriceCny: 41 }), "supplier-ids-2", new Date());
-    saveSelectedProduct(database, input({
+  test("lists the supplier product IDs of saved selections once each", async () => {
+    const database = await createDatabase();
+    expect(await listSelectedSupplierProductIds(database)).toEqual([]);
+    await saveSelectedProduct(database, input(), "supplier-ids-1", new Date());
+    await saveSelectedProduct(database, input({ supplierPriceCny: 41 }), "supplier-ids-2", new Date());
+    await saveSelectedProduct(database, input({
       productCode: "MANUAL-9",
       supplierProductUrl: "https://detail.1688.com/offer/9001.html",
     }), "supplier-ids-3", new Date());
 
-    expect(listSelectedSupplierProductIds(database)).toEqual(["1001", "9001"]);
+    expect(await listSelectedSupplierProductIds(database)).toEqual(["1001", "9001"]);
   });
 
-  test("recalculates stored records with the current pricing formula", () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input(), "recalculate", new Date());
-    database.prepare("UPDATE product_selections SET calculations_json = ? WHERE selection_id = ?")
-      .run(JSON.stringify({ suggestedSalePriceUsd: 21.058824 }), saved.item.selectionId);
+  test("recalculates stored records with the current pricing formula", async () => {
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input(), "recalculate", new Date());
+    await database.execute(
+      "UPDATE product_selections SET calculations_json = $1 WHERE selection_id = $2",
+      [JSON.stringify({ suggestedSalePriceUsd: 21.058824 }), saved.item.selectionId],
+    );
 
-    migrateProductSelections(database);
+    await migrateProductSelections(database);
 
     const calculations = JSON.parse(
-      (database.prepare("SELECT calculations_json AS calculationsJson FROM product_selections WHERE selection_id = ?")
-        .get(saved.item.selectionId) as { calculationsJson: string }).calculationsJson,
+      ((await database.queryOne<{ calculationsJson: string }>(
+        `SELECT calculations_json AS "calculationsJson" FROM product_selections WHERE selection_id = $1`,
+        [saved.item.selectionId],
+      ))!).calculationsJson,
     ) as { suggestedSalePriceUsd: number };
-    expect(calculations.suggestedSalePriceUsd).toBe(49.019608);
+    expect(calculations.suggestedSalePriceUsd).toBe(37.878788);
   });
 
   test("updates marketing pricing without replacing the original evaluation", async () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input(), "editable-cost", new Date("2026-09-07T00:00:00Z"));
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input(), "editable-cost", new Date("2026-09-07T00:00:00Z"));
 
-    const updated = updateSelectedProduct(
+    const updated = await updateSelectedProduct(
       database,
       saved.item.selectionId,
       {
@@ -181,46 +266,58 @@ describe("product selection service", () => {
       competitorProductUrl: "https://us.shein.com/product-p-3003.html",
     });
     expect(updated.calculations).toMatchObject({ internationalFreightCny: 55, totalCostCny: 157 });
-    expect(updated.parameters).toMatchObject({ discountRate: 0.6, marketingDiscountRate: 0.5 });
-    expect(updated.calculations.suggestedSalePriceUsd).toBe(64.133987);
+    expect(updated.parameters).toMatchObject({ discountRate: 0.8, effectiveDiscountRate: 1, marketingDiscountRate: 0.5 });
+    expect(updated.calculations.suggestedSalePriceUsd).toBe(49.558081);
+    expect(updated.calculations.ppCodeBreakEvenPriceUsd).toBe(19.7);
+    expect(updated.calculations.ppCodeHalfPriceUsd).toBe(25);
+    expect(updated.calculations.ppCodeHalfPriceProfitCny).toBe(31.5);
+    expect(updated.calculations.ppCodePriceUsd).toBe(25);
     expect(updated.calculations.targetProductRevenueCny).toBe(261.666667);
     expect(updated.calculations.targetGrossMargin).toBe(0.4);
     expect(updated.marketingPricing).toMatchObject({
       quoteUsd: 50,
       discountRate: 0.9,
-      productRevenueCny: 306,
-      grossProfitCny: 149,
+      productRevenueCny: 297,
+      shippingSubsidyCny: 0,
+      grossProfitCny: 140,
+      grossMargin: 0.89172,
     });
     expect(updated.recommendation.failedChecks).toEqual([]);
     expect(updated.updatedAt).toBe("2026-09-07T01:00:00.000Z");
-    migrateProductSelections(database);
-    const persisted = JSON.parse((database.prepare(
-      "SELECT calculations_json AS calculationsJson FROM product_selections WHERE selection_id = ?",
-    ).get(saved.item.selectionId) as { calculationsJson: string }).calculationsJson) as ProductSelectionEvaluation["calculations"];
-    expect(persisted.suggestedSalePriceUsd).toBe(64.133987);
+    await migrateProductSelections(database);
+    const persisted = JSON.parse(((await database.queryOne<{ calculationsJson: string }>(
+      `SELECT calculations_json AS "calculationsJson" FROM product_selections WHERE selection_id = $1`,
+      [saved.item.selectionId],
+    ))!).calculationsJson) as ProductSelectionEvaluation["calculations"];
+    expect(persisted.suggestedSalePriceUsd).toBe(49.558081);
     expect(persisted.targetProductRevenueCny).toBe(261.666667);
     await expect(getProductSelection(database, saved.item.selectionId)).resolves.toMatchObject({
       input: { competitorProductUrl: "https://us.shein.com/product-p-3003.html" },
-      calculations: { targetGrossMargin: 0.4 },
-      marketingPricing: { quoteUsd: 50, discountRate: 0.9, grossProfitCny: 149 },
+      calculations: {
+        targetGrossMargin: 0.4,
+        ppCodeBreakEvenPriceUsd: 19.7,
+        ppCodeHalfPriceUsd: 25,
+        ppCodePriceUsd: 25,
+      },
+      marketingPricing: { quoteUsd: 50, discountRate: 0.9, grossProfitCny: 140 },
     });
-    expect(updateSelectedProduct(
+    expect((await updateSelectedProduct(
       database,
       saved.item.selectionId,
       { supplierPriceCny: 55, weightKg: 0.5, suggestedSalePriceUsd: 50, marketingDiscountRate: 0.9 },
       new Date("2026-09-07T02:00:00Z"),
-    ).input.competitorProductUrl).toBe("https://us.shein.com/product-p-3003.html");
-    expect(() => updateSelectedProduct(
+    )).input.competitorProductUrl).toBe("https://us.shein.com/product-p-3003.html");
+    await expect(updateSelectedProduct(
       database,
       saved.item.selectionId,
       { supplierPriceCny: 0, weightKg: 0.5, suggestedSalePriceUsd: 50, marketingDiscountRate: 0.9 },
       new Date(),
-    )).toThrow("positive supplier price");
+    )).rejects.toThrow("positive supplier price");
   });
 
   test("creates one collection batch per selected product through the adapter", async () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input(), "selection-1", new Date("2026-08-27T12:00:00Z"));
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input(), "selection-1", new Date("2026-08-27T12:00:00Z"));
     let createCalls = 0;
     const client: CollectionServiceClient = {
       async createBatch() {
@@ -239,8 +336,8 @@ describe("product selection service", () => {
   });
 
   test("restarts collection when the prior task ended without a shared product", async () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input(), "selection-retry", new Date("2026-08-27T12:00:00Z"));
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input(), "selection-retry", new Date("2026-08-27T12:00:00Z"));
     let createCalls = 0;
     const client: CollectionServiceClient = {
       async createBatch() { return { batchId: `batch-${++createCalls}` }; },
@@ -263,16 +360,16 @@ describe("product selection service", () => {
 
     expect(evaluation.input.shippingCostCny).toBe(8);
     expect(evaluation.calculations.totalCostCny).toBe(128);
-    expect(evaluation.calculations.competitorMargin).toBeCloseTo((28 * 6.8 + 21 - 128) / (28 * 6.8 + 21), 5);
+    expect(evaluation.calculations.competitorMargin).toBeCloseTo((28 * 6.6 + 21 - 128) / (28 * 6.6 + 21), 5);
   });
 
-  test("persists the shipping cost and keeps it when the cost editor omits it", () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input({ shippingCostCny: 6 }), "shipping-cost", new Date());
+  test("persists the shipping cost and keeps it when the cost editor omits it", async () => {
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input({ shippingCostCny: 6 }), "shipping-cost", new Date());
     expect(saved.item.input.shippingCostCny).toBe(6);
     expect(saved.item.calculations.totalCostCny).toBe(126);
 
-    const kept = updateSelectedProduct(database, saved.item.selectionId, {
+    const kept = await updateSelectedProduct(database, saved.item.selectionId, {
       supplierPriceCny: 45,
       weightKg: 0.3,
       suggestedSalePriceUsd: 50,
@@ -281,7 +378,7 @@ describe("product selection service", () => {
     expect(kept.input.shippingCostCny).toBe(6);
     expect(kept.calculations.totalCostCny).toBe(131);
 
-    const changed = updateSelectedProduct(database, saved.item.selectionId, {
+    const changed = await updateSelectedProduct(database, saved.item.selectionId, {
       supplierPriceCny: 45,
       shippingCostCny: 1.5,
       weightKg: 0.3,
@@ -293,23 +390,23 @@ describe("product selection service", () => {
   });
 
   test("backfills the shipping cost column for selections saved before it existed", async () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input({ shippingCostCny: 6 }), "shipping-backfill", new Date());
-    database.exec("ALTER TABLE product_selections DROP COLUMN shipping_cost_cny");
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input({ shippingCostCny: 6 }), "shipping-backfill", new Date());
+    await database.exec("ALTER TABLE product_selections DROP COLUMN shipping_cost_cny");
 
-    migrateProductSelections(database);
+    await migrateProductSelections(database);
 
     const stored = await getProductSelection(database, saved.item.selectionId);
     expect(stored?.input.shippingCostCny).toBe(0);
     expect(stored?.calculations.totalCostCny).toBe(120);
   });
 
-  test("stores normalized backup 1688 supplier links and drops the primary link", () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input(), "backup-links", new Date());
+  test("stores normalized backup 1688 supplier links and drops the primary link", async () => {
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input(), "backup-links", new Date());
     expect(saved.item.backupSupplierProductUrls).toEqual([]);
 
-    const updated = updateProductSelectionBackupLinks(database, saved.item.selectionId, {
+    const updated = await updateProductSelectionBackupLinks(database, saved.item.selectionId, {
       backupSupplierProductUrls: [
         "https://detail.1688.com/offer/2002.html?spm=a1",
         "https://m.1688.com/offer/2003.html",
@@ -323,38 +420,38 @@ describe("product selection service", () => {
       "https://detail.1688.com/offer/2003.html",
     ]);
     expect(updated.input.supplierProductUrl).toBe("https://detail.1688.com/offer/1001.html");
-    expect(updateProductSelectionBackupLinks(database, saved.item.selectionId, {
+    expect((await updateProductSelectionBackupLinks(database, saved.item.selectionId, {
       backupSupplierProductUrls: [],
-    }, new Date()).backupSupplierProductUrls).toEqual([]);
+    }, new Date())).backupSupplierProductUrls).toEqual([]);
   });
 
-  test("rejects backup links that are not 1688 product URLs", () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input(), "backup-links-invalid", new Date());
+  test("rejects backup links that are not 1688 product URLs", async () => {
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input(), "backup-links-invalid", new Date());
 
-    expect(() => updateProductSelectionBackupLinks(database, saved.item.selectionId, {
+    await expect(updateProductSelectionBackupLinks(database, saved.item.selectionId, {
       backupSupplierProductUrls: ["https://us.shein.com/example-p-2002.html"],
-    }, new Date())).toThrow("1688 product detail URL");
-    expect(() => updateProductSelectionBackupLinks(database, saved.item.selectionId, {
+    }, new Date())).rejects.toThrow("1688 product detail URL");
+    await expect(updateProductSelectionBackupLinks(database, saved.item.selectionId, {
       backupSupplierProductUrls: "https://detail.1688.com/offer/2002.html",
-    }, new Date())).toThrow("backup supplier links as a list");
-    expect(() => updateProductSelectionBackupLinks(database, "missing-selection", {
+    }, new Date())).rejects.toThrow("backup supplier links as a list");
+    await expect(updateProductSelectionBackupLinks(database, "missing-selection", {
       backupSupplierProductUrls: [],
-    }, new Date())).toThrow("does not exist");
-    expect(() => updateProductSelectionBackupLinks(database, saved.item.selectionId, {
+    }, new Date())).rejects.toThrow("does not exist");
+    await expect(updateProductSelectionBackupLinks(database, saved.item.selectionId, {
       backupSupplierProductUrls: Array.from({ length: 11 }, (_value, index) => `https://detail.1688.com/offer/30${index}.html`),
-    }, new Date())).toThrow("at most 10 backup supplier links");
+    }, new Date())).rejects.toThrow("at most 10 backup supplier links");
   });
 
   test("backfills the backup link column for selections saved before it existed", async () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input(), "backup-links-backfill", new Date());
-    updateProductSelectionBackupLinks(database, saved.item.selectionId, {
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input(), "backup-links-backfill", new Date());
+    await updateProductSelectionBackupLinks(database, saved.item.selectionId, {
       backupSupplierProductUrls: ["https://detail.1688.com/offer/2002.html"],
     }, new Date());
-    database.exec("ALTER TABLE product_selections DROP COLUMN backup_supplier_product_urls_json");
+    await database.exec("ALTER TABLE product_selections DROP COLUMN backup_supplier_product_urls_json");
 
-    migrateProductSelections(database);
+    await migrateProductSelections(database);
 
     const stored = await getProductSelection(database, saved.item.selectionId);
     expect(stored?.backupSupplierProductUrls).toEqual([]);
@@ -377,17 +474,17 @@ describe("product selection service", () => {
     }));
 
     expect(evaluation.calculations.totalCostCny).toBe(186);
-    expect(evaluation.calculations.suggestedSalePriceUsd).toBe(56.985294);
-    expect(evaluation.calculations.competitorMargin).toBe(0.195502);
+    expect(evaluation.calculations.suggestedSalePriceUsd).toBe(58.712121);
+    expect(evaluation.calculations.competitorMargin).toBe(0.171123);
     expect(evaluation.recommendation).toEqual({
       recommended: false,
       failedChecks: ["purchase_price", "competitor_margin"],
     });
   });
 
-  test("bootstraps the default forwarder on an empty database", () => {
-    const database = createDatabase();
-    const directory = readForwarderDirectory(database);
+  test("bootstraps the default forwarder on an empty database", async () => {
+    const database = await createDatabase();
+    const directory = await readForwarderDirectory(database);
 
     expect(directory.items).toHaveLength(1);
     expect(directory.items[0]).toMatchObject({
@@ -400,8 +497,8 @@ describe("product selection service", () => {
   });
 
   test("keeps stored numbers after the upgrade that introduced forwarders", async () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input({
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input({
       category: "women_shoes",
       supplierPriceCny: 51,
       weightKg: 0.8,
@@ -410,11 +507,12 @@ describe("product selection service", () => {
     const before = await getProductSelection(database, saved.item.selectionId);
 
     // 退回升级前的形态：没有货代表，选品记录也不带货代。
-    database.exec("ALTER TABLE product_selections DROP COLUMN forwarder_id");
-    database.exec("DROP TABLE selection_settings");
-    database.exec("DROP TABLE forwarders");
+    await database.exec("DROP TABLE product_selection_forwarder_settings CASCADE");
+    await database.exec("ALTER TABLE product_selections DROP COLUMN forwarder_id");
+    await database.exec("DROP TABLE selection_settings CASCADE");
+    await database.exec("DROP TABLE forwarders CASCADE");
 
-    migrateProductSelections(database, new Date("2026-09-21T00:00:00.000Z"));
+    await migrateProductSelections(database, new Date("2026-09-21T00:00:00.000Z"));
 
     const after = await getProductSelection(database, saved.item.selectionId);
     expect(after?.forwarderId).toBeNull();
@@ -423,9 +521,9 @@ describe("product selection service", () => {
     expect(after?.recommendation).toEqual(before?.recommendation);
   });
 
-  test("validates forwarder names and quotes", () => {
-    const database = createDatabase();
-    const created = createForwarder(database, {
+  test("validates forwarder names and quotes", async () => {
+    const database = await createDatabase();
+    const created = await createForwarder(database, {
       name: " 林小姐 ",
       internationalFreightCnyPerKg: 118,
       packingFeeCny: 5,
@@ -434,56 +532,134 @@ describe("product selection service", () => {
     }, new Date("2026-09-21T00:00:00.000Z"));
     expect(created).toMatchObject({ name: "林小姐", operationFeeCny: 2, enabled: true, isPrimary: false });
 
-    expect(() => createForwarder(database, {
+    await expect(createForwarder(database, {
       name: "林小姐",
       internationalFreightCnyPerKg: 100,
       packingFeeCny: 0,
       operationFeeCny: 0,
       lastMileFeeCny: 0,
-    }, new Date())).toThrow("already exists");
-    expect(() => createForwarder(database, {
+    }, new Date())).rejects.toThrow("already exists");
+    await expect(createForwarder(database, {
       name: " ",
       internationalFreightCnyPerKg: 100,
       packingFeeCny: 0,
       operationFeeCny: 0,
       lastMileFeeCny: 0,
-    }, new Date())).toThrow("forwarder name");
-    expect(() => createForwarder(database, {
+    }, new Date())).rejects.toThrow("forwarder name");
+    await expect(createForwarder(database, {
       name: "零运费",
       internationalFreightCnyPerKg: 0,
       packingFeeCny: 0,
       operationFeeCny: 0,
       lastMileFeeCny: 0,
-    }, new Date())).toThrow("positive international freight per kilogram");
-    expect(() => createForwarder(database, {
+    }, new Date())).rejects.toThrow("positive international freight per kilogram");
+    await expect(createForwarder(database, {
       name: "负操作费",
       internationalFreightCnyPerKg: 100,
       packingFeeCny: 0,
       operationFeeCny: -1,
       lastMileFeeCny: 0,
-    }, new Date())).toThrow("non-negative operation fee");
+    }, new Date())).rejects.toThrow("non-negative operation fee");
   });
 
   test("recalculates stored selections when a forwarder quote changes", async () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input(), "forwarder-recalc", new Date());
-    const directory = readForwarderDirectory(database);
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input(), "forwarder-recalc", new Date());
+    const directory = await readForwarderDirectory(database);
     const primary = directory.items[0]!;
     expect(saved.item.forwarderId).toBeNull();
     expect(saved.item.calculations.totalCostCny).toBe(120);
 
-    updateForwarder(database, primary.forwarderId, { internationalFreightCnyPerKg: 105 }, new Date());
-    recalculateStoredSelections(database);
+    await updateForwarderAndSelections(database, primary.forwarderId, { internationalFreightCnyPerKg: 105 }, new Date());
 
     const recalculated = await getProductSelection(database, saved.item.selectionId);
     expect(recalculated?.calculations.totalCostCny).toBe(118.5);
     expect(recalculated?.parameters.internationalFreightCnyPerKg).toBe(105);
   });
 
+  test("keeps separate product settings for every forwarder", async () => {
+    const database = await createDatabase();
+    const primary = (await readForwarderDirectory(database)).items[0]!;
+    const saved = await saveSelectedProduct(database, input(), "forwarder-settings", new Date());
+    await updateSelectedProduct(database, saved.item.selectionId, {
+      supplierPriceCny: 36,
+      shippingCostCny: 0,
+      weightKg: 0.444,
+      suggestedSalePriceUsd: 26.65,
+      marketingDiscountRate: 0.7,
+      forwarderId: null,
+    }, new Date("2026-09-21T01:00:00.000Z"));
+    const huanyu = await createForwarder(database, {
+      name: "寰宇",
+      internationalFreightCnyPerKg: 118,
+      packingFeeCny: 2,
+      operationFeeCny: 5,
+      lastMileFeeCny: 42,
+    }, new Date("2026-09-21T02:00:00.000Z"));
+    await updateSelectedProduct(database, saved.item.selectionId, {
+      supplierPriceCny: 40,
+      shippingCostCny: 3,
+      weightKg: 0.5,
+      suggestedSalePriceUsd: 30,
+      marketingDiscountRate: 0.6,
+      forwarderId: huanyu.forwarderId,
+    }, new Date("2026-09-21T03:00:00.000Z"));
+
+    const stored = await getProductSelection(database, saved.item.selectionId) as unknown as {
+      forwarderSettings: Array<{
+        forwarderId: string;
+        supplierPriceCny: number;
+        shippingCostCny: number;
+        weightKg: number;
+        quoteUsd: number;
+        marketingDiscountRate: number;
+      }>;
+    };
+    expect(stored.forwarderSettings).toEqual([
+      {
+        forwarderId: primary.forwarderId,
+        supplierPriceCny: 36,
+        shippingCostCny: 0,
+        weightKg: 0.444,
+        quoteUsd: 26.65,
+        marketingDiscountRate: 0.7,
+      },
+      {
+        forwarderId: huanyu.forwarderId,
+        supplierPriceCny: 40,
+        shippingCostCny: 3,
+        weightKg: 0.5,
+        quoteUsd: 30,
+        marketingDiscountRate: 0.6,
+      },
+    ]);
+
+    await updateForwarderAndSelections(database, huanyu.forwarderId, { internationalFreightCnyPerKg: 105 }, new Date());
+    const repriced = await getProductSelection(database, saved.item.selectionId) as unknown as {
+      calculations: { totalCostCny: number };
+      forwarderSettings: typeof stored.forwarderSettings;
+    };
+    expect(repriced.calculations.totalCostCny).toBe(144.5);
+    expect(repriced.forwarderSettings).toEqual(stored.forwarderSettings);
+  });
+
+  test("rolls back a forwarder quote when stored selections cannot be recalculated", async () => {
+    const database = await createDatabase();
+    const primary = (await readForwarderDirectory(database)).items[0]!;
+    await database.exec("DROP TABLE product_selections CASCADE;");
+
+    await expect(updateForwarderAndSelections(
+      database, primary.forwarderId, { internationalFreightCnyPerKg: 105 }, new Date(),
+    )).rejects.toThrow();
+
+    expect((await readForwarderDirectory(database)).items[0]?.internationalFreightCnyPerKg)
+      .toBe(primary.internationalFreightCnyPerKg);
+  });
+
   test("compares every enabled forwarder and marks the primary and effective rows", async () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input(), "forwarder-compare", new Date());
-    const added = createForwarder(database, {
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input(), "forwarder-compare", new Date());
+    const added = await createForwarder(database, {
       name: "林小姐",
       internationalFreightCnyPerKg: 118,
       packingFeeCny: 5,
@@ -509,7 +685,7 @@ describe("product selection service", () => {
       totalCostCny: 127.4,
     });
 
-    const reassigned = updateSelectedProduct(database, saved.item.selectionId, {
+    const reassigned = await updateSelectedProduct(database, saved.item.selectionId, {
       supplierPriceCny: 40,
       weightKg: 0.3,
       suggestedSalePriceUsd: 50,
@@ -521,7 +697,7 @@ describe("product selection service", () => {
     expect(reassigned.calculations.totalCostCny).toBe(127.4);
     expect(reassigned.forwarderComparison?.map((entry) => entry.isEffective)).toEqual([false, true]);
 
-    const following = updateSelectedProduct(database, saved.item.selectionId, {
+    const following = await updateSelectedProduct(database, saved.item.selectionId, {
       supplierPriceCny: 40,
       weightKg: 0.3,
       suggestedSalePriceUsd: 50,
@@ -533,56 +709,480 @@ describe("product selection service", () => {
     expect(following.calculations.totalCostCny).toBe(120);
   });
 
-  test("rejects an unknown or disabled forwarder when a record picks one", () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input(), "forwarder-validation", new Date());
-    const added = createForwarder(database, {
+  test("rejects an unknown or disabled forwarder when a record picks one", async () => {
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input(), "forwarder-validation", new Date());
+    const added = await createForwarder(database, {
       name: "林小姐",
       internationalFreightCnyPerKg: 118,
       packingFeeCny: 5,
       operationFeeCny: 2,
       lastMileFeeCny: 45,
     }, new Date("2026-09-21T01:00:00.000Z"));
-    updateForwarder(database, added.forwarderId, { enabled: false }, new Date());
+    await updateForwarder(database, added.forwarderId, { enabled: false }, new Date());
     const changes = { supplierPriceCny: 40, weightKg: 0.3, suggestedSalePriceUsd: 50, marketingDiscountRate: 0.9 };
 
-    expect(() => updateSelectedProduct(database, saved.item.selectionId, {
+    await expect(updateSelectedProduct(database, saved.item.selectionId, {
       ...changes,
       forwarderId: "missing-forwarder",
-    }, new Date())).toThrow("Choose an enabled forwarder");
-    expect(() => updateSelectedProduct(database, saved.item.selectionId, {
+    }, new Date())).rejects.toThrow("Choose an enabled forwarder");
+    await expect(updateSelectedProduct(database, saved.item.selectionId, {
       ...changes,
       forwarderId: added.forwarderId,
-    }, new Date())).toThrow("Choose an enabled forwarder");
+    }, new Date())).rejects.toThrow("Choose an enabled forwarder");
   });
 
   test("keeps a disabled forwarder's saved records calculable but out of the comparison", async () => {
-    const database = createDatabase();
-    const added = createForwarder(database, {
+    const database = await createDatabase();
+    const added = await createForwarder(database, {
       name: "林小姐",
       internationalFreightCnyPerKg: 118,
       packingFeeCny: 5,
       operationFeeCny: 2,
       lastMileFeeCny: 45,
     }, new Date("2026-09-21T01:00:00.000Z"));
-    const saved = saveSelectedProduct(database, { ...input(), forwarderId: added.forwarderId }, "disabled-forwarder", new Date());
+    const saved = await saveSelectedProduct(database, { ...input(), forwarderId: added.forwarderId }, "disabled-forwarder", new Date());
     expect(saved.item.calculations.totalCostCny).toBe(127.4);
 
-    updateForwarder(database, added.forwarderId, { enabled: false }, new Date());
-    recalculateStoredSelections(database);
+    await updateForwarderAndSelections(database, added.forwarderId, { enabled: false }, new Date());
 
     const stored = (await listProductSelections(database, {})).items[0]!;
     expect(stored.forwarder).toEqual({ forwarderId: added.forwarderId, name: "林小姐", isPrimary: false });
     expect(stored.calculations.totalCostCny).toBe(127.4);
     expect(stored.forwarderComparison?.map((entry) => entry.name)).toEqual(["默认货代"]);
-    expect(() => updateForwarder(database, readForwarderDirectory(database).items[0]!.forwarderId, { enabled: false }, new Date()))
-      .toThrow("primary forwarder cannot be disabled");
+    const primaryId = (await readForwarderDirectory(database)).items[0]!.forwarderId;
+    await expect(updateForwarder(database, primaryId, { enabled: false }, new Date()))
+      .rejects.toThrow("primary forwarder cannot be disabled");
+  });
+
+  test("keeps forwarder plans independent and uses the new primary's current pricing", async () => {
+    const database = await createDatabase();
+    const now = new Date();
+    const { item } = await saveSelectedProduct(database, input(), "pricing-forwarders", now);
+    const { selectionId } = item;
+    const primaryId = item.forwarder.forwarderId;
+    const other = await createForwarder(database, {
+      name: "另一个货代",
+      internationalFreightCnyPerKg: 118,
+      packingFeeCny: 5,
+      operationFeeCny: 2,
+      lastMileFeeCny: 45,
+    }, now);
+
+    await expect(changeProductSelectionPricingPlans(database, selectionId, other.forwarderId, {
+      action: "create", name: "活动", quoteUsd: 71, discountRate: 0.65,
+    }, now)).rejects.toThrow("请先保存该货代的商品调整");
+
+    const otherSaved = await updateSelectedProduct(database, selectionId, {
+      supplierPriceCny: 52, weightKg: 0.5, forwarderId: other.forwarderId,
+      suggestedSalePriceUsd: 65, marketingDiscountRate: 0.7,
+    }, now);
+    expect(otherSaved.marketingPricing).toMatchObject({ quoteUsd: 65, discountRate: 0.7 });
+    const original = await updateSelectedProduct(database, selectionId, {
+      supplierPriceCny: 40, weightKg: 0.3, forwarderId: null,
+    }, now);
+
+    const offer = await changeProductSelectionPricingPlans(database, selectionId, other.forwarderId, {
+      action: "create", name: "活动", quoteUsd: 71, discountRate: 0.65,
+    }, now);
+    const active = await changeProductSelectionPricingPlans(database, selectionId, other.forwarderId, {
+      action: "activate", planId: offer.planId,
+    }, now);
+    expect(active.item.marketingPricing).toEqual(original.marketingPricing);
+    expect(active.item.forwarder.forwarderId).toBe(primaryId);
+
+    await setPrimaryForwarderAndSelections(database, other.forwarderId, now);
+    const withNewPrimary = await getProductSelection(database, selectionId);
+    expect(withNewPrimary?.input.supplierPriceCny).toBe(52);
+    expect(withNewPrimary?.marketingPricing).toMatchObject({ quoteUsd: 71, discountRate: 0.65 });
+    const withNewCosts = await updateSelectedProduct(database, selectionId, {
+      supplierPriceCny: 54, weightKg: 0.5, forwarderId: null,
+    }, now);
+    expect(withNewCosts.marketingPricing).toMatchObject({ quoteUsd: 71, discountRate: 0.65 });
+    expect(withNewCosts.marketingPricing?.grossProfitCny).toBeCloseTo(withNewPrimary!.marketingPricing!.grossProfitCny - 2);
+    expect(withNewCosts.calculations.ppCodeTotalCostCny).toBeCloseTo(withNewPrimary!.calculations.ppCodeTotalCostCny + 2);
+    expect(withNewCosts.pricingPlans).toEqual(withNewPrimary?.pricingPlans);
+
+    await setPrimaryForwarderAndSelections(database, primaryId, now);
+    expect((await getProductSelection(database, selectionId))?.marketingPricing).toEqual(original.marketingPricing);
+  });
+
+  test("migrates the legacy forwarder quote only once", async () => {
+    const database = await createDatabase();
+    const now = new Date();
+    const { item } = await saveSelectedProduct(database, input(), "pricing-migration", now);
+    await updateSelectedProduct(database, item.selectionId, {
+      supplierPriceCny: 40, weightKg: 0.3, suggestedSalePriceUsd: 49.44, marketingDiscountRate: 0.65,
+    }, now);
+    await database.exec("DROP TABLE product_selection_pricing_plan_seeds; DROP TABLE product_selection_pricing_plans;");
+    await migrateProductSelections(database, now);
+
+    const migrated = await getProductSelection(database, item.selectionId);
+    const expectedPresetQuote = calculateQuoteUsdForProfitRate(
+      item.calculations.totalCostCny,
+      item.parameters.exchangeRateCnyPerUsd,
+      PRESET_65_10_DISCOUNT_RATE,
+      PRESET_65_10_PROFIT_RATE,
+    );
+    expect(calculateQuoteUsdForTargetMargin(
+      item.calculations.totalCostCny,
+      item.parameters,
+      PRESET_65_10_DISCOUNT_RATE,
+      PRESET_65_10_GROSS_MARGIN,
+    )).toBe(expectedPresetQuote);
+    const expectedPreset75Quote = calculateQuoteUsdForProfitRate(
+      item.calculations.totalCostCny,
+      item.parameters.exchangeRateCnyPerUsd,
+      PRESET_75_10_DISCOUNT_RATE,
+      PRESET_75_10_PROFIT_RATE,
+    );
+    expect(migrated?.pricingPlans).toEqual([
+      {
+        planId: expect.any(String),
+        name: "默认方案",
+        forwarderId: item.forwarder.forwarderId,
+        quoteUsd: 49.44,
+        discountRate: 0.65,
+        isCurrent: true,
+      },
+      {
+        planId: expect.any(String),
+        name: PRESET_65_10_PLAN_NAME,
+        forwarderId: item.forwarder.forwarderId,
+        quoteUsd: expectedPresetQuote,
+        discountRate: PRESET_65_10_DISCOUNT_RATE,
+        isCurrent: false,
+      },
+      {
+        planId: expect.any(String),
+        name: PRESET_75_10_PLAN_NAME,
+        forwarderId: item.forwarder.forwarderId,
+        quoteUsd: expectedPreset75Quote,
+        discountRate: PRESET_75_10_DISCOUNT_RATE,
+        isCurrent: false,
+      },
+    ]);
+    expect(migrated?.marketingPricing).toMatchObject({ quoteUsd: 49.44, discountRate: 0.65 });
+
+    await migrateProductSelections(database, now);
+    expect((await getProductSelection(database, item.selectionId))?.pricingPlans).toEqual(migrated?.pricingPlans);
+  });
+
+  test("creates preset 65% 折扣 · 10% 毛利 plan for subsidized and unsubsidized products and additional forwarders", async () => {
+    const database = await createDatabase();
+    const now = new Date();
+    const { item: subsidized } = await saveSelectedProduct(database, input({ supplierPriceCny: 40, weightKg: 0.3 }), "preset-sub", now);
+    const { item: unsubsidized } = await saveSelectedProduct(
+      database,
+      input({ supplierProductUrl: "https://detail.1688.com/offer/1002.html", supplierPriceCny: 90, weightKg: 0.3 }),
+      "preset-unsub",
+      now,
+    );
+
+    const subsidizedPreset = subsidized.pricingPlans.find((plan) => plan.name === PRESET_65_10_PLAN_NAME);
+    expect(subsidizedPreset).toMatchObject({
+      name: PRESET_65_10_PLAN_NAME,
+      forwarderId: subsidized.forwarder.forwarderId,
+      quoteUsd: 30.77,
+      discountRate: 0.65,
+      isCurrent: false,
+    });
+    expect(subsidized.pricingPlans.find((plan) => plan.name === PRESET_75_10_PLAN_NAME)).toMatchObject({
+      name: PRESET_75_10_PLAN_NAME,
+      forwarderId: subsidized.forwarder.forwarderId,
+      quoteUsd: 26.67,
+      discountRate: 0.75,
+      isCurrent: false,
+    });
+    expect(subsidized.pricingPlans.find((plan) => plan.isCurrent)).toMatchObject({
+      name: "默认方案",
+      quoteUsd: 40,
+      discountRate: 0.5,
+    });
+
+    const unsubsidizedPreset = unsubsidized.pricingPlans.find((plan) => plan.name === PRESET_65_10_PLAN_NAME);
+    expect(unsubsidizedPreset).toMatchObject({
+      name: PRESET_65_10_PLAN_NAME,
+      forwarderId: unsubsidized.forwarder.forwarderId,
+      quoteUsd: 43.59,
+      discountRate: 0.65,
+      isCurrent: false,
+    });
+    expect(unsubsidized.pricingPlans.find((plan) => plan.name === PRESET_75_10_PLAN_NAME)).toMatchObject({
+      name: PRESET_75_10_PLAN_NAME,
+      forwarderId: unsubsidized.forwarder.forwarderId,
+      quoteUsd: 37.78,
+      discountRate: 0.75,
+      isCurrent: false,
+    });
+
+    const other = await createForwarder(database, {
+      name: "另一货代",
+      internationalFreightCnyPerKg: 120,
+      packingFeeCny: 6,
+      operationFeeCny: 2,
+      lastMileFeeCny: 48,
+    }, now);
+    const withOther = await updateSelectedProduct(database, subsidized.selectionId, {
+      supplierPriceCny: 40,
+      weightKg: 0.3,
+      forwarderId: other.forwarderId,
+    }, now);
+    const otherPreset = withOther.pricingPlans.find(
+      (plan) => plan.forwarderId === other.forwarderId && plan.name === PRESET_65_10_PLAN_NAME,
+    );
+    expect(otherPreset).toMatchObject({
+      name: PRESET_65_10_PLAN_NAME,
+      forwarderId: other.forwarderId,
+      quoteUsd: calculateQuoteUsdForProfitRate(
+        withOther.calculations.totalCostCny,
+        withOther.parameters.exchangeRateCnyPerUsd,
+        PRESET_65_10_DISCOUNT_RATE,
+        PRESET_65_10_PROFIT_RATE,
+      ),
+      discountRate: 0.65,
+      isCurrent: false,
+    });
+    expect(withOther.pricingPlans.find(
+      (plan) => plan.forwarderId === other.forwarderId && plan.name === PRESET_75_10_PLAN_NAME,
+    )).toMatchObject({
+      name: PRESET_75_10_PLAN_NAME,
+      forwarderId: other.forwarderId,
+      quoteUsd: calculateQuoteUsdForProfitRate(
+        withOther.calculations.totalCostCny,
+        withOther.parameters.exchangeRateCnyPerUsd,
+        PRESET_75_10_DISCOUNT_RATE,
+        PRESET_75_10_PROFIT_RATE,
+      ),
+      discountRate: 0.75,
+      isCurrent: false,
+    });
+  });
+
+  test("backfills 65% 折扣 · 10% 毛利 once for existing selections without recreating user-deleted or existing same-name plans", async () => {
+    const database = await createDatabase();
+    const now = new Date();
+    const { item } = await saveSelectedProduct(database, input(), "preset-backfill", now);
+    const existingPreset = item.pricingPlans.find((plan) => plan.name === PRESET_65_10_PLAN_NAME)!;
+
+    // Simulate an existing DB before the preset existed: only "默认方案" and no seed row.
+    await database.execute("DELETE FROM product_selection_pricing_plans WHERE plan_id = $1", [existingPreset.planId]);
+    await database.execute("DELETE FROM product_selection_pricing_plan_seeds WHERE selection_id = $1", [item.selectionId]);
+
+    await migrateProductSelections(database, now);
+    const backfilled = await getProductSelection(database, item.selectionId);
+    const recreated = backfilled?.pricingPlans.find((plan) => plan.name === PRESET_65_10_PLAN_NAME);
+    expect(recreated).toMatchObject({
+      name: PRESET_65_10_PLAN_NAME,
+      quoteUsd: existingPreset.quoteUsd,
+      discountRate: 0.65,
+      isCurrent: false,
+    });
+
+    // User deletes the preset plan; subsequent migrations must not recreate it.
+    await changeProductSelectionPricingPlans(database, item.selectionId, item.forwarder.forwarderId, {
+      action: "delete",
+      planId: recreated!.planId,
+    }, now);
+    await migrateProductSelections(database, now);
+    const afterDelete = await getProductSelection(database, item.selectionId);
+    expect(afterDelete?.pricingPlans.some((plan) => plan.name === PRESET_65_10_PLAN_NAME)).toBe(false);
+
+    // If a user already created a same-name plan before backfill, preserve it without error.
+    await database.execute("DELETE FROM product_selection_pricing_plan_seeds WHERE selection_id = $1", [item.selectionId]);
+    await changeProductSelectionPricingPlans(database, item.selectionId, item.forwarder.forwarderId, {
+      action: "create",
+      name: PRESET_65_10_PLAN_NAME,
+      quoteUsd: 33.33,
+      discountRate: 0.65,
+    }, now);
+    await migrateProductSelections(database, now);
+    const preserved = await getProductSelection(database, item.selectionId);
+    expect(preserved?.pricingPlans.filter((plan) => plan.name === PRESET_65_10_PLAN_NAME)).toEqual([
+      expect.objectContaining({ name: PRESET_65_10_PLAN_NAME, quoteUsd: 33.33, discountRate: 0.65, isCurrent: false }),
+    ]);
+  });
+
+  test("migrates legacy 65% 10利润 plans once to 65% 折扣 · 10% 毛利 at cost-plus 10% without subsidy and keeps subsequent user edits", async () => {
+    const database = await createDatabase();
+    const now = new Date("2026-10-01T00:00:00.000Z");
+    const { item } = await saveSelectedProduct(database, input({ supplierPriceCny: 40, weightKg: 0.3 }), "cost-plus-migrate", now);
+    const presetPlan = item.pricingPlans.find((plan) => plan.name === PRESET_65_10_PLAN_NAME)!;
+    const customPlan = await changeProductSelectionPricingPlans(database, item.selectionId, item.forwarder.forwarderId, {
+      action: "create",
+      name: "自定义方案",
+      quoteUsd: 35,
+      discountRate: 0.5,
+    }, now);
+
+    // Simulate an older DB where "65% 10利润" was active with the old subsidized quote and only the old seed key existed.
+    await changeProductSelectionPricingPlans(database, item.selectionId, item.forwarder.forwarderId, {
+      action: "update",
+      planId: presetPlan.planId,
+      name: LEGACY_PRESET_65_10_PLAN_NAME,
+      quoteUsd: 26.18,
+      discountRate: 0.65,
+    }, now);
+    await changeProductSelectionPricingPlans(database, item.selectionId, item.forwarder.forwarderId, {
+      action: "activate",
+      planId: presetPlan.planId,
+    }, now);
+    await database.execute(
+      "DELETE FROM product_selection_pricing_plan_seeds WHERE selection_id = $1 AND seed_key IN ($2, $3)",
+      [item.selectionId, PRESET_65_10_COST_PLUS_MIGRATION_SEED_KEY, PRESET_65_10_RENAME_SEED_KEY],
+    );
+    await database.execute(
+      "INSERT INTO product_selection_pricing_plan_seeds (selection_id, forwarder_id, seed_key) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+      [item.selectionId, item.forwarder.forwarderId, PRESET_65_10_PLAN_SEED_KEY],
+    );
+
+    const later = new Date("2026-10-02T00:00:00.000Z");
+    await migrateProductSelections(database, later);
+    const migrated = await getProductSelection(database, item.selectionId);
+    expect(migrated?.pricingPlans.find((plan) => plan.planId === presetPlan.planId)).toMatchObject({
+      name: PRESET_65_10_PLAN_NAME,
+      quoteUsd: 30.77,
+      discountRate: 0.65,
+      isCurrent: true,
+    });
+    expect(migrated?.pricingPlans.find((plan) => plan.planId === customPlan.planId)).toMatchObject({
+      name: "自定义方案",
+      quoteUsd: 35,
+      discountRate: 0.5,
+      isCurrent: false,
+    });
+    expect(migrated?.marketingPricing).toMatchObject({
+      quoteUsd: 30.77,
+      discountRate: 0.65,
+      shippingSubsidyCny: 0,
+    });
+
+    // Simulate a DB that already ran cost-plus migration under the old name: rename without overwriting user quote.
+    await changeProductSelectionPricingPlans(database, item.selectionId, item.forwarder.forwarderId, {
+      action: "update",
+      planId: presetPlan.planId,
+      name: LEGACY_PRESET_65_10_PLAN_NAME,
+      quoteUsd: 32.5,
+      discountRate: 0.65,
+    }, later);
+    await database.execute(
+      "DELETE FROM product_selection_pricing_plan_seeds WHERE selection_id = $1 AND seed_key = $2",
+      [item.selectionId, PRESET_65_10_RENAME_SEED_KEY],
+    );
+    await migrateProductSelections(database, later);
+    const renamedOnly = await getProductSelection(database, item.selectionId);
+    expect(renamedOnly?.pricingPlans.find((plan) => plan.planId === presetPlan.planId)).toMatchObject({
+      name: PRESET_65_10_PLAN_NAME,
+      quoteUsd: 32.5,
+      isCurrent: true,
+    });
+
+    // Subsequent user edits/renames are preserved on future migrations.
+    await changeProductSelectionPricingPlans(database, item.selectionId, item.forwarder.forwarderId, {
+      action: "update",
+      planId: presetPlan.planId,
+      name: LEGACY_PRESET_65_10_PLAN_NAME,
+      quoteUsd: 33.1,
+      discountRate: 0.65,
+    }, later);
+    await migrateProductSelections(database, later);
+    const afterUserEdit = await getProductSelection(database, item.selectionId);
+    expect(afterUserEdit?.pricingPlans.find((plan) => plan.planId === presetPlan.planId)).toMatchObject({
+      name: LEGACY_PRESET_65_10_PLAN_NAME,
+      quoteUsd: 33.1,
+      isCurrent: true,
+    });
+  });
+
+  test("backfills missing 75% 折扣 · 10% 毛利 plans and recalculates legacy ones idempotently", async () => {
+    const database = await createDatabase();
+    const now = new Date("2026-10-01T00:00:00.000Z");
+    const { item: missingItem } = await saveSelectedProduct(
+      database,
+      input({ supplierPriceCny: 40, weightKg: 0.3 }),
+      "backfill-75-missing",
+      now,
+    );
+    const missingPlan75 = missingItem.pricingPlans.find((plan) => plan.name === PRESET_75_10_PLAN_NAME)!;
+    await database.execute("DELETE FROM product_selection_pricing_plans WHERE plan_id = $1", [missingPlan75.planId]);
+    await database.execute(
+      "DELETE FROM product_selection_pricing_plan_seeds WHERE selection_id = $1 AND seed_key = $2",
+      [missingItem.selectionId, PRESET_75_10_PLAN_SEED_KEY],
+    );
+
+    const { item: legacyItem } = await saveSelectedProduct(
+      database,
+      input({ supplierProductUrl: "https://detail.1688.com/offer/1003.html", supplierPriceCny: 40, weightKg: 0.3 }),
+      "backfill-75-legacy",
+      now,
+    );
+    const legacyPlan75 = legacyItem.pricingPlans.find((plan) => plan.name === PRESET_75_10_PLAN_NAME)!;
+    await changeProductSelectionPricingPlans(database, legacyItem.selectionId, legacyItem.forwarder.forwarderId, {
+      action: "update",
+      planId: legacyPlan75.planId,
+      name: PRESET_75_10_PLAN_NAME,
+      quoteUsd: 22.42,
+      discountRate: 0.75,
+    }, now);
+    await changeProductSelectionPricingPlans(database, legacyItem.selectionId, legacyItem.forwarder.forwarderId, {
+      action: "activate",
+      planId: legacyPlan75.planId,
+    }, now);
+    await database.execute(
+      "DELETE FROM product_selection_pricing_plan_seeds WHERE selection_id = $1 AND seed_key = $2",
+      [legacyItem.selectionId, PRESET_75_10_PLAN_SEED_KEY],
+    );
+
+    const later = new Date("2026-10-02T00:00:00.000Z");
+    await migrateProductSelections(database, later);
+
+    const backfilled = await getProductSelection(database, missingItem.selectionId);
+    expect(backfilled?.pricingPlans.find((plan) => plan.name === PRESET_75_10_PLAN_NAME)).toMatchObject({
+      name: PRESET_75_10_PLAN_NAME,
+      quoteUsd: 26.67,
+      discountRate: 0.75,
+      isCurrent: false,
+    });
+
+    const recalculated = await getProductSelection(database, legacyItem.selectionId);
+    expect(recalculated?.pricingPlans.find((plan) => plan.planId === legacyPlan75.planId)).toMatchObject({
+      name: PRESET_75_10_PLAN_NAME,
+      quoteUsd: 26.67,
+      discountRate: 0.75,
+      isCurrent: true,
+    });
+    expect(recalculated?.marketingPricing).toMatchObject({
+      quoteUsd: 26.67,
+      discountRate: 0.75,
+      shippingSubsidyCny: 0,
+    });
+
+    // User edits or deletes 75% plan afterwards; subsequent migrations must not overwrite.
+    await changeProductSelectionPricingPlans(database, legacyItem.selectionId, legacyItem.forwarder.forwarderId, {
+      action: "update",
+      planId: legacyPlan75.planId,
+      name: PRESET_75_10_PLAN_NAME,
+      quoteUsd: 28.88,
+      discountRate: 0.75,
+    }, later);
+    const recreated75 = backfilled!.pricingPlans.find((plan) => plan.name === PRESET_75_10_PLAN_NAME)!;
+    await changeProductSelectionPricingPlans(database, missingItem.selectionId, missingItem.forwarder.forwarderId, {
+      action: "delete",
+      planId: recreated75.planId,
+    }, later);
+    await migrateProductSelections(database, later);
+
+    expect((await getProductSelection(database, legacyItem.selectionId))?.pricingPlans.find((plan) => plan.planId === legacyPlan75.planId)).toMatchObject({
+      quoteUsd: 28.88,
+      isCurrent: true,
+    });
+    expect((await getProductSelection(database, missingItem.selectionId))?.pricingPlans.some((plan) => plan.name === PRESET_75_10_PLAN_NAME)).toBe(false);
   });
 
   test("follows a new primary forwarder for records without an explicit one", async () => {
-    const database = createDatabase();
-    const saved = saveSelectedProduct(database, input(), "primary-follow", new Date());
-    const added = createForwarder(database, {
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input(), "primary-follow", new Date());
+    const added = await createForwarder(database, {
       name: "林小姐",
       internationalFreightCnyPerKg: 118,
       packingFeeCny: 5,
@@ -590,8 +1190,7 @@ describe("product selection service", () => {
       lastMileFeeCny: 45,
     }, new Date("2026-09-21T01:00:00.000Z"));
 
-    setPrimaryForwarder(database, added.forwarderId, new Date());
-    recalculateStoredSelections(database);
+    await setPrimaryForwarderAndSelections(database, added.forwarderId, new Date());
 
     const stored = await getProductSelection(database, saved.item.selectionId);
     expect(stored?.forwarderId).toBeNull();
@@ -600,9 +1199,15 @@ describe("product selection service", () => {
   });
 });
 
-function createDatabase(now = new Date("2026-09-21T00:00:00.000Z")) {
-  const database = new DatabaseSync(":memory:");
-  migrateProductSelections(database, now);
+let selectionDbSeq = 0;
+
+async function createDatabase(now = new Date("2026-09-21T00:00:00.000Z")) {
+  selectionDbSeq += 1;
+  const database = await openAsyncServiceDatabase(
+    { serviceName: "selection-service-test", apiTitle: "Selection Test" },
+    { dataDir: `/tmp/selection-test-${selectionDbSeq}` },
+  );
+  await migrateProductSelections(database, now);
   databases.push(database);
   return database;
 }

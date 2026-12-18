@@ -8,7 +8,7 @@ const storeToken = process.env.STORE_SERVICE_TOKEN;
 if (!token) throw new Error("MAINTENANCE_SERVICE_TOKEN is required.");
 if (!storeToken) throw new Error("STORE_SERVICE_TOKEN is required.");
 
-const service = createMaintenanceService({
+const service = await createMaintenanceService({
   dataDir: resolve(process.env.MAINTENANCE_DATA_DIR ?? "../../data/maintenance-service"),
   token,
   storeGateway: {

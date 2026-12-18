@@ -1,8 +1,15 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { AlertBanner } from "@/components/ui/alert-banner";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { DataTableContainer } from "@/components/ui/data-table";
+import { checkboxControlClass } from "@/components/ui/form-field";
+import { PageShell } from "@/components/ui/page-shell";
 
 const stores = ["鞋05", "鞋04", "鞋03", "鞋02", "鞋01"];
+const activePollingStatuses = new Set(["queued", "running", "stop_requested"]);
 const terminalStatuses = new Set(["completed", "failed", "stopped"]);
 
 interface Totals {
@@ -54,6 +61,14 @@ export interface BackfillTask {
             unit?: string;
           };
         };
+        sizePackages?: Array<{
+          size?: string;
+          package?: {
+            weightGrams?: number;
+            dimensionsCm?: { length?: number; width?: number; height?: number };
+            unit?: string;
+          };
+        }>;
       }>;
     } | null;
     target: {
@@ -127,20 +142,29 @@ export function Cn46BackfillConsole({ initialTask = null }: { initialTask?: Back
   const [stopping, setStopping] = useState(false);
   const [task, setTask] = useState<BackfillTask | null>(initialTask);
   const [error, setError] = useState("");
+  const taskId = task?.taskId;
+  const currentTaskStatus = task?.status;
+  const taskActive = Boolean(task) && !terminalStatuses.has(currentTaskStatus ?? "");
 
   useEffect(() => {
-    if (!task || terminalStatuses.has(task.status)) return;
+    if (!taskId || !currentTaskStatus || !activePollingStatuses.has(currentTaskStatus)) return;
     let cancelled = false;
     let timeout: number | undefined;
     const poll = async () => {
+      let nextStatus = currentTaskStatus;
       try {
-        const nextTask = await readCn46BackfillTask(fetch, task.taskId);
+        const nextTask = await readCn46BackfillTask(fetch, taskId);
         if (!cancelled) {
+          nextStatus = nextTask.status;
+          setError("");
           setTask(nextTask);
-          if (!terminalStatuses.has(nextTask.status)) timeout = window.setTimeout(poll, 2_000);
         }
       } catch (cause) {
         if (!cancelled) setError(cause instanceof Error ? cause.message : "无法读取任务进度。");
+      } finally {
+        if (!cancelled && activePollingStatuses.has(nextStatus)) {
+          timeout = window.setTimeout(poll, 2_000);
+        }
       }
     };
     timeout = window.setTimeout(poll, 1_000);
@@ -148,7 +172,7 @@ export function Cn46BackfillConsole({ initialTask = null }: { initialTask?: Back
       cancelled = true;
       if (timeout) window.clearTimeout(timeout);
     };
-  }, [task]);
+  }, [taskId, currentTaskStatus]);
 
   async function start() {
     if (!confirmed || starting) return;
@@ -190,49 +214,45 @@ export function Cn46BackfillConsole({ initialTask = null }: { initialTask?: Back
   }
 
   return (
-    <main className="garden-page min-h-[100dvh] bg-[var(--background)] text-[var(--garden-plum)]">
-      <div className="mx-auto max-w-[1480px] px-4 py-5 sm:px-7 lg:px-10">
-        <header className="border-b border-[var(--garden-border)] pb-6">
-          <p className="garden-caption font-medium text-[var(--garden-rose)]">平台商品维护</p>
-          <h1 className="mt-3 text-4xl font-semibold leading-none sm:text-5xl">补齐 CN46</h1>
-          <p className="mt-3 max-w-3xl text-sm leading-6 text-[var(--garden-muted)]">
-            按鞋05、鞋04、鞋03、鞋02、鞋01依次检查全部已上架商品。已有 CN46 的商品自动跳过。
-          </p>
-        </header>
-
-        <section className="mt-6 border-y border-[var(--garden-border)] py-5">
-          <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
-            <div>
-              <h2 className="text-lg font-semibold">执行规则</h2>
-              <dl className="mt-3 grid gap-x-8 gap-y-2 text-sm sm:grid-cols-2">
-                <Rule label="价格" value="复制同颜色 CN32" />
-                <Rule label="包装" value="复制含包装重量和长宽高" />
-                <Rule label="库存" value="每个颜色 CN46 为 1" />
-                <Rule label="仓库" value="CN32 库存最多仓，并列取首个" />
-              </dl>
-              <label className="mt-4 flex items-start gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={confirmed}
-                  onChange={(event) => setConfirmed(event.target.checked)}
-                  disabled={Boolean(task)}
-                  className="mt-0.5 size-4"
-                />
-                <span>我已核对目标店铺和规则，允许系统逐款提交符合条件的 CN46。</span>
-              </label>
-            </div>
-            <button
+    <PageShell
+      eyebrow="平台商品维护"
+      title="补齐 CN46"
+      description="按鞋05、鞋04、鞋03、鞋02、鞋01依次检查全部已上架商品。已有 CN46 的商品自动跳过。"
+      banner={error ? <AlertBanner tone="danger">{error}</AlertBanner> : undefined}
+    >
+      <div className="space-y-4">
+        <Card>
+          <CardHeader>
+            <CardTitle>执行规则</CardTitle>
+            <Button
               type="button"
-              disabled={!confirmed || starting || Boolean(task)}
+              variant="primary"
+              disabled={!confirmed || starting || taskActive}
               onClick={() => void start()}
-              className="min-h-11 rounded-md bg-[var(--garden-plum)] px-5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-45"
             >
-              {starting ? "正在启动…" : task ? "任务已启动" : "开始补码"}
-            </button>
-          </div>
-        </section>
+              {starting ? "正在启动…" : taskActive ? "任务进行中" : "开始补码"}
+            </Button>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <dl className="grid gap-x-8 gap-y-2 text-sm sm:grid-cols-2">
+              <Rule label="价格" value="固定填写 99" />
+              <Rule label="包装" value="复制 CN32 或已有完整尺码的含包装重量和长宽高" />
+              <Rule label="库存" value="每个颜色 CN46 为 1" />
+              <Rule label="仓库" value="CN32 库存最多仓，并列取首个" />
+            </dl>
+            <label className="flex items-start gap-2.5 text-sm text-[var(--text-primary)]">
+              <input
+                type="checkbox"
+                checked={confirmed}
+                onChange={(event) => setConfirmed(event.target.checked)}
+                disabled={taskActive}
+                className={`${checkboxControlClass} mt-0.5`}
+              />
+              <span>我已核对目标店铺和规则，允许系统逐款提交符合条件的 CN46。</span>
+            </label>
+          </CardContent>
+        </Card>
 
-        {error ? <p role="alert" className="mt-4 rounded-md border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-800">{error}</p> : null}
         {task ? <TaskReport
           task={task}
           starting={starting}
@@ -241,7 +261,7 @@ export function Cn46BackfillConsole({ initialTask = null }: { initialTask?: Back
           onStop={() => void stop()}
         /> : null}
       </div>
-    </main>
+    </PageShell>
   );
 }
 
@@ -266,18 +286,20 @@ function TaskReport({ task, starting, stopping, onResume, onStop }: {
           <span>跳过 {task.totals.skipped}</span><span>失败 {task.totals.failed}</span>
           <span>已停止 {task.totals.stopped}</span><span>结果未知 {task.totals.resultUnknown}</span>
           <span>待处理 {task.totals.pending}</span>
-          {task.status === "waiting_connection" ? <button
+          {task.status === "waiting_connection" ? <Button
             type="button"
+            variant="outline"
+            size="sm"
             disabled={starting}
             onClick={onResume}
-            className="min-h-9 rounded-md border border-[var(--garden-border-strong)] px-3 font-medium disabled:cursor-not-allowed disabled:opacity-45"
-          >{starting ? "正在继续…" : "继续任务"}</button> : null}
-          {!terminalStatuses.has(task.status) ? <button
+          >{starting ? "正在继续…" : "继续任务"}</Button> : null}
+          {!terminalStatuses.has(task.status) ? <Button
             type="button"
+            variant="danger"
+            size="sm"
             disabled={!canStop || stopping}
             onClick={onStop}
-            className="min-h-9 rounded-md border border-rose-300 px-3 font-medium text-rose-700 disabled:cursor-not-allowed disabled:opacity-45"
-          >{stopping || task.status === "stop_requested" ? "正在停止…" : "停止任务"}</button> : null}
+          >{stopping || task.status === "stop_requested" ? "正在停止…" : "停止任务"}</Button> : null}
         </div>
       </div>
       <div className="mt-5 space-y-6">
@@ -292,10 +314,10 @@ function TaskReport({ task, starting, stopping, onResume, onStop }: {
             </div>
             <p className="mt-1 text-xs tabular-nums text-[var(--garden-muted)]">
               成功 {store.totals.succeeded} · 审核中 {store.totals.reviewing} · 跳过 {store.totals.skipped} ·
-              失败 {store.totals.failed} · 结果未知 {store.totals.resultUnknown}
+              失败 {store.totals.failed} · 已停止 {store.totals.stopped} · 结果未知 {store.totals.resultUnknown} · 待处理 {store.totals.pending}
             </p>
             {store.reason ? <p className="mt-2 text-sm text-rose-700">{store.reason}</p> : null}
-            {products.length ? <div className="mt-3 overflow-x-auto border-y border-[var(--garden-border)]">
+            {products.length ? <DataTableContainer className="mt-3">
               <table className="w-full min-w-[760px] border-collapse text-left text-sm">
                 <thead className="bg-black/[0.025] text-xs text-[var(--garden-muted)]"><tr>
                   <th className="px-3 py-2 font-medium">货号</th><th className="px-3 py-2 font-medium">SPU</th>
@@ -313,10 +335,10 @@ function TaskReport({ task, starting, stopping, onResume, onStop }: {
                       : null}
                     <ProductPlanDetails product={product} />
                   </td>
-                  <td className="px-3 py-2.5 text-xs tabular-nums text-[var(--garden-muted)]">{product.submittedAt ? new Date(product.submittedAt).toLocaleString("zh-CN") : "—"}</td>
+                  <td className="px-3 py-2.5 text-xs tabular-nums text-[var(--garden-muted)]">{product.submittedAt ? formatBeijingDateTime(product.submittedAt) : "—"}</td>
                 </tr>)}</tbody>
               </table>
-            </div> : <p className="mt-3 text-sm text-[var(--garden-muted)]">尚未读取商品。</p>}
+            </DataTableContainer> : <p className="mt-3 text-sm text-[var(--text-muted)]">尚未读取商品。</p>}
           </section>;
         })}
       </div>
@@ -332,12 +354,12 @@ function ProductPlanDetails({ product }: { product: BackfillTask["products"][num
     <div className="mt-2 space-y-2 border-l border-[var(--garden-border)] pl-3">
       {targets.map((target) => {
         const source = product.source?.colors?.find((color) => color.color === target.color);
-        const sourcePackage = source?.cn32?.package;
+        const sourcePackage = findSourcePackage(source);
         const actual = product.verification?.colors?.find((color) => color.color === target.color);
         return <div key={`${target.color}-${target.skc}`}>
           <p className="font-medium">{target.color} · {target.skc}</p>
           <p className="mt-0.5 text-[var(--garden-muted)]">
-            CN32 售价 {source?.cn32?.price ?? "缺失"}，包装 {formatPackage(sourcePackage)}
+            CN32 售价 {source?.cn32?.price || "缺失"}，{sourcePackage.label} {formatPackage(sourcePackage.package)}
           </p>
           <p className="text-[var(--garden-muted)]">
             CN46 售价 {target.price}，包装 {formatPackage(target.package)}，{target.warehouse.name} 库存 {target.warehouse.inventory}
@@ -350,6 +372,35 @@ function ProductPlanDetails({ product }: { product: BackfillTask["products"][num
       })}
     </div>
   </details>;
+}
+
+function findSourcePackage(
+  source: NonNullable<NonNullable<BackfillTask["products"][number]["source"]>["colors"]>[number] | undefined,
+): {
+  label: string;
+  package: NonNullable<NonNullable<typeof source>["cn32"]>["package"];
+} {
+  for (const entry of source?.sizePackages ?? []) {
+    const pkg = entry.package;
+    const dims = pkg?.dimensionsCm;
+    if (
+      pkg?.weightGrams && pkg.weightGrams > 0
+      && dims?.length && dims.length > 0
+      && dims.width && dims.width > 0
+      && dims.height && dims.height > 0
+    ) {
+      return { label: entry.size ? `${entry.size} 包装` : "来源包装", package: pkg };
+    }
+  }
+  return { label: "CN32 包装", package: source?.cn32?.package };
+}
+
+function formatBeijingDateTime(value: string): string {
+  return new Intl.DateTimeFormat("zh-CN", {
+    dateStyle: "short",
+    timeStyle: "medium",
+    timeZone: "Asia/Shanghai",
+  }).format(new Date(value));
 }
 
 function formatObservedPackage(value: Array<string | number | undefined> | undefined): string {

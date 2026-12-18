@@ -1,10 +1,10 @@
 import {
-  createLocalWorker,
-  openServiceDatabase,
+  createAsyncLocalWorker,
+  openAsyncServiceDatabase,
+  type AsyncServiceDatabase,
   type LocalWorker,
   type LocalWorkerOptions,
 } from "@commerce/service-runtime";
-import type { DatabaseSync } from "node:sqlite";
 import {
   createCloakBrowserSessionBoundary,
   SourceLoginRequiredError,
@@ -41,14 +41,18 @@ export interface CollectionWorker extends LocalWorker {
   runUntilIdle: () => Promise<void>;
 }
 
-export function createCollectionWorker(
+export async function createCollectionWorker(
   options: CollectionWorkerOptions,
-): CollectionWorker {
-  const heartbeat = createLocalWorker(collectionServiceDefinition, options);
-  const database = openServiceDatabase(collectionServiceDefinition, options, (openedDatabase) => {
-    migrateCollectionConnections(openedDatabase);
-    migrateCollectionStore(openedDatabase);
-  });
+): Promise<CollectionWorker> {
+  const heartbeat = await createAsyncLocalWorker(collectionServiceDefinition, options);
+  const database = await openAsyncServiceDatabase(
+    collectionServiceDefinition,
+    options,
+    async (openedDatabase) => {
+      await migrateCollectionConnections(openedDatabase);
+      await migrateCollectionStore(openedDatabase);
+    },
+  );
   const browserSessions =
     options.browserSessions ?? createCloakBrowserSessionBoundary();
   const adapters = options.adapters ?? createSourceAdapters();
@@ -89,6 +93,7 @@ export function createCollectionWorker(
   const polling = options.pollIntervalMs
     ? setInterval(() => void runOnce().catch(() => undefined), options.pollIntervalMs)
     : undefined;
+  polling?.unref?.();
 
   return {
     runOnce,
@@ -97,44 +102,47 @@ export function createCollectionWorker(
         // Each cycle claims bounded work and persists its result before continuing.
       }
     },
-    close: () => {
+    close: async () => {
       if (closed) return;
       closed = true;
       if (polling) clearInterval(polling);
-      heartbeat.close();
-      database.close();
+      await heartbeat.close();
+      await database.close();
     },
   };
 }
 
 async function recoverPersistedLoginBlockedWork(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   browserSessions: BrowserSessionBoundary,
   adapters: Record<SourcePlatform, CollectionSourceAdapter>,
   now: () => Date,
   dataDir: string,
   attemptedPlatforms: Set<SourcePlatform>,
 ): Promise<boolean> {
-  const platforms = database.prepare(`
+  const platforms = await database.query<{ platform: SourcePlatform }>(`
     SELECT DISTINCT platform FROM (
       SELECT platform FROM collection_items WHERE status = 'needs_login'
       UNION
       SELECT platform FROM collection_batches
       WHERE status = 'needs_login' AND platform IS NOT NULL
-    ) ORDER BY platform
-  `).all() as Array<{ platform: SourcePlatform }>;
+    ) AS blocked ORDER BY platform
+  `);
   const platform = platforms.find(({ platform: candidate }) => !attemptedPlatforms.has(candidate))?.platform;
   if (!platform) return false;
-  const blocked = database.prepare(`
-    SELECT recovery_url AS recoveryUrl FROM (
-      SELECT submitted_url AS recovery_url, created_at
-      FROM collection_items WHERE platform = ? AND status = 'needs_login'
-      UNION ALL
-      SELECT COALESCE(discovery_cursor, list_url) AS recovery_url, created_at
-      FROM collection_batches
-      WHERE platform = ? AND status = 'needs_login' AND list_url IS NOT NULL
-    ) ORDER BY created_at LIMIT 1
-  `).get(platform, platform) as { recoveryUrl: string } | undefined;
+  const blocked = await database.queryOne<{ recoveryUrl: string }>(
+    `
+      SELECT recovery_url AS "recoveryUrl" FROM (
+        SELECT submitted_url AS recovery_url, created_at
+        FROM collection_items WHERE platform = $1 AND status = 'needs_login'
+        UNION ALL
+        SELECT COALESCE(discovery_cursor, list_url) AS recovery_url, created_at
+        FROM collection_batches
+        WHERE platform = $2 AND status = 'needs_login' AND list_url IS NOT NULL
+      ) AS candidates ORDER BY created_at LIMIT 1
+    `,
+    [platform, platform],
+  );
 
   const recovery = await recoverCollectionConnection(
     database,
@@ -148,41 +156,38 @@ async function recoverPersistedLoginBlockedWork(
 }
 
 async function processListDiscovery(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   browserSessions: BrowserSessionBoundary,
   adapters: Record<SourcePlatform, CollectionSourceAdapter>,
   now: () => Date,
   dataDir: string,
 ): Promise<boolean> {
-  const batch = database
-    .prepare(`
-      SELECT batch_id AS batchId, platform, list_url AS listUrl,
-        discovery_cursor AS discoveryCursor, discovered_count AS discoveredCount
-      FROM collection_batches
-      WHERE kind = 'list' AND discovery_status = 'queued'
-      ORDER BY created_at LIMIT 1
-    `)
-    .get() as
-    | {
-        batchId: string;
-        platform: SourcePlatform;
-        listUrl: string;
-        discoveryCursor: string | null;
-        discoveredCount: number;
-      }
-    | undefined;
+  const batch = await database.queryOne<{
+    batchId: string;
+    platform: SourcePlatform;
+    listUrl: string;
+    discoveryCursor: string | null;
+    discoveredCount: number;
+  }>(`
+    SELECT batch_id AS "batchId", platform, list_url AS "listUrl",
+      discovery_cursor AS "discoveryCursor", discovered_count AS "discoveredCount"
+    FROM collection_batches
+    WHERE kind = 'list' AND discovery_status = 'queued'
+    ORDER BY created_at LIMIT 1
+  `);
   if (!batch) return false;
   const timestamp = now().toISOString();
-  const claimed = database
-    .prepare(`
+  const claimed = await database.execute(
+    `
       UPDATE collection_batches
-      SET discovery_status = 'discovering', updated_at = ?,
+      SET discovery_status = 'discovering', updated_at = $1,
         discovery_error_code = NULL, discovery_error_detail = NULL
-      WHERE batch_id = ? AND discovery_status = 'queued'
-    `)
-    .run(timestamp, batch.batchId);
-  if (claimed.changes !== 1) return false;
-  if (!connectionReady(database, batch.platform)) {
+      WHERE batch_id = $2 AND discovery_status = 'queued'
+    `,
+    [timestamp, batch.batchId],
+  );
+  if (claimed.rowCount !== 1) return false;
+  if (!(await connectionReady(database, batch.platform))) {
     const recovery = await recoverCollectionConnection(
       database,
       batch.platform,
@@ -190,25 +195,27 @@ async function processListDiscovery(
       batch.discoveryCursor ?? batch.listUrl,
     );
     if (recovery === "connected") {
-      database
-        .prepare(`
+      await database.execute(
+        `
           UPDATE collection_batches
-          SET discovery_status = 'queued', status = 'queued', updated_at = ?,
+          SET discovery_status = 'queued', status = 'queued', updated_at = $1,
             discovery_error_code = NULL, discovery_error_detail = NULL
-          WHERE batch_id = ?
-        `)
-        .run(timestamp, batch.batchId);
+          WHERE batch_id = $2
+        `,
+        [timestamp, batch.batchId],
+      );
       return true;
     }
-    database
-      .prepare(`
+    await database.execute(
+      `
         UPDATE collection_batches
-        SET discovery_status = 'queued', status = 'needs_login', updated_at = ?,
+        SET discovery_status = 'queued', status = 'needs_login', updated_at = $1,
           discovery_error_code = 'collection_connection_needs_login',
           discovery_error_detail = 'Reconnect this source before retrying.'
-        WHERE batch_id = ?
-      `)
-      .run(timestamp, batch.batchId);
+        WHERE batch_id = $2
+      `,
+      [timestamp, batch.batchId],
+    );
     return false;
   }
   try {
@@ -223,8 +230,7 @@ async function processListDiscovery(
           batch.listUrl,
           batch.discoveryCursor ?? undefined,
         );
-        database.exec("BEGIN IMMEDIATE;");
-        try {
+        await database.transaction(async (tx) => {
           const remaining = Math.max(0, 100 - batch.discoveredCount);
           const accepted = discovered.productUrls.slice(0, remaining);
           let inserted = 0;
@@ -232,13 +238,13 @@ async function processListDiscovery(
             const normalized = normalizeSourceUrl(submittedUrl, "detail");
             if (
               normalized?.platform === batch.platform &&
-              insertCollectionItem(
-                database,
+              (await insertCollectionItem(
+                tx,
                 batch.batchId,
                 submittedUrl,
                 normalized,
                 timestamp,
-              )
+              ))
             ) {
               inserted += 1;
             }
@@ -249,39 +255,29 @@ async function processListDiscovery(
             (discovered.productUrls.length > remaining ||
               Boolean(discovered.nextCursor));
           const done = capped || !discovered.nextCursor;
-          database
-            .prepare(
-              `
+          await tx.execute(
+            `
               UPDATE collection_batches
-              SET discovery_status = ?, discovery_cursor = ?, discovered_count = ?,
-                capped = ?, status = 'queued', updated_at = ? WHERE batch_id = ?
+              SET discovery_status = $1, discovery_cursor = $2, discovered_count = $3,
+                capped = $4, status = 'queued', updated_at = $5 WHERE batch_id = $6
             `,
-            )
-            .run(
+            [
               done ? "completed" : "queued",
               done ? null : (discovered.nextCursor ?? null),
               count,
               capped ? 1 : 0,
               timestamp,
               batch.batchId,
-            );
-          database.exec("COMMIT;");
-        } catch (error) {
-          try {
-            database.exec("ROLLBACK;");
-          } catch {
-            // Preserve the discovery error when SQLite already rolled back.
-          }
-          throw error;
-        }
+            ],
+          );
+        });
       },
     );
     if (!profile.acquired) {
-      database
-        .prepare(
-          "UPDATE collection_batches SET discovery_status = 'queued' WHERE batch_id = ?",
-        )
-        .run(batch.batchId);
+      await database.execute(
+        "UPDATE collection_batches SET discovery_status = 'queued' WHERE batch_id = $1",
+        [batch.batchId],
+      );
       return false;
     }
   } catch (error) {
@@ -293,76 +289,80 @@ async function processListDiscovery(
         error.recoveryUrl ?? batch.discoveryCursor ?? batch.listUrl,
       );
       if (recovery === "connected") {
-        database
-          .prepare(`
+        await database.execute(
+          `
             UPDATE collection_batches
-            SET discovery_status = 'queued', status = 'queued', updated_at = ?,
+            SET discovery_status = 'queued', status = 'queued', updated_at = $1,
               discovery_error_code = NULL, discovery_error_detail = NULL
-            WHERE batch_id = ?
-          `)
-          .run(now().toISOString(), batch.batchId);
+            WHERE batch_id = $2
+          `,
+          [now().toISOString(), batch.batchId],
+        );
         return true;
       }
-      database
-        .prepare("UPDATE collection_connections SET status = 'needs_login' WHERE platform = ?")
-        .run(batch.platform);
-      database
-        .prepare(`
+      await database.execute(
+        "UPDATE collection_connections SET status = 'needs_login' WHERE platform = $1",
+        [batch.platform],
+      );
+      await database.execute(
+        `
           UPDATE collection_batches
-          SET discovery_status = 'queued', status = 'needs_login', updated_at = ?,
+          SET discovery_status = 'queued', status = 'needs_login', updated_at = $1,
             discovery_error_code = 'collection_connection_needs_login',
             discovery_error_detail = 'Reconnect this source before retrying.'
-          WHERE batch_id = ?
-        `)
-        .run(timestamp, batch.batchId);
+          WHERE batch_id = $2
+        `,
+        [timestamp, batch.batchId],
+      );
     } else {
-      database
-        .prepare(`
+      await database.execute(
+        `
           UPDATE collection_batches
-          SET discovery_status = 'failed', status = 'failed', updated_at = ?,
+          SET discovery_status = 'failed', status = 'failed', updated_at = $1,
             discovery_error_code = 'list_discovery_failed',
             discovery_error_detail = 'The authorized list could not be discovered.'
-          WHERE batch_id = ?
-        `)
-        .run(timestamp, batch.batchId);
+          WHERE batch_id = $2
+        `,
+        [timestamp, batch.batchId],
+      );
     }
   }
   return true;
 }
 
 async function processQueuedItems(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   browserSessions: BrowserSessionBoundary,
   adapters: Record<SourcePlatform, CollectionSourceAdapter>,
   now: () => Date,
   dataDir: string,
 ): Promise<boolean> {
-  const platforms = database
-    .prepare(`
-      SELECT DISTINCT platform FROM collection_items
-      WHERE status = 'queued' ORDER BY platform
-    `)
-    .all() as Array<{ platform: SourcePlatform }>;
+  const platforms = await database.query<{ platform: SourcePlatform }>(`
+    SELECT DISTINCT platform FROM collection_items
+    WHERE status = 'queued' ORDER BY platform
+  `);
   if (!platforms.length) return false;
   let didWork = false;
+  const rowOrder = "ctid";
   await Promise.all(
     platforms.map(async ({ platform }) => {
-      const items = database
-        .prepare(`
-          SELECT item_id AS itemId, submitted_url AS submittedUrl,
-            source_product_id AS sourceProductId
-          FROM collection_items
-          WHERE platform = ? AND status = 'queued'
-          ORDER BY created_at, rowid LIMIT 3
-        `)
-        .all(platform) as Array<{
+      const items = await database.query<{
         itemId: string;
         submittedUrl: string;
         sourceProductId: string | null;
-      }>;
+      }>(
+        `
+          SELECT item_id AS "itemId", submitted_url AS "submittedUrl",
+            source_product_id AS "sourceProductId"
+          FROM collection_items
+          WHERE platform = $1 AND status = 'queued'
+          ORDER BY created_at, ${rowOrder} LIMIT 3
+        `,
+        [platform],
+      );
       if (!items.length) return;
       const timestamp = now().toISOString();
-      if (!connectionReady(database, platform)) {
+      if (!(await connectionReady(database, platform))) {
         const recovery = await recoverCollectionConnection(
           database,
           platform,
@@ -373,13 +373,15 @@ async function processQueuedItems(
           didWork = true;
           return;
         }
-        const markNeedsLogin = database.prepare(`
+        const markNeedsLoginSql = `
           UPDATE collection_items
           SET status = 'needs_login', error_code = 'collection_connection_needs_login',
-            error_detail = 'Reconnect this source before retrying.', updated_at = ?
-          WHERE item_id = ? AND status = 'queued'
-        `);
-        for (const item of items) markNeedsLogin.run(timestamp, item.itemId);
+            error_detail = 'Reconnect this source before retrying.', updated_at = $1
+          WHERE item_id = $2 AND status = 'queued'
+        `;
+        for (const item of items) {
+          await database.execute(markNeedsLoginSql, [timestamp, item.itemId]);
+        }
         return;
       }
       let claimed: typeof items = [];
@@ -424,7 +426,7 @@ async function processQueuedItems(
               try {
                 if ("error" in capture) throw capture.error;
                 const { captured } = capture;
-                const result = persistCollectedProduct(database, dataDir, {
+                const result = await persistCollectedProduct(database, dataDir, {
                   itemId: item.itemId,
                   platform,
                   submittedUrl: item.submittedUrl,
@@ -437,22 +439,21 @@ async function processQueuedItems(
                     : {}),
                 });
                 if (result.duplicate) {
-                  database
-                    .prepare(
-                      `
-                  UPDATE collection_items
-                  SET status = 'duplicate', source_product_id = ?,
-                    platform_product_id = ?, canonical_url = ?, updated_at = ?
-                  WHERE item_id = ?
-                `,
-                    )
-                    .run(
+                  await database.execute(
+                    `
+                      UPDATE collection_items
+                      SET status = 'duplicate', source_product_id = $1,
+                        platform_product_id = $2, canonical_url = $3, updated_at = $4
+                      WHERE item_id = $5
+                    `,
+                    [
                       result.sourceProductId,
                       captured.productId,
                       captured.canonicalUrl,
                       now().toISOString(),
                       item.itemId,
-                    );
+                    ],
+                  );
                 }
               } catch (error) {
                 const code =
@@ -463,26 +464,29 @@ async function processQueuedItems(
                   error instanceof Error
                     ? error.message
                     : "The source capture failed.";
-                database
-                  .prepare(
-                    `
-                UPDATE collection_items
-                SET status = ?, error_code = ?, error_detail = ?, updated_at = ?
-                WHERE item_id = ?
-              `,
-                  )
-                  .run("failed", code, detail, now().toISOString(), item.itemId);
+                await database.execute(
+                  `
+                    UPDATE collection_items
+                    SET status = $1, error_code = $2, error_detail = $3, updated_at = $4
+                    WHERE item_id = $5
+                  `,
+                  ["failed", code, detail, now().toISOString(), item.itemId],
+                );
               }
             }
           },
-          () => {
-            const claim = database.prepare(`
-              UPDATE collection_items SET status = 'collecting', updated_at = ?
-              WHERE item_id = ? AND status = 'queued'
-            `);
-            claimed = items.filter(
-              (item) => claim.run(timestamp, item.itemId).changes === 1,
+          async () => {
+            const claimSql = `
+              UPDATE collection_items SET status = 'collecting', updated_at = $1
+              WHERE item_id = $2 AND status = 'queued'
+            `;
+            const results = await Promise.all(
+              items.map(async (item) => {
+                const res = await database.execute(claimSql, [timestamp, item.itemId]);
+                return res.rowCount === 1 ? item : null;
+              }),
             );
+            claimed = results.filter((item): item is (typeof items)[number] => item !== null);
             if (claimed.length) didWork = true;
             return claimed.length > 0;
           },
@@ -497,42 +501,46 @@ async function processQueuedItems(
             error.recoveryUrl,
           );
           if (recovery === "connected") {
-            const requeue = database.prepare(`
+            const requeueSql = `
               UPDATE collection_items
-              SET status = 'queued', error_code = NULL, error_detail = NULL, updated_at = ?
-              WHERE item_id = ? AND status = 'collecting'
-            `);
-            for (const item of claimed) requeue.run(now().toISOString(), item.itemId);
+              SET status = 'queued', error_code = NULL, error_detail = NULL, updated_at = $1
+              WHERE item_id = $2 AND status = 'collecting'
+            `;
+            for (const item of claimed) {
+              await database.execute(requeueSql, [now().toISOString(), item.itemId]);
+            }
             return;
           }
-          const markNeedsLogin = database.prepare(`
+          const markNeedsLoginSql = `
             UPDATE collection_items
             SET status = 'needs_login', error_code = 'collection_connection_needs_login',
-              error_detail = ?, updated_at = ? WHERE item_id = ? AND status = 'collecting'
-          `);
+              error_detail = $1, updated_at = $2 WHERE item_id = $3 AND status = 'collecting'
+          `;
           for (const item of claimed) {
-            markNeedsLogin.run(error.message, now().toISOString(), item.itemId);
+            await database.execute(markNeedsLoginSql, [error.message, now().toISOString(), item.itemId]);
           }
           return;
         }
-        const interrupt = database.prepare(`
+        const interruptSql = `
           UPDATE collection_items
           SET status = 'interrupted', error_code = 'browser_context_start_failed',
             error_detail = 'The browser session could not start; retry this item.',
-            updated_at = ? WHERE item_id = ? AND status = 'collecting'
-        `);
-        for (const item of claimed)
-          interrupt.run(now().toISOString(), item.itemId);
+            updated_at = $1 WHERE item_id = $2 AND status = 'collecting'
+        `;
+        for (const item of claimed) {
+          await database.execute(interruptSql, [now().toISOString(), item.itemId]);
+        }
       }
     }),
   );
   return didWork;
 }
 
-function connectionReady(database: DatabaseSync, platform: SourcePlatform): boolean {
+async function connectionReady(database: AsyncServiceDatabase, platform: SourcePlatform): Promise<boolean> {
   return Boolean(
-    database
-      .prepare("SELECT 1 FROM collection_connections WHERE platform = ? AND status = 'connected'")
-      .get(platform),
+    await database.queryOne(
+      "SELECT 1 FROM collection_connections WHERE platform = $1 AND status = 'connected'",
+      [platform],
+    ),
   );
 }

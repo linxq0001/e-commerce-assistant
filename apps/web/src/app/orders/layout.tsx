@@ -2,14 +2,21 @@ import { OrderProfitNav } from "@/components/order-profit-nav";
 
 export default function OrdersLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <main className="garden-page min-h-[100dvh] bg-[#f9f0ed] px-4 py-5 text-[#351b35] sm:px-7 sm:py-7 lg:px-10">
-      <div className="mx-auto flex max-w-[1500px] flex-col gap-5">
-        <header className="flex flex-col gap-4 border-b border-stone-300 pb-5">
+    <main className="min-h-[calc(100dvh-3rem)] bg-[var(--bg-canvas)] px-4 py-3.5 text-[var(--text-primary)] sm:px-6 sm:py-4 lg:px-7">
+      <div className="mx-auto flex max-w-[1440px] flex-col gap-3.5">
+        <header className="flex flex-col gap-2.5 border-b border-[var(--border-strong)] pb-3">
           <div>
-            <h1 className="font-[Iowan_Old_Style,Songti_SC,serif] text-3xl tracking-[-0.04em] sm:text-4xl">订单收益</h1>
-            <p className="mt-2 max-w-3xl text-sm leading-6 text-stone-600">
-              导入 SHEIN 官方订单导出与货代按日收货台账，按货号关联已入选商品的采购价，得到每个已收货订单的收益。
+            <p className="text-[13px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              售后与履约
             </p>
+            <div className="mt-0.5 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <h1 className="text-2xl font-bold tracking-tight text-[var(--text-primary)]">
+                订单收益
+              </h1>
+              <p className="max-w-3xl text-sm leading-6 text-[var(--text-secondary)]">
+                自动同步 SHEIN 官方订单与售后退货，结合货代按日收货台账和选品采购价，查看履约与订单收益。
+              </p>
+            </div>
           </div>
           <OrderProfitNav />
         </header>

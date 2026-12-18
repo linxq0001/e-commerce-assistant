@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import { hashJson } from "./json-hash.js";
 import type {
   PlatformCategoryCatalog,
@@ -37,27 +37,28 @@ export interface LocalPlatformCategoryCatalog {
  * 读取本地保存的平台类目目录。类目匹配只依赖这张表，不再打开平台页面。
  * 每次读取都会把新看到的节点合并进来，因此分几次才能展开完整的类目树也能逐步补齐。
  */
-export function localPlatformCategoryCatalog(
-  database: DatabaseSync,
+export async function localPlatformCategoryCatalog(
+  database: AsyncServiceDatabase,
   platform: string,
-): LocalPlatformCategoryCatalog {
-  const rows = database.prepare(`
-    SELECT category_id AS categoryId, label, path_json AS pathJson, leaf
-    FROM platform_category_catalog_entries
-    WHERE platform = ?
-    ORDER BY rowid
-  `).all(platform) as Array<{
+): Promise<LocalPlatformCategoryCatalog> {
+  const orderColumn = "ctid";
+  const rows = await database.query<{
     categoryId: string; label: string; pathJson: string; leaf: number;
-  }>;
-  const sync = database.prepare(`
-    SELECT fetched_at AS fetchedAt, source_store_id AS sourceStoreId,
-      parser_version AS parserVersion, categories_json AS categoriesJson
-    FROM platform_category_catalogs
-    WHERE platform = ?
-    ORDER BY fetched_at DESC, rowid DESC LIMIT 1
-  `).get(platform) as {
+  }>(`
+    SELECT category_id AS "categoryId", label, path_json AS "pathJson", leaf
+    FROM platform_category_catalog_entries
+    WHERE platform = $1
+    ORDER BY ${orderColumn}
+  `, [platform]);
+  const sync = await database.queryOne<{
     fetchedAt: string; sourceStoreId: string; parserVersion: string; categoriesJson: string;
-  } | undefined;
+  }>(`
+    SELECT fetched_at AS "fetchedAt", source_store_id AS "sourceStoreId",
+      parser_version AS "parserVersion", categories_json AS "categoriesJson"
+    FROM platform_category_catalogs
+    WHERE platform = $1
+    ORDER BY fetched_at DESC, ${orderColumn} DESC LIMIT 1
+  `, [platform]);
   const lastRead = sync ? readReadMetadata(sync.categoriesJson) : undefined;
   return {
     platform,
@@ -92,14 +93,14 @@ export function catalogIsStale(
  * 合并进本地表后返回。显式 refresh 时忽略新鲜度强制重读。
  */
 export async function ensurePlatformCategoryCatalog(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   platform: TargetPlatform,
   now: Date,
   options: { refresh?: boolean; storeId?: string; maximumAgeMs?: number } = {},
 ): Promise<LocalPlatformCategoryCatalog> {
-  const local = localPlatformCategoryCatalog(database, platform);
+  const local = await localPlatformCategoryCatalog(database, platform);
   if (!options.refresh
     && !catalogIsStale(local, now, options.maximumAgeMs ?? CATEGORY_CATALOG_MAX_AGE_MS)) {
     return local;
@@ -109,24 +110,24 @@ export async function ensurePlatformCategoryCatalog(
 
 /** 打开平台发布页读取一次类目树，并把结果合并进本地类目目录。 */
 export async function syncPlatformCategoryCatalog(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   platform: TargetPlatform,
   now: Date,
   options: { storeId?: string } = {},
 ): Promise<LocalPlatformCategoryCatalog> {
-  const store = (options.storeId
-    ? database.prepare(`
-      SELECT store_id AS storeId, platform, platform_store_id AS platformStoreId
-      FROM target_stores WHERE store_id = ? AND platform = ?
-    `).get(options.storeId, platform)
-    : database.prepare(`
-      SELECT store_id AS storeId, platform, platform_store_id AS platformStoreId
+  const store = options.storeId
+    ? await database.queryOne<{ storeId: string; platform: TargetPlatform; platformStoreId: string }>(`
+      SELECT store_id AS "storeId", platform, platform_store_id AS "platformStoreId"
+      FROM target_stores WHERE store_id = $1 AND platform = $2
+    `, [options.storeId, platform])
+    : await database.queryOne<{ storeId: string; platform: TargetPlatform; platformStoreId: string }>(`
+      SELECT store_id AS "storeId", platform, platform_store_id AS "platformStoreId"
       FROM target_stores
-      WHERE platform = ? AND connection_status = 'connected'
+      WHERE platform = $1 AND connection_status = 'connected'
       ORDER BY created_at, store_id LIMIT 1
-    `).get(platform)) as { storeId: string; platform: TargetPlatform; platformStoreId: string } | undefined;
+    `, [platform]);
   if (!store) {
     throw new PublishingRequestError(
       "store_connection_required",
@@ -160,11 +161,11 @@ export async function syncPlatformCategoryCatalog(
       409,
     );
   }
-  let merged = mergeCatalogEntries(database, platform, read.categories, now);
+  let merged = await mergeCatalogEntries(database, platform, read.categories, now);
   for (let attempt = 1; attempt < CATALOG_SYNC_ATTEMPTS && read.truncated === true; attempt += 1) {
     read = await readOnce();
     if (!read.categories.length) continue;
-    merged = mergeCatalogEntries(database, platform, read.categories, now);
+    merged = await mergeCatalogEntries(database, platform, read.categories, now);
   }
   const snapshot = {
     categories: merged,
@@ -173,26 +174,26 @@ export async function syncPlatformCategoryCatalog(
     ...(read.source ? { source: read.source } : {}),
   };
   const contentHash = hashJson(snapshot);
-  const previous = database.prepare(`
-    SELECT catalog_version_id AS catalogVersionId FROM platform_category_catalogs
-    WHERE platform = ? AND content_hash = ? AND parser_version = ?
+  const previous = await database.queryOne<{ catalogVersionId: string }>(`
+    SELECT catalog_version_id AS "catalogVersionId" FROM platform_category_catalogs
+    WHERE platform = $1 AND content_hash = $2 AND parser_version = $3
     ORDER BY fetched_at DESC LIMIT 1
-  `).get(platform, contentHash, read.parserVersion) as { catalogVersionId: string } | undefined;
+  `, [platform, contentHash, read.parserVersion]);
   const catalogVersionId = previous?.catalogVersionId ?? randomUUID();
   if (previous) {
-    database.prepare(`
-      UPDATE platform_category_catalogs SET fetched_at = ?, source_store_id = ? WHERE catalog_version_id = ?
-    `).run(now.toISOString(), store.storeId, catalogVersionId);
+    await database.execute(`
+      UPDATE platform_category_catalogs SET fetched_at = $1, source_store_id = $2 WHERE catalog_version_id = $3
+    `, [now.toISOString(), store.storeId, catalogVersionId]);
   } else {
-    database.prepare(`
+    await database.execute(`
       INSERT INTO platform_category_catalogs (
         catalog_version_id, platform, source_store_id, parser_version,
         content_hash, categories_json, fetched_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+    `, [
       catalogVersionId, platform, store.storeId, read.parserVersion,
       contentHash, JSON.stringify(snapshot), now.toISOString(),
-    );
+    ]);
   }
   return {
     platform,
@@ -207,44 +208,45 @@ export async function syncPlatformCategoryCatalog(
 }
 
 /** 合并本次读到的节点：保留已有节点，路径取更完整的一份，只要见过子节点就不再当作末级。 */
-function mergeCatalogEntries(
-  database: DatabaseSync,
+async function mergeCatalogEntries(
+  database: AsyncServiceDatabase,
   platform: string,
   incoming: CatalogCategory[],
   now: Date,
-): CatalogCategory[] {
+): Promise<CatalogCategory[]> {
   const existing = new Map<string, CatalogCategory>();
-  for (const category of localPlatformCategoryCatalog(database, platform).categories) {
+  for (const category of (await localPlatformCategoryCatalog(database, platform)).categories) {
     existing.set(category.id, category);
   }
-  const upsert = database.prepare(`
-    INSERT INTO platform_category_catalog_entries (
-      platform, category_id, label, path_json, leaf, first_seen_at, last_seen_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(platform, category_id) DO UPDATE SET
-      label = excluded.label,
-      path_json = excluded.path_json,
-      leaf = excluded.leaf,
-      last_seen_at = excluded.last_seen_at
-  `);
   const timestamp = now.toISOString();
-  for (const category of incoming) {
-    const previous = existing.get(category.id);
-    const path = pickDeeperPath(previous?.path, category.path);
-    // 只要任意一次读取看到过子节点，就认为它不是末级；避免展开不完整时把父级当成叶子。
-    const leaf = previous?.leaf === false ? false : category.leaf !== false;
-    const merged: CatalogCategory = {
-      id: category.id,
-      label: category.label,
-      leaf,
-      ...(path?.length ? { path } : {}),
-    };
-    existing.set(category.id, merged);
-    upsert.run(
-      platform, merged.id, merged.label, JSON.stringify(merged.path ?? []),
-      merged.leaf === false ? 0 : 1, timestamp, timestamp,
-    );
-  }
+  await database.transaction(async (tx) => {
+    for (const category of incoming) {
+      const previous = existing.get(category.id);
+      const path = pickDeeperPath(previous?.path, category.path);
+      // 只要任意一次读取看到过子节点，就认为它不是末级；避免展开不完整时把父级当成叶子。
+      const leaf = previous?.leaf === false ? false : category.leaf !== false;
+      const merged: CatalogCategory = {
+        id: category.id,
+        label: category.label,
+        leaf,
+        ...(path?.length ? { path } : {}),
+      };
+      existing.set(category.id, merged);
+      await tx.execute(`
+        INSERT INTO platform_category_catalog_entries (
+          platform, category_id, label, path_json, leaf, first_seen_at, last_seen_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT(platform, category_id) DO UPDATE SET
+          label = excluded.label,
+          path_json = excluded.path_json,
+          leaf = excluded.leaf,
+          last_seen_at = excluded.last_seen_at
+      `, [
+        platform, merged.id, merged.label, JSON.stringify(merged.path ?? []),
+        merged.leaf === false ? 0 : 1, timestamp, timestamp,
+      ]);
+    }
+  });
   return [...existing.values()];
 }
 

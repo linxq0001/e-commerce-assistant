@@ -1,7 +1,7 @@
 import { publishingServiceFetch } from "@/lib/publishing-service-client";
 import { publishingProxy, publishingServiceUnavailable } from "@/lib/publishing-route-response";
 
-const commands = new Set(["pause", "resume", "cancel"]);
+const commands = new Set(["pause", "resume", "cancel", "retry-upload", "dismiss"]);
 
 export async function POST(
   _request: Request,

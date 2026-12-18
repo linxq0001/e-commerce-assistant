@@ -1,5 +1,5 @@
 import { StoreManagementWorkspace } from "@/components/store-management-workspace";
-import { loadBrowserSettings, loadManagedStores, loadZiniaoStores } from "@/lib/store-service-client";
+import { loadStoreManagementSnapshot } from "@/lib/store-management-data";
 
 export const dynamic = "force-dynamic";
 
@@ -7,16 +7,17 @@ export default async function StoresPage({
   searchParams,
 }: {
   searchParams?: Promise<{ success?: string; error?: string }>;
-} = {}) {
+}) {
   const params = await (searchParams ?? Promise.resolve<{ success?: string; error?: string }>({}));
-  const [data, browserSettings, ziniao] = await Promise.all([
-    loadManagedStores(), loadBrowserSettings(), loadZiniaoStores(),
-  ]);
-  return <StoreManagementWorkspace
-    data={data}
-    ziniao={ziniao}
-    {...(browserSettings ? { browserSettings } : {})}
-    {...(params.success ? { success: params.success } : {})}
-    {...(params.error ? { error: params.error } : {})}
-  />;
+  const snapshot = await loadStoreManagementSnapshot();
+  return (
+    <StoreManagementWorkspace
+      data={{ available: snapshot.available, stores: snapshot.stores }}
+      publishingAvailable={snapshot.publishingAvailable}
+      ziniao={snapshot.ziniao}
+      {...(snapshot.browserSettings ? { browserSettings: snapshot.browserSettings } : {})}
+      {...(params.success ? { success: params.success } : {})}
+      {...(params.error ? { error: params.error } : {})}
+    />
+  );
 }

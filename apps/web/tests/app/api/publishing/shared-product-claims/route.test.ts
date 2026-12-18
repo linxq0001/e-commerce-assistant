@@ -36,3 +36,14 @@ describe("shared product claim route", () => {
     expect(decodeURIComponent(response.headers.get("location")!.replaceAll("+", " "))).toContain("/shared-products?platform=1688&selectionStatus=unselected&page=2&limit=50&notice=认领完成：1 个新增，1 个已存在");
   });
 });
+
+test("returns one draft ID to the interactive pool and preserves readable failures", async () => {
+  const send = () => POST(new Request("http://web.local/api/publishing/shared-product-claims", {
+    method: "POST", headers: { accept: "application/json" },
+    body: new URLSearchParams({ sourceProductId: "source-1", platform: "shein-us-marketplace" }),
+  }));
+  publishingServiceFetch.mockResolvedValueOnce(Response.json({items: [{platformProductId: "draft-1", existing: true}]}));
+  expect(await (await send()).json()).toEqual({ draftId: "draft-1", existing: true });
+  publishingServiceFetch.mockResolvedValueOnce(Response.json({detail: "缺少主图"}, {status: 422}));
+  expect(await (await send()).json()).toEqual({detail: "缺少主图"});
+});

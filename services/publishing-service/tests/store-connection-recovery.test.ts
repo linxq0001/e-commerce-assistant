@@ -154,6 +154,38 @@ describe("publication store connection recovery", () => {
     });
     expect(steps).toEqual(["editor_binding", "basic_information", "basic_information"]);
   }, 30_000);
+
+  test.each([false, true])("syncs store availability before publication (OpenAPI %s)", async (openApiReady) => {
+    const store = recoveryDouble("connected");
+    const harness = await startHarness(stepAdapter([]), {
+      storeService: store.boundary,
+      httpStoreService: {
+        ...store.boundary,
+        ...(openApiReady ? { readConnectionRecovery: async () => ({
+          connectionStatus: "needs_login", openApiReady, recovery: null,
+        }) } : {}),
+        createStore: async (_body, _idempotencyKey, storeId) => ({ storeId, idempotent: false }),
+        deleteStore: async () => undefined,
+        setConnectionStatus: async () => undefined,
+      },
+    });
+    const created = await request(harness.baseUrl, "/v1/target-stores", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "new-shein-store" },
+      body: JSON.stringify({
+        name: "New SHEIN Store",
+        platform: "shein-us-marketplace",
+        platformStoreId: "GS-NEW-1",
+      }),
+    });
+    expect(created.status).toBe(201);
+    const { storeId } = await created.json() as { storeId: string };
+
+    const listed = await request(harness.baseUrl, "/v1/target-stores");
+    expect(listed.status).toBe(200);
+    const stores = (await listed.json() as { items: Array<{ storeId: string; connectionStatus: string }> }).items;
+    expect(stores.find((item) => item.storeId === storeId)?.connectionStatus).toBe("connected");
+  });
 });
 
 /** 逐步推进的浏览器替身：basic_information 第一次返回连接失效，之后正常完成。 */

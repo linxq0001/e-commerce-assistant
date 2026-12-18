@@ -124,7 +124,7 @@ describe("publishing administration capabilities", () => {
     expect(backup.status).toBe(200);
     const archive = new Uint8Array(await backup.arrayBuffer());
     const files = unzipSync(archive);
-    expect(Object.keys(files)).toContain("database.sqlite");
+    expect(Object.keys(files)).toContain("database.json");
     expect(Object.keys(files).some((path) => path.startsWith("profiles/"))).toBe(false);
 
     const operations = await request(baseUrl, "/v1/operations");
@@ -136,9 +136,9 @@ describe("publishing administration capabilities", () => {
 
     const restoredBaseUrl = await startService();
     const damagedFiles = unzipSync(archive);
-    const damagedDatabase = damagedFiles["database.sqlite"]!.slice();
+    const damagedDatabase = damagedFiles["database.json"]!.slice();
     damagedDatabase[0] = damagedDatabase[0]! ^ 0xff;
-    damagedFiles["database.sqlite"] = damagedDatabase;
+    damagedFiles["database.json"] = damagedDatabase;
     const damaged = await request(restoredBaseUrl, "/v1/restores", {
       method: "POST",
       headers: { "content-type": "application/zip" },
@@ -214,7 +214,7 @@ async function startService(options: StartOptions = {}) {
     syncStatus: vi.fn(async () => ({ state: "not_found" as const })),
   };
   const unavailable: PublishingPlatformAdapter = { ...adapter, platform: "shein-us-marketplace" };
-  const service = createPublishingService({
+  const service = await createPublishingService({
     dataDir,
     token: "publishing-secret",
     adapters: {
@@ -227,7 +227,7 @@ async function startService(options: StartOptions = {}) {
   const baseUrl = await listen(service.server);
   resources.push({ close: async () => {
     await close(service.server);
-    service.close();
+    await service.close();
     await rm(dataDir, { recursive: true, force: true });
   } });
   return baseUrl;

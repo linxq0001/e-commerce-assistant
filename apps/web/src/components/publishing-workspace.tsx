@@ -1,64 +1,169 @@
 import Link from "next/link";
-import type { PublicationConsoleData } from "@/lib/publication-console-client";
+import { AlertBanner } from "@/components/ui/alert-banner";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { PageShell } from "@/components/ui/page-shell";
+import type { ManagementParams, PublicationConsoleData } from "@/lib/publication-console-client";
+import { compactInputControlClass, compactSelectControlClass } from "./ui/form-field";
+import { publicationEligibilityLabel, publicationEligibilityLabels, publicationStepLabels } from "./publishing-ui-labels";
+import { stages } from "@/lib/first-listing-progress";
 import { PublicationTaskConsole } from "./publication-task-console";
 
-/**
- * 发布调度台：只回答“系统此刻在发布什么”。草稿编辑、历史投放目标和原始操作记录
- * 都在各自独立的页面里，不占用这个视图。
- */
 export function PublishingWorkspace({
   data,
+  params = {},
+  attemptId,
   success,
   error,
 }: {
   data: PublicationConsoleData;
+  params?: ManagementParams;
+  attemptId?: string;
   success?: string;
   error?: string;
 }) {
+  const records = params.view === "records";
+  const { eligibility } = data;
+  const url = (changes: ManagementParams) => {
+    const query = new URLSearchParams();
+    const filters = { ...params, attemptId: "", success: "", error: "", ...changes };
+    for (const [key, value] of Object.entries(filters)) if (value && key !== "query") query.set(key, value);
+    return (filters.view === "records" ? "/publishing/history" : "/publishing") + (query.size ? "?" + query : "");
+  };
+  const banners = (
+    <>
+      {success ? <AlertBanner tone="success">{success}</AlertBanner> : null}
+      {error ? <AlertBanner tone="danger">{error}</AlertBanner> : null}
+    </>
+  );
+
   return (
-    <main className="garden-page min-h-screen bg-[#f9f0ed] px-4 py-6 text-[#351b35] sm:px-8 sm:py-10">
-      <div className="mx-auto max-w-7xl">
-        <header className="flex flex-col gap-5 border-b border-[#e2cfd0] pb-7 sm:flex-row sm:items-end sm:justify-between">
-          <div>
-            <p className="font-mono text-[11px] uppercase tracking-[0.22em] text-[#835c71]">Publishing dispatch</p>
-            <h1 className="mt-2 font-[Iowan_Old_Style,Songti_SC,serif] text-4xl tracking-[-0.05em] sm:text-6xl">发布调度台</h1>
-            <p className="mt-3 max-w-2xl text-sm leading-6 text-[#835c71]">
-              正在进行、排队中和已暂停的发布任务，都可以在这里暂停、继续和结束。
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Link href="/publishing/drafts" className="inline-flex min-h-10 items-center justify-center rounded-full bg-[#c24b61] px-4 text-sm font-semibold text-white">
-              发布草稿
+    <PageShell
+      title="发布管理"
+      description={data.available ? `共 ${data.total ?? data.tasks.length} ${records ? "条记录" : "款商品"}` : ""}
+      actions={
+        <>
+          <Link href="/publishing/drafts" prefetch={false} className={buttonVariants({ variant: "primary" })}>
+            发布草稿
+          </Link>
+          <details className="relative">
+            <summary className={`${buttonVariants({ variant: "outline" })} cursor-pointer list-none`}>更多操作 ▾</summary>
+            <form
+              action="/api/publishing/restores"
+              method="post"
+              encType="multipart/form-data"
+              className="absolute right-0 top-11 z-20 w-60 sm:w-72 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-panel)]"
+            >
+              <a href="/api/publishing/backups" className="mb-4 block text-sm underline">下载备份</a>
+              <label htmlFor="publishing-backup" className="block text-sm font-medium text-[var(--text-primary)]">
+                发布备份 ZIP
+              </label>
+              <input id="publishing-backup" name="backup" type="file" accept="application/zip,.zip" required className="mt-2 block w-full text-xs text-[var(--text-secondary)]" />
+              <Button variant="default" size="sm" type="submit" className="mt-3 w-full">
+                恢复到空数据集
+              </Button>
+            </form>
+          </details>
+        </>
+      }
+      banner={success || error ? banners : undefined}
+    >
+      {!data.available ? (
+        <Card>
+          <CardHeader>
+            <div>
+              <CardTitle>发布工作区暂不可用</CardTitle>
+              <CardDescription>启动 publishing-service 后刷新本页。采集工作台仍可独立使用。</CardDescription>
+            </div>
+          </CardHeader>
+          <CardContent>
+            <Link href="/collection" prefetch={false} className={buttonVariants({ variant: "outline" })}>
+              打开采集工作台
             </Link>
-            <Link href="/publishing/history" className="inline-flex min-h-10 items-center justify-center rounded-full border border-[#cbaeb5] px-4 text-sm font-semibold">
-              发布历史
-            </Link>
-            <a href="/api/publishing/backups" className="inline-flex min-h-10 items-center justify-center rounded-full border border-[#cbaeb5] px-4 text-sm font-semibold">下载备份</a>
-            <details className="relative">
-              <summary className="flex min-h-10 cursor-pointer list-none items-center rounded-full border border-[#cbaeb5] px-4 text-sm font-semibold">恢复</summary>
-              <form action="/api/publishing/restores" method="post" encType="multipart/form-data" className="absolute right-0 top-12 z-20 w-72 rounded-2xl border border-[#e2cfd0] bg-white p-4 shadow-xl">
-                <label htmlFor="publishing-backup" className="block text-sm font-medium">发布备份 ZIP</label>
-                <input id="publishing-backup" name="backup" type="file" accept="application/zip,.zip" required className="mt-2 block w-full text-xs" />
-                <button className="mt-3 rounded-full bg-[#351b35] px-4 py-2 text-xs font-semibold text-white">恢复到空数据集</button>
-              </form>
-            </details>
-          </div>
-        </header>
+          </CardContent>
+        </Card>
+      ) : (
+        <div className="space-y-3">
+          <nav className="flex flex-wrap items-center justify-between gap-2 text-sm" aria-label="发布视图">
+            <div className="flex rounded-lg border border-[var(--border-default)] bg-white p-1">
+              {(["products", "records"] as const).map(view => (
+                <Link key={view} prefetch={false} href={url({ view, page: "", range: "", tab: "" })}
+                  aria-current={records === (view === "records") ? "page" : undefined}
+                  className="rounded-md px-3 py-1.5 aria-[current=page]:bg-[var(--accent-ink)] aria-[current=page]:text-white">
+                  {view === "products" ? "按商品查看" : "按发布记录查看"}
+                </Link>
+              ))}
+            </div>
+            <div className="flex w-full justify-between text-xs sm:w-auto sm:gap-1 sm:text-sm">
+              {Object.entries({ all: "全部", attention: "待处理", active: "进行中", done: "已完成", ended: "已结束" }).map(([key, label]) => (
+                <Link key={key} href={url({ tab: key, page: "" })} prefetch={false}
+                  aria-current={(params.tab || "all") === key ? "page" : undefined}
+                  className="rounded-md px-1 py-2 sm:px-2 hover:bg-white aria-[current=page]:bg-white aria-[current=page]:font-semibold aria-[current=page]:text-[var(--accent-brand)]">
+                  {label} <span className="text-xs tabular-nums">{data.counts?.[key]}</span>
+                </Link>
+              ))}
+            </div>
+          </nav>
+          <form method="get" action={records ? "/publishing/history" : "/publishing"}
+            className="grid grid-cols-2 gap-2 rounded-lg border border-[var(--border-default)] bg-white p-2 md:grid-cols-3 xl:grid-cols-[1fr_1.3fr_1.25fr_1fr_1fr_1.2fr_auto] [&>*]:min-w-0">
+            <input type="hidden" name="tab" value={params.tab || "all"} />
+            <select aria-label="目标平台" name="platform" defaultValue={params.platform ?? ""} className={compactSelectControlClass}>
+              <option value="">全部平台</option><option value="shein-us-marketplace">SHEIN US</option><option value="aliexpress-global">AliExpress</option>
+            </select>
+            <select aria-label="目标店铺" name="storeId" defaultValue={params.storeId ?? ""} className={compactSelectControlClass}>
+              <option value="">全部店铺</option>
+              {data.stores?.map(store => <option key={store.storeId} value={store.storeId}>{store.name}</option>)}
+            </select>
+            <input aria-label="商品货号" name="productCode" defaultValue={params.productCode ?? ""} placeholder="输入精确货号" title="去掉首尾空白后精确匹配，区分大小写" className={compactInputControlClass} />
+            <select aria-label="发布结果" name="result" defaultValue={params.result ?? ""} className={compactSelectControlClass}>
+              {Object.entries({ "": "全部结果", published: "已发布", platform_processing: "平台处理中", result_unknown: "结果未知", rejected: "审核拒绝", failed: "发布失败", cancelled: "已结束" }).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+            <select aria-label="具体阶段" name="stage" defaultValue={params.stage ?? ""} className={compactSelectControlClass}>
+              <option value="">全部阶段</option>
+              {Object.entries({ queued: "排队中", paused: "已暂停", awaiting_connection: "等待登录", awaiting_upload_authorization: "等待授权", awaiting_manual_submit: "等待人工提交", ...publicationStepLabels, ...Object.fromEntries(stages.map(([id,label]) => [id,label])) }).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+            <select aria-label="时间范围" name="range" defaultValue={params.range || (records ? "all" : "daily")} className={compactSelectControlClass}>
+              <option value="daily">近24小时及未结</option><option value="day">最近24小时</option><option value="all">全部时间</option><option value="archived">已归档</option>
+            </select>
+            <Button size="sm" className="col-span-full xl:col-span-1" variant="primary" type="submit">筛选</Button>
+          </form>
+          {eligibility ? (
+            <section className="wrap-anywhere rounded-lg border border-[#e2cfd0] bg-[#fff0e7] p-3">
+              <h2 className="text-lg font-semibold">发布资格 · {eligibility.productCode}</h2>
+              <p className="mt-1 text-xs leading-5 text-[#835c71]">
+                只表达本地历史和活动任务造成的限制，不代表店铺已连接、草稿完整或平台规则预检通过。
+              </p>
+              <ul className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {eligibility.items.map((item) => (
+                  <li key={item.storeId} className="rounded-md bg-white p-2">
+                    <p className="truncate font-medium">{item.storeName}</p>
+                    <p className="mt-1 text-sm text-[#7b283a]">{publicationEligibilityLabel(item.code)}</p>
+                    {/* 已知状态用中文文案；未知状态原样透出，不编造含义。 */}
+                    {publicationEligibilityLabels[item.code] ? null : (
+                      <p className="mt-1 text-xs leading-5 text-[#835c71]">{item.code} · {item.reason}</p>
+                    )}
+                    {item.historyId ? (
+                      <a
+                        href={url({ attemptId: item.historyId })}
+                        className="mt-2 inline-block text-xs font-semibold text-[#c24b61] underline underline-offset-4"
+                      >
+                        查看对应历史
+                      </a>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
 
-        {success ? <p className="mt-6 border-l-4 border-[#c24b61] bg-white px-4 py-3 text-sm">{success}</p> : null}
-        {error ? <p className="mt-6 border-l-4 border-[#e47a55] bg-white px-4 py-3 text-sm text-[#7b283a]">{error}</p> : null}
-
-        {!data.available ? (
-          <section className="mt-8 border-l-4 border-[#e47a55] bg-white p-6 shadow-sm">
-            <p className="font-mono text-xs uppercase tracking-[0.16em] text-[#7b283a]">Publishing offline</p>
-            <h2 className="mt-2 text-xl font-semibold">发布工作区暂不可用</h2>
-            <p className="mt-2 text-sm text-[#835c71]">启动 publishing-service 后刷新本页。采集工作台仍可独立使用。</p>
-            <Link href="/collection" className="mt-5 inline-block text-sm font-semibold text-[#c24b61] underline underline-offset-4">打开采集工作台</Link>
-          </section>
-        ) : (
-          <PublicationTaskConsole initialTasks={data.tasks} />
-        )}
-      </div>
-    </main>
+          <PublicationTaskConsole initialTasks={data.tasks} initialAttemptId={attemptId} records={records} data={{ ...(data.selected ? { selected: data.selected } : {}), ...(data.timeline ? { timeline: data.timeline } : {}) }} />
+          {(data.page ?? 1) > 1 || data.hasMore ? <nav aria-label="发布管理分页" className="flex justify-end gap-4 text-sm">
+            {(data.page ?? 1) > 1 ? <Link href={url({ page: String(data.page! - 1) })}>上一页</Link> : <span aria-disabled="true">上一页</span>}
+            第 {data.page} 页
+            {data.hasMore ? <Link href={url({ page: String(data.page! + 1) })}>下一页</Link> : <span aria-disabled="true">下一页</span>}
+          </nav> : null}
+        </div>
+      )}
+    </PageShell>
   );
 }

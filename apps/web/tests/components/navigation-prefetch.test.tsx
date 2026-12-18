@@ -1,0 +1,57 @@
+import type { ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+
+const renderedLinks = vi.hoisted(() => [] as Array<{ href: string; prefetch: boolean | undefined }>);
+
+vi.mock("next/link", async () => {
+  const { createElement } = await import("react");
+  return {
+    default: ({
+      children,
+      href,
+      prefetch,
+      ...props
+    }: {
+      children: ReactNode;
+      href: string;
+      prefetch?: boolean;
+    }) => {
+      renderedLinks.push({ href, prefetch });
+      return createElement("a", { href, ...props }, children);
+    },
+  };
+});
+
+vi.mock("next/navigation", () => ({ usePathname: () => "/" }));
+
+import { AppNavigation } from "../../src/components/app-navigation.js";
+import { OrderProfitNav } from "../../src/components/order-profit-nav.js";
+
+describe("navigation prefetch", () => {
+  beforeEach(() => {
+    renderedLinks.length = 0;
+  });
+
+  test("does not prefetch every module from the global navigation", () => {
+    renderToStaticMarkup(<AppNavigation />);
+
+    const moduleLinks = renderedLinks.filter(({ href }) => href !== "/");
+    expect(moduleLinks.length).toBeGreaterThan(0);
+    expect(moduleLinks.every(({ prefetch }) => prefetch === false)).toBe(true);
+  });
+
+  test("does not prefetch all order report tabs", () => {
+    renderToStaticMarkup(<OrderProfitNav />);
+
+    expect(renderedLinks.map(({ href }) => href)).toEqual([
+      "/orders",
+      "/orders/official-orders",
+      "/orders/returns",
+      "/orders/receipts",
+      "/orders/invalid",
+      "/orders/imports",
+    ]);
+    expect(renderedLinks.every(({ prefetch }) => prefetch === false)).toBe(true);
+  });
+});

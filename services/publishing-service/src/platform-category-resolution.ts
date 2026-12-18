@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import {
   CATEGORY_RESOLUTION_JOB_KIND,
   categoryResolutionJobId,
@@ -10,8 +10,8 @@ import {
   type CollectedProduct,
 } from "./collection-service-import.js";
 import {
+  claimPersistedJob,
   completePersistedJob,
-  nextPersistedJob,
   retryPersistedJob,
   type PersistedJobPayload,
 } from "./persisted-job.js";
@@ -43,57 +43,90 @@ interface CategoryResolutionPayload extends PersistedJobPayload {
   platformProductId: string;
 }
 
-export function enqueueMissingCategoryResolutionJobs(database: DatabaseSync, now: Date): void {
-  const rows = database.prepare(`
-    SELECT p.platform_product_id AS platformProductId, p.platform,
-      r.content_json AS contentJson
+export async function enqueueMissingCategoryResolutionJobs(
+  database: AsyncServiceDatabase,
+  now: Date,
+): Promise<void> {
+  const rows = await database.query<{
+    platformProductId: string;
+    platform: string;
+    contentJson: string;
+  }>(`
+    SELECT p.platform_product_id AS "platformProductId", p.platform,
+      r.content_json AS "contentJson"
     FROM platform_products p
     JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
-  `).all() as Array<{ platformProductId: string; platform: string; contentJson: string }>;
+  `);
   for (const row of rows) {
     const content = JSON.parse(row.contentJson) as PlatformProductContent;
     if (content.categoryId) continue;
     // 已经结束（成功、无候选或失败）的识别会重新排队：本地类目目录补齐或店铺恢复连接后
     // 无需人工再点一次识别，相同的识别结果不会重复写入草稿修订。
-    enqueueCategoryResolutionJob(database, row.platformProductId, now);
+    await enqueueCategoryResolutionJob(database, row.platformProductId, now);
   }
 }
 
+const categoryResolutionRunningLeaseMs = 10 * 60_000;
+
 export async function processCategoryResolution(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   collectionService: CollectionServiceConnection | undefined,
   now: Date,
   ai?: PlatformDraftAiBoundary,
+  limit = 3,
 ): Promise<boolean> {
-  const job = nextPersistedJob<CategoryResolutionPayload>(database, CATEGORY_RESOLUTION_JOB_KIND, now);
-  if (!job) return false;
-  try {
-    const result = await resolveCategoryForPlatformProduct(
-      database, dataDir, adapters, collectionService, job.payload.platformProductId, now, ai,
-    );
-    completePersistedJob(database, job.jobId,
-      result.resolution.selectedCategoryId ? "resolved" : "no-candidate", now);
-  } catch (error) {
-    if (error instanceof PublishingRequestError && [
-      "collection_service_unavailable",
-      "collected_product_unavailable",
-      "store_connection_required",
-      "category_catalog_unavailable",
-    ].includes(error.code)) {
-      retryPersistedJob(database, job, now);
-    } else if (error instanceof PublishingRequestError && error.code === "not_found") {
-      completePersistedJob(database, job.jobId, "missing_platform_product", now);
-    } else {
-      completePersistedJob(database, job.jobId, "failed", now);
+  const staleBefore = new Date(now.getTime() - categoryResolutionRunningLeaseMs).toISOString();
+  await database.execute(`
+    UPDATE persisted_jobs SET status = 'queued', updated_at = $1
+    WHERE kind = $2 AND status = 'running' AND updated_at <= $3
+  `, [now.toISOString(), CATEGORY_RESOLUTION_JOB_KIND, staleBefore]);
+  const rows = await database.query<{ jobId: string; payloadJson: string }>(`
+    SELECT job_id AS "jobId", payload_json AS "payloadJson"
+    FROM persisted_jobs
+    WHERE kind = $1 AND status = 'queued'
+    ORDER BY created_at, job_id
+  `, [CATEGORY_RESOLUTION_JOB_KIND]);
+  const claimed: Array<{ jobId: string; payload: CategoryResolutionPayload }> = [];
+  for (const row of rows) {
+    if (claimed.length >= limit) break;
+    const payload = JSON.parse(row.payloadJson) as CategoryResolutionPayload;
+    if (Date.parse(payload.nextAttemptAt) > now.getTime()) continue;
+    if (await claimPersistedJob(database, row.jobId, now)) {
+      claimed.push({ jobId: row.jobId, payload });
     }
   }
+  if (!claimed.length) return false;
+  await Promise.all(claimed.map(async (job) => {
+    try {
+      const result = await resolveCategoryForPlatformProduct(
+        database, dataDir, adapters, collectionService, job.payload.platformProductId, now, ai,
+        { syncCatalog: false },
+      );
+      await completePersistedJob(database, job.jobId,
+        result.resolution.selectedCategoryId ? "resolved" : "no-candidate", now);
+    } catch (error) {
+      if (error instanceof PublishingRequestError && [
+        "collection_service_unavailable",
+        "collected_product_unavailable",
+        "store_connection_required",
+        "category_catalog_unavailable",
+      ].includes(error.code)) {
+        await retryPersistedJob(database, job, now);
+      } else if (error instanceof PublishingRequestError
+        && ["not_found", "category_catalog_not_cached"].includes(error.code)) {
+        await completePersistedJob(database, job.jobId, error.code, now);
+      } else {
+        await completePersistedJob(database, job.jobId, "failed", now);
+      }
+    }
+  }));
   return true;
 }
 
 export async function resolveCategoryForPlatformProduct(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   collectionService: CollectionServiceConnection | undefined,
@@ -104,8 +137,10 @@ export async function resolveCategoryForPlatformProduct(
     refreshCatalog?: boolean;
     catalog?: LocalPlatformCategoryCatalog;
     syncCatalog?: boolean;
-    /** 商家点“重新识别”时重算自动结果；商家手工选定的类目保持不变。 */
+    /** 商家点“重新识别”时重算自动结果；商家手工选定的类目在非 force 模式下保持不变。 */
     rerun?: boolean;
+    /** 商家在页面显式点击“重新识别”时强制重算，即使当前类目曾由手工修改或缺少旧识别记录。 */
+    force?: boolean;
   } = {},
 ): Promise<{
   resolution: CategoryResolution;
@@ -114,21 +149,28 @@ export async function resolveCategoryForPlatformProduct(
   localCategoryCount: number;
   catalogSyncedAt?: string;
 }> {
-  const platformProduct = getPlatformProduct(database, platformProductId);
+  const platformProduct = await getPlatformProduct(database, platformProductId);
   const content = platformProduct.content as PlatformProductContent;
   const product = await readCollectedProduct(collectionService, platformProduct.sourceProductId);
-  // 已保存的类目只在它由自动识别写入、且商家明确要求重跑时才重新评估；
-  // 商家手工填写或选定的类目始终保持，不会被重新识别覆盖。
-  if (content.categoryId && !(options.rerun === true && content.categoryResolution)) {
+  // 已保存的类目在非强制模式下，只在它由自动识别写入且明确要求重跑时才重新评估；
+  // 商家在草稿页显式点击“重新识别”（force: true）时强制重算。
+  if (content.categoryId && options.force !== true && !(options.rerun === true && content.categoryResolution)) {
     return {
       resolution: toResolution(content.categoryResolution, content.categoryId),
       catalogVersionId: content.categoryResolution?.catalogVersionId ?? "",
       changed: false,
-      localCategoryCount: localPlatformCategoryCatalog(database, platformProduct.platform).categories.length,
+      localCategoryCount: (await localPlatformCategoryCatalog(database, platformProduct.platform)).categories.length,
     };
   }
-  // 类目匹配只读本地目录。只有本地目录缺失或过期（或显式要求刷新）时才打开平台页面同步一次。
-  const localCatalog = options.catalog ?? localPlatformCategoryCatalog(database, platformProduct.platform);
+  // 本地识别只读缓存；只有显式刷新才需要同步平台目录。
+  const localCatalog = options.catalog ?? await localPlatformCategoryCatalog(database, platformProduct.platform);
+  if (options.syncCatalog === false && !localCatalog.categories.length) {
+    throw new PublishingRequestError(
+      "category_catalog_not_cached",
+      "The platform category catalog has not been saved locally yet.",
+      409,
+    );
+  }
   const catalog = options.syncCatalog === false
     ? localCatalog
     : await ensurePlatformCategoryCatalog(
@@ -139,16 +181,29 @@ export async function resolveCategoryForPlatformProduct(
       now,
       options.refreshCatalog !== undefined ? { refresh: options.refreshCatalog } : {},
     );
-  const evidence = evidenceOf(product);
+  const evidence = evidenceOf(product, content);
   const scoped = {
     ...catalog,
     categories: scopeCatalogForEvidence(catalog.categories, evidence),
   };
-  const resolution = await resolvePlatformCategoryWithAi(scoped, evidence, ai);
+  const platformApiResolution = await tryResolveWithPlatformApi(
+    database,
+    adapters,
+    platformProduct.platform as TargetPlatform,
+    catalog,
+    product,
+    content,
+  );
+  const resolution = platformApiResolution
+    ?? await resolvePlatformCategoryWithAi(scoped, evidence, ai);
   const record: CategoryResolutionRecord = {
     resolvedAt: now.toISOString(),
     confidence: resolution.confidence,
-    source: resolution.evidence.includes("ai-ranked") ? "ai" : "rules",
+    source: resolution.evidence.includes("shein-image-category-suggestion")
+      ? "platform_api"
+      : resolution.evidence.includes("ai-ranked")
+        ? "ai"
+        : "rules",
     ...(resolution.selectedCategoryId ? { selectedCategoryId: resolution.selectedCategoryId } : {}),
     evidence: resolution.evidence,
     candidates: resolution.candidates,
@@ -157,8 +212,8 @@ export async function resolveCategoryForPlatformProduct(
   const unchanged = !resolutionOutcomeChanged(content.categoryResolution, record)
     && content.categoryId === categoryId;
   if (!unchanged) {
-    savePlatformProductRevision(database, platformProductId, {
-      ...content,
+    // 只提交类目与识别结果，避免并发文案或媒体更新被旧快照覆盖。
+    await savePlatformProductRevision(database, platformProductId, {
       categoryId,
       categoryResolution: record,
     }, now);
@@ -168,6 +223,7 @@ export async function resolveCategoryForPlatformProduct(
     try {
       await fillMissingRequiredFieldsWithAi(
         database, dataDir, adapters, collectionService, platformProductId, now, ai,
+        { localOnly: options.syncCatalog === false },
       );
     } catch {
       // 属性候选失败不影响已经写入的类目识别结果，草稿仍可人工补充。
@@ -182,6 +238,153 @@ export async function resolveCategoryForPlatformProduct(
   };
 }
 
+async function tryResolveWithPlatformApi(
+  database: AsyncServiceDatabase,
+  adapters: PublishingAdapters,
+  platform: TargetPlatform,
+  catalog: LocalPlatformCategoryCatalog,
+  product: CollectedProduct,
+  content: PlatformProductContent,
+): Promise<CategoryResolution | undefined> {
+  const suggestCategories = adapters[platform]?.suggestCategories;
+  if (!suggestCategories) return undefined;
+  const storeId = await resolveStoreIdForCategorySuggestion(database, platform, catalog.sourceStoreId);
+  if (!storeId) return undefined;
+
+  const primaryImage = pickPrimaryCategoryImage(product);
+  const productInfo = buildPlatformProductInfo(product, content);
+  if (!primaryImage?.url && !primaryImage?.localPath && !productInfo) return undefined;
+
+  let suggestions;
+  try {
+    suggestions = await suggestCategories({
+      storeId,
+      ...(primaryImage?.url ? { url: primaryImage.url } : {}),
+      ...(primaryImage?.localPath ? { imagePath: primaryImage.localPath } : {}),
+      ...(productInfo ? { productInfo } : {}),
+    });
+  } catch {
+    return undefined;
+  }
+  if (!suggestions.length) return undefined;
+
+  const catalogById = new Map(catalog.categories.map((entry) => [entry.id, entry]));
+  const candidates = suggestions.flatMap((item, index) => {
+    const matched = catalogById.get(item.categoryId);
+    if (!matched) return [];
+    const path = (matched.path?.map((segment) => segment.label) ?? []).filter(Boolean);
+    const pathLabels = path.length ? path : [matched.label];
+    const score = item.vote !== undefined ? item.vote : Math.max(1, 10 - (item.order ?? index + 1));
+    const details = [
+      ...(item.order !== undefined ? [`排序 #${item.order}`] : []),
+      ...(item.vote !== undefined ? [`相似值 ${item.vote}`] : []),
+    ];
+    return [{
+      categoryId: matched.id,
+      label: matched.label,
+      path: pathLabels,
+      score,
+      reason: details.length
+        ? `SHEIN 图文类目识别（${details.join("，")}）`
+        : "SHEIN 图文类目识别",
+    }];
+  });
+  if (!candidates.length) return undefined;
+
+  const topSuggestion = suggestions.find((item) => item.categoryId === candidates[0]!.categoryId);
+  const secondSuggestion = candidates[1]
+    ? suggestions.find((item) => item.categoryId === candidates[1]!.categoryId)
+    : undefined;
+  const isHighConfidence = catalog.truncated !== true
+    && (
+      candidates.length === 1
+      || (
+        topSuggestion?.order === 1
+        && (
+          topSuggestion.vote === undefined
+          || secondSuggestion?.vote === undefined
+          || topSuggestion.vote >= Math.max(5, secondSuggestion.vote * 2)
+        )
+      )
+    );
+
+  return {
+    confidence: isHighConfidence ? "high" : "medium",
+    selectedCategoryId: candidates[0]!.categoryId,
+    candidates: candidates.slice(0, 5),
+    evidence: [
+      ...(primaryImage?.url ? ["shein-image-url"] : primaryImage?.localPath ? ["shein-image-upload"] : []),
+      ...(productInfo ? ["shein-product-info"] : []),
+      "shein-image-category-suggestion",
+    ],
+  };
+}
+
+async function resolveStoreIdForCategorySuggestion(
+  database: AsyncServiceDatabase,
+  platform: TargetPlatform,
+  preferredStoreId?: string,
+): Promise<string | undefined> {
+  if (preferredStoreId) {
+    const preferred = await database.queryOne<{ storeId: string }>(
+      `SELECT store_id AS "storeId" FROM target_stores WHERE store_id = $1 AND platform = $2`,
+      [preferredStoreId, platform],
+    );
+    if (preferred) return preferred.storeId;
+  }
+  const connected = await database.queryOne<{ storeId: string }>(`
+    SELECT store_id AS "storeId"
+    FROM target_stores
+    WHERE platform = $1 AND connection_status = 'connected'
+    ORDER BY created_at, store_id LIMIT 1
+  `, [platform]);
+  if (connected) return connected.storeId;
+  const anyStore = await database.queryOne<{ storeId: string }>(`
+    SELECT store_id AS "storeId"
+    FROM target_stores
+    WHERE platform = $1
+    ORDER BY created_at, store_id LIMIT 1
+  `, [platform]);
+  return anyStore?.storeId;
+}
+
+function pickPrimaryCategoryImage(
+  product: CollectedProduct,
+): { url?: string; localPath?: string } | undefined {
+  const rank = (role: string | null): number => {
+    if (role === "main") return 0;
+    if (role === "sku") return 1;
+    if (role === "detail") return 2;
+    if (role === "gallery") return 3;
+    return 4;
+  };
+  const images = [...product.resources]
+    .filter((resource) => resource.kind === "image" && (Boolean(resource.sourceUrl) || Boolean(resource.localPath)))
+    .sort((left, right) => rank(left.role) - rank(right.role));
+  const best = images[0];
+  if (!best) return undefined;
+  const url = /^https?:\/\//i.test(best.sourceUrl ?? "") ? best.sourceUrl : undefined;
+  const localPath = best.localPath || undefined;
+  return {
+    ...(url ? { url } : {}),
+    ...(localPath ? { localPath } : {}),
+  };
+}
+
+function buildPlatformProductInfo(
+  product: CollectedProduct,
+  content: PlatformProductContent,
+): string {
+  const parts = [
+    content.title.value?.trim() || product.title.text?.trim(),
+    content.visualStyleTags?.productPositioning?.trim(),
+    product.sourceCategory?.path?.length
+      ? product.sourceCategory.path.join(" > ")
+      : product.sourceCategory?.name?.trim(),
+  ].filter((part): part is string => Boolean(part));
+  return [...new Set(parts)].join(" | ").slice(0, 1000);
+}
+
 // 相同的识别结果不重复生成草稿修订；只有候选、置信度或采用类目变化时才写入。
 function resolutionOutcomeChanged(
   previous: CategoryResolutionRecord | undefined,
@@ -194,7 +397,28 @@ function resolutionOutcomeChanged(
       !== next.candidates.map((candidate) => candidate.categoryId).join(",");
 }
 
-function evidenceOf(product: CollectedProduct): CategoryResolutionEvidence {
+function evidenceOf(
+  product: CollectedProduct,
+  content: PlatformProductContent,
+): CategoryResolutionEvidence {
+  const imagePaths = pickCategoryImagePaths(product);
+  const visualBrief = content.visualStyleTags
+    ? {
+        ...(content.visualStyleTags.productPositioning
+          ? { productPositioning: content.visualStyleTags.productPositioning }
+          : {}),
+        ...(content.visualStyleTags.tags?.length ? { tags: content.visualStyleTags.tags } : {}),
+        ...(content.visualStyleTags.silhouetteAndDetails?.length
+          ? { silhouetteAndDetails: content.visualStyleTags.silhouetteAndDetails }
+          : {}),
+        ...(content.visualStyleTags.wearingOccasions?.length
+          ? { wearingOccasions: content.visualStyleTags.wearingOccasions }
+          : {}),
+        ...(content.visualStyleTags.misleadingSourceTerms?.length
+          ? { misleadingSourceTerms: content.visualStyleTags.misleadingSourceTerms }
+          : {}),
+      }
+    : undefined;
   return {
     title: product.title.text,
     ...(product.standardCategoryId ? { standardCategoryId: product.standardCategoryId } : {}),
@@ -203,9 +427,37 @@ function evidenceOf(product: CollectedProduct): CategoryResolutionEvidence {
       ? { sourceCategoryPath: product.sourceCategory.path }
       : {}),
     ...(product.attributes?.length
-      ? { sourceAttributeNames: product.attributes.map((attribute) => attribute.name) }
+      ? {
+          sourceAttributeNames: product.attributes.map((attribute) => attribute.name),
+          sourceAttributeValues: product.attributes
+            .filter((attribute) => attribute.name && attribute.value && attribute.value !== "其他")
+            .map((attribute) => `${attribute.name}=${attribute.value}`),
+        }
       : {}),
+    ...(imagePaths.length ? { imagePaths } : {}),
+    ...(visualBrief ? { visualBrief } : {}),
   };
+}
+
+function pickCategoryImagePaths(product: CollectedProduct): string[] {
+  const rank = (role: string | null): number => {
+    if (role === "main") return 0;
+    if (role === "sku") return 1;
+    if (role === "detail") return 2;
+    if (role === "gallery") return 3;
+    return 4;
+  };
+  const seen = new Set<string>();
+  return [...product.resources]
+    .filter((resource) => resource.kind === "image" && Boolean(resource.localPath))
+    .sort((left, right) => rank(left.role) - rank(right.role))
+    .map((resource) => resource.localPath)
+    .filter((path) => {
+      if (seen.has(path)) return false;
+      seen.add(path);
+      return true;
+    })
+    .slice(0, 3);
 }
 
 function toResolution(

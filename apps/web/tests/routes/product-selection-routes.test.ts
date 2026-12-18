@@ -81,6 +81,17 @@ describe("product selection web route handlers", () => {
     );
   });
 
+  test("keeps form redirects on the browser's current origin", async () => {
+    selectionServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
+
+    const response = await saveSelection(new Request(
+      "http://localhost:3000/api/collection/product-selections",
+      { method: "POST", body: selectionForm() },
+    ));
+
+    expect(response.headers.get("location")).toMatch(/^\/selection\?notice=/);
+  });
+
   test("queues collection for the selected supplier product", async () => {
     selectionServiceFetch.mockResolvedValue(new Response("{}", { status: 202 }));
 
@@ -107,7 +118,26 @@ describe("product selection web route handlers", () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get("location")).toBeNull();
-    await expect(response.json()).resolves.toEqual({ notice: "已确认入选，商品已提交采集并将进入共享商品库。" });
+    await expect(response.json()).resolves.toEqual({ notice: "已确认入选，商品已提交采集并将进入共享商品池。" });
+  });
+
+  test("forwards shippingCostCny when submitted in the selection form", async () => {
+    selectionServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
+    const form = selectionForm();
+    form.set("shippingCostCny", "8.5");
+
+    const response = await saveSelection(new Request(
+      "http://web.local/api/collection/product-selections",
+      { method: "POST", body: form },
+    ));
+
+    expect(response.status).toBe(303);
+    expect(selectionServiceFetch).toHaveBeenCalledWith(
+      "/v1/product-selections",
+      expect.objectContaining({
+        body: expect.stringContaining('"shippingCostCny":8.5'),
+      }),
+    );
   });
 
   test("surfaces selection service failures to the in-place dialog as JSON", async () => {

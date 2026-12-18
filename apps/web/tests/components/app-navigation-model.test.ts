@@ -5,6 +5,14 @@ import {
 } from "../../src/components/app-navigation-model.js";
 
 describe("app navigation model", () => {
+  test("发布管理同时匹配原调度台和历史地址", () => {
+    const item = navigationGroups.flatMap(group => group.items).find(entry => entry.href === "/publishing")!;
+    expect(item.label).toBe("发布管理");
+    expect(isNavigationItemActive(item, "/publishing")).toBe(true);
+    expect(isNavigationItemActive(item, "/publishing/history")).toBe(true);
+    expect(isNavigationItemActive(item, "/publishing/drafts")).toBe(false);
+  });
+
   test("exposes every top-level workspace in one navigation", () => {
     const hrefs = navigationGroups.flatMap((group) =>
       group.items.map((item) => item.href),
@@ -12,19 +20,21 @@ describe("app navigation model", () => {
 
     expect(hrefs).toEqual([
       "/",
+      "/selection-radar",
       "/selection",
+      "/selection/auto",
       "/selections",
       "/forwarders",
       "/collection",
       "/shared-products",
-    "/publishing",
-    "/publishing/history",
       "/publishing/drafts",
+      "/publishing",
       "/stores",
-      "/maintenance/cn46",
-      "/settings",
       "/orders",
+      "/logistics",
+      "/settings",
     ]);
+    expect(hrefs).not.toContain("/maintenance/cn46");
   });
 
   test("marks plain collection product details as part of the collection workspace", () => {
@@ -57,6 +67,15 @@ describe("app navigation model", () => {
     expect(platformPool).toBeDefined();
     expect(isNavigationItemActive(platformPool!, "/collection/products/1688-123")).toBe(false);
     expect(isNavigationItemActive(platformPool!, "/collection/products/1688-123", "platformProductId=")).toBe(false);
+  });
+
+  test("marks draft detail edit routes under publishing drafts", () => {
+    const draftItem = navigationGroups
+      .flatMap((group) => group.items)
+      .find((item) => item.href === "/publishing/drafts");
+
+    expect(draftItem).toBeDefined();
+    expect(isNavigationItemActive(draftItem!, "/publishing/drafts/draft-123")).toBe(true);
   });
 
   test("does not confuse similarly named routes", () => {

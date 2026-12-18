@@ -10,9 +10,77 @@ export interface CollectionBatch {
   }>;
 }
 
+export type SheinDiscoveryChannel = "keyword" | "new_arrivals" | "promotions" | "bestsellers";
+
+export interface SheinSearchCompetitorItem {
+  productId: string;
+  goodsSn?: string;
+  productRelationId?: string;
+  canonicalUrl: string;
+  title: string;
+  priceUsd: number;
+  retailPriceUsd?: number;
+  discountPercent?: number;
+  isPromotion?: boolean;
+  channel?: SheinDiscoveryChannel;
+  reviewCount: number;
+  mainImageUrl: string;
+  imageDhash?: string | null;
+  isNewArrival: boolean;
+}
+
+export interface AlibabaSupplierMatch {
+  productId: string;
+  canonicalUrl: string;
+  title: string;
+  mainImageUrl: string;
+  supplierPriceCny: number;
+  shippingCostCny: number | null;
+  weightKg: number | null;
+  moq: number | null;
+  salesHint: string | null;
+  availableSizes: string[];
+  coreSizeCoverage: {
+    covered: number;
+    total: number;
+    missingSizes: string[];
+  };
+}
+
+export class CollectionDiscoveryAuthError extends Error {
+  constructor(
+    readonly platform: "shein" | "1688",
+    readonly recoveryUrl: string | null,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export class CollectionProfileBusyError extends Error {
+  constructor(
+    readonly platform: "shein" | "1688",
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 export interface CollectionServiceClient {
   createBatch(urls: string[], idempotencyKey: string): Promise<{ batchId: string }>;
   getBatch(batchId: string): Promise<CollectionBatch | undefined>;
+  searchSheinCompetitors?(input: {
+    keyword?: string;
+    channel?: SheinDiscoveryChannel;
+    category?: "women_shoes" | "women_apparel";
+    sort?: "newest" | "recommend" | "bestselling";
+    page?: number;
+    limit?: number;
+  }): Promise<SheinSearchCompetitorItem[]>;
+  search1688ByImage?(input: {
+    imageUrl: string;
+    limit?: number;
+  }): Promise<AlibabaSupplierMatch[]>;
 }
 
 export interface PublishingClaimResult {
@@ -105,6 +173,86 @@ export function createCollectionServiceClient(
         );
       }
       return await response.json() as CollectionBatch;
+    },
+
+    async searchSheinCompetitors(input) {
+      const response = await request("/v1/discovery/shein/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(input),
+      });
+      if (response.status === 409) {
+        const body = await response.json().catch(() => null) as {
+          code?: unknown; platform?: unknown; recoveryUrl?: unknown; detail?: unknown;
+        } | null;
+        if (body?.code === "source_auth_required") {
+          throw new CollectionDiscoveryAuthError(
+            "shein",
+            typeof body.recoveryUrl === "string" ? body.recoveryUrl : null,
+            typeof body.detail === "string" ? body.detail : "The shein collection connection needs login.",
+          );
+        }
+        if (body?.code === "source_profile_busy") {
+          throw new CollectionProfileBusyError(
+            "shein",
+            typeof body.detail === "string" ? body.detail : "The shein collection profile is currently in use.",
+          );
+        }
+        throw new SelectionRequestError(
+          "collection_discovery_conflict",
+          typeof body?.detail === "string" ? body.detail : "SHEIN search discovery could not run.",
+          409,
+        );
+      }
+      if (!response.ok) {
+        throw new SelectionRequestError(
+          "collection_service_unavailable",
+          "The collection service failed during SHEIN search discovery.",
+          409,
+        );
+      }
+      const body = await response.json() as { items?: SheinSearchCompetitorItem[] };
+      return Array.isArray(body.items) ? body.items : [];
+    },
+
+    async search1688ByImage(input) {
+      const response = await request("/v1/discovery/1688/image-search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(input),
+      });
+      if (response.status === 409) {
+        const body = await response.json().catch(() => null) as {
+          code?: unknown; platform?: unknown; recoveryUrl?: unknown; detail?: unknown;
+        } | null;
+        if (body?.code === "source_auth_required") {
+          throw new CollectionDiscoveryAuthError(
+            "1688",
+            typeof body.recoveryUrl === "string" ? body.recoveryUrl : null,
+            typeof body.detail === "string" ? body.detail : "The 1688 collection connection needs login.",
+          );
+        }
+        if (body?.code === "source_profile_busy") {
+          throw new CollectionProfileBusyError(
+            "1688",
+            typeof body.detail === "string" ? body.detail : "The 1688 collection profile is currently in use.",
+          );
+        }
+        throw new SelectionRequestError(
+          "collection_discovery_conflict",
+          typeof body?.detail === "string" ? body.detail : "1688 image search discovery could not run.",
+          409,
+        );
+      }
+      if (!response.ok) {
+        throw new SelectionRequestError(
+          "collection_service_unavailable",
+          "The collection service failed during 1688 image search discovery.",
+          409,
+        );
+      }
+      const body = await response.json() as { items?: AlibabaSupplierMatch[] };
+      return Array.isArray(body.items) ? body.items : [];
     },
   };
 }

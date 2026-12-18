@@ -3,14 +3,14 @@ import type { ComponentProps } from "react";
 import { cn } from "@/lib/utils";
 
 const badgeVariants = cva(
-  "inline-flex w-fit items-center gap-2 rounded-full border px-2.5 py-1 text-xs font-medium",
+  "inline-flex w-fit items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[13px] font-medium",
   {
     variants: {
       variant: {
         available:
-          "border-[#b9d59f] bg-[#eaf3e3] text-[#244332]",
+          "border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success-text)]",
         unavailable:
-          "border-[#ffc8b4] bg-[#fff0e7] text-[#7b283a]",
+          "border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]",
       },
     },
     defaultVariants: {
@@ -28,6 +28,38 @@ export function Badge({
     <span
       data-slot="badge"
       className={cn(badgeVariants({ variant }), className)}
+      {...props}
+    />
+  );
+}
+
+const statusBadgeVariants = cva(
+  "inline-flex w-fit items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[13px] font-medium",
+  {
+    variants: {
+      tone: {
+        neutral: "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]",
+        info: "border-[var(--status-info-border)] bg-[var(--status-info-bg)] text-[var(--status-info-text)]",
+        success: "border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success-text)]",
+        warning: "border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-text)]",
+        danger: "border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]",
+      },
+    },
+    defaultVariants: {
+      tone: "neutral",
+    },
+  },
+);
+
+export function StatusBadge({
+  className,
+  tone,
+  ...props
+}: ComponentProps<"span"> & VariantProps<typeof statusBadgeVariants>) {
+  return (
+    <span
+      data-slot="status-badge"
+      className={cn(statusBadgeVariants({ tone }), className)}
       {...props}
     />
   );

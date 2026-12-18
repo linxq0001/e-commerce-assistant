@@ -1,13 +1,13 @@
 import { timingSafeEqual } from "node:crypto";
-import { createServer, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import {
-  getWorkerStatus,
-  openServiceDatabase,
-} from "./service-database.js";
+  getAsyncWorkerStatus,
+  openAsyncServiceDatabase,
+} from "./async-database.js";
 import type {
+  AsyncLocalServiceExtension,
   LocalService,
   LocalServiceDefinition,
-  LocalServiceExtension,
   LocalServiceOptions,
 } from "./types.js";
 
@@ -20,19 +20,40 @@ export interface ProblemDetails {
   retryable: boolean;
 }
 
-export function createLocalService(
+export async function createAsyncLocalService(
   definition: LocalServiceDefinition,
   options: LocalServiceOptions,
-  extension?: LocalServiceExtension,
-): LocalService {
+  extension?: AsyncLocalServiceExtension,
+): Promise<LocalService> {
   if (options.token.length === 0) {
     throw new Error("A non-empty service token is required.");
   }
 
-  const database = openServiceDatabase(definition, options, extension?.migrateDatabase);
+  const database = await openAsyncServiceDatabase(definition, options, extension?.migrateDatabase);
+  const server = createServiceHttpServer(definition, options.token, extension, {
+    getWorkerState: () => getAsyncWorkerStatus(database),
+    handleExtension: extension?.handleRequest
+      ? (request, response) => extension.handleRequest!(request, response, database)
+      : undefined,
+  });
 
-  const server = createServer(async (request, response) => {
-    if (!hasValidToken(request.headers.authorization, options.token)) {
+  return {
+    server,
+    close: () => database.close(),
+  };
+}
+
+function createServiceHttpServer(
+  definition: LocalServiceDefinition,
+  token: string,
+  extension: Pick<AsyncLocalServiceExtension, "extendOpenApi"> | undefined,
+  handlers: {
+    getWorkerState: () => Promise<"configured" | "ready"> | "configured" | "ready";
+    handleExtension?: ((request: IncomingMessage, response: ServerResponse) => boolean | Promise<boolean>) | undefined;
+  },
+) {
+  return createServer(async (request, response) => {
+    if (!hasValidToken(request.headers.authorization, token)) {
       sendProblem(response, {
         type: "urn:commerce-assistant:problem:authentication-required",
         title: "Authentication required",
@@ -50,7 +71,7 @@ export function createLocalService(
         status: "available",
         apiVersion: "v1",
         database: "ready",
-        worker: getWorkerStatus(database),
+        worker: await handlers.getWorkerState(),
       });
       return;
     }
@@ -60,12 +81,24 @@ export function createLocalService(
       return;
     }
 
-    if (extension?.handleRequest) {
+    if (handlers.handleExtension) {
       try {
-        if (await extension.handleRequest(request, response, database)) {
+        if (await handlers.handleExtension(request, response)) {
           return;
         }
-      } catch {
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            event: "service_request_error",
+            service: definition.serviceName,
+            method: request.method ?? null,
+            url: request.url ?? null,
+            error:
+              error instanceof Error
+                ? { name: error.name, message: error.message, stack: error.stack }
+                : String(error),
+          }),
+        );
         sendProblem(response, {
           type: "urn:commerce-assistant:problem:internal-error",
           title: "Internal error",
@@ -87,16 +120,11 @@ export function createLocalService(
       retryable: false,
     });
   });
-
-  return {
-    server,
-    close: () => database.close(),
-  };
 }
 
 function createOpenApiDocument(
   definition: LocalServiceDefinition,
-  extension?: LocalServiceExtension,
+  extension?: Pick<AsyncLocalServiceExtension, "extendOpenApi">,
 ): object {
   const document: Record<string, unknown> = {
     openapi: "3.1.0",

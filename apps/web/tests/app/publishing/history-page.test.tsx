@@ -1,12 +1,13 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
-const { loadPublicationHistory } = vi.hoisted(() => ({
-  loadPublicationHistory: vi.fn(),
+const { loadPublicationConsole } = vi.hoisted(() => ({
+  loadPublicationConsole: vi.fn(),
 }));
-vi.mock("@/lib/publication-console-client", () => ({ loadPublicationHistory }));
+vi.mock("@/lib/publication-console-client", () => ({ loadPublicationConsole }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => undefined }) }));
 
+import { ProductThumbnail } from "../../../src/components/publication-record.js";
 import PublishingHistoryPage from "../../../src/app/publishing/history/page.js";
 import {
   publicationHistoryRemovalFields,
@@ -14,12 +15,20 @@ import {
 } from "../../../src/components/publication-history-delete.js";
 
 beforeEach(() => {
-  loadPublicationHistory.mockReset();
+  loadPublicationConsole.mockReset();
 });
 
 describe("publishing history page", () => {
+  test.each([
+    ["platform-draft-media/draft-1/photo.png", "manual-detail%3Aphoto"],
+    ["ai-generated-media/draft-1/candidate-1", "ai-gen%3Acandidate-1"],
+  ])("loads %s from the publishing draft", (imageResourceRef, resourceId) => {
+    const html = renderToStaticMarkup(<ProductThumbnail record={{ ...record(), imageResourceRef }} />);
+    expect(html).toContain(`/api/publishing/platform-drafts/draft-1/media/${resourceId}`);
+  });
+
   test("filters by platform, store, product code and result and lists readable records", async () => {
-    loadPublicationHistory.mockResolvedValue({
+    mockManagement({
       available: true,
       stores: [{ storeId: "store-1", name: "广州女鞋旗舰店", platform: "shein-us-marketplace", connectionStatus: "connected" }],
       records: [
@@ -64,7 +73,8 @@ describe("publishing history page", () => {
       searchParams: Promise.resolve({ platform: "shein-us-marketplace", productCode: "M59-82" }),
     }));
 
-    expect(loadPublicationHistory).toHaveBeenCalledWith({
+    expect(loadPublicationConsole).toHaveBeenCalledWith({
+      view: "records", range: "all",
       platform: "shein-us-marketplace",
       productCode: "M59-82",
     });
@@ -76,7 +86,7 @@ describe("publishing history page", () => {
     expect(html).toContain("广州女鞋旗舰店");
     expect(html).toContain("已发布");
     expect(html).toContain("平台处理中");
-    expect(html).toContain("SKC-1");
+    expect(html).toContain("按发布记录查看");
     expect(html).toContain("发布资格 · M59-82");
     expect(html).toContain("已发布，不可重复发布");
     expect(html).toContain("先同步状态");
@@ -85,30 +95,30 @@ describe("publishing history page", () => {
     expect(html).toContain("下一页");
     // 第一页没有上一页，只给出一个禁用的占位而不是链接。
     expect(html).toContain('aria-disabled="true"');
-    // 列表要有商品图、可跳转来源平台和开始/结束时间。
+    // 列表要有商品图、可跳转来源平台和开始/结束 。
     expect(html).toContain("开始 / 结束");
-    expect(html).toContain("平台 / 结果");
-    expect(html).toContain(">商品<");
+    expect(html).toContain("来源 / 店铺");
+    expect(html).toContain(">商品信息<");
     expect(html).toContain(">操作<");
     expect(html).toContain("main%2F01.jpg");
     expect(html).toContain('href="https://detail.1688.com/offer/123.html"');
-    expect(html).toContain(">1688<");
-    expect(html).toContain("开始时间");
-    expect(html).toContain("结束时间");
+    expect(html).toContain(">1688 ↗<");
+    expect(html).toContain("开始 ");
+    expect(html).toContain("结束 ");
     // 结果用色块区分，而不是和正文同一种灰。
-    expect(html).toContain("bg-[#c24b61] text-white");
-    expect(html).toContain("bg-[#efd6d5] text-[#7b283a]");
+    expect(html).toContain("bg-emerald-50 text-emerald-800");
+    expect(html).toContain("bg-orange-50 text-orange-900");
   });
 
-  test("disables deletion for records without a final result and explains why", async () => {
-    loadPublicationHistory.mockResolvedValue({
+  test("hides deletion for records without a final result and explains why", async () => {
+    mockManagement({
       available: true,
       stores: [],
     records: [
       record({ historyId: "published-1", result: "published", platformProductId: "SKC-1" }),
       record({
         historyId: "unknown-1", result: "result_unknown", platformProductId: null,
-        deletable: false, submittedAt: null, lastSyncedAt: null, finishedAt: null,
+        openApi: true, deletable: false, submittedAt: null, lastSyncedAt: null, finishedAt: null,
       }),
       ],
       page: 1,
@@ -118,19 +128,40 @@ describe("publishing history page", () => {
       eligibility: null,
     });
 
-    const html = renderToStaticMarkup(await PublishingHistoryPage());
+    const html = renderToStaticMarkup(await PublishingHistoryPage({ searchParams: Promise.resolve({ attemptId: "unknown-1" }) }));
 
-    expect(html).toContain("删除历史");
-    expect(html).toContain("不可删除");
-    expect(html).toContain("先同步平台状态或先在调度台结束任务");
+    expect(html).not.toContain("删除历史");
+    const unknown = html.split('id="task-unknown-1"')[1]!;
+    expect(unknown).not.toContain("删除历史");
+    expect(unknown).toContain("查询审核");
+    expect(unknown).toContain("先同步，勿重复提交");
+    expect(unknown).toContain('aria-expanded="true"');
+    expect(unknown).toMatch(/发布详情.*系统每15分钟.*删除本次发布记录/s);
+    expect(html).not.toContain("解除发布限制");
     // 没有提交和同步时间时不再重复“尚未提交 · 尚未同步”，只留一个占位。
     expect(html).toContain("—");
     expect(html).not.toContain("尚未提交");
     expect(html).not.toContain("尚未同步");
   });
 
+  test("keeps listing and review actions visible with progress and reasons in details", async () => {
+    mockManagement({
+      available: true, stores: [], total: 2, page: 1, hasMore: false,
+      records: [
+        record({ historyId: "ready", firstListing: {
+          stage: "ready_to_list", canList: true, planQuoteCents: 1599, quoteCents: null, reason: null, spu: null,
+        } }),
+        record({ historyId: "rejected", result: "rejected", failureReason: "尺码不符", openApi: true }),
+      ],
+    });
+    const html = renderToStaticMarkup(await PublishingHistoryPage({ searchParams: Promise.resolve({ attemptId: "rejected" }) }));
+    expect(html).toContain('action="/api/publishing/publication-attempts/ready/first-listing"');
+    expect(html).toMatch(/待人工上架.*>上架</s);
+    expect(html).toMatch(/bg-red-50.*尺码不符.*查询审核.*发布详情.*失败原因.*尺码不符/s);
+  });
+
   test("shows the recorded failure reason on failed records", async () => {
-    loadPublicationHistory.mockResolvedValue({
+    mockManagement({
       available: true,
       stores: [],
       records: [record({
@@ -145,7 +176,7 @@ describe("publishing history page", () => {
       eligibility: null,
     });
 
-    const html = renderToStaticMarkup(await PublishingHistoryPage());
+    const html = renderToStaticMarkup(await PublishingHistoryPage({ searchParams: Promise.resolve({ attemptId: "failed-1" }) }));
 
     expect(html).toContain("失败原因");
     expect(html).toContain("平台拒绝了缺少尺码图的商品。");
@@ -172,7 +203,18 @@ describe("publication history removal confirmation", () => {
   });
 });
 
-function record(overrides: Record<string, unknown> = {}) {
+function record(
+  overrides: Record<string, unknown> & {
+    firstListing?: {
+      stage: string;
+      planQuoteCents: number;
+      quoteCents: number | null;
+      canList: boolean;
+      reason: string | null;
+      spu: string | null;
+    };
+  } = {},
+) {
   return {
     historyId: "history-1",
     sourceProductId: "collected-product-1",
@@ -195,4 +237,16 @@ function record(overrides: Record<string, unknown> = {}) {
     deletable: true,
     ...overrides,
   };
+}
+
+function mockManagement(data: { records: ReturnType<typeof record>[]; [key: string]: unknown }) {
+  loadPublicationConsole.mockResolvedValue({
+    ...data,
+    tasks: data.records.map(history => ({
+      ...history, history, status: history.result, attemptId: history.historyId,
+      group: ["failed", "rejected"].includes(history.result) ? "failed" : "running",
+      listingStage: history.firstListing?.stage, listingPlanQuoteCents: history.firstListing?.planQuoteCents,
+      actions: [], events: [], steps: [], draftId: "draft", revisionId: "revision",
+    })),
+  });
 }

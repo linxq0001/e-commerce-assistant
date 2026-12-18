@@ -1,19 +1,18 @@
-import { execFile } from "node:child_process";
+import { validPadGroups } from "@commerce/publishing-contracts";
 import { randomUUID } from "node:crypto";
 import { copyFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { promisify } from "node:util";
 import type {
   BrowserActionResult,
-  Cn46BackfillPlan,
-  MaintenanceSubmissionResult,
   OnlineProductList,
   OnlineProductSnapshot,
-  PackageValue,
   PlatformPublicationObservation,
   StoreAdapter,
   StoreBrowserInput,
   StoreConnectionCheck,
+  StoreCommerceQuery,
+  StoreOrderLine,
+  StoreReturnCase,
 } from "./store-browser.js";
 import { StoreRequestError } from "./stores.js";
 import { createUploadCoordinator, type UploadCoordinator } from "./upload-coordinator.js";
@@ -28,180 +27,97 @@ import {
   sheinPublishingHash,
   sheinSellerOrigins,
 } from "./shein-category-catalog.js";
-import type { BrowserExecutionIdentity } from "@commerce/publishing-contracts";
+import type { BrowserExecutionIdentity, FirstListingAction, FirstListingObservation, FirstListingPad, FirstListingTarget } from "@commerce/publishing-contracts";
+import {
+  firstListingEditorScript, firstListingInventoryScript, firstListingPriceDialogScript, firstListingQuoteScript,
+  firstListingQuoteUrl, firstListingRowScript, firstListingShelfDialogScript, firstListingWarehouseScript,
+  markFirstListingConfirmationScript, markFirstListingTabScript, searchFirstListingScript, uniformFirstListingQuote,
+  type FirstListingListRow, type FirstListingPage, type FirstListingRowAction, type NegotiationTicket,
+} from "./shein-first-listing.js";
 import {
   bindingKeyOf,
   browserTargetIdentityScript,
   createBoundPageRunner,
   findStringProperty,
   readJsonResult,
+  record,
   stringValue,
   targetIdentityError,
 } from "./ziniao-bound-page-runner.js";
+import { parseSheinCommercePage, sheinCommerceTableScript } from "./shein-commerce.js";
+import {
+  parseSheinMarketKeywordsPayload,
+  parseSheinTrendingProductsPayload,
+  sheinMarketAnalysisScript,
+  sheinMarketAnalysisUrl,
+  sheinTrendingProductsScript,
+  sheinTrendingProductsUrl,
+} from "./shein-market-analysis.js";
+import {
+  commandTimeoutDefaultMs,
+  commandTimeoutOf,
+  createZiniaoCommandRunner,
+  positiveMilliseconds,
+  withCommandTimeout,
+  ziniaoCliTimeoutDefaultMs,
+  type ZiniaoCommandRunner,
+} from "./ziniao-cli.js";
+import { maintenanceSourceMismatches } from "./cn46-source.js";
+import {
+  clearCn46SizeFilterScript,
+  cn46Verification,
+  fillCn46DraftStockScript,
+  filterCn46SizeOptionsScript,
+  maintenanceFailure,
+  markCn46BlockingPopoverScript,
+  markCn46SizeGroupScript,
+  markCn46SizeOptionScript,
+  markCn46SizePickerOutsideScript,
+  markCn46SizePickerScript,
+  markCn46SubmitScript,
+  markCn46SupplyBatchScript,
+  prepareCn46BackfillScript,
+  readCn46SizeStateScript,
+  readMaintenanceSubmission,
+  updateCn46InventoryScript,
+  verifyCn46BackfillScript,
+} from "./ziniao-cn46-scripts.js";
+import {
+  listOnlineProductsScript,
+  readOnlineProductScript,
+} from "./ziniao-online-products.js";
+import {
+  enterCategoryEditorScript,
+  readAttributeTemplatesScript,
+  readRulesScript,
+} from "./ziniao-rules-scripts.js";
+
+export {
+  commandTimeoutDefaultMs,
+  createZiniaoCommandRunner,
+  enterCategoryEditorScript,
+  fillCn46DraftStockScript,
+  listOnlineProductsScript,
+  prepareCn46BackfillScript,
+  readAttributeTemplatesScript,
+  readOnlineProductScript,
+  readRulesScript,
+  verifyCn46BackfillScript,
+  ziniaoCliTimeoutDefaultMs,
+  type ZiniaoCommandRunner,
+};
 
 /** 读取完整 SHEIN 类目树所用的页面脚本；紫鸟和 CloakBrowser 共用同一份。 */
 export const readCategoryCatalogScript = sheinCategoryCatalogScript;
 
-const execFileAsync = promisify(execFile);
 const sheinSellerLoginUrl = "https://sso.geiwohuo.com/#/login";
 const sheinSellerHomeUrl = "https://www.geiwohuo.com/#/oversea-home";
+const sheinOrdersUrl = "https://sso.geiwohuo.com/#/gsp/order-management/list";
+const sheinReturnsUrl = "https://sso.geiwohuo.com/#/gsp/order-management/after-sales-list";
 const sheinPublishingUrl = `https://sellerhub.shein.com/${sheinPublishingHash}`;
 const sheinOnlineProductsUrl = "https://sellerhub.shein.com/#/spmp/commdities/list";
 /** 发布范围规则读取的解析器版本；规格轴改由属性模板接口提供后递增。 */
 const SHEIN_PUBLICATION_PARSER_VERSION = "shein-women-shoes-ziniao-6";
-
-export interface ZiniaoCommandRunner {
-  run(args: string[]): Promise<unknown>;
-}
-
-/**
- * 页面命令的默认硬时限：超过它就不是「正在上传」，而是外部进程失去响应。
- * 必须严格小于紫鸟 CLI 自己的 execFile 超时，否则 CLI 会先抛 ziniao_cli_failed，
- * 超时永远落不到可重试的资源等待上。`createZiniaoCommandRunner` 里有对应的取值。
- */
-export const commandTimeoutDefaultMs = 60_000;
-
-/** 紫鸟 CLI 单次命令的默认超时；只用于校验上面那个更短的时限仍然更短。 */
-export const ziniaoCliTimeoutDefaultMs = 90_000;
-
-/** 页面命令超时，用来把它和填表差异、身份错误区分开。 */
-class CommandTimeoutError extends Error {
-  constructor(readonly label: string) {
-    super(`The browser command ${label} did not answer in time.`);
-    this.name = "CommandTimeoutError";
-  }
-}
-
-function positiveMilliseconds(value: number, fallback: number): number {
-  return Number.isFinite(value) && value > 0 ? value : fallback;
-}
-
-/** 超过时限就抛出可识别的超时错误，绝不无限等待外部 CLI。 */
-async function withCommandTimeout<T>(
-  action: Promise<T>,
-  timeoutMs: number,
-  label: string,
-): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      action,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new CommandTimeoutError(label)), timeoutMs);
-        timer.unref?.();
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-function commandTimeoutOf(error: unknown): string | undefined {
-  if (error instanceof CommandTimeoutError) return error.label;
-  if (error instanceof StoreRequestError
-    && error.code === "ziniao_cli_failed"
-    && /\[TIMEOUT\]|Browser operation timed out/i.test(error.message)) {
-    return "zclaw";
-  }
-  return undefined;
-}
-
-export function createZiniaoCommandRunner(options: {
-  command?: string;
-  timeoutMs?: number;
-} = {}): ZiniaoCommandRunner {
-  const command = options.command ?? process.env.ZINIAO_CLI_PATH ?? "ziniao-cli";
-  const timeout = options.timeoutMs ?? ziniaoCliTimeoutDefaultMs;
-  return {
-    async run(args) {
-      let stdout: string;
-      try {
-        ({ stdout } = await execFileAsync(command, args, {
-          timeout,
-          maxBuffer: 10 * 1024 * 1024,
-          windowsHide: true,
-        }));
-      } catch (error) {
-        throw new StoreRequestError(
-          "ziniao_cli_failed",
-          describeCliFailure(error),
-          409,
-        );
-      }
-      // 有的子命令（例如 store close）成功时只在 stderr 打印一行提示，stdout 为空，
-      // 这属于正常成功，不能按“输出无法解析”处理。
-      const printedOutput = stdout.trim();
-      if (!printedOutput) return undefined;
-      try { return JSON.parse(printedOutput) as unknown; }
-      catch {
-        const printed = firstLine(stdout) ?? "(no output)";
-        const invoked = ["ziniao-cli", ...args.slice(0, 2)].join(" ");
-        throw new StoreRequestError(
-          "ziniao_invalid_response",
-          `Ziniao CLI returned an invalid structured response for \`${invoked}\`: ${printed}`,
-          409,
-        );
-      }
-    },
-  };
-}
-
-interface CliFailure {
-  type?: string;
-  message?: string;
-}
-
-// CLI 失败时会把原因写成 JSON 到 stderr（{"ok":false,"error":{"type","message"}}）。
-// 把这段原因带出来，应用里才不会只剩一个退出码。
-function describeCliFailure(error: unknown): string {
-  const failure = (error ?? {}) as {
-    code?: unknown;
-    stderr?: unknown;
-    stdout?: unknown;
-    message?: unknown;
-  };
-  const exitCode = String(failure.code ?? "unknown");
-  if (exitCode === "ENOENT") {
-    return "紫鸟 CLI 调用失败：找不到 ziniao-cli 命令。建议：安装 ziniao-cli，"
-      + "或在 .env 用 ZINIAO_CLI_PATH 指定它的绝对路径。";
-  }
-  const cliFailure = parseCliFailure(failure.stderr) ?? parseCliFailure(failure.stdout);
-  const detail = cliFailure?.message
-    ?? firstLine(failure.stderr)
-    ?? String(failure.message ?? "没有输出");
-  const type = cliFailure?.type ? `type=${cliFailure.type}，` : "";
-  return `紫鸟 CLI 调用失败（${type}退出码=${exitCode}）：${detail}。`
-    + `建议：${cliRecoveryHint(cliFailure?.type, detail)}`;
-}
-
-function parseCliFailure(value: unknown): CliFailure | undefined {
-  if (typeof value !== "string" || !value.trim()) return undefined;
-  try {
-    const parsed = JSON.parse(value.trim()) as { error?: CliFailure };
-    return typeof parsed?.error?.message === "string" ? parsed.error : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function firstLine(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const line = value.split(/\r?\n/).map((entry) => entry.trim()).find(Boolean);
-  return line ? line.slice(0, 300) : undefined;
-}
-
-function cliRecoveryHint(type: string | undefined, message: string): string {
-  if (/白名单|禁止当前ip/i.test(message)) {
-    return "到 open.ziniao.com 的应用 IP 白名单加入该 IP（或关闭 IP 限制）后重试";
-  }
-  if (type === "auth") {
-    return "运行 ziniao-cli zclaw login 重新登录本地 ZClaw；仍失败时先运行 ziniao-cli doctor 查看明细";
-  }
-  if (type === "network") {
-    return "确认紫鸟客户端已启动并登录，且本地 Bridge 127.0.0.1:9481 可连接";
-  }
-  return "运行 ziniao-cli doctor 查看明细";
-}
 
 export function createZiniaoStoreAdapter(
   commands: ZiniaoCommandRunner = createZiniaoCommandRunner(),
@@ -216,6 +132,8 @@ export function createZiniaoStoreAdapter(
     commandTimeoutMs?: number;
     /** 机器级上传协调器；同一进程的多个店铺共用同一把上传互斥锁。 */
     uploads?: UploadCoordinator;
+    /** 单个 media_upload 步骤最多连续上传的文件数；默认 5，按颜色分组推进。 */
+    maxFilesPerStep?: number;
   } = {},
 ): StoreAdapter {
   // 所有页面命令都从这个 runner 出发：固定携带 store-id，绑定过目标页面后
@@ -224,6 +142,7 @@ export function createZiniaoStoreAdapter(
   // borrowed 表示店铺窗口是用户在应用外自己打开的：可以借用页面动作，
   // 但不改变它的显示模式，也不在结束时关闭。
   const ownedSessions = new Map<string, ZiniaoSessionMode>();
+  const commerceSessions = new Set<string>();
   const now = options.now ?? (() => new Date());
   const uploads = options.uploads ?? createUploadCoordinator({ now });
   // 固定的浏览器目标页面只服务一个发布修订：同一店铺里两个商品复用同一个页面会串填，
@@ -244,11 +163,56 @@ export function createZiniaoStoreAdapter(
     options.commandTimeoutMs ?? Number(process.env.STORE_COMMAND_TIMEOUT_MS),
     commandTimeoutDefaultMs,
   );
+  const maxFilesPerStep = Math.max(1, Math.trunc(positiveMilliseconds(
+    options.maxFilesPerStep ?? Number(process.env.ZINIAO_MEDIA_FILES_PER_STEP),
+    5,
+  )));
   /** 所有会等待平台页面的命令都套一层硬时限，超时由调用方映射成等待或差异。 */
   const runPageAction = async <T>(action: () => Promise<T>, label: string): Promise<T> =>
     await withCommandTimeout(action(), commandTimeoutMs, label);
   const openSession = (input: StoreBrowserInput, url: string) =>
     openManagedSession(runner, ownedSessions, input, url, identityWaitMs, pollIntervalMs);
+  const readCommerce = async <T extends StoreOrderLine | StoreReturnCase>(
+    input: StoreBrowserInput & StoreCommerceQuery,
+    kind: "orders" | "returns",
+  ) => {
+    const externalStoreId = requireExternalStoreId(input);
+    const existingMode = ownedSessions.get(externalStoreId);
+    const rememberSession = () => {
+      if ((!existingMode || existingMode === "borrowed") && ownedSessions.get(externalStoreId) === "headless") {
+        commerceSessions.add(externalStoreId);
+      }
+    };
+    const release = async () => {
+      if (!commerceSessions.has(externalStoreId)) return;
+      if (ownedSessions.get(externalStoreId) === "headless") {
+        await runner.run(["store", "close", "--id", externalStoreId]);
+        ownedSessions.delete(externalStoreId);
+      }
+      commerceSessions.delete(externalStoreId);
+    };
+    try {
+      await openMaintenancePage(runner, ownedSessions, input,
+        kind === "orders" ? sheinOrdersUrl : sheinReturnsUrl, identityWaitMs, pollIntervalMs);
+      rememberSession();
+      const response = await runPageAction(() => runner.run([
+        "page", "exec", "--store-id", externalStoreId,
+        "--script", sheinCommerceTableScript(kind, input), "--timeout", "180000",
+      ]), `read-${kind}`);
+      const page = parseSheinCommercePage<T>(readJsonResult(response));
+      if (kind === "returns" && !page.nextCursor) await release().catch(() => undefined);
+      return page;
+    } catch (error) {
+      rememberSession();
+      await release().catch(() => undefined);
+      if (error instanceof StoreRequestError) throw error;
+      throw new StoreRequestError(
+        kind === "orders" ? "platform_order_list_unrecognized" : "platform_return_list_unrecognized",
+        error instanceof Error ? error.message : "The SHEIN commerce list could not be read.",
+        409,
+      );
+    }
+  };
 
   type PreparedInput = StoreBrowserInput & {
     attemptId: string;
@@ -392,6 +356,23 @@ export function createZiniaoStoreAdapter(
     input: PreparedInput & { content: unknown },
     externalStoreId: string,
   ): Promise<BrowserActionResult | undefined> => {
+    const publication = record(input.content);
+    const padIds = Array.isArray(publication.firstListingPadResourceIds)
+      ? new Set(publication.firstListingPadResourceIds) : new Set();
+    const padMedia = (Array.isArray(publication.media) ? publication.media : [])
+      .map(record).filter((image) => padIds.has(image.sourceResourceId));
+    const padReceipts = new Map<string, FirstListingPad>();
+    if (Array.isArray(publication.firstListingUploadProgress)) {
+      for (const raw of publication.firstListingUploadProgress) {
+        const receipt = record(raw);
+        const resourceId = stringValue(receipt.resourceId);
+        const platformImageId = stringValue(receipt.platformImageId);
+        const color = stringValue(receipt.color);
+        if (resourceId && padIds.has(resourceId) && platformImageId?.startsWith("/") && color && !padReceipts.has(resourceId)) {
+          padReceipts.set(resourceId, { resourceId, platformImageId, color });
+        }
+      }
+    }
     const mediaPaths = publicationMediaPaths(input.content);
     if (!mediaPaths.length) {
       return { state: "mismatch", verified: false, mismatches: ["At least one local product image is required."] };
@@ -428,138 +409,497 @@ export function createZiniaoStoreAdapter(
     }
 
     const slotOrder: MediaSlot[] = ["detail", "square", "swatch"];
+    const hasPendingSlots = () => slotGroups.some((candidate) => {
+      const candidateRow = rows[rowIndexByColor.get(candidate.colorValueId) ?? -1];
+      if (!candidateRow) return true;
+      return slotOrder.some((candidateSlot) =>
+        (candidateRow.counts[mediaSlotColumn[candidateSlot] - 1] ?? 0) < candidate.slots[candidateSlot].length);
+    });
+    let uploadedInTurn = 0;
+    let lastProgress: {
+      colorValueId: string;
+      slot: MediaSlot;
+      observed: number;
+      total: number;
+      file: string;
+    } | undefined;
     for (const group of slotGroups) {
       const rowIndex = rowIndexByColor.get(group.colorValueId)!;
       const row = rows[rowIndex];
       if (!row) continue;
+      const platformColor = normalizeMediaColor(row.color);
+      let groupTouched = false;
       for (const slot of slotOrder) {
         const paths = group.slots[slot];
         if (!paths.length) continue;
         const targetKey = `${input.attemptId}:${group.colorValueId}:${slot}`;
         const selector = `#media_info tbody tr:nth-child(${rowIndex + 1}) td:nth-child(${mediaSlotColumn[slot]}) input[type=file]`;
         const cellIndex = mediaSlotColumn[slot] - 1;
-        const attached = row.counts[cellIndex] ?? 0;
-        // 已经落位的张数够就直接跳过：恢复以页面槽位回读为准，进程内记忆不作依据。
-        if (attached >= paths.length) continue;
-        // 一次调用只推进一个文件：上传、裁剪、回读之后交回调度重排。
-        // 一个上传位给到一次多文件注入时页面只认第一张，所以进度也必须按张推进。
-        const path = paths[attached]!;
-        const uploadArgs = [
-          "page", "upload", "--store-id", externalStoreId,
-          "--purpose", "image", "--selector", selector,
-          "--file", path,
-        ];
-        let upload: unknown;
-        try {
-          const outcome = await runPageAction(async () => await uploads.run({
-            storeId: externalStoreId,
-            action: () => runner.run(uploadArgs),
-          }), "upload");
-          if (outcome.status === "busy") {
-            return { state: "upload_busy", verified: false, reason: outcome.detail };
-          }
-          upload = outcome.value;
-          // ZClaw 只对「店铺下载目录之外」的路径要求确认，且响应里不带确认令牌。
-          // 把文件镜像进店铺下载目录再重试，既过了来源检查，又不需要人工介入。
-          if (readBoolean(upload, "confirmationRequired")) {
-            const folder = findStringProperty(upload, "downloadFolderPath");
-            const mirrored = folder ? await mirrorIntoStoreFolder([path], folder) : [];
-            if (mirrored.length) {
-              const retryArgs = [
-                "page", "upload", "--store-id", externalStoreId,
-                "--purpose", "image", "--selector", selector,
-                "--file", mirrored[0]!,
-              ];
-              const retried = await runPageAction(async () => await uploads.run({
-                storeId: externalStoreId,
-                action: () => runner.run(retryArgs),
-              }), "upload");
-              if (retried.status === "busy") {
-                return { state: "upload_busy", verified: false, reason: retried.detail };
-              }
-              upload = retried.value;
-            } else {
-              // 镜像不可行（拿不到店铺下载目录或复制失败）时回退到人工确认闸门。
-              return openUploadAuthorizationChallenge(
-                upload, uploads, pendingChallenges, now,
-                { externalStoreId, attemptId: input.attemptId, targetKey, uploadArgs },
-              );
+        while ((row.counts[cellIndex] ?? 0) < paths.length) {
+          const attached = row.counts[cellIndex] ?? 0;
+          const path = paths[attached]!;
+          const pad = slot === "detail" ? padMedia.filter(image => image.colorValueId === group.colorValueId)[attached] : undefined;
+          const padId = pad?.assetRef === path ? String(pad.sourceResourceId) : undefined;
+          const beforeIds = row.imageIds?.[cellIndex] ?? [];
+          const uploadArgs = [
+            "page", "upload", "--store-id", externalStoreId,
+            "--purpose", "image", "--selector", selector,
+            "--file", path,
+          ];
+          let upload: unknown;
+          try {
+            const outcome = await runPageAction(async () => await uploads.run({
+              storeId: externalStoreId,
+              action: () => runner.run(uploadArgs),
+            }), "upload");
+            if (outcome.status === "busy") {
+              return { state: "upload_busy", verified: false, reason: outcome.detail };
             }
+            upload = outcome.value;
+            // ZClaw 只对「店铺下载目录之外」的路径要求确认，且响应里不带确认令牌。
+            // 把文件镜像进店铺下载目录再重试，既过了来源检查，又不需要人工介入。
+            if (readBoolean(upload, "confirmationRequired")) {
+              const folder = findStringProperty(upload, "downloadFolderPath");
+              const mirrored = folder ? await mirrorIntoStoreFolder([path], folder) : [];
+              if (mirrored.length) {
+                const retryArgs = [
+                  "page", "upload", "--store-id", externalStoreId,
+                  "--purpose", "image", "--selector", selector,
+                  "--file", mirrored[0]!,
+                ];
+                const retried = await runPageAction(async () => await uploads.run({
+                  storeId: externalStoreId,
+                  action: () => runner.run(retryArgs),
+                }), "upload");
+                if (retried.status === "busy") {
+                  return { state: "upload_busy", verified: false, reason: retried.detail };
+                }
+                upload = retried.value;
+              } else {
+                // 镜像不可行（拿不到店铺下载目录或复制失败）时回退到人工确认闸门。
+                const challengeResult = openUploadAuthorizationChallenge(
+                  upload, uploads, pendingChallenges, now,
+                  { externalStoreId, attemptId: input.attemptId, targetKey, uploadArgs },
+                );
+                if (padId && challengeResult.state === "authorization_required") {
+                  const challenge = pendingChallenges.get(challengeResult.challenge.challengeId);
+                  if (challenge) challenge.firstListingPad = { resourceId: padId, color: platformColor, rowIndex, cellIndex, beforeIds, attached };
+                }
+                return { ...challengeResult, ...(padReceipts.size ? { firstListingPads: [...padReceipts.values()] } : {}) };
+              }
+            }
+            if (!readBoolean(upload, "attached")) {
+              return { state: "mismatch", verified: false, mismatches: ["Ziniao could not verify the product image upload."] };
+            }
+            // 上传后页面会弹「图片裁剪」：不点「确认裁剪」再点「确定」，图片不会落到槽位。
+            if (!await completeCropDialogs(runner, externalStoreId, commandTimeoutMs)) {
+              return {
+                state: "mismatch",
+                verified: false,
+                mismatches: [`media:crop-dialog:${group.colorValueId}:${slot}`],
+              };
+            }
+          } catch (error) {
+            const timedOut = commandTimeoutOf(error);
+            if (!timedOut) throw error;
+            // 命令超时是可重试的资源等待：保留当前步骤，让调度退避后再从页面进度继续。
+            return {
+              state: "resource_timeout",
+              verified: false,
+              reason: `media:timeout:${group.colorValueId}:${slot}:${timedOut}`,
+            };
           }
-          if (!readBoolean(upload, "attached")) {
-            return { state: "mismatch", verified: false, mismatches: ["Ziniao could not verify the product image upload."] };
+          // 上传完成后回读：页面落图有延迟，短暂轮询后再判定，少传的图片必须报成差异。
+          let observed = 0;
+          let observedIds: string[] = [];
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            const fresh = (await mediaRows())[rowIndex];
+            observed = fresh?.counts[cellIndex] ?? 0;
+            observedIds = fresh?.imageIds?.[cellIndex] ?? [];
+            if (observed > attached) break;
+            await runner.run([
+              "page", "exec", "--store-id", externalStoreId,
+              "--script", "new Promise((resolve) => setTimeout(resolve, 600))",
+            ]);
           }
-          // 上传后页面会弹「图片裁剪」：不点「确认裁剪」再点「确定」，图片不会落到槽位。
-          if (!await completeCropDialogs(runner, externalStoreId, commandTimeoutMs)) {
+          // 这次上传必须让槽位数真的增长：没增长就不是「已保存」，不能当成成功。
+          if (observed <= attached) {
             return {
               state: "mismatch",
               verified: false,
-              mismatches: [`media:crop-dialog:${group.colorValueId}:${slot}`],
+              mismatches: [`media:count:${group.colorValueId}:${slot}:${observed}/${paths.length}`],
             };
           }
-        } catch (error) {
-          const timedOut = commandTimeoutOf(error);
-          if (!timedOut) throw error;
-          // 命令超时是可重试的资源等待：保留当前步骤，让调度退避后再从页面进度继续。
-          return {
-            state: "resource_timeout",
-            verified: false,
-            reason: `media:timeout:${group.colorValueId}:${slot}:${timedOut}`,
-          };
-        }
-        // 上传完成后回读：页面落图有延迟，短暂轮询后再判定，少传的图片必须报成差异。
-        let observed = 0;
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          observed = (await mediaRows())[rowIndex]?.counts[cellIndex] ?? 0;
-          if (observed > attached) break;
-          await runner.run([
-            "page", "exec", "--store-id", externalStoreId,
-            "--script", "new Promise((resolve) => setTimeout(resolve, 600))",
-          ]);
-        }
-        // 这次上传必须让槽位数真的增长：没增长就不是「已保存」，不能当成成功。
-        if (observed <= attached) {
-          return {
-            state: "mismatch",
-            verified: false,
-            mismatches: [`media:count:${group.colorValueId}:${slot}:${observed}/${paths.length}`],
-          };
-        }
-        row.counts[cellIndex] = observed;
-        // 一个周期只推进一个文件；计划还有缺口时保持当前步骤重新排队。
-        const pending = slotGroups.some((candidate) => {
-          const candidateRow = rows[rowIndexByColor.get(candidate.colorValueId) ?? -1];
-          if (!candidateRow) return true;
-          return slotOrder.some((candidateSlot) =>
-            (candidateRow.counts[mediaSlotColumn[candidateSlot] - 1] ?? 0) < candidate.slots[candidateSlot].length);
-        });
-        return pending
-          ? {
-            state: "progressed",
-            verified: false,
-            // 进度单元带稳定身份：颜色、槽位、已落位数，以及本地资源标识。
-            reason: `media:progressed:${group.colorValueId}:${slot}:${observed}/${paths.length}:${basename(path)}`,
+          if (padId) {
+            const newIds = observedIds.slice(attached).filter(Boolean);
+            if (observed !== attached + 1 || newIds.length !== 1 || beforeIds.some((id, i) => observedIds[i] !== id)) {
+              return { state: "mismatch", verified: false, mismatches: [`media:pad-upload-receipt:${padId}`] };
+            }
+            padReceipts.set(padId, { resourceId: padId, platformImageId: newIds[0]!, color: platformColor });
           }
-          : undefined;
+          if (row.imageIds) row.imageIds[cellIndex] = observedIds;
+          row.counts[cellIndex] = observed;
+          uploadedInTurn += 1;
+          groupTouched = true;
+          lastProgress = {
+            colorValueId: group.colorValueId,
+            slot,
+            observed,
+            total: paths.length,
+            file: basename(path),
+          };
+          if ((padId || uploadedInTurn >= maxFilesPerStep) && hasPendingSlots()) {
+            return {
+              state: "progressed",
+              verified: false,
+              reason: `media:progressed:${lastProgress.colorValueId}:${lastProgress.slot}:${lastProgress.observed}/${lastProgress.total}:${lastProgress.file}`,
+              ...(padReceipts.size ? { firstListingPads: [...padReceipts.values()] } : {}),
+            };
+          }
+        }
+      }
+      if (groupTouched && hasPendingSlots() && lastProgress) {
+        return {
+          state: "progressed",
+          verified: false,
+          reason: `media:progressed:${lastProgress.colorValueId}:${lastProgress.slot}:${lastProgress.observed}/${lastProgress.total}:${lastProgress.file}`,
+          ...(padReceipts.size ? { firstListingPads: [...padReceipts.values()] } : {}),
+        };
       }
     }
-    return undefined;
+    if (!padIds.size) return undefined;
+    const firstListingPads = [...padReceipts.values()];
+    if (firstListingPads.length !== padIds.size || padMedia.length !== padIds.size) {
+      return { state: "mismatch", verified: false, mismatches: ["media:missing-first-listing-upload-receipts"] };
+    }
+    const firstListingGalleries = slotGroups.flatMap((group) => {
+      const row = rows[rowIndexByColor.get(group.colorValueId)!];
+      if (!row) return [];
+      const color = normalizeMediaColor(row.color);
+      const platformImageIds = row.imageIds?.[mediaSlotColumn.detail - 1];
+      const restoreFiles = (Array.isArray(publication.media) ? publication.media : []).map(record)
+        .filter(m => m.colorValueId === group.colorValueId && m.restoreAfterPads === true).map(m => String(m.assetRef));
+      return platformImageIds?.length === group.slots.detail.length && platformImageIds.every(Boolean)
+        ? [{ color, platformImageIds, ...(restoreFiles.length ? { restoreFiles } : {}) }] : [];
+    });
+    if (!validPadGroups(firstListingPads, firstListingGalleries) || firstListingPads.some((pad) => !firstListingGalleries.some((gallery) =>
+      mediaColorMatches(normalizeMediaColor(pad.color), gallery.color) && gallery.platformImageIds.includes(pad.platformImageId)))) {
+      return { state: "mismatch", verified: false, mismatches: ["media:missing-first-listing-gallery-receipts"] };
+    }
+    return { state: "verified", verified: true, firstListingPads, firstListingGalleries };
+  };
+
+  const openFirstListingPage = (input: StoreBrowserInput, url: string) => openMaintenancePage(
+    runner, ownedSessions, input, url, identityWaitMs, pollIntervalMs,
+  );
+  const readFirstListing = async (store: string, script: string) => readJsonResult(await runPageAction(() => runner.run([
+    "page", "exec", "--store-id", store, "--script", script,
+  ]), "first-listing-read"));
+  const clickFirstListing = async (store: string, selector: string) => await runPageAction(() => runner.run([
+    "page", "click", "--store-id", store, "--selector", selector,
+  ]), "first-listing-click");
+  const openFirstListingMediaTemplate = async (store: string) => {
+    const template = await readFirstListing(store, `(() => {
+      if (document.querySelector('#media_info tbody tr')) return JSON.stringify({ needsClick: false });
+      const buttons = [...document.querySelectorAll('#media_info button[data-apmclick$="切换新版图片上传"]')]
+        .filter((button) => button.getClientRects().length && !button.disabled && button.innerText.trim() === '新版图片上传');
+      if (buttons.length === 1) buttons[0].setAttribute('data-commerce-first-listing-media-template', 'true');
+      return JSON.stringify({ needsClick: buttons.length === 1 });
+    })()`);
+    if (template?.needsClick === true) {
+      await clickFirstListing(store, '[data-commerce-first-listing-media-template="true"]');
+      for (let retry = 0; retry < 5; retry += 1) {
+        const state = await readFirstListing(store, "JSON.stringify({ ready: !!document.querySelector('#media_info tbody tr') })");
+        if (state?.ready === true) break;
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    }
+  };
+  const visitFirstListingTab = async (store: string, tab: FirstListingPage) => {
+    const marked = await readFirstListing(store, markFirstListingTabScript(tab));
+    return marked?.found === true;
+  };
+  const readFirstListingRow = async (store: string, script: string) => {
+    for (let retry = 0; retry < 3; retry += 1) {
+      const row = await readFirstListing(store, script);
+      if (typeof row?.spu === "string") return row as unknown as FirstListingListRow;
+      if (retry < 2) await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    return null;
+  };
+  const searchFirstListingPage = async (store: string, productCode: string) => {
+    await readFirstListing(store, searchFirstListingScript(productCode));
+  };
+  const readNegotiations = async (input: StoreBrowserInput, target: FirstListingTarget, skcs: string[]) => {
+    const tickets: NegotiationTicket[] = [];
+    for (const skc of skcs) {
+      const store = await openFirstListingPage(input, firstListingQuoteUrl(skc));
+      await visitFirstListingTab(store, "全部");
+      const result = await readFirstListingRow(store, firstListingQuoteScript(target, skc)) as unknown as NegotiationTicket | null;
+      if (result?.id && result.status && Array.isArray(result.items)) tickets.push(result);
+    }
+    return tickets;
+  };
+  const openFirstListingRowAction = async (input: StoreBrowserInput, target: FirstListingTarget,
+    action: FirstListingRowAction, page: "待上线" | "已上架" = "待上线") => {
+    if (!target.spu) return null;
+    const store = await openFirstListingPage(input, sheinOnlineProductsUrl);
+    await visitFirstListingTab(store, "已发布商品");
+    if (!await visitFirstListingTab(store, page)) return null;
+    await searchFirstListingPage(store, target.productCode);
+    const row = await readFirstListingRow(store, firstListingRowScript(target, page, action));
+    return row?.spu === target.spu ? store : null;
+  };
+  const readShelfDialog = async (input: StoreBrowserInput, target: FirstListingTarget, page: "待上线" | "已上架") => {
+    const store = await openFirstListingRowAction(input, target, "inspect_shelf", page);
+    if (!store) return null;
+    await clickFirstListing(store, '[data-commerce-first-listing-row-action="true"]');
+    let status: Record<string, unknown> | undefined;
+    for (let retry = 0; retry < 4 && status?.ok !== true; retry += 1) {
+      status = await readFirstListing(store, firstListingShelfDialogScript(target));
+      if (status?.ok !== true) await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    const close = await readFirstListing(store, "JSON.stringify({ close: !!document.querySelector('[data-commerce-first-listing-shelf-close]') })");
+    if (close?.close === true) await clickFirstListing(store, '[data-commerce-first-listing-shelf-close="true"]');
+    return status?.ok === true ? status : null;
+  };
+  const inspectFirstListing = async (input: StoreBrowserInput, target: FirstListingTarget): Promise<FirstListingObservation | null> => {
+    const store = await openFirstListingPage(input, sheinOnlineProductsUrl);
+    const rows: FirstListingListRow[] = [];
+    const pages: FirstListingPage[] = target.requiresQuote ? ["发布记录", "待上线", "已上架"] : ["待上线", "已上架", "发布记录"];
+    for (const page of pages) {
+      if (page !== "发布记录") await visitFirstListingTab(store, "已发布商品");
+      if (!await visitFirstListingTab(store, page)) continue;
+      await searchFirstListingPage(store, target.productCode);
+      const row = await readFirstListingRow(store, firstListingRowScript(target, page));
+      if (row) rows.push(row);
+    }
+    if (!rows.length || new Set(rows.map(({ spu }) => spu)).size !== 1) return null;
+    const spu = rows[0]!.spu;
+    const matched = { ...target, spu };
+    const pendingListing = rows.some((row) => row.pendingListing);
+    let manualShelf = false;
+    let canHoldListing = false;
+    let canList = false;
+    let listed = false;
+    const foundInListedProducts = rows.some((row) => row.listed);
+    const quoteSkcs = rows.find((row) => row.quoteSkcs !== undefined)?.quoteSkcs;
+    const hasNegotiation = quoteSkcs !== undefined || !!target.quoteTicketId;
+    let quoteBlockedReason: string | undefined;
+    let tickets: NegotiationTicket[] = [];
+    if (target.requiresQuote && hasNegotiation) {
+      if (!quoteSkcs?.length) {
+        quoteBlockedReason = "未能读取原商品的议价规格。";
+      } else {
+        try {
+          tickets = await readNegotiations(input, matched, quoteSkcs);
+          if (tickets.length !== quoteSkcs.length) quoteBlockedReason = "未能读取原商品的全部议价单。";
+        } catch {
+          quoteBlockedReason = "新品议价待办需要有效的 SHEIN 全球商家中心登录。";
+        }
+      }
+    }
+    const commonPrice = quoteSkcs?.length && tickets.length === quoteSkcs.length ? uniformFirstListingQuote(matched, tickets) : undefined;
+    if (tickets.length && commonPrice === undefined && !quoteBlockedReason) quoteBlockedReason = "SKU 报价有差异、缺项或不能与整款规格匹配。";
+    const quoteTickets = tickets.flatMap((ticket) => ticket.status ? [{ id: ticket.id, status: ticket.status }] : []);
+    const actionable = tickets.some((ticket) => ticket.status === "actionable");
+    const authoritativeRows = rows.filter((row) => row.quoteStatus === "accepted" || row.pendingListing || row.listed);
+    const quotes = [...new Set(authoritativeRows.flatMap((row) => row.quoteCents === undefined ? [] : [row.quoteCents]))];
+    let quoteCents = target.requiresQuote ? (hasNegotiation ? commonPrice : quotes.length === 1 ? quotes[0] : undefined) : undefined;
+    const quoteStatus = actionable ? "actionable" : tickets.length && tickets.length === quoteSkcs?.length
+      ? tickets.every((ticket) => ticket.status === "accepted") ? "accepted"
+        : tickets.every((ticket) => ticket.status === "rejected") ? "rejected" : undefined
+      : rows.find((row) => row.quoteStatus)?.quoteStatus;
+    if (tickets.length && !quoteStatus) {
+      quoteCents = undefined;
+      quoteBlockedReason = "同一商品的议价单处理结果不一致，请核对平台状态。";
+    }
+    let canRecolor = false;
+    let conflict: string | undefined;
+    let recolorVerified = false;
+    let pricesVerified = false;
+    let inventoryVerified = false;
+    if ((pendingListing || foundInListedProducts) && !actionable && target.galleries.length) {
+      if (quoteSkcs?.length && target.requiresQuote) await openFirstListingPage(input, sheinOnlineProductsUrl);
+      const inventory = await readFirstListing(store, firstListingInventoryScript(matched));
+      recolorVerified = inventory?.confirmedProduct === true && inventory.recolorVerified === true;
+      if (!target.requiresQuote && inventory?.confirmedProduct === true && inventory.safeToWrite === true) {
+        if (!inventory.skuMatchesOriginal) conflict = "平台 SKU 与首次提交记录不一致。";
+        else if (!recolorVerified && !inventory.originalGallery && !target.verifyRecolor) conflict = "原图库与上传记录不符。";
+        else canRecolor = pendingListing && inventory.originalGallery === true && rows.some(row => row.canRecolor);
+      }
+      pricesVerified = recolorVerified && inventory?.pricesVerified === true;
+      inventoryVerified = pricesVerified && inventory?.inventoryVerified === true;
+      if (pricesVerified && (foundInListedProducts || (pendingListing && rows.some((row) => row.canList)))) {
+        const shelf = await readShelfDialog(input, matched, foundInListedProducts ? "已上架" : "待上线");
+        listed = foundInListedProducts && shelf?.listed === true;
+        manualShelf = shelf?.held === true;
+        canHoldListing = !foundInListedProducts && !manualShelf && shelf?.anyListed === false
+          && shelf.enabled === true && inventory?.zeroStock === true;
+        canList = !foundInListedProducts && manualShelf && shelf?.enabled === true && inventoryVerified;
+      }
+    }
+    return { spu, ...(quoteCents !== undefined ? { quoteCents } : {}), ...(quoteStatus ? { quoteStatus } : {}),
+      ...(quoteBlockedReason ? { quoteBlockedReason } : {}),
+      ...(quoteTickets.length ? { quoteTickets } : {}),
+      ...(conflict ? { conflict } : {}),
+      pendingListing, manualShelf, canHoldListing, canRecolor, recolorVerified, pricesVerified, inventoryVerified,
+      canList, listed };
+  };
+
+  const applyFirstListing = async (
+    input: StoreBrowserInput, target: FirstListingTarget, action: FirstListingAction, quoteCents?: number,
+  ): Promise<"submitted" | "not_applied" | "unknown"> => {
+    if (!target.spu) return "not_applied";
+    if (action === "accept_quote" || action === "reject_quote") {
+      if (quoteCents === undefined) return "not_applied";
+      const store = await openFirstListingPage(input, sheinOnlineProductsUrl);
+      if (!await visitFirstListingTab(store, "发布记录")) return "not_applied";
+      await searchFirstListingPage(store, target.productCode);
+      const record = await readFirstListingRow(store, firstListingRowScript(target, "发布记录"));
+      if (!record?.quoteSkcs?.length || record.spu !== target.spu || !target.quoteTicketId) return "not_applied";
+      const tickets = await readNegotiations(input, target, record.quoteSkcs).catch(() => []);
+      const ticket = tickets.find(({ id, status }) => id === target.quoteTicketId && status === "actionable");
+      const oppositeStatus = action === "accept_quote" ? "rejected" : "accepted";
+      if (!ticket || tickets.length !== record.quoteSkcs.length || uniformFirstListingQuote(target, tickets) !== quoteCents
+        || tickets.some(({ status }) => status === oppositeStatus)) return "not_applied";
+      const quoteStore = await openFirstListingPage(input, firstListingQuoteUrl(ticket.skc)).catch(() => null);
+      if (!quoteStore) return "not_applied";
+      const quote = await readFirstListingRow(quoteStore, firstListingQuoteScript(target, ticket.skc, action, quoteCents, ticket.id));
+      if (quote?.spu !== target.spu) return "not_applied";
+      await clickFirstListing(quoteStore, '[data-commerce-first-listing-row-action="true"]');
+      const confirmation = await readFirstListing(quoteStore, markFirstListingConfirmationScript(action, target.spu, ticket.id));
+      if (confirmation?.marked === true) await clickFirstListing(quoteStore, '[data-commerce-first-listing-confirm="true"]');
+      return "submitted";
+    }
+    if (action === "price" || action === "hold_listing" || action === "stock" || action === "list") {
+      const view = await inspectFirstListing(input, target);
+      if (!view?.recolorVerified || (action !== "price" && !view.pricesVerified)
+        || (action === "list" && (!view.inventoryVerified || !view.canList))
+        || (action === "hold_listing" && !view.canHoldListing)) return "not_applied";
+      if (action === "stock") {
+        if (view.manualShelf !== true) return "not_applied";
+        const store = await openFirstListingPage(input, sheinOnlineProductsUrl);
+        const stock = await readFirstListing(store, firstListingInventoryScript(target, true));
+        return stock?.state === "submitted" || stock?.state === "not_applied" ? stock.state : "unknown";
+      }
+      if (action === "price") {
+        const store = await openFirstListingRowAction(input, target, "price");
+        if (!store) return "not_applied";
+        await clickFirstListing(store, '[data-commerce-first-listing-row-action="true"]');
+        for (let retry = 0; retry < 4; retry += 1) {
+          const snapshot = await readFirstListing(store, firstListingPriceDialogScript(target, false));
+          if (snapshot?.ok === true) break;
+          if (retry < 3) await new Promise((resolve) => setTimeout(resolve, 400));
+        }
+        const written = await readFirstListing(store, firstListingPriceDialogScript(target, true));
+        if (written?.ready !== true) return "not_applied";
+        await clickFirstListing(store, '[data-commerce-first-listing-price-submit="true"]');
+        return "submitted";
+      }
+    }
+    const store = await openFirstListingRowAction(input, target, action);
+    if (!store) return "not_applied";
+    if (action === "recolor") {
+      const detail = await readFirstListing(store, firstListingInventoryScript(target));
+      if (detail?.confirmedProduct !== true || detail.safeToWrite !== true || detail.skuMatchesOriginal !== true
+        || detail.originalGallery !== true) return "not_applied";
+      const edit = new URL("https://sellerhub.shein.com/#/spmp/commoditiesInfo");
+      edit.hash += `?mode=edit&spu_name=${encodeURIComponent(target.spu)}&last_page=page_commodities_list`;
+      await openFirstListingPage(input, edit.href);
+      if (!await activateStepTab(runner, store, "媒体信息")) return "not_applied";
+      await openFirstListingMediaTemplate(store);
+      for (const pad of target.pads) {
+        let marked: Record<string, unknown> | undefined;
+        for (let retry = 0; retry < 5 && marked?.ok !== true; retry += 1) {
+          marked = await readFirstListing(store, firstListingEditorScript(target, "mark-pad", pad.resourceId));
+          if (marked?.ok !== true) await new Promise((resolve) => setTimeout(resolve, 400));
+        }
+        if (marked?.ok !== true || typeof marked.x !== "number" || typeof marked.y !== "number") return "not_applied";
+        await runner.run(["page", "move", "--store-id", store, "--x", String(marked.x), "--y", String(marked.y)]);
+        await clickFirstListing(store, '[data-commerce-first-listing-pad="true"]');
+      }
+      for (const gallery of target.galleries) {
+        if (!gallery.restoreFiles?.length) continue;
+        const read = () => readFirstListing(store, firstListingEditorScript(target, "restore", gallery.color));
+        const ids = gallery.platformImageIds.slice(3);
+        for (const file of gallery.restoreFiles) {
+          const before = await read();
+          if (!before?.ok || JSON.stringify(before.ids) !== JSON.stringify(ids)) return "not_applied";
+          const selector = `#media_info tbody tr:nth-child(${before.row}) td:nth-child(3) input[type=file]`;
+          const send = (path: string) => uploads.run({ storeId: store, action: () => runner.run([
+            "page", "upload", "--store-id", store, "--purpose", "image", "--selector", selector, "--file", path,
+          ]) });
+          let result = await send(file);
+          if (result.status === "completed" && readBoolean(result.value, "confirmationRequired")) {
+            const folder = findStringProperty(result.value, "downloadFolderPath");
+            const [copy] = folder ? await mirrorIntoStoreFolder([file], folder) : [];
+            if (!copy) return "not_applied";
+            result = await send(copy);
+          }
+          if (result.status !== "completed" || !readBoolean(result.value, "attached")) return "not_applied";
+          let appended = false;
+          for (let retry = 0; retry < 6; retry++) {
+            const after = await read();
+            if (after?.ok && Array.isArray(after.ids) && after.ids.length === ids.length + 1
+              && JSON.stringify(after.ids.slice(0, -1)) === JSON.stringify(ids)) {
+              ids.push(after.ids.at(-1));
+              appended = true;
+              break;
+            }
+            await new Promise(resolve => setTimeout(resolve, 400));
+          }
+          if (!appended) return "not_applied";
+        }
+      }
+      const media = await readFirstListing(store, firstListingEditorScript(target, "read"));
+      if (media?.ok !== true || media.recolorMatches !== true) return "not_applied";
+      return await submitFirstListingEdit(runner, store) ? "submitted" : "unknown";
+    }
+    await clickFirstListing(store, '[data-commerce-first-listing-row-action="true"]');
+    const colors = new Set(target.skus.map(({ color }) => color)).size;
+    for (let index = 0; index <= colors; index += 1) {
+      const prepared = await readFirstListing(store, firstListingShelfDialogScript(target, action === "list"));
+      if (prepared?.change === true) {
+        await clickFirstListing(store, '[data-commerce-first-listing-site="true"]');
+        continue;
+      }
+      if (prepared?.ready !== true) return "not_applied";
+      await clickFirstListing(store, '[data-commerce-first-listing-shelf-submit="true"]');
+      return "submitted";
+    }
+    return "not_applied";
   };
 
   return {
+    observeFirstListing: inspectFirstListing,
+    applyFirstListing,
+    verifyFirstListingWarehouse: async (input) => {
+      const store = await openFirstListingPage(input, sheinOnlineProductsUrl);
+      const result = await readFirstListing(store, firstListingWarehouseScript());
+      if (result?.known !== true) throw new StoreRequestError("first_listing_warehouse_unverified", "无法读取该店铺的 SHEIN 仓库。", 409);
+      return result.exists === true;
+    },
     listExternalStores: async () => normalizeExternalStores(await runner.run(["store", "list"])),
     checkConnection: async (input) => {
       const externalStoreId = requireExternalStoreId(input);
-      // 窗口已经开着时只读当前页面：运营人员可能正在输密码或验证码，
-      // 每次检查都重新导航会把他们的输入冲掉。
-      const current = await readExpectedStoreStatusIfReachable(runner, externalStoreId, input.platformStoreId);
-      if (current) return mapConnectionCheck(current);
-      const args = ["store", "open", "--id", externalStoreId];
-      if (input.externalStoreName) args.push("--expected-name", input.externalStoreName);
-      args.push("--url", sheinSellerLoginUrl);
-      const opened = await runner.run(args);
-      adoptSession(ownedSessions, externalStoreId, input.visible ? "visible" : "headless", readBoolean(opened, "reused"));
-      return mapConnectionCheck(await readExpectedStoreStatus(runner, externalStoreId, input.platformStoreId));
+      // 窗口已经开着时不重新导航，避免冲掉运营人员正在输入的密码或验证码；
+      // 只有浏览器已经预填完整凭据且没有安全验证时，才提交一次现成的登录表单。
+      let status = await readExpectedStoreStatusIfReachable(runner, externalStoreId, input.platformStoreId);
+      if (!status) {
+        if (input.openIfMissing === false) return "needs_login";
+        const args = ["store", "open", "--id", externalStoreId];
+        if (input.externalStoreName) args.push("--expected-name", input.externalStoreName);
+        args.push("--url", sheinSellerLoginUrl);
+        const opened = await runner.run(args);
+        adoptSession(ownedSessions, externalStoreId, input.visible ? "visible" : "headless", readBoolean(opened, "reused"));
+        status = await readExpectedStoreStatus(runner, externalStoreId, input.platformStoreId);
+      }
+      if (status === "needs_login" &&
+          await submitPrefilledLoginIfReady(runner, externalStoreId, input.platformStoreId)) {
+        status = await readExpectedStoreStatus(runner, externalStoreId, input.platformStoreId);
+      }
+      return mapConnectionCheck(status);
     },
     connect: async (input) => {
       const externalStoreId = requireExternalStoreId(input);
@@ -590,8 +930,8 @@ export function createZiniaoStoreAdapter(
       args.push("--url", sheinSellerHomeUrl);
       const opened = await runner.run(args);
       adoptSession(ownedSessions, externalStoreId, mode, readBoolean(opened, "reused"));
-      const status = await readExpectedStoreStatus(
-        runner, externalStoreId, input.platformStoreId,
+      const status = await waitForStoreIdentity(
+        runner, externalStoreId, input.platformStoreId, identityWaitMs, pollIntervalMs,
       );
       if (status !== "connected") {
         return {
@@ -746,6 +1086,44 @@ export function createZiniaoStoreAdapter(
         );
       }
       return normalizeCategoryCatalog(parsed, SHEIN_CATEGORY_CATALOG_PARSER_VERSION);
+    },
+    readOrders: (input) => readCommerce<StoreOrderLine>(input, "orders"),
+    readReturns: (input) => readCommerce<StoreReturnCase>(input, "returns"),
+    fetchSheinMarketKeywords: async (input) => {
+      const externalStoreId = await openMaintenancePage(
+        runner,
+        ownedSessions,
+        input,
+        sheinMarketAnalysisUrl,
+        identityWaitMs,
+        pollIntervalMs,
+      );
+      const parsed = readJsonResult(await runPageAction(() => runner.run([
+        "page", "exec", "--store-id", externalStoreId,
+        "--script", sheinMarketAnalysisScript(input), "--timeout", "180000",
+      ]), "fetch-shein-market-keywords"));
+      return parseSheinMarketKeywordsPayload(parsed, {
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        now,
+      });
+    },
+    fetchSheinTrendingProducts: async (input) => {
+      const externalStoreId = await openMaintenancePage(
+        runner,
+        ownedSessions,
+        input,
+        sheinTrendingProductsUrl,
+        identityWaitMs,
+        pollIntervalMs,
+      );
+      const parsed = readJsonResult(await runPageAction(() => runner.run([
+        "page", "exec", "--store-id", externalStoreId,
+        "--script", sheinTrendingProductsScript(input), "--timeout", "180000",
+      ]), "fetch-shein-trending-products"));
+      return parseSheinTrendingProductsPayload(parsed, {
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        now,
+      });
     },
     listOnlineProducts: async (input) => {
       const externalStoreId = await openMaintenancePage(
@@ -1205,6 +1583,8 @@ export function createZiniaoStoreAdapter(
         }
         const salesMismatches = await fillSalesPackageData(
           runner, externalStoreId, salesSkuPlan(input.content),
+          Array.isArray(record(input.content).firstListingPadResourceIds)
+            ? stringValue(record(record(input.content).defaults).warehouse) : undefined,
         );
         const packageMismatches = await fillPackageData(runner, externalStoreId, packagePlan);
         const mismatches = [...salesMismatches, ...packageMismatches];
@@ -1218,6 +1598,7 @@ export function createZiniaoStoreAdapter(
         if (!await activateStepTab(runner, externalStoreId, "媒体信息")) {
           return { state: "mismatch", verified: false, mismatches: ["step-tab:media-upload"], identity };
         }
+        if (Array.isArray(record(input.content).firstListingPadResourceIds)) await openFirstListingMediaTemplate(externalStoreId);
         const uploadResult = await uploadMedia(input, externalStoreId);
         if (uploadResult) return { ...uploadResult, identity };
         return verified();
@@ -1442,6 +1823,24 @@ export function createZiniaoStoreAdapter(
       if (!readBoolean(outcome.value, "attached")) {
         return { state: "mismatch", verified: false, mismatches: ["Ziniao could not verify the authorized upload."] };
       }
+      // 授权重试同样会弹「图片裁剪」：不完成裁剪，图片不会落到槽位。
+      if (challenge.cropAfterAttach && !await completeCropDialogs(runner, challenge.externalStoreId, commandTimeoutMs)) {
+        return { state: "mismatch", verified: false, mismatches: ["media:crop-dialog:authorized-upload"] };
+      }
+      const pad = challenge.firstListingPad;
+      if (pad) {
+        const state = await readFirstListing(challenge.externalStoreId, readMediaSlotCountsScript());
+        const row = Array.isArray(state?.rows) ? normalizeMediaTableRows(state.rows)[pad.rowIndex] : undefined;
+        const observed = row?.imageIds?.[pad.cellIndex] ?? [];
+        const added = observed.slice(pad.attached).filter(Boolean);
+        if (!row || !mediaColorMatches(normalizeMediaColor(row.color), normalizeMediaColor(pad.color))
+          || row.counts[pad.cellIndex] !== pad.attached + 1 || added.length !== 1 || pad.beforeIds.some((id, i) => observed[i] !== id)) {
+          return { state: "mismatch", verified: false, mismatches: [`media:pad-upload-receipt:${pad.resourceId}`] };
+        }
+        return { state: "verified", verified: true, firstListingPads: [
+          { resourceId: pad.resourceId, color: pad.color, platformImageId: added[0]! },
+        ] };
+      }
       completedUploadTargets.add(challenge.uploadTargetKey);
       return { state: "verified", verified: true };
     },
@@ -1638,7 +2037,15 @@ async function waitForStoreIdentity(
 ): Promise<ExpectedStoreStatus> {
   const deadline = Date.now() + Math.max(0, waitMs);
   let status = await readExpectedStoreStatus(runner, externalStoreId, platformStoreId);
-  while (status === "loading" && Date.now() < deadline) {
+  let loginSubmitted = false;
+  while (status === "loading" || status === "needs_login") {
+    if (status === "needs_login" && !loginSubmitted) {
+      loginSubmitted = await submitPrefilledLoginIfReady(runner, externalStoreId, platformStoreId);
+      if (!loginSubmitted) break;
+      status = await readExpectedStoreStatus(runner, externalStoreId, platformStoreId);
+      continue;
+    }
+    if (Date.now() >= deadline) break;
     await new Promise((resolve) => setTimeout(resolve, Math.max(0, pollIntervalMs)));
     status = await readExpectedStoreStatus(runner, externalStoreId, platformStoreId);
   }
@@ -1675,6 +2082,15 @@ async function waitForExpectedStore(
   const deadline = Date.now() + Math.max(0, waitMs);
   let attempts = 1;
   let status = await readExpectedStoreStatus(runner, externalStoreId, platformStoreId);
+  let checkedPrefill = false;
+  const submitLogin = async () => {
+    if (status !== "needs_login" || checkedPrefill) return;
+    checkedPrefill = true;
+    if (await submitPrefilledLoginIfReady(runner, externalStoreId, platformStoreId)) {
+      status = await readExpectedStoreStatus(runner, externalStoreId, platformStoreId);
+    }
+  };
+  await submitLogin();
   while (status !== "connected" && Date.now() < deadline) {
     // 读到别的店铺号说明会话确实串店了，不必等到超时。
     if (status === "store_mismatch") break;
@@ -1690,6 +2106,7 @@ async function waitForExpectedStore(
       await new Promise((resolve) => setTimeout(resolve, Math.max(0, pollIntervalMs)));
     }
     status = await readExpectedStoreStatus(runner, externalStoreId, platformStoreId);
+    await submitLogin();
   }
   if (status === "load_failed") throw storeProxyUnavailable(attempts);
   // 等满整个登录预算仍读不到店铺号，按未登录返回，让调用方提示重新连接。
@@ -1697,6 +2114,68 @@ async function waitForExpectedStore(
 }
 
 type ExpectedStoreStatus = "connected" | "needs_login" | "store_mismatch" | "load_failed" | "loading";
+
+async function submitPrefilledLoginIfReady(
+  runner: ZiniaoCommandRunner,
+  externalStoreId: string,
+  platformStoreId: string,
+): Promise<boolean> {
+  try {
+    const inspected = await runner.run([
+      "page", "exec", "--store-id", externalStoreId,
+      "--script", prefilledLoginSubmissionScript(platformStoreId),
+    ]);
+    if (readJsonResult(inspected)?.ready !== true) return false;
+    await runner.run([
+      "page", "click", "--store-id", externalStoreId,
+      "--selector", "button[type=\"submit\"]",
+    ]);
+    return true;
+  } catch {
+    // 自动提交只是人工登录的加速路径；页面结构变化或点击失败时继续保留手工登录能力。
+    return false;
+  }
+}
+
+function prefilledLoginSubmissionScript(platformStoreId: string): string {
+  return `(() => {
+    const visible = (element) => Boolean(element &&
+      (element.offsetWidth || element.offsetHeight || element.getClientRects().length));
+    const sellerHub = location.hostname === 'sellerhub.shein.com';
+    const loginPath = location.hash.split('?')[0];
+    const loginPage = location.protocol === 'https:' &&
+      (sellerHub || location.hostname === 'sso.geiwohuo.com') &&
+      (loginPath === '#/login' || loginPath.startsWith('#/login/'));
+    if (!loginPage) return JSON.stringify({ ready: false });
+    const bodyText = document.body?.innerText || '';
+    if (/验证码|安全验证|人机验证|风控|异常访问|captcha|risk control|access denied/i.test(bodyText)) {
+      return JSON.stringify({ ready: false });
+    }
+    if (document.documentElement.dataset.commerceAssistantAutoLoginAttempted === 'true') {
+      return JSON.stringify({ ready: false });
+    }
+    const inputs = [...document.querySelectorAll('input')].filter(visible);
+    const usernames = inputs.filter((element) =>
+      element.type !== 'password' && element.type !== 'hidden' && element.type !== 'checkbox' &&
+      element.type !== 'radio' && element.type !== 'submit');
+    const passwords = inputs.filter((element) => element.type === 'password');
+    const buttons = [...document.querySelectorAll('button[type="submit"]')].filter(visible);
+    const button = buttons[0];
+    if (usernames.length !== 1 || passwords.length !== 1 || buttons.length !== 1 ||
+        !usernames[0].value || button.disabled ||
+        button.getAttribute('aria-disabled') === 'true') {
+      return JSON.stringify({ ready: false });
+    }
+    // SellerHub 的密码框可能有浏览器预填提示，但不向页面脚本暴露值。
+    // 仅当账号与目标店铺一致时，才允许由原生登录按钮验证这次预填。
+    if (!passwords[0].value &&
+        !(sellerHub && usernames[0].value.trim() === ${JSON.stringify(platformStoreId)})) {
+      return JSON.stringify({ ready: false });
+    }
+    document.documentElement.dataset.commerceAssistantAutoLoginAttempted = 'true';
+    return JSON.stringify({ ready: true });
+  })()`;
+}
 
 function storeProxyUnavailable(attempts: number) {
   return new StoreRequestError(
@@ -1964,495 +2443,6 @@ async function isMatchingPublicationPage(
 
 function publishingPageScript(platformStoreId: string, title: string): string {
   return `(() => { const text = ${JSON.stringify(`店铺 ${platformStoreId}：请发布商品「${title}」`)}; const byText = (value) => [...document.querySelectorAll('a,button,span,div')].find((node) => node.textContent?.trim() === value); byText('商品')?.click(); setTimeout(() => byText('商品发布')?.click(), 300); document.getElementById('commerce-assistant-publishing-notice')?.remove(); const notice = document.createElement('div'); notice.id = 'commerce-assistant-publishing-notice'; notice.textContent = text; Object.assign(notice.style, {position:'fixed',zIndex:'2147483647',top:'16px',left:'50%',transform:'translateX(-50%)',padding:'12px 20px',borderRadius:'999px',background:'#351b35',color:'white',fontSize:'14px'}); document.body.append(notice); return true; })()`;
-}
-
-/**
- * 「发布页分类面板 → 末级类目 → 编辑器」的共用脚本片段。
- * 读规则和填表都要先站在这张编辑页上，所以两处共用同一条实测可用的路径。
- * 单次 page exec 有约 30 秒上限，所有等待都收敛到脚本预算内。
- */
-function publishingPagePrelude(): string {
-  return `
-    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const visible = (element) => !!element && !!(element.offsetWidth || element.offsetHeight || element.getClientRects().length);
-    const byText = (value, root = document) => [...root.querySelectorAll('a,button,span,div')]
-      .find((node) => visible(node) && node.textContent?.trim() === value);
-    // ZClaw Bridge 对单次 page exec 有约 30 秒上限，超时只会得到误导性的连接错误。
-    // 所有等待都收敛到脚本预算内，到点就返回 retryAfterRefresh，交给调用方刷新后重跑。
-    const scriptDeadline = Date.now() + 20000;
-    const waitFor = async (predicate, timeout = 30000) => {
-      const deadline = Math.min(Date.now() + timeout, scriptDeadline);
-      let value;
-      while (!(value = predicate()) && Date.now() < deadline) await wait(250);
-      return value;
-    };
-    const pickerNode = () => document.querySelector('[class*="panel_child_item_"]');
-    const attributeForm = () => document.querySelector('[data-field-path^="attr:"]');
-    const selectedLabels = () => {
-      const matched = /已选分类\\s*([^\\n]+?)\\s*修改分类/.exec(document.body?.innerText || '');
-      return matched ? matched[1].trim() : null;
-    };
-    // 面板没渲染时不在页面内跳转：由调用方用 page visit 重新导航，
-    // 这样离开未保存表单时的浏览器确认框会被 CLI 自动接受。
-    const pickerReady = () => !!pickerNode();
-
-    const idOf = (item) => item?.category_id ?? item?.categoryId ?? item?.id;
-    const nameOf = (item) => item?.category_name ?? item?.categoryName ?? item?.name ?? item?.label;
-    const childrenOf = (item) => {
-      for (const key of ['children', 'childList', 'child_list', 'childCategoryList', 'subCategories']) {
-        if (Array.isArray(item?.[key]) && item[key].length) return item[key];
-      }
-      return [];
-    };
-    const findCategoryPath = (items, parentIds, parentLabels) => {
-      if (!Array.isArray(items)) return null;
-      for (const item of items) {
-        if (!item || typeof item !== 'object') continue;
-        const rawId = idOf(item);
-        if (rawId == null) continue;
-        const ids = parentIds.concat(String(rawId));
-        const labels = parentLabels.concat(String(nameOf(item) ?? '').trim());
-        if (String(rawId) === categoryId) return { ids: ids, labels: labels };
-        const found = findCategoryPath(childrenOf(item), ids, labels);
-        if (found) return found;
-      }
-      return null;
-    };
-    let target = null;
-    const scanTarget = () => {
-      if (target) return target;
-      let scanned = 0;
-      const visited = new WeakSet();
-      const inspect = (value, depth) => {
-        if (target || !value || typeof value !== 'object' || depth > 9 ||
-          scanned > 150000 || visited.has(value)) return;
-        visited.add(value);
-        scanned += 1;
-        if (Array.isArray(value)) {
-          target = findCategoryPath(value, [], []);
-          if (target) return;
-          for (const child of value) inspect(child, depth + 1);
-          return;
-        }
-        if (value.keygen === 'category_id' && Array.isArray(value.data)) {
-          target = findCategoryPath(value.data, [], []);
-          if (target) return;
-        }
-        for (const key of Object.keys(value)) {
-          if (['_owner', 'return', 'child', 'sibling', 'stateNode', 'ref', 'alternate'].includes(key)) continue;
-          inspect(value[key], depth + 1);
-        }
-      };
-      const panelRoots = [...document.querySelectorAll(
-        '[class*="panelWrapper"],[class*="panel_"],[class*="itemContent"],[class*="category"]',
-      )].slice(0, 60);
-      for (const element of panelRoots) {
-        if (target) break;
-        for (const key of Object.keys(element)) {
-          if (!key.startsWith('__reactFiber$') && !key.startsWith('__reactProps$')) continue;
-          let fiber = element[key];
-          for (let depth = 0; fiber && depth < 20 && !target; depth += 1, fiber = fiber.return) {
-            inspect(fiber.memoizedProps, 0);
-            inspect(fiber.memoizedState, 0);
-          }
-        }
-      }
-      target ||= document.querySelector('[class~="panel_child_item_' + CSS.escape(categoryId) + '"]')
-        ? { ids: [categoryId], labels: [] } : null;
-      return target;
-    };
-    scanTarget();
-
-    // 逐级点开分类面板；某一级没有渲染出来就返回 false，交给调用方刷新重试。
-    const clickCategoryPath = async (path) => {
-      for (const id of path) {
-        const node = await waitFor(() => document.querySelector(
-          '[class~="panel_child_item_' + CSS.escape(id) + '"]',
-        ), 6000);
-        if (!node) return false;
-        node.click();
-        await wait(400);
-      }
-      return path.length > 0;
-    };
-    const selectionMatches = () => {
-      const shown = selectedLabels();
-      if (!shown || !target || !target.labels.length) return false;
-      const shownLabels = shown.split('>').map((label) => label.trim()).filter(Boolean);
-      return shownLabels.length === target.labels.length
-        && shownLabels.every((label, index) =>
-          !!label && !!target.labels[index] && label.includes(target.labels[index]));
-    };
-
-    // 分步向导的第一屏是分类面板：选到末级类目并点「确认，下一步」之后才是编辑页。
-    const enterEditor = async () => {
-      if (!await waitFor(pickerReady, 30000)) return { ok: false, reason: 'category-picker-missing' };
-      target = null;
-      scanTarget();
-      let clicked = target ? await clickCategoryPath(target.ids) : false;
-      if (!clicked) {
-        // 子类没有渲染出来时，先点别的类目再点回来，强制刷新选中的分类子项。
-        // 之前选过的末级类目会让一级类目保持选中态，再点它不会展开子类，所以要避开它。
-        const activeId = target?.ids?.[0];
-        const other = [...document.querySelectorAll('[class*="panel_child_item_"]')]
-          .find((element) => visible(element)
-            && (!activeId || !element.classList.contains('panel_child_item_' + activeId)));
-        if (other) {
-          other.click();
-          await wait(600);
-          clicked = target ? await clickCategoryPath(target.ids) : false;
-        }
-      }
-      if (!clicked) return { ok: false, reason: 'category-not-selected' };
-      const next = await waitFor(() => byText('确认，下一步'), 8000);
-      next?.click();
-      if (next) {
-        await waitFor(() => location.href.includes('/spmp/commoditiesInfo') && attributeForm());
-      }
-      return { ok: true };
-    };
-  `;
-}
-
-/** 只做导航：把店铺窗口带到目标末级类目的编辑页，并回报沿途的失败点。 */
-export function enterCategoryEditorScript(categoryId: string): string {
-  return `(async () => {
-    const categoryId = ${JSON.stringify(categoryId)};
-    ${publishingPagePrelude()}
-    // 卖家中心登录态还在、但 sellerhub 的 SSO 会话过期时，直接访问发布页会停在登录页。
-    // 这时候等分类面板没有意义，直接把"需要重新登录"报回给调用方。
-    if (/账号登录|扫码登录|忘记密码/.test(document.body?.innerText || '')) {
-      return JSON.stringify({ ok: false, reason: 'store-login-required', url: location.href });
-    }
-    const entered = await enterEditor();
-    return JSON.stringify({
-      ...entered,
-      url: location.href,
-      hasAttributeForm: !!attributeForm(),
-      hasSpecInfo: !!document.querySelector('#spec_info'),
-    });
-  })()`;
-}
-
-export function readRulesScript(categoryId: string, navigateToPublishing = true): string {
-  return `(async () => {
-    const categoryId = ${JSON.stringify(categoryId)};
-    const navigateToPublishing = ${JSON.stringify(navigateToPublishing)};
-    ${publishingPagePrelude()}
-
-    if (navigateToPublishing || !(selectionMatches() && attributeForm())) {
-      const entered = await enterEditor();
-      // 分类面板始终没渲染或选不中：交给调用方刷新页面后再跑一次脚本。
-      if (!entered.ok) {
-        return JSON.stringify({ ok: false, retryAfterRefresh: true, categories: [], fields: [] });
-      }
-    }
-    const pageText = document.body?.innerText || '';
-
-    // The project deliberately uses SHEIN's single-input legacy English title.
-    const switchToLegacy = byText('切回旧版标题');
-    if (switchToLegacy) {
-      switchToLegacy.click();
-      await wait(150);
-      const dialog = [...document.querySelectorAll('[role="dialog"],[class*="dialog"],[class*="modal"]')]
-        .find(visible);
-      (byText('确定', dialog || document) || byText('确认', dialog || document))?.click();
-      await wait(500);
-    }
-    const titleArea = document.querySelector('.main_name') || document;
-    const titleInput = [...titleArea.querySelectorAll('input')]
-      .find((element) => /150/.test(element.getAttribute('placeholder') || '') || element.maxLength === 150);
-    const title = {
-      mode: byText('切换新版标题', titleArea) && titleInput ? 'legacy' : 'structured',
-      language: 'en',
-      ...(titleInput ? { maxLength: titleInput.maxLength > 0 ? titleInput.maxLength : 150 } : {}),
-    };
-
-    const selectedPath = /已选分类\\s*([^\\n]+(?:>[^\\n]+)+)\\s*修改分类/.exec(pageText)?.[1]?.trim();
-    const categoryNodes = [...document.querySelectorAll('[data-category-id]')];
-    const categories = categoryNodes.map((node) => ({
-      id: node.getAttribute('data-category-id'),
-      label: (node.textContent || '').trim(),
-    })).filter((item) => item.id && item.label);
-    if (!categories.some((item) => item.id === categoryId) && selectedPath) {
-      const labels = selectedPath.split('>').map((label) => label.trim()).filter(Boolean);
-      categories.push({
-        id: categoryId,
-        label: selectedPath,
-        path: labels.map((label, index) => ({
-          ...(index === labels.length - 1 ? { id: categoryId } : {}),
-          label,
-        })),
-      });
-    }
-
-    const businessRecords = (scope, maximumFiberDepth = 12) => {
-      const records = [];
-      const visited = new WeakSet();
-      const inspect = (value, depth) => {
-        if (!value || typeof value !== 'object' || visited.has(value) || depth > 6) return;
-        visited.add(value);
-        if (Array.isArray(value)) {
-          for (const child of value) inspect(child, depth + 1);
-          return;
-        }
-        if ((value.attribute_id != null && value.attribute_name) ||
-          (value.attribute_value_id != null && value.attribute_value)) records.push(value);
-        for (const key of Object.keys(value)) {
-          if (key === '_owner' || key === 'return' || key === 'child' || key === 'sibling' || key === 'stateNode') continue;
-          const child = value[key];
-          if (child && typeof child === 'object' &&
-            (depth < 2 || /^(data|value|Vvalue|props|children|memoizedProps|memoizedState|attribute_)/.test(key))) {
-            inspect(child, depth + 1);
-          }
-        }
-      };
-      for (const element of [scope, ...scope.querySelectorAll('*')]) {
-        for (const key of Object.keys(element)) {
-          if (!key.startsWith('__reactFiber$') && !key.startsWith('__reactProps$')) continue;
-          let fiber = element[key];
-          for (let depth = 0; fiber && depth < maximumFiberDepth; depth += 1, fiber = fiber.return) {
-            inspect(fiber.memoizedProps || fiber, 0);
-            inspect(fiber.memoizedState, 0);
-          }
-        }
-      }
-      return records;
-    };
-    const optionsFrom = (scopes, maximumFiberDepth = 12) => {
-      const records = scopes.flatMap((scope) => businessRecords(scope, maximumFiberDepth));
-      const groups = new Map(records.flatMap((item) => item.group_id != null &&
-        Array.isArray(item.attribute_value_info_list)
-        ? [[String(item.group_id), String(item.group_name || item.group_default_name || '')]] : []));
-      const options = new Map();
-      for (const item of records) {
-        if (item.attribute_value_id == null || !item.attribute_value ||
-          (item.group_id != null && Array.isArray(item.attribute_value_info_list))) continue;
-        const id = String(item.attribute_value_id);
-        if (options.has(id)) continue;
-        const candidateGroupId = item.parent_group_id != null ? String(item.parent_group_id) : undefined;
-        const groupId = candidateGroupId && groups.has(candidateGroupId) ? candidateGroupId : undefined;
-        options.set(id, {
-          id,
-          label: String(item.attribute_value),
-          ...(item.attribute_value_en ? { labelEn: String(item.attribute_value_en) } : {}),
-          ...(groupId ? { groupId, ...(groups.get(groupId) ? { groupLabel: groups.get(groupId) } : {}) } : {}),
-        });
-      }
-      return [...options.values()];
-    };
-
-    const attributeContent = document.querySelector('[class*="productAttributeContent"]');
-    let requirement = 'optional';
-    const fields = [];
-    for (const child of attributeContent ? [...attributeContent.children] : []) {
-      const groupText = (child.innerText || '').trim();
-      if (child.matches('[class*="attrGroupTitle"]')) {
-        if (/必填|required/i.test(groupText)) requirement = 'required';
-        else if (/重要|important/i.test(groupText)) requirement = 'recommended';
-        continue;
-      }
-      if (!child.matches('[data-attr-type="product"]')) continue;
-      const item = child.querySelector('[class*="productAttrItem"]');
-      if (!item) continue;
-      if (item.classList.contains('collapsedControlAttr')) requirement = 'optional';
-      const fieldPath = child.querySelector('[data-field-path^="attr:"]')?.getAttribute('data-field-path');
-      const id = /^attr:(.+)$/.exec(fieldPath || '')?.[1];
-      const labelNode = [...child.querySelectorAll('span')]
-        .find((node) => /productAttrLabel--/.test(node.className));
-      const labelEn = child.querySelector('[class*="attrValRenderItemEnText"]')?.textContent?.trim();
-      const labelClone = labelNode?.cloneNode(true);
-      labelClone?.querySelector?.('[class*="attrValRenderItemEnText"]')?.remove();
-      const directLabel = [...(labelNode?.childNodes || [])]
-        .filter((node) => node.nodeType === Node.TEXT_NODE)
-        .map((node) => node.textContent?.trim()).filter(Boolean).join(' ');
-      const label = directLabel || labelClone?.textContent?.trim();
-      if (!id || !label) continue;
-      // Product option data is attached to the field's own select. Walking farther
-      // reaches the shared form and would mix options from unrelated attributes.
-      const options = optionsFrom([child], 3);
-      const input = child.querySelector('input,textarea,select');
-      const control = options.length || child.querySelector('.merchant-ui-select,.so-select,select') ? 'select'
-          : input?.tagName === 'TEXTAREA' ? 'textarea'
-            : input?.type === 'number' ? 'number' : 'text';
-      const constraints = {
-        ...(input?.minLength >= 0 ? { minLength: input.minLength } : {}),
-        ...(input?.maxLength >= 0 ? { maxLength: input.maxLength } : {}),
-      };
-      fields.push({
-        id,
-        label,
-        ...(labelEn ? { labelEn } : {}),
-        control,
-        required: requirement === 'required' || item.classList.contains('soui-form-item-wrapper-required'),
-        requirement: item.classList.contains('soui-form-item-wrapper-required') ? 'required' : requirement,
-        ...(options.length ? {
-          options: options.map((option) => option.id),
-          optionLabels: Object.fromEntries(options.map((option) => [option.id,
-            option.labelEn ? option.label + ' / ' + option.labelEn : option.label])),
-        } : {}),
-        ...(Object.keys(constraints).length ? { constraints } : {}),
-      });
-    }
-
-    const ensureSizeAxis = async () => {
-      if ([...document.querySelectorAll('#spec_info .other_spec_name')]
-        .some((node) => /尺寸|size/i.test(node.innerText || ''))) return;
-      const add = byText('添加规格类型', document.querySelector('#spec_info') || document);
-      if (!add) return;
-      add.click();
-      await wait(300);
-      const other = [...document.querySelectorAll('#spec_info .other_spec_name')].at(-1);
-      const select = other?.querySelector('.so-select-inner');
-      if (!select) return;
-      select.click();
-      await wait(150);
-      const option = [...document.querySelectorAll('li,[class*="select-option"],[class*="select_item"],div')]
-        .filter(visible)
-        .find((node) => /^(尺寸|尺寸\\s*Size|Size)$/.test((node.textContent || '').trim()));
-      option?.click();
-      if (option) await wait(300);
-    };
-    await ensureSizeAxis();
-
-    const selectNodes = [...document.querySelectorAll('#spec_info .so-select')];
-    const axisNodes = selectNodes.filter((node) => /specAttrSelect/.test(node.className));
-    const variantAxes = axisNodes.flatMap((axisNode) => {
-      const start = selectNodes.indexOf(axisNode);
-      const end = selectNodes.findIndex((node, index) => index > start && /specAttrSelect/.test(node.className));
-      const valueScopes = selectNodes.slice(start + 1, end < 0 ? selectNodes.length : end);
-      const axisRecords = businessRecords(axisNode).filter((item) => item.attribute_id != null && item.attribute_name);
-      const shown = (axisNode.innerText || '').trim();
-      const selected = axisRecords.find((item) => shown.includes(String(item.attribute_name))) || axisRecords[0];
-      if (!selected) return [];
-      const role = axisNode.closest('.main_spec_name') ? 'main' : 'other';
-      return [{
-        id: String(selected.attribute_id),
-        label: String(selected.attribute_name),
-        ...(selected.attribute_name_en ? { labelEn: String(selected.attribute_name_en) } : {}),
-        role,
-        requirement: /重要|important/i.test(shown) ? 'recommended' : 'optional',
-        supportsImages: role === 'main',
-        options: optionsFrom(valueScopes),
-      }];
-    });
-    const dimensions = /(\\d{3,5})\\s*[x×*]\\s*(\\d{3,5})\\s*(?:px|像素)?/i.exec(pageText);
-    const maximumCount = /(?:最多|不超过|max(?:imum)?)\\s*(\\d{1,2})\\s*(?:张|幅|个|images?)/i.exec(pageText)?.[1];
-    const media = { ...(dimensions ? { minimumWidth: Number(dimensions[1]), minimumHeight: Number(dimensions[2]) } : {}), ...(maximumCount ? { maximumCount: Number(maximumCount) } : {}) };
-    const variantAxisLimit = /最多添加\\s*(\\d+)\\s*个销售属性/.exec(pageText)?.[1];
-    return JSON.stringify({
-      ok: fields.length > 0 && categories.length > 0,
-      title,
-      categories,
-      fields,
-      variantAxes,
-      ...(variantAxisLimit ? { variantAxisLimit: Number(variantAxisLimit) } : {}),
-      ...(Object.keys(media).length ? { media } : {}),
-    });
-  })()`;
-}
-
-/**
- * 类目属性字段方案直接来自发布页自己的模板接口：
- * POST /spmp-api-prefix/spmp/basic/query_attribute_templates { category_id }
- * 一次请求就能拿到全部属性、选项和必填状态，不需要逐级点分类面板。
- * 必填判定：attribute_status=3；有填写说明的记为重要，其余为普通。
- */
-export function readAttributeTemplatesScript(categoryId: string, categoryLabel: string): string {
-  return `(async () => {
-    const categoryId = ${JSON.stringify(categoryId)};
-    const numericId = Number(categoryId);
-    const response = await fetch('/spmp-api-prefix/spmp/basic/query_attribute_templates', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        category_id: Number.isFinite(numericId) ? numericId : categoryId,
-        spu_name: null,
-      }),
-    });
-    let payload = null;
-    try { payload = await response.json(); } catch (error) { void error; }
-    if (!response.ok || !payload || String(payload.code) !== '0') {
-      return JSON.stringify({
-        ok: false,
-        httpStatus: response.status,
-        code: payload ? String(payload.code) : 'invalid-response',
-        categories: [],
-        fields: [],
-      });
-    }
-    const group = (payload.info && payload.info.data ? payload.info.data[0] : null) || {};
-    const infos = Array.isArray(group.attribute_infos) ? group.attribute_infos : [];
-    const fields = [];
-    const variantAxes = [];
-    for (const info of infos) {
-      const id = info && info.attribute_id != null ? String(info.attribute_id) : '';
-      const label = info && info.attribute_name ? String(info.attribute_name).trim() : '';
-      if (!id || !label) continue;
-      const labelEn = info.attribute_name_en ? String(info.attribute_name_en).trim() : '';
-      const values = Array.isArray(info.attribute_value_info_list) ? info.attribute_value_info_list : [];
-      const options = values.flatMap((value) => {
-        if (!value || value.attribute_value_id == null || !value.attribute_value) return [];
-        const groups = Array.isArray(value.attribute_value_group_list) ? value.attribute_value_group_list : [];
-        const group0 = groups[0];
-        return [{
-          id: String(value.attribute_value_id),
-          label: String(value.attribute_value),
-          ...(value.attribute_value_en ? { labelEn: String(value.attribute_value_en) } : {}),
-          ...(group0 && group0.id != null
-            ? { groupId: String(group0.id), groupLabel: String(group0.name || group0.multi_name || '') }
-            : {}),
-        }];
-      });
-      const requirement = Number(info.attribute_status) === 3
-        ? 'required'
-        : (info.attribute_doc ? 'recommended' : 'optional');
-      // attribute_mode=2 / attribute_type=1 就是颜色、尺寸这类销售属性。
-      if (Number(info.attribute_mode) === 2 || Number(info.attribute_type) === 1) {
-        variantAxes.push({
-          id, label,
-          ...(labelEn ? { labelEn } : {}),
-          requirement,
-          options,
-        });
-        continue;
-      }
-      const hasOptions = options.length > 0;
-      fields.push({
-        id, label,
-        ...(labelEn ? { labelEn } : {}),
-        control: hasOptions ? 'select' : (Number(info.attribute_type) === 2 ? 'number' : 'text'),
-        required: requirement === 'required',
-        requirement,
-        ...(hasOptions ? {
-          options: options.map((option) => option.id),
-          optionLabels: Object.fromEntries(options.map((option) =>
-            [option.id, option.labelEn && option.labelEn !== option.label
-              ? option.label + ' / ' + option.labelEn
-              : option.label])),
-        } : {}),
-      });
-    }
-    return JSON.stringify({
-      ok: fields.length > 0,
-      title: { mode: 'structured', language: 'en' },
-      categories: [{
-        id: categoryId,
-        label: ${JSON.stringify(categoryLabel)},
-        path: [{ id: categoryId, label: ${JSON.stringify(categoryLabel)} }],
-      }],
-      fields,
-      // 颜色是主销售属性（决定图片归属），排在最前面；尺寸等作为其他属性。
-      variantAxes: variantAxes.slice().sort((left, right) => {
-        const rank = (axis) => /颜色|color/i.test(axis.label) ? 0 : 1;
-        return rank(left) - rank(right);
-      }).map((axis, index) => ({
-        ...axis,
-        role: index === 0 ? 'main' : 'other',
-        supportsImages: index === 0,
-      })),
-    });
-  })()`;
 }
 
 /**
@@ -3245,15 +3235,23 @@ function openStockDialogScript(): string {
 }
 
 /** 在「库存维护」弹窗里把所有 SKU 的库存写成同一个值，并标记「确定」。 */
-function fillStockDialogScript(inventory: number): string {
+function fillStockDialogScript(inventory: number, warehouse?: string, expectedRows?: number): string {
   return `(async () => {
     const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const dialog = [...document.querySelectorAll('.so-modal-panel')]
-      .filter((element) => element.offsetWidth || element.offsetHeight)[0];
+    const dialogs = [...document.querySelectorAll('.so-modal-panel')]
+      .filter((element) => element.offsetWidth || element.offsetHeight);
+    const warehouse = ${JSON.stringify(warehouse ?? null)};
+    const dialog = warehouse && dialogs.length !== 1 ? null : dialogs[0];
     if (!dialog) return JSON.stringify({ state: 'no-dialog' });
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
     let filled = 0;
-    for (const input of [...dialog.querySelectorAll('input')]) {
+    const inputs = warehouse ? [...dialog.querySelectorAll('tbody tr')].flatMap((row) => {
+      if (![...row.querySelectorAll('td')].some((cell) => cell.innerText.trim() === warehouse)) return [];
+      const candidates = [...row.querySelectorAll('input:not([type="hidden"])')].filter((input) => input.offsetWidth && !input.disabled);
+      return candidates.length === 1 ? candidates : [];
+    }) : [...dialog.querySelectorAll('input')];
+    if (warehouse && inputs.length !== ${JSON.stringify(expectedRows ?? null)}) return JSON.stringify({ state: 'warehouse-rows-incomplete' });
+    for (const input of inputs) {
       if (input.type === 'hidden' || !input.offsetWidth) continue;
       setter.call(input, String(${JSON.stringify(String(inventory))}));
       input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -3262,8 +3260,9 @@ function fillStockDialogScript(inventory: number): string {
     }
     const confirm = [...dialog.querySelectorAll('button')]
       .find((element) => (element.textContent || '').trim() === '确定');
-    if (confirm) confirm.setAttribute('data-commerce-assistant-stock-confirm', 'true');
     await wait(500);
+    if (warehouse && inputs.some((input) => input.value !== String(${JSON.stringify(inventory)}))) return JSON.stringify({ state: 'warehouse-rows-not-verified' });
+    if (confirm) confirm.setAttribute('data-commerce-assistant-stock-confirm', 'true');
     return JSON.stringify({ state: 'filled', filled, confirmMarked: !!confirm });
   })()`;
 }
@@ -3292,6 +3291,7 @@ async function fillSalesPackageData(
   runner: ZiniaoCommandRunner,
   storeId: string,
   plan: SalesSkuPlan[],
+  warehouse?: string,
 ): Promise<string[]> {
   const mismatches: string[] = [];
   if (!plan.length) return ["sales-package:no-sku-rows"];
@@ -3318,7 +3318,7 @@ async function fillSalesPackageData(
     } else {
       await runner.run(["page", "click", "--store-id", storeId, "--selector", "[data-commerce-assistant-stock]"]);
       const filled = readJsonResult(await runner.run([
-        "page", "exec", "--store-id", storeId, "--script", fillStockDialogScript(inventory),
+        "page", "exec", "--store-id", storeId, "--script", fillStockDialogScript(inventory, warehouse, plan.length),
       ]));
       if (filled?.state !== "filled" || filled.confirmMarked !== true) {
         mismatches.push(`sales-package:stock-dialog-${String(filled?.state ?? "unknown")}`);
@@ -3630,17 +3630,19 @@ export function publicationSkcMediaSlots(content: unknown): Array<{
     });
   }
   const media = Array.isArray(publication.media) ? publication.media : [];
+  const libraryColors = new Set(media.map(record).filter(m => String(m.sourceResourceId).startsWith("library:"))
+    .map(m => String(m.colorValueId)));
   const sourcedColors = new Set<string>();
   for (const item of media) {
     const value = record(item);
     const path = stringValue(value.assetRef);
     const colorValueId = stringValue(value.colorValueId);
-    if (!path || !colorValueId) continue;
+    if (!path || !colorValueId || value.restoreAfterPads === true) continue;
     sourcedColors.add(colorValueId);
     const bucket = byColor.get(colorValueId) ?? { detail: [], square: [], swatch: [] };
     const role = stringValue(value.sourceRole) ?? "";
     if (role === "sku" || role === "detail") {
-      if (!bucket.detail.includes(path)) bucket.detail.push(path);
+      if (String(value.sourceResourceId).startsWith("library:") || !bucket.detail.includes(path)) bucket.detail.push(path);
     } else if (!bucket.square.length) {
       bucket.square.push(path);
     } else if (!bucket.swatch.length) {
@@ -3654,7 +3656,7 @@ export function publicationSkcMediaSlots(content: unknown): Array<{
   }
   return order
     // 只有草稿里确实保留了来源图片的颜色才上传：运营删空某个颜色后不再靠生成图把它带回来。
-    .filter((colorValueId) => sourcedColors.has(colorValueId))
+    .filter((colorValueId) => sourcedColors.has(colorValueId) && (!libraryColors.size || libraryColors.has(colorValueId)))
     .map((colorValueId) => ({
       colorValueId,
       label: labels.get(colorValueId) ?? colorValueId,
@@ -3683,6 +3685,7 @@ function generatedSkcSlotPaths(publication: Record<string, unknown>): Array<[
 interface MediaTableRow {
   color: string;
   counts: number[];
+  imageIds?: string[][];
 }
 
 function normalizeMediaTableRows(value: unknown[]): MediaTableRow[] {
@@ -3692,7 +3695,8 @@ function normalizeMediaTableRows(value: unknown[]): MediaTableRow[] {
     const counts = Array.isArray(row.counts)
       ? row.counts.map((count) => Number(count) || 0)
       : [];
-    return color === undefined ? [] : [{ color, counts }];
+    const imageIds = Array.isArray(row.imageIds) ? row.imageIds.map((ids) => Array.isArray(ids) ? ids.map(String) : []) : undefined;
+    return color === undefined ? [] : [{ color, counts, ...(imageIds ? { imageIds } : {}) }];
   });
 }
 
@@ -3735,6 +3739,8 @@ interface PendingUploadChallenge {
   uploadArgs: string[];
   confirmationToken: string;
   expiresAt: string;
+  cropAfterAttach?: boolean;
+  firstListingPad?: { resourceId: string; color: string; rowIndex: number; cellIndex: number; beforeIds: string[]; attached: number };
 }
 
 /**
@@ -3763,6 +3769,7 @@ function openUploadAuthorizationChallenge(
     uploadArgs: context.uploadArgs,
     confirmationToken,
     expiresAt,
+    cropAfterAttach: true,
   });
   const screenshotFilePath = findStringProperty(upload, "screenshotFilePath");
   return {
@@ -3888,6 +3895,11 @@ export function fillAndVerifyScript(
     categoryId,
     title: stringValue(record(publication.title).value) ?? "",
     description: stringValue(record(publication.description).value) ?? "",
+    searchKeywords: Array.isArray(record(publication.searchKeywords).value)
+      ? (record(publication.searchKeywords).value as unknown[])
+        .filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
+        .map((item) => item.trim())
+      : [],
     productCode: stringValue(record(publication.productCode).value) ?? "",
     dynamicFields: publication.dynamicFields ?? {},
     defaults: publication.defaults ?? {},
@@ -3948,6 +3960,23 @@ export function fillAndVerifyScript(
       if (!payload.title || !setValue(legacyTitleInput, payload.title, 'title')) mismatches.push('title');
       if (!payload.description || !setValue(descriptionInput, payload.description, 'description')) mismatches.push('description');
       if (payload.productCode && !setValue(productCodeInput, payload.productCode, 'productCode')) mismatches.push('productCode');
+      if (Array.isArray(payload.searchKeywords) && payload.searchKeywords.length) {
+        const keywordsInput = find(['搜索关键词', '关键词', 'search keyword', 'search terms', 'keywords']);
+        if (keywordsInput) {
+          const maxLen = Number(keywordsInput.getAttribute('maxlength'));
+          let joined = payload.searchKeywords.join(', ');
+          if (Number.isFinite(maxLen) && maxLen > 0 && joined.length > maxLen) {
+            const fitted = [];
+            for (const term of payload.searchKeywords) {
+              const candidate = fitted.length ? fitted.join(', ') + ', ' + term : term;
+              if (candidate.length > maxLen) break;
+              fitted.push(term);
+            }
+            joined = fitted.join(', ');
+          }
+          if (joined && !setValue(keywordsInput, joined, 'searchKeywords')) mismatches.push('searchKeywords');
+        }
+      }
     }
     // 动态属性由 fillAttributeFields 逐个打开平台下拉选中，这里不再按字段 ID 猜控件。
     if (!payload.section || payload.section === 'sales_package_data') {
@@ -4020,6 +4049,7 @@ function fillPublicationSectionScript(
     ...(section === "basic_information" ? {
       title: publication.title,
       description: publication.description,
+      ...(publication.searchKeywords ? { searchKeywords: publication.searchKeywords } : {}),
       productCode: publication.productCode,
     } : {}),
     ...(section === "variants" ? {
@@ -4084,1033 +4114,16 @@ function readMediaSlotCountsScript(): string {
       return {
         color: colorCell ? (colorCell.innerText || colorCell.textContent || '') : '',
         counts: [...row.children].map((cell) => cell.querySelectorAll('img').length),
+        imageIds: [...row.children].map((cell) => [...cell.querySelectorAll('img')].map((image) => {
+          try {
+            const url = new URL(image.currentSrc || image.src, document.baseURI);
+            return url.protocol === 'https:' && url.origin !== location.origin ? url.pathname : '';
+          } catch { return ''; }
+        })),
       };
     });
     return JSON.stringify({ state: 'read', rows });
   })()`;
-}
-
-const cn46VirtualTableScanner = `
-    const scanRows = async (root, visit) => {
-      const candidates = [root, ...root.querySelectorAll('*')];
-      const scrollable = candidates
-        .filter((candidate) => candidate.scrollHeight > candidate.clientHeight + 4);
-      const scroller = scrollable.find((candidate) =>
-        candidate.getAttribute?.('data-soui-role') === 'scroll')
-        || scrollable.sort((left, right) =>
-          (right.scrollHeight - right.clientHeight) - (left.scrollHeight - left.clientHeight))[0];
-      const rowSignature = () => [...root.querySelectorAll('tbody tr')]
-        .map((row) => String(row.innerText || '')).join('\\u0001');
-      const scrollTo = async (top) => {
-        if (!scroller) return;
-        const before = rowSignature();
-        scroller.scrollTop = top;
-        scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
-        for (let attempt = 0; attempt < 10; attempt += 1) {
-          await wait(50);
-          if (rowSignature() !== before) return;
-        }
-      };
-      if (scroller) await scrollTo(0);
-      let lastColor = '';
-      let stagnant = 0;
-      let bottomStable = 0;
-      let lastSignature = '';
-      for (let step = 0; step < 400; step += 1) {
-        const rows = [...root.querySelectorAll('tbody tr')];
-        const signature = rowSignature();
-        for (const row of rows) {
-          const texts = [...row.children].map((cell) => String(cell.innerText || '').replace(/\\s+/g, ' ').trim());
-          const sizeIndex = texts.findIndex((text) => /^CN\\s*\\d+/i.test(text));
-          const identityText = texts.slice(0, Math.max(sizeIndex, 0)).find((text) => text && !/^CN/i.test(text));
-          const skc = /SKC\\s*[：:]\\s*([^\\s]+)/i.exec(identityText || '')?.[1] || '';
-          const color = String(identityText || '').replace(/SKC\\s*[：:]\\s*[^\\s]+/i, '').trim();
-          if (color) lastColor = color;
-          const keepGoing = await visit({
-            row,
-            color: lastColor,
-            skc,
-            size: sizeIndex >= 0 ? texts[sizeIndex].replace(/\\s/g, '') : '',
-          });
-          if (keepGoing === false) return true;
-        }
-        if (!scroller) return true;
-        const maximum = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-        if (scroller.scrollTop >= maximum - 2) {
-          bottomStable = signature === lastSignature ? bottomStable + 1 : 0;
-          lastSignature = signature;
-          if (bottomStable >= 3) return true;
-          await wait(300);
-          continue;
-        }
-        const before = scroller.scrollTop;
-        lastSignature = signature;
-        await scrollTo(Math.min(maximum,
-          before + Math.max(200, Math.floor(scroller.clientHeight * 0.8))));
-        if (scroller.scrollTop <= before) stagnant += 1; else stagnant = 0;
-        if (stagnant >= 3) return false;
-      }
-      return false;
-    };`;
-
-export function listOnlineProductsScript(): string {
-  return `(async () => {
-    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
-    const bodyText = () => document.body?.innerText || '';
-    const online = [...document.querySelectorAll('button,li,span,div')]
-      .find((element) => normalize(element.textContent) === '已上架' && ![...element.children]
-        .some((child) => normalize(child.textContent) === '已上架'));
-    if (online) { online.click(); await wait(900); }
-    try {
-      const apiProducts = new Map();
-      let apiExpectedCount;
-      const body = {
-        language: 'en',
-        only_recommend_resell: false,
-        only_spmb_copy_product: false,
-        search_abandon_product: false,
-        search_illegal: false,
-        search_less_inventory: false,
-        shelf_type: 'ON_SHELF',
-        sort_type: 1,
-        query_category_misplace: false,
-        has_activity_skc: false,
-        query_standard_confirm: false,
-        query_visual_review_passed: false,
-      };
-      for (let page = 1; page <= 200; page += 1) {
-        const response = await fetch('/spmp-api-prefix/spmp/product/list?page_num=' + page + '&page_size=100', {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body),
-        });
-        if (!response.ok) throw new Error('product-list:' + response.status);
-        const payload = await response.json();
-        if (String(payload?.code) !== '0') throw new Error('product-list-response');
-        const rows = Array.isArray(payload?.info?.data) ? payload.info.data : [];
-        const count = Number(payload?.info?.meta?.count);
-        if (Number.isFinite(count)) apiExpectedCount = count;
-        for (const row of rows) {
-          const spu = String(row?.spu_name || '').trim();
-          const skcs = Array.isArray(row?.skc_info_list) ? row.skc_info_list : [];
-          const itemCode = String(row?.supplier_code || skcs
-            .find((skc) => String(skc?.supplier_code || '').trim())?.supplier_code || '').trim();
-          if (!spu || !itemCode) continue;
-          const title = String(row?.product_name_multi || row?.product_name_en || row?.product_name_ch || '').trim();
-          apiProducts.set(spu, { spu, itemCode, ...(title ? { title: title.slice(0, 300) } : {}) });
-        }
-        if (Number.isFinite(apiExpectedCount) && apiProducts.size >= apiExpectedCount) break;
-        if (rows.length === 0) break;
-      }
-      if (Number.isFinite(apiExpectedCount) && apiProducts.size === apiExpectedCount) {
-        return JSON.stringify({
-          ok: true,
-          expectedCount: apiExpectedCount,
-          scannedAt: new Date().toISOString(),
-          items: [...apiProducts.values()],
-        });
-      }
-    } catch {
-      // Older seller pages can lack this API shape; retain the rendered-list fallback below.
-    }
-    const countMatch = /共\\s*(\\d+)\\s*条/.exec(bodyText());
-    const onlineCountMatch = /已上架\\s*(\\d+)/.exec(bodyText());
-    const expectedCount = Number(countMatch?.[1] || onlineCountMatch?.[1]);
-    if (!Number.isFinite(expectedCount)) {
-      return JSON.stringify({ ok: false, reason: 'online-product-count-missing' });
-    }
-    const pageSizeControl = [...document.querySelectorAll('.so-select-inner,[class*="select"]')]
-      .find((element) => /(?:每页|条\\s*\\/\\s*页)/.test(normalize(element.textContent)));
-    if (pageSizeControl) {
-      pageSizeControl.click();
-      await wait(150);
-      const pageSizeOptions = [...document.querySelectorAll('.so-select-option,[role="option"]')]
-        .filter((option) => option.offsetWidth || option.offsetHeight)
-        .map((option) => ({ option, size: Number(/\\d+/.exec(normalize(option.textContent))?.[0]) }))
-        .filter((entry) => Number.isFinite(entry.size))
-        .sort((left, right) => right.size - left.size);
-      if (pageSizeOptions[0]) {
-        pageSizeOptions[0].option.click();
-        await wait(600);
-      }
-    }
-    const products = new Map();
-    const readRows = () => {
-      const candidates = [...document.querySelectorAll('#LAYOUT_CONTENT *')]
-        .filter((element) => {
-          const text = String(element.innerText || element.textContent || '');
-          if (!/SPU\\s*[：:]/.test(text) || !/货号\\s*[：:]/.test(text)) return false;
-          return ![...element.children].some((child) => {
-            const childText = String(child.innerText || child.textContent || '');
-            return /SPU\\s*[：:]/.test(childText) && /货号\\s*[：:]/.test(childText);
-          });
-        });
-      for (const candidate of candidates) {
-        const text = normalize(candidate.innerText);
-        const spu = /SPU\\s*[：:]\\s*([^\\s]+)/.exec(text)?.[1];
-        const itemCode = /货号\\s*[：:]\\s*([^\\s]+)/.exec(text)?.[1];
-        if (!spu || !itemCode) continue;
-        const title = text.replace(/SPU\\s*[：:]\\s*[^\\s]+/, '').replace(/货号\\s*[：:]\\s*[^\\s]+/, '').trim();
-        products.set(spu, { spu, itemCode, ...(title ? { title: title.slice(0, 300) } : {}) });
-      }
-    };
-    const container = document.querySelector('#LAYOUT_CONTENT,main.shein-components_layout_layoutContent-3i46e')
-      || document.scrollingElement;
-    const scanCurrentPage = async () => {
-      if (container) {
-        container.scrollTop = 0;
-        container.dispatchEvent(new Event('scroll', { bubbles: true }));
-        await wait(150);
-      }
-      let stagnant = 0;
-      for (let step = 0; step < 400 && products.size < expectedCount && stagnant < 6; step += 1) {
-        const before = products.size;
-        readRows();
-        if (products.size === before) stagnant += 1; else stagnant = 0;
-        if (container) {
-          container.scrollTop = Math.min(
-            Math.max(0, container.scrollHeight - container.clientHeight),
-            container.scrollTop + Math.max(600, Math.floor(container.clientHeight * 0.8)),
-          );
-          container.dispatchEvent(new Event('scroll', { bubbles: true }));
-        }
-        await wait(300);
-      }
-      readRows();
-    };
-    const nextPage = () => [...document.querySelectorAll('button,[role="button"],li')]
-      .find((element) => {
-        const label = normalize(element.getAttribute('aria-label') || element.getAttribute('title') || element.textContent);
-        const className = String(element.className || '');
-        const isNext = /^(下一页|next)$/i.test(label) || /pagination[^ ]*next|pagination-next|pager-next/i.test(className);
-        const disabled = element.disabled || element.getAttribute('aria-disabled') === 'true' || /disabled/.test(className);
-        return isNext && !disabled;
-      });
-    for (let page = 0; page < 200 && products.size < expectedCount; page += 1) {
-      await scanCurrentPage();
-      if (products.size >= expectedCount) break;
-      const next = nextPage();
-      if (!next) break;
-      const before = products.size;
-      next.click();
-      for (let attempt = 0; attempt < 20 && products.size === before; attempt += 1) {
-        await wait(150);
-        readRows();
-      }
-    }
-    return JSON.stringify({
-      ok: products.size === expectedCount,
-      expectedCount,
-      scannedAt: new Date().toISOString(),
-      items: [...products.values()],
-      ...(products.size === expectedCount ? {} : { reason: 'online-product-list-incomplete:' + products.size + '/' + expectedCount }),
-    });
-  })()`;
-}
-
-export function readOnlineProductScript(spu: string, itemCode: string): string {
-  return `(async () => {
-    const expected = ${JSON.stringify({ spu, itemCode })};
-    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
-    const valueOf = (input) => input ? String(input.value || '').trim() : undefined;
-    const numberOf = (value) => { const number = Number(value); return Number.isFinite(number) ? number : undefined; };
-    for (let attempt = 0; attempt < 30; attempt += 1) {
-      if (document.querySelectorAll('.spmp_style__specValues--xvosvt9D').length >= 2) break;
-      await wait(400);
-    }
-    const bodyText = document.body?.innerText || '';
-    const locationHash = new URL(location.href).hash;
-    const observedSpu = /SPU\\s*[：:]\\s*([^\\s]+)/.exec(bodyText)?.[1]
-      || locationHash.match(/\\/commoditiesInfo\\/edit\\/([^?/#]+)/)?.[1]
-      || locationHash.match(/[?&]spu_name=([^&]+)/)?.[1];
-    const supplierCode = document.querySelector('input[name="supplier_code"]');
-    const observedItemCode = valueOf(supplierCode) || /货号\\s*[：:]\\s*([^\\s]+)/.exec(bodyText)?.[1];
-    if (decodeURIComponent(observedSpu || '') !== expected.spu || observedItemCode !== expected.itemCode) {
-      return JSON.stringify({ ok: false, reason: 'product-identity-mismatch', observedSpu, observedItemCode });
-    }
-    const specGroups = [...document.querySelectorAll('.spmp_style__specValues--xvosvt9D')];
-    if (specGroups.length < 2) return JSON.stringify({ ok: false, reason: 'product-spec-groups-missing' });
-    const readSpecValues = (group) => [...group.querySelectorAll('.spmp_style__specValueItem--mHIth8aj')]
-      .map((element) => normalize(element.innerText));
-    const expectedColors = readSpecValues(specGroups[0])
-      .filter((value) => value && !/^(请选择|请选择或自定义|调整顺序)$/.test(value) && !/新增|添加|add/i.test(value));
-    const sizes = readSpecValues(specGroups[specGroups.length - 1]).filter((value) => /^CN\\d+$/i.test(value));
-    const post = async (path, body) => {
-      const response = await fetch('/spmp-api-prefix' + path, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (!response.ok) throw new Error(path + ':' + response.status);
-      return response.json();
-    };
-    let detailResponse;
-    let warehouseResponse;
-    try {
-      [detailResponse, warehouseResponse] = await Promise.all([
-        post('/spmp/product/get_product_detail', { embryo: false, spu_name: expected.spu }),
-        post('/spmp/inventory/query_merchant_warehouse', {}),
-      ]);
-    } catch (error) {
-      return JSON.stringify({ ok: false, reason: 'product-detail-request-failed', detail: String(error?.message || error) });
-    }
-    if (String(detailResponse?.code) !== '0') {
-      return JSON.stringify({ ok: false, reason: 'product-detail-response-failed' });
-    }
-    const detail = detailResponse?.info;
-    if (detail?.spu_name !== expected.spu || detail?.supplier_code !== expected.itemCode) {
-      return JSON.stringify({ ok: false, reason: 'product-detail-identity-mismatch' });
-    }
-    const skcs = [...(Array.isArray(detail?.skc_list) ? detail.skc_list : [])]
-      .sort((left, right) => Number(left?.sort || 0) - Number(right?.sort || 0));
-    if (!expectedColors.length || skcs.length !== expectedColors.length) {
-      return JSON.stringify({ ok: false, reason: 'product-colors-incomplete', expected: expectedColors.length, observed: skcs.length });
-    }
-    const saleAttributeSortList = Array.isArray(detail?.sale_attribute_sort_list)
-      ? detail.sale_attribute_sort_list : [];
-    const positionalSizeOrder = saleAttributeSortList[specGroups.length - 1]?.in_order_attribute_value_id_list;
-    const sizeAxisCandidates = saleAttributeSortList
-      .filter((candidate) => Array.isArray(candidate?.in_order_attribute_value_id_list)
-        && candidate.in_order_attribute_value_id_list.length === sizes.length)
-      .map((candidate) => {
-        const order = candidate.in_order_attribute_value_id_list;
-        const ids = new Set(order.map(String));
-        const score = skcs.reduce((total, skc) => {
-          const values = new Set((Array.isArray(skc?.sku_list) ? skc.sku_list : []).flatMap((sku) =>
-            (Array.isArray(sku?.sale_attribute_list) ? sku.sale_attribute_list : [])
-              .map((attribute) => String(attribute?.attribute_value_id))
-              .filter((value) => ids.has(value))));
-          return total + values.size;
-        }, 0);
-        return { order, score };
-      }).sort((left, right) => right.score - left.score);
-    const sizeOrder = Array.isArray(positionalSizeOrder) && positionalSizeOrder.length === sizes.length
-      ? positionalSizeOrder
-      : sizeAxisCandidates.length === 1 ||
-        sizeAxisCandidates[0]?.score > (sizeAxisCandidates[1]?.score ?? -1)
-        ? sizeAxisCandidates[0]?.order : undefined;
-    const cn32Index = sizes.findIndex((size) => size.toUpperCase() === 'CN32');
-    const cn32ValueId = cn32Index >= 0 && Array.isArray(sizeOrder) ? sizeOrder[cn32Index] : undefined;
-    if (cn32ValueId === undefined) return JSON.stringify({ ok: false, reason: 'cn32-attribute-missing' });
-    const warehouseList = String(warehouseResponse?.code) === '0' && Array.isArray(warehouseResponse?.info?.data)
-      ? warehouseResponse.info.data : [];
-    const warehouseNameByCode = new Map(warehouseList
-      .filter((warehouse) => warehouse?.warehouse_code)
-      .map((warehouse) => [String(warehouse.warehouse_code), normalize(warehouse.warehouse_name)]));
-    const colors = skcs.map((skc, index) => {
-      const skuList = Array.isArray(skc?.sku_list) ? skc.sku_list : [];
-      const sku = skuList.find((candidate) =>
-        (Array.isArray(candidate?.sale_attribute_list) ? candidate.sale_attribute_list : [])
-          .some((attribute) => String(attribute?.attribute_value_id) === String(cn32ValueId)));
-      const stockList = Array.isArray(sku?.stock_info_list) ? sku.stock_info_list : [];
-      const stockByCode = new Map(stockList
-        .filter((stock) => stock?.merchant_warehouse_code)
-        .map((stock) => [String(stock.merchant_warehouse_code), stock]));
-      const warehouses = warehouseList.flatMap((warehouse) => {
-        const stock = stockByCode.get(String(warehouse?.warehouse_code));
-        const inventory = numberOf(stock?.inventory_num);
-        return stock && inventory !== undefined ? [{ name: normalize(warehouse?.warehouse_name), inventory }] : [];
-      });
-      for (const stock of stockList) {
-        const code = String(stock?.merchant_warehouse_code || '');
-        if (code && warehouseNameByCode.has(code)) continue;
-        const inventory = numberOf(stock?.inventory_num);
-        const name = normalize(stock?.supplier_warehouse_name);
-        if (name && inventory !== undefined) warehouses.push({ name, inventory });
-      }
-      return {
-        color: expectedColors[index],
-        skc: String(skc?.skc_name || ''),
-        status: skuList.some((candidate) => Number(candidate?.mall_state) === 1) ? 'online' : 'offline',
-        sizePackages: sizes.flatMap((size, sizeIndex) => {
-          const valueId = Array.isArray(sizeOrder) ? sizeOrder[sizeIndex] : undefined;
-          if (valueId === undefined) return [];
-          const sizeSku = skuList.find((candidate) =>
-            (Array.isArray(candidate?.sale_attribute_list) ? candidate.sale_attribute_list : [])
-              .some((attribute) => String(attribute?.attribute_value_id) === String(valueId)));
-          if (!sizeSku) return [];
-          return [{
-            size,
-            package: {
-              weightGrams: numberOf(sizeSku?.weight),
-              dimensionsCm: {
-                length: numberOf(sizeSku?.length),
-                width: numberOf(sizeSku?.width),
-                height: numberOf(sizeSku?.height),
-              },
-              unit: String(sizeSku?.length_unit || '').toLowerCase(),
-            },
-          }];
-        }),
-        ...(sku ? {
-          cn32: {
-            price: sku?.cost_info?.cost_price === undefined ? undefined : String(sku.cost_info.cost_price),
-            package: {
-              weightGrams: numberOf(sku?.weight),
-              dimensionsCm: {
-                length: numberOf(sku?.length),
-                width: numberOf(sku?.width),
-                height: numberOf(sku?.height),
-              },
-              unit: String(sku?.length_unit || '').toLowerCase(),
-            },
-            warehouses,
-          },
-        } : {}),
-      };
-    });
-    const productStatus = detail?.on_way_document || /审核中|等待审核|待审核/.test(bodyText)
-      ? 'reviewing' : detail?.is_publish === false || /已下架|下架中/.test(bodyText) ? 'offline' : 'online';
-    return JSON.stringify({ ok: true, spu: expected.spu, itemCode: expected.itemCode, productStatus, sizes, colors });
-  })()`;
-}
-
-function markCn46SizePickerScript(plan: Cn46BackfillPlan): string {
-  return `(() => {
-    const plan = ${JSON.stringify(plan)};
-    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '').toLowerCase();
-    document.querySelectorAll('[data-commerce-assistant-cn46-size-picker]')
-      .forEach((element) => element.removeAttribute('data-commerce-assistant-cn46-size-picker'));
-    const bodyText = document.body?.innerText || '';
-    const hash = new URL(location.href).hash;
-    const pageSpu = decodeURIComponent(/SPU\\s*[：:]\\s*([^\\s]+)/.exec(bodyText)?.[1]
-      || hash.match(/\\/commoditiesInfo\\/edit\\/([^?/#]+)/)?.[1]
-      || hash.match(/[?&]spu_name=([^&]+)/)?.[1] || '');
-    const itemCode = document.querySelector('input[name="supplier_code"]')?.value
-      || /货号\\s*[：:]\\s*([^\\s]+)/.exec(bodyText)?.[1];
-    if (pageSpu !== plan.spu || String(itemCode || '').trim() !== plan.itemCode) {
-      return JSON.stringify({ ok: false, reason: 'product-identity-mismatch' });
-    }
-    const groups = [...document.querySelectorAll('.spmp_style__specValues--xvosvt9D')];
-    const items = [...(groups.at(-1)?.querySelectorAll('.spmp_style__specValueItem--mHIth8aj') || [])];
-    const selectedSizes = items
-      .map((element) => normalize(
-        element.querySelector('.so-select-input[title]')?.getAttribute('title') || element.innerText,
-      ))
-      .filter(Boolean);
-    if (selectedSizes.includes('cn46')) {
-      return JSON.stringify({ ok: true, alreadyAdded: true });
-    }
-    const picker = items.at(-1)?.querySelector('.so-select-inner');
-    if (!picker) return JSON.stringify({ ok: false, reason: 'size-control-missing' });
-    picker.setAttribute('data-commerce-assistant-cn46-size-picker', 'true');
-    picker.scrollIntoView({ block: 'center' });
-    return JSON.stringify({ ok: true, marked: true });
-  })()`;
-}
-
-function markCn46BlockingPopoverScript(): string {
-  return `(() => {
-    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '');
-    document.querySelectorAll('[data-commerce-assistant-cn46-popover-close]')
-      .forEach((element) => element.removeAttribute('data-commerce-assistant-cn46-popover-close'));
-    const popover = [...document.querySelectorAll('.so-popover')]
-      .find((element) => (element.offsetWidth || element.offsetHeight)
-        && normalize(element.innerText).includes('为提升顾客购物体验'));
-    const close = [...(popover?.querySelectorAll('button') || [])]
-      .find((element) => normalize(element.innerText) === '关闭');
-    if (!close) return JSON.stringify({ ok: true, clear: true });
-    close.setAttribute('data-commerce-assistant-cn46-popover-close', 'true');
-    close.scrollIntoView({ block: 'center' });
-    return JSON.stringify({ ok: true, marked: true });
-  })()`;
-}
-
-function markCn46SizeGroupScript(): string {
-  return `(async () => {
-    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '').toLowerCase();
-    for (let attempt = 0; attempt < 15; attempt += 1) {
-      const group = [...document.querySelectorAll('.so-list.so-hidable-show li')]
-        .find((element) => element.getAttribute('title') === '中国码单码'
-          || normalize(element.textContent) === normalize('中国码单码'));
-      if (group) {
-        return JSON.stringify({ ok: true, marked: true });
-      }
-      await wait(200);
-    }
-    return JSON.stringify({ ok: false, reason: 'cn-size-group-missing' });
-  })()`;
-}
-
-function filterCn46SizeOptionsScript(): string {
-  return `(async () => {
-    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const keyword = 'CN46';
-    const editors = [...document.querySelectorAll('#spec_info .so-select-input[contenteditable="true"]')]
-      .filter((element) => element.offsetWidth || element.offsetHeight);
-    const editable = editors.at(-1);
-    if (!editable) return JSON.stringify({ ok: false, reason: 'cn46-filter-missing' });
-    editable.focus();
-    editable.textContent = keyword;
-    try {
-      editable.dispatchEvent(new InputEvent('input', { bubbles: true, data: keyword }));
-    } catch {
-      editable.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-    await wait(700);
-    return JSON.stringify({ ok: true, filtered: true });
-  })()`;
-}
-
-function clearCn46SizeFilterScript(): string {
-  return `(async () => {
-    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const editors = [...document.querySelectorAll('#spec_info .so-select-input[contenteditable="true"]')]
-      .filter((element) => element.offsetWidth || element.offsetHeight);
-    const editable = editors.at(-1);
-    if (!editable) return JSON.stringify({ ok: false, reason: 'cn46-filter-missing' });
-    editable.focus();
-    editable.textContent = '';
-    try {
-      editable.dispatchEvent(new InputEvent('input', {
-        bubbles: true,
-        data: null,
-        inputType: 'deleteContentBackward',
-      }));
-    } catch {
-      editable.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-    await wait(700);
-    return JSON.stringify({ ok: true, cleared: editable.textContent === '' });
-  })()`;
-}
-
-function markCn46SizeOptionScript(): string {
-  return `(async () => {
-    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '').toLowerCase();
-    let marked = false;
-    for (let attempt = 0; attempt < 15; attempt += 1) {
-      const sizeGroup = [...document.querySelectorAll('.so-list.so-hidable-show li')]
-        .find((element) => element.getAttribute('title') === '中国码单码'
-          || normalize(element.textContent) === normalize('中国码单码'));
-      const groupList = sizeGroup?.closest('ul');
-      const option = [...document.querySelectorAll('.so-list.so-hidable-show label.so-select-option')]
-        .find((element) => {
-          if (groupList?.contains(element)) return false;
-          const label = normalize(element.getAttribute('title') || element.innerText);
-          return label === 'cn46' || label === 'cn46cn46';
-        });
-      const checkbox = option?.querySelector('label input[type="checkbox"]');
-      const checkboxLabel = checkbox?.closest('label.so-checkinput-checkbox-container');
-      if (checkbox && checkboxLabel) {
-        marked = true;
-        return JSON.stringify({ ok: true, marked: true, selected: checkbox.checked === true });
-      }
-      await wait(200);
-    }
-    return marked
-      ? JSON.stringify({ ok: true, marked: true, selected: false })
-      : JSON.stringify({ ok: false, reason: 'cn46-option-missing' });
-  })()`;
-}
-
-function markCn46SizePickerOutsideScript(): string {
-  return `(() => {
-    const row = [...document.querySelectorAll('.spmp_style__specContentRow--iGOyyx0e')]
-      .find((element) => String(element.innerText || '').includes('其他规格'));
-    const outside = row?.firstElementChild || row;
-    if (!outside) return JSON.stringify({ ok: false, reason: 'size-picker-outside-missing' });
-    outside.setAttribute('data-commerce-assistant-cn46-size-outside', 'true');
-    outside.scrollIntoView({ block: 'center' });
-    return JSON.stringify({ ok: true, marked: true });
-  })()`;
-}
-
-function readCn46SizeStateScript(): string {
-  return `(async () => {
-    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '').toLowerCase();
-    let sizes = [];
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const groups = [...document.querySelectorAll('.spmp_style__specValues--xvosvt9D')];
-      sizes = [...(groups.at(-1)?.querySelectorAll('.spmp_style__specValueItem--mHIth8aj') || [])]
-        .map((element) => normalize(
-          element.querySelector('.so-select-input[title]')?.getAttribute('title') || element.innerText,
-        ))
-        .filter(Boolean);
-      if (sizes.includes('cn46')) return JSON.stringify({ ok: true, added: true, sizes });
-      await wait(200);
-    }
-    return JSON.stringify({ ok: true, added: false, sizes });
-  })()`;
-}
-
-function markCn46SupplyBatchScript(action: string, color: string): string {
-  return `(async () => {
-    const action = ${JSON.stringify(action)};
-    const color = ${JSON.stringify(color)};
-    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '').toLowerCase();
-    const marker = 'data-commerce-assistant-cn46-supply-' + action;
-    document.querySelectorAll('[' + marker + ']')
-      .forEach((element) => element.removeAttribute(marker));
-    if (action === 'fill') {
-      document.querySelectorAll('[data-commerce-assistant-cn46-supply-price],\
-        [data-commerce-assistant-cn46-supply-apply]').forEach((element) => {
-          element.removeAttribute('data-commerce-assistant-cn46-supply-price');
-          element.removeAttribute('data-commerce-assistant-cn46-supply-apply');
-        });
-    }
-    const root = document.querySelector('.supplier_info');
-    if (!root) return JSON.stringify({ ok: false, reason: 'supplier-info-missing' });
-    const selects = [...root.querySelectorAll('.so-select-inner')]
-      .filter((element) => element.getBoundingClientRect().width > 0);
-    const expanded = selects.length >= 2;
-    if (action === 'expand') {
-      if (expanded) return JSON.stringify({ ok: true, expanded: true });
-      const expand = [...root.querySelectorAll('span')]
-        .find((element) => String(element.innerText || '').trim() === '展开');
-      if (!expand) return JSON.stringify({ ok: false, reason: 'supply-expand-missing' });
-      expand.setAttribute('data-commerce-assistant-cn46-supply-expand', 'true');
-      expand.scrollIntoView({ block: 'center' });
-      return JSON.stringify({ ok: true, expanded: false, marked: true });
-    }
-    if (!expanded) return JSON.stringify({ ok: false, reason: 'supply-batch-collapsed' });
-    if (action === 'all-colors') {
-      const select = selects[0];
-      if (!select) return JSON.stringify({ ok: false, reason: 'color-filter-missing' });
-      const value = normalize(select.querySelector('.so-select-input[title]')?.getAttribute('title'));
-      const visible = normalize(select.innerText);
-      const selected = !value && (!visible || /^(请选择|请选择颜色|颜色|全部)$/.test(visible));
-      return JSON.stringify({ ok: true, selected, observed: value || visible });
-    }
-    if (action === 'color' || action === 'size') {
-      const select = selects[action === 'color' ? 0 : 1];
-      const expected = action === 'color' ? color : 'CN46';
-      const selected = normalize(select?.innerText) === normalize(expected);
-      if (!select) return JSON.stringify({ ok: false, reason: action + '-filter-missing' });
-      select.setAttribute('data-commerce-assistant-cn46-supply-' + action, 'true');
-      select.scrollIntoView({ block: 'center' });
-      return JSON.stringify({ ok: true, marked: true, selected });
-    }
-    if (action === 'color-option' || action === 'size-option') {
-      const expected = action === 'color-option' ? color : 'CN46';
-      for (let attempt = 0; attempt < 15; attempt += 1) {
-        const option = [...document.querySelectorAll('.so-list .so-select-option')]
-          .find((element) => (element.offsetWidth || element.offsetHeight)
-            && normalize(element.getAttribute('title') || element.innerText) === normalize(expected));
-        if (option) {
-          option.setAttribute('data-commerce-assistant-cn46-supply-' + action, 'true');
-          return JSON.stringify({ ok: true, marked: true });
-        }
-        await wait(100);
-      }
-      return JSON.stringify({ ok: false, reason: action + '-missing' });
-    }
-    const price = root.querySelector('input[placeholder="价格"]');
-    const apply = [...root.querySelectorAll('button')]
-      .find((element) => String(element.innerText || '').trim() === '批量填写' && !element.disabled);
-    if (price) price.setAttribute('data-commerce-assistant-cn46-supply-price', 'true');
-    if (apply) apply.setAttribute('data-commerce-assistant-cn46-supply-apply', 'true');
-    return JSON.stringify({ ok: !!price && !!apply, priceMarked: !!price, applyMarked: !!apply });
-  })()`;
-}
-
-export function prepareCn46BackfillScript(plan: Cn46BackfillPlan, verifyOnly = false): string {
-  return `(async () => {
-    const plan = ${JSON.stringify(plan)};
-    const verifyOnly = ${JSON.stringify(verifyOnly)};
-    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '').toLowerCase();
-    const numberMatches = (value, expected) => Number(value) === Number(expected);
-    const setValue = (input, value) => {
-      if (!input) return false;
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(input, String(value));
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    };
-    const sizeState = JSON.parse(await ${readCn46SizeStateScript()});
-    if (sizeState.added !== true) return JSON.stringify({ ok: false, reason: 'cn46-size-missing' });
-    ${cn46VirtualTableScanner}
-    const root = document.querySelector('.package_info');
-    if (!root) return JSON.stringify({ ok: false, reason: 'package-table-missing' });
-    const values = new Map();
-    await scanRows(root, async ({ row, color, skc, size }) => {
-      if (size !== 'CN46') return;
-      const target = plan.colors.find((candidate) => skc && candidate.skc === skc)
-        || plan.colors.find((candidate) => normalize(candidate.color) === normalize(color));
-      if (!target) return;
-      const inputs = [
-        row.querySelector('input[placeholder*="重量"],[data-field-path*="weight"] input'),
-        row.querySelector('input[placeholder^="长"],input[placeholder*="最长边"]'),
-        row.querySelector('input[placeholder^="宽"],input[placeholder*="次长边"]'),
-        row.querySelector('input[placeholder^="高"],input[placeholder*="最短边"]'),
-      ];
-      const expected = [target.package.weightGrams, target.package.dimensionsCm.length,
-        target.package.dimensionsCm.width, target.package.dimensionsCm.height];
-      if (!verifyOnly) expected.forEach((value, index) => setValue(inputs[index], value));
-      const unit = row.querySelector('[data-field-path*="sizeUnit"] .so-select-inner');
-      if (unit && normalize(unit.innerText) !== 'cm') {
-        unit.click();
-        await wait(100);
-        const dataId = unit.getAttribute('data-id');
-        const list = [...document.querySelectorAll('.so-list.so-hidable-show')]
-          .find((candidate) => candidate.getAttribute('data-id') === dataId);
-        [...(list?.querySelectorAll('.so-select-option') || [])]
-          .find((option) => normalize(option.innerText) === 'cm')?.click();
-        await wait(100);
-      }
-      values.set(normalize(target.color), {
-        package: inputs.map((input) => input?.value),
-        unit: normalize(unit?.innerText),
-      });
-    });
-    const missing = [];
-    for (const target of plan.colors) {
-      const observed = values.get(normalize(target.color));
-      const expected = [target.package.weightGrams, target.package.dimensionsCm.length,
-        target.package.dimensionsCm.width, target.package.dimensionsCm.height];
-      if (!observed) { missing.push(target.color + ':cn46-row'); continue; }
-      observed.package.forEach((value, index) => {
-        if (!numberMatches(value, expected[index])) missing.push(target.color + ':package:' + index);
-      });
-      if (observed.unit !== 'cm') missing.push(target.color + ':unit');
-    }
-    return JSON.stringify({ ok: missing.length === 0, missing: [...new Set(missing)] });
-  })()`;
-}
-
-function fillCn46DraftStockScript(plan: Cn46BackfillPlan): string {
-  return `(async () => {
-    const plan = ${JSON.stringify(plan)};
-    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '').toLowerCase();
-    const root = document.querySelector('.supplier_info');
-    if (!root) return JSON.stringify({ ok: false, reason: 'supplier-table-missing' });
-    ${cn46VirtualTableScanner}
-    let edit = null;
-    await scanRows(root, async ({ row, color, skc, size }) => {
-      const target = plan.colors.find((candidate) => skc && candidate.skc === skc)
-        || plan.colors.find((candidate) => normalize(candidate.color) === normalize(color));
-      if (target && size === 'CN46') {
-        edit = [...row.querySelectorAll('button,a,span')]
-          .find((element) => String(element.textContent || '').includes('编辑库存')) || null;
-        if (edit) return false;
-      }
-    });
-    if (!edit) return JSON.stringify({ ok: false, reason: 'stock-button-missing' });
-    edit.click();
-    let modal = null;
-    for (let attempt = 0; attempt < 15 && !modal; attempt += 1) {
-      await wait(200);
-      modal = [...document.querySelectorAll('.so-modal-panel')]
-        .find((element) => element.offsetWidth || element.offsetHeight) || null;
-    }
-    if (!modal) return JSON.stringify({ ok: false, reason: 'stock-modal-missing' });
-    const values = new Map();
-    const complete = await scanRows(modal, async ({ row, color, skc, size }) => {
-      if (size !== 'CN46') return;
-      const target = plan.colors.find((candidate) => skc && candidate.skc === skc)
-        || plan.colors.find((candidate) => normalize(candidate.color) === normalize(color));
-      if (!target || !normalize(row.innerText).includes(normalize(target.warehouse.name))) return;
-      const input = row.querySelector('input[type="text"]');
-      if (!input) return;
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(input, String(target.warehouse.inventory));
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-      values.set(normalize(target.color), input.value);
-    });
-    const missing = [];
-    if (!complete) missing.push('virtual-table-incomplete');
-    for (const target of plan.colors) {
-      if (Number(values.get(normalize(target.color))) !== target.warehouse.inventory) {
-        missing.push(target.color + ':inventory');
-      }
-    }
-    if (missing.length) return JSON.stringify({ ok: false, missing: [...new Set(missing)] });
-    const confirm = [...modal.querySelectorAll('button')]
-      .find((button) => String(button.textContent || '').trim() === '确定' && !button.disabled);
-    if (!confirm) return JSON.stringify({ ok: false, missing: ['stock-confirm'] });
-    confirm.click();
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      await wait(100);
-      if (!(modal.offsetWidth || modal.offsetHeight)) {
-        return JSON.stringify({ ok: true, missing: [] });
-      }
-    }
-    return JSON.stringify({ ok: false, missing: ['stock-modal-still-open'] });
-  })()`;
-}
-
-function updateCn46InventoryScript(plan: Cn46BackfillPlan): string {
-  return `(async () => {
-    const plan = ${JSON.stringify(plan)};
-    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '').toLowerCase();
-    const post = async (path, body) => {
-      const response = await fetch('/spmp-api-prefix' + path, {
-        method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (!response.ok) throw new Error(path + ':' + response.status);
-      return response.json();
-    };
-    try {
-      const [inventory, warehouses] = await Promise.all([
-        post('/spmp/product/inventory/query', { spu_name: plan.spu }),
-        post('/spmp/inventory/query_merchant_warehouse', {}),
-      ]);
-      if (String(inventory?.code) !== '0') return JSON.stringify({ ok: false, reason: 'inventory-query-failed' });
-      const warehouseList = String(warehouses?.code) === '0' && Array.isArray(warehouses?.info?.data)
-        ? warehouses.info.data : [];
-      const skcs = Array.isArray(inventory?.info?.skc_info) ? inventory.info.skc_info : [];
-      const changes = [];
-      const missing = [];
-      for (const target of plan.colors) {
-        const skc = skcs.find((candidate) => String(candidate?.skc_name) === target.skc);
-        const sku = (Array.isArray(skc?.sku_info) ? skc.sku_info : []).find((candidate) =>
-          (Array.isArray(candidate?.sale_name_info) ? candidate.sale_name_info : [])
-            .some((sale) => normalize(sale?.sale_name) === 'cn46'));
-        const current = (Array.isArray(sku?.inventory_info) ? sku.inventory_info : [])
-          .find((candidate) => normalize(candidate?.merchant_warehouse_name || candidate?.supplier_warehouse_name)
-            === normalize(target.warehouse.name));
-        const warehouse = current || warehouseList.find((candidate) =>
-          normalize(candidate?.warehouse_name) === normalize(target.warehouse.name));
-        const warehouseCode = current?.merchant_warehouse_code || warehouse?.warehouse_code;
-        if (!skc?.skc_name || !sku?.sku_code || !warehouseCode) {
-          missing.push(target.color);
-          continue;
-        }
-        changes.push({
-          skc_code: skc.skc_code,
-          skc_name: skc.skc_name,
-          sku_info: [{
-            sku_code: sku.sku_code,
-            delivery_mode: sku.delivery_mode,
-            warehouse_info_list: [{
-              merchant_warehouse_code: warehouseCode,
-              before_change_inventory_num: Number(current?.inventory_quantity ?? current?.inventory_num ?? 0),
-              after_change_inventory_num: 1,
-            }],
-          }],
-        });
-      }
-      if (missing.length || changes.length !== plan.colors.length) {
-        return JSON.stringify({ ok: false, reason: 'cn46-inventory-target-missing', missing });
-      }
-      const updated = await post('/spmp/product/inventory/update', { skc_info: changes });
-      const errors = Array.isArray(updated?.info?.data) ? updated.info.data : [];
-      return JSON.stringify({
-        ok: String(updated?.code) === '0' && errors.length === 0,
-        reason: String(updated?.code) === '0' && errors.length === 0 ? undefined : 'inventory-update-failed',
-      });
-    } catch (error) {
-      return JSON.stringify({ ok: false, reason: 'inventory-request-failed', detail: String(error?.message || error) });
-    }
-  })()`;
-}
-
-export function verifyCn46BackfillScript(plan: Cn46BackfillPlan): string {
-  return `(async () => {
-    const plan = ${JSON.stringify(plan)};
-    const normalize = (value) => String(value || '').replace(/[\\s\\u00a0]/g, '').toLowerCase();
-    const post = async (path, body) => {
-      const response = await fetch('/spmp-api-prefix' + path, {
-        method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (!response.ok) throw new Error(path + ':' + response.status);
-      return response.json();
-    };
-    try {
-      const [detailResponse, inventoryResponse] = await Promise.all([
-        post('/spmp/product/get_product_detail', { embryo: false, spu_name: plan.spu }),
-        post('/spmp/product/inventory/query', { spu_name: plan.spu }),
-      ]);
-      if (String(detailResponse?.code) !== '0' || String(inventoryResponse?.code) !== '0') {
-        return JSON.stringify({ ok: false, reason: 'cn46-verification-query-failed' });
-      }
-      const detail = detailResponse?.info;
-      const detailSkcs = Array.isArray(detail?.skc_list) ? detail.skc_list : [];
-      const inventorySkcs = Array.isArray(inventoryResponse?.info?.skc_info) ? inventoryResponse.info.skc_info : [];
-      const mismatches = [];
-      const observed = [];
-      let cn46Ready = true;
-      let stockReady = true;
-      for (const target of plan.colors) {
-        const inventorySkc = inventorySkcs.find((candidate) => String(candidate?.skc_name) === target.skc);
-        const inventorySku = (Array.isArray(inventorySkc?.sku_info) ? inventorySkc.sku_info : [])
-          .find((candidate) => (Array.isArray(candidate?.sale_name_info) ? candidate.sale_name_info : [])
-            .some((sale) => normalize(sale?.sale_name) === 'cn46'));
-        const detailSkc = detailSkcs.find((candidate) => String(candidate?.skc_name) === target.skc);
-        const sku = (Array.isArray(detailSkc?.sku_list) ? detailSkc.sku_list : [])
-          .find((candidate) => String(candidate?.sku_code) === String(inventorySku?.sku_code));
-        const warehouse = (Array.isArray(inventorySku?.inventory_info) ? inventorySku.inventory_info : [])
-          .find((candidate) => normalize(candidate?.merchant_warehouse_name || candidate?.supplier_warehouse_name)
-            === normalize(target.warehouse.name));
-        const price = sku?.cost_info?.cost_price;
-        const packageValues = [sku?.weight, sku?.length, sku?.width, sku?.height, sku?.length_unit];
-        const inventory = warehouse?.inventory_quantity ?? warehouse?.inventory_num;
-        if (!inventorySku?.sku_code || !sku) {
-          cn46Ready = false;
-          mismatches.push(target.color + ':cn46-sku');
-        } else {
-          if (Number(price) !== Number(target.price)) mismatches.push(target.color + ':price');
-          const expected = [target.package.weightGrams, target.package.dimensionsCm.length,
-            target.package.dimensionsCm.width, target.package.dimensionsCm.height];
-          packageValues.slice(0, 4).forEach((value, index) => {
-            if (Number(value) !== Number(expected[index])) mismatches.push(target.color + ':package:' + index);
-          });
-          if (normalize(packageValues[4]) !== 'cm') mismatches.push(target.color + ':unit');
-        }
-        if (Number(inventory) !== 1) {
-          stockReady = false;
-          mismatches.push(target.color + ':stock');
-        }
-        observed.push({
-          color: target.color,
-          skc: target.skc,
-          price: price === undefined ? undefined : String(price),
-          package: packageValues,
-          warehouse: { name: target.warehouse.name, inventory },
-        });
-      }
-      const productStatus = detail?.on_way_document ? 'reviewing'
-        : detail?.is_publish === false ? 'offline' : 'online';
-      if (productStatus === 'offline') mismatches.push('product-status');
-      return JSON.stringify({
-        ok: mismatches.length === 0,
-        cn46Ready,
-        stockReady,
-        mismatches: [...new Set(mismatches)],
-        productStatus,
-        observed,
-      });
-    } catch (error) {
-      return JSON.stringify({ ok: false, reason: 'cn46-verification-request-failed', detail: String(error?.message || error) });
-    }
-  })()`;
-}
-
-function markCn46SubmitScript(): string {
-  return `(() => {
-    document.querySelectorAll('[data-commerce-assistant-cn46-submit]')
-      .forEach((element) => element.removeAttribute('data-commerce-assistant-cn46-submit'));
-    const button = document.querySelector('button[data-apmclick="商品发布页面-发布助手-发布商品"]')
-      || [...document.querySelectorAll('button')].find((element) => (element.textContent || '').trim() === '发布商品');
-    if (!button || button.disabled) return JSON.stringify({ ready: false });
-    button.setAttribute('data-commerce-assistant-cn46-submit', 'true');
-    return JSON.stringify({ ready: true });
-  })()`;
-}
-
-function maintenanceFailure(
-  result: Record<string, unknown> | undefined,
-  fallback: string,
-): MaintenanceSubmissionResult {
-  const reason = stringValue(result?.reason) ?? (Array.isArray(result?.mismatches)
-    ? (result.mismatches as unknown[]).map(String).join(", ")
-    : fallback);
-  return { state: "failed", reason };
-}
-
-function maintenanceSourceMismatches(
-  source: OnlineProductSnapshot,
-  plan: Cn46BackfillPlan,
-): string[] {
-  const mismatches: string[] = [];
-  if (source.spu !== plan.spu || source.itemCode !== plan.itemCode) mismatches.push("商品身份");
-  if (source.productStatus !== "online") mismatches.push("商品状态");
-  if (source.sizes.includes("CN46")) mismatches.push("CN46 已存在");
-  const colors = source.colors.filter((color) => color.status === "online");
-  if (colors.length !== plan.colors.length) mismatches.push("已上架颜色数量");
-  for (const target of plan.colors) {
-    const color = colors.find((candidate) => candidate.color === target.color);
-    if (!color) {
-      mismatches.push(`${target.color}:颜色`);
-      continue;
-    }
-    if (color.skc !== target.skc) mismatches.push(`${target.color}:SKC`);
-    const pkg = firstCompleteMaintenancePackage(color);
-    if (pkg?.weightGrams !== target.package.weightGrams ||
-      pkg.dimensionsCm?.length !== target.package.dimensionsCm.length ||
-      pkg.dimensionsCm?.width !== target.package.dimensionsCm.width ||
-      pkg.dimensionsCm?.height !== target.package.dimensionsCm.height ||
-      pkg.unit !== target.package.unit) {
-      mismatches.push(`${target.color}:包装`);
-    }
-    const warehouse = color.cn32?.warehouses?.reduce((best, candidate) =>
-      candidate.inventory > best.inventory ? candidate : best, color.cn32.warehouses[0]!);
-    if (!warehouse || warehouse.name !== target.warehouse.name) mismatches.push(`${target.color}:仓库`);
-  }
-  return mismatches;
-}
-
-function firstCompleteMaintenancePackage(
-  color: OnlineProductSnapshot["colors"][number],
-): PackageValue | undefined {
-  const packages = color.sizePackages?.length
-    ? color.sizePackages.map((candidate) => candidate.package)
-    : [color.cn32?.package];
-  for (const pkg of packages) {
-    const dimensions = pkg?.dimensionsCm;
-    if (typeof pkg?.weightGrams === "number" && pkg.weightGrams > 0 &&
-      typeof dimensions?.length === "number" && dimensions.length > 0 &&
-      typeof dimensions?.width === "number" && dimensions.width > 0 &&
-      typeof dimensions?.height === "number" && dimensions.height > 0 && pkg.unit === "cm") {
-      return {
-        weightGrams: pkg.weightGrams,
-        dimensionsCm: {
-          length: dimensions.length,
-          width: dimensions.width,
-          height: dimensions.height,
-        },
-        unit: "cm",
-      };
-    }
-  }
-  return undefined;
-}
-
-function cn46Verification(
-  result: Record<string, unknown> | undefined,
-): NonNullable<MaintenanceSubmissionResult["verification"]> | undefined {
-  if (!result || !["online", "reviewing", "offline"].includes(String(result.productStatus)) ||
-    !Array.isArray(result.observed)) return undefined;
-  return {
-    productStatus: result.productStatus as "online" | "reviewing" | "offline",
-    colors: result.observed.map((value) => {
-      const color = record(value);
-      const warehouse = record(color.warehouse);
-      return {
-        color: String(color.color ?? ""),
-        ...(typeof color.skc === "string" ? { skc: color.skc } : {}),
-        ...(typeof color.price === "string" ? { price: color.price } : {}),
-        ...(Array.isArray(color.package) ? { package: color.package as Array<string | number | undefined> } : {}),
-        ...(typeof warehouse.name === "string" ? {
-          warehouse: {
-            name: warehouse.name,
-            ...(typeof warehouse.inventory === "string" || typeof warehouse.inventory === "number"
-              ? { inventory: warehouse.inventory }
-              : {}),
-          },
-        } : {}),
-      };
-    }),
-  };
-}
-
-function readMaintenanceSubmission(value: unknown): MaintenanceSubmissionResult {
-  const page = readJsonResult(value);
-  const bodyText = stringValue(page?.bodyText) ?? "";
-  if (/提交成功[，,]?等待审核|审核中|待审核|处理中/.test(bodyText)) {
-    return { state: "reviewing", reason: "提交成功，等待审核中" };
-  }
-  if (/已上架|销售中|修改成功|变更成功/.test(bodyText)) {
-    return { state: "succeeded", reason: "平台确认修改成功。" };
-  }
-  if (/提交失败|校验失败|发布失败|已拒绝/.test(bodyText)) {
-    return { state: "failed", reason: bodyText.slice(0, 300) };
-  }
-  return { state: "result_unknown", reason: "SHEIN did not expose a verifiable CN46 submission result." };
 }
 
 function prepareSubmitScript(): string {
@@ -5124,6 +4137,32 @@ function prepareSubmitScript(): string {
     button.setAttribute('data-commerce-assistant-submit', 'true');
     return JSON.stringify({ ready: true });
   })()`;
+}
+
+async function submitFirstListingEdit(runner: ZiniaoCommandRunner, store: string): Promise<boolean> {
+  const marked = readJsonResult(await runner.run(["page", "exec", "--store-id", store, "--script", `(() => {
+    const buttons = [...document.querySelectorAll('button,[role="button"]')].filter((button) =>
+      button.getClientRects().length && !button.disabled && button.getAttribute('aria-disabled') !== 'true'
+      && /^(发布商品|提交修改)$/.test((button.innerText || '').trim()));
+    if (buttons.length !== 1) return JSON.stringify({ ready: false });
+    buttons[0].setAttribute('data-commerce-first-listing-submit', 'true');
+    return JSON.stringify({ ready: true });
+  })()`]));
+  if (marked?.ready !== true) return false;
+  await runner.run(["page", "click", "--store-id", store, "--selector", '[data-commerce-first-listing-submit="true"]']);
+  const translation = readJsonResult(await runner.run(["page", "exec", "--store-id", store, "--script", `(() => {
+    const dialogs = [...document.querySelectorAll('[role="dialog"],.so-dialog')].filter((node) =>
+      node.getClientRects().length && /确认继续发布/.test(node.innerText) && /未翻译/.test(node.innerText));
+    if (dialogs.length !== 1) return JSON.stringify({ ready: false });
+    const buttons = [...dialogs[0].querySelectorAll('button')].filter((button) => !button.disabled && button.innerText.trim() === '不翻译');
+    if (buttons.length !== 1) return JSON.stringify({ ready: false });
+    buttons[0].setAttribute('data-commerce-first-listing-translation', 'true');
+    return JSON.stringify({ ready: true });
+  })()`]));
+  if (translation?.ready === true) {
+    await runner.run(["page", "click", "--store-id", store, "--selector", '[data-commerce-first-listing-translation="true"]']);
+  }
+  return true;
 }
 
 function syncStatusScript(platformProductId: string | undefined, storeSkus: string[], title: string): string {
@@ -5179,7 +4218,7 @@ function publicationSkcMediaGroups(content: unknown): Array<{
     const value = record(item);
     const path = stringValue(value.assetRef);
     const colorValueId = stringValue(value.colorValueId);
-    if (!path || !colorValueId) continue;
+    if (!path || !colorValueId || value.restoreAfterPads === true) continue;
     const current = groups.get(colorValueId) ?? [];
     if (!current.includes(path)) {
       current.push(path);
@@ -5252,10 +4291,4 @@ function readBoolean(value: unknown, key: string): boolean {
   const candidate = value as Record<string, unknown>;
   if (typeof candidate[key] === "boolean") return candidate[key];
   return Object.values(candidate).some((nested) => readBoolean(nested, key));
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
 }

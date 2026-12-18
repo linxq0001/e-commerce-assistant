@@ -1,0 +1,697 @@
+import { normalizeSourceUrl } from "./collection-url.js";
+import type {
+  AlibabaSupplierMatch,
+  SheinDiscoveryChannel,
+  SheinSearchCompetitorItem,
+} from "./collection-service-client.js";
+import type { ProductSelectionCategory, ProductSelectionEvaluation } from "./product-selection.js";
+
+export type { SheinDiscoveryChannel };
+
+export type WomenShoeType =
+  | "slipper"
+  | "sandal"
+  | "flat_heel"
+  | "sneaker"
+  | "boot"
+  | "other";
+
+export interface AutoSelectionConfig {
+  category: ProductSelectionCategory;
+  keywords: Array<{
+    keyword: string;
+    rankingType?: "popular" | "fast_growing" | "manual";
+    translation?: string;
+    channel?: SheinDiscoveryChannel;
+    page?: number;
+  }>;
+  channels?: Array<"new_arrivals" | "promotions" | "bestsellers">;
+  includeMarketRanking?: boolean;
+  bypassCache?: boolean;
+  enableVlmReview?: boolean;
+  enableSeasonGate?: boolean;
+  sort: "newest" | "recommend";
+  maxReviewCount: number;
+  minPriceUsd: number;
+  maxPriceUsd: number;
+  maxCompetitors: number;
+  perKeywordLimit: number;
+  imageSearchLimit: number;
+  maxMoq: number;
+  minCoreSizesCovered: number;
+  dhashMaxDistance: number;
+  rejectionCooldownDays: number;
+  forwarderId?: string;
+  brandBlocklist: string[];
+}
+
+export const defaultBrandBlocklist = [
+  "nike",
+  "adidas",
+  "ugg",
+  "birkenstock",
+  "crocs",
+  "dr. martens",
+  "drmartens",
+  "gucci",
+  "chanel",
+  "dior",
+  "hermes",
+  "ysl",
+  "saint laurent",
+  "louis vuitton",
+  "prada",
+  "balenciaga",
+  "vans",
+  "converse",
+  "new balance",
+  "skechers",
+  "steve madden",
+  "sam edelman",
+  "dolce vita",
+  "timberland",
+  "puma",
+  "reebok",
+  "asics",
+  "fila",
+  "champion",
+  "tory burch",
+  "michael kors",
+  "coach",
+  "kate spade",
+  "valentino",
+  "jimmy choo",
+  "christian louboutin",
+  "manolo blahnik",
+  "celine",
+  "fendi",
+  "loewe",
+  "bottega veneta",
+] as const;
+
+export const defaultAutoSelectionConfig: Omit<AutoSelectionConfig, "keywords"> = {
+  category: "women_shoes",
+  sort: "newest",
+  maxReviewCount: 50,
+  minPriceUsd: 10,
+  maxPriceUsd: 45,
+  maxCompetitors: 30,
+  perKeywordLimit: 25,
+  imageSearchLimit: 5,
+  maxMoq: 2,
+  minCoreSizesCovered: 4,
+  dhashMaxDistance: 8,
+  rejectionCooldownDays: 30,
+  brandBlocklist: [...defaultBrandBlocklist],
+};
+
+export const DEFAULT_ESTIMATED_DOMESTIC_SHIPPING_CNY = 5;
+
+const shoeWeightRules: Array<{ shoeType: WomenShoeType; weightKg: number; pattern: RegExp }> = [
+  {
+    shoeType: "slipper",
+    weightKg: 0.35,
+    pattern: /\b(slipper|slippers|slide|slides|mule|mules|flip[- ]?flop|clog|clogs|scuff)\b|拖鞋|凉拖|洞洞鞋|半拖/i,
+  },
+  {
+    shoeType: "sandal",
+    weightKg: 0.45,
+    pattern: /\b(sandal|sandals|espadrille|wedge|wedges|slingback)\b|凉鞋|罗马鞋|鱼嘴|坡跟/i,
+  },
+  {
+    shoeType: "boot",
+    weightKg: 0.75,
+    pattern: /\b(boot|boots|bootie|booties|ankle boot|knee[- ]?high|chelsea|combat boot|cowboy)\b|靴|短靴|长靴|马丁靴|雪地靴|切尔西/i,
+  },
+  {
+    shoeType: "sneaker",
+    weightKg: 0.65,
+    pattern: /\b(sneaker|sneakers|trainer|trainers|running|skate|canvas shoe|tennis shoe)\b|运动鞋|休闲鞋|帆布鞋|老爹鞋|板鞋|小白鞋/i,
+  },
+  {
+    shoeType: "flat_heel",
+    weightKg: 0.55,
+    pattern: /\b(flat|flats|ballet|ballerina|loafer|loafers|mary jane|pump|pumps|heel|heels|stiletto|oxford|moccasin)\b|单鞋|芭蕾|乐福|玛丽珍|高跟|浅口|豆豆鞋/i,
+  },
+];
+
+export function estimateWomenShoeWeight(title: string): {
+  shoeType: WomenShoeType;
+  weightKg: number;
+} {
+  for (const rule of shoeWeightRules) {
+    if (rule.pattern.test(title)) {
+      return { shoeType: rule.shoeType, weightKg: rule.weightKg };
+    }
+  }
+  return { shoeType: "other", weightKg: 0.55 };
+}
+
+export function hammingDistanceHex64(a: string, b: string): number {
+  if (!/^[0-9a-f]{16}$/i.test(a) || !/^[0-9a-f]{16}$/i.test(b)) {
+    return Number.POSITIVE_INFINITY;
+  }
+  let diff = BigInt(`0x${a}`) ^ BigInt(`0x${b}`);
+  let count = 0;
+  while (diff > 0n) {
+    diff &= diff - 1n;
+    count += 1;
+  }
+  return count;
+}
+
+export function matchesBlockedBrand(text: string, blocklist: readonly string[]): string | null {
+  const normalized = text.toLowerCase();
+  for (const term of blocklist) {
+    const clean = term.trim().toLowerCase();
+    if (!clean) continue;
+    const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, "i");
+    if (regex.test(normalized)) {
+      return term;
+    }
+  }
+  return null;
+}
+
+export type RejectionReason =
+  | "temporary"
+  | "infringement"
+  | "craft_unsupported"
+  | "wrong_category";
+
+export function resolveRejectionCooldownDays(
+  reason: RejectionReason | string | undefined | null,
+  defaultTemporaryDays = 30,
+): number {
+  if (
+    reason === "infringement" ||
+    reason === "craft_unsupported" ||
+    reason === "wrong_category"
+  ) {
+    return 180;
+  }
+  return defaultTemporaryDays;
+}
+
+export interface MarketRankingSnapshotItem {
+  productId: string;
+  rank: number;
+}
+
+export interface MarketRankingAnalysis {
+  samePeriod: boolean;
+  orderedProductSignals: Map<string, string>;
+  filteredIds: Set<string> | null;
+  newMaxConsumedRank: number;
+}
+
+export function analyzeMarketRankingSignals(
+  currentItems: ReadonlyArray<MarketRankingSnapshotItem>,
+  previousSnapshot: {
+    items: ReadonlyArray<MarketRankingSnapshotItem>;
+    maxConsumedRank: number;
+  } | null,
+): MarketRankingAnalysis {
+  const orderedProductSignals = new Map<string, string>();
+  const maxCurrentRank = currentItems.reduce((max, item) => Math.max(max, item.rank), 0);
+  if (!previousSnapshot || previousSnapshot.items.length === 0) {
+    return {
+      samePeriod: false,
+      orderedProductSignals,
+      filteredIds: null,
+      newMaxConsumedRank: maxCurrentRank,
+    };
+  }
+
+  const prevTop10 = previousSnapshot.items.slice(0, 10).map((item) => item.productId);
+  const currTop10 = currentItems.slice(0, 10).map((item) => item.productId);
+  const overlapCount = currTop10.filter((id, idx) => prevTop10[idx] === id).length;
+  const threshold = Math.min(9, Math.max(3, Math.floor(currTop10.length * 0.9)));
+  const samePeriod =
+    currTop10.length >= 3 &&
+    prevTop10.length >= 3 &&
+    overlapCount >= threshold;
+
+  if (samePeriod) {
+    const remaining = currentItems.filter((item) => item.rank > previousSnapshot.maxConsumedRank);
+    if (remaining.length > 0) {
+      return {
+        samePeriod: true,
+        orderedProductSignals,
+        filteredIds: new Set(remaining.map((item) => item.productId)),
+        newMaxConsumedRank: Math.max(
+          previousSnapshot.maxConsumedRank,
+          ...remaining.map((item) => item.rank),
+        ),
+      };
+    }
+    return {
+      samePeriod: true,
+      orderedProductSignals,
+      filteredIds: null,
+      newMaxConsumedRank: previousSnapshot.maxConsumedRank,
+    };
+  }
+
+  const prevRankMap = new Map(previousSnapshot.items.map((item) => [item.productId, item.rank]));
+  for (const item of currentItems) {
+    const prevRank = prevRankMap.get(item.productId);
+    if (prevRank === undefined) {
+      orderedProductSignals.set(item.productId, "new_entry");
+    } else {
+      const delta = prevRank - item.rank;
+      if (delta >= 20) {
+        orderedProductSignals.set(item.productId, `surging:+${delta}`);
+      }
+    }
+  }
+
+  return {
+    samePeriod: false,
+    orderedProductSignals,
+    filteredIds: null,
+    newMaxConsumedRank: maxCurrentRank,
+  };
+}
+
+export interface CompetitorFilterContext {
+  config: AutoSelectionConfig;
+  existingCompetitorUrls: Set<string>;
+  existingCompetitorIds: Set<string>;
+  existingRelationIds?: Set<string>;
+  recentImageDhashes: string[];
+}
+
+export function filterCompetitorCandidate(
+  competitor: SheinSearchCompetitorItem,
+  sourceKeyword: string,
+  context: CompetitorFilterContext,
+  options?: { channel?: SheinDiscoveryChannel },
+): { passed: true } | { passed: false; reason: string } {
+  const { config } = context;
+  const channel = options?.channel ?? competitor.channel ?? "keyword";
+  const enforceReviewCap = channel !== "promotions" && channel !== "bestsellers";
+  if (enforceReviewCap && competitor.reviewCount > config.maxReviewCount) {
+    return {
+      passed: false,
+      reason: `review_count_exceeded:${competitor.reviewCount}>${config.maxReviewCount}`,
+    };
+  }
+  if (competitor.priceUsd < config.minPriceUsd || competitor.priceUsd > config.maxPriceUsd) {
+    return {
+      passed: false,
+      reason: `price_out_of_range:${competitor.priceUsd}`,
+    };
+  }
+  const matchedBrand =
+    matchesBlockedBrand(competitor.title, config.brandBlocklist) ??
+    matchesBlockedBrand(sourceKeyword, config.brandBlocklist);
+  if (matchedBrand) {
+    return {
+      passed: false,
+      reason: `blocked_brand:${matchedBrand}`,
+    };
+  }
+  const normalizedUrl = normalizeSourceUrl(competitor.canonicalUrl, "detail")?.canonicalUrl;
+  if (
+    context.existingCompetitorIds.has(competitor.productId) ||
+    (normalizedUrl && context.existingCompetitorUrls.has(normalizedUrl))
+  ) {
+    return {
+      passed: false,
+      reason: "already_selected_competitor",
+    };
+  }
+  if (competitor.productRelationId && context.existingRelationIds?.has(competitor.productRelationId)) {
+    return {
+      passed: false,
+      reason: "duplicate_relation_spu",
+    };
+  }
+  if (competitor.imageDhash) {
+    const similar = context.recentImageDhashes.some(
+      (hash) => hammingDistanceHex64(competitor.imageDhash!, hash) <= config.dhashMaxDistance,
+    );
+    if (similar) {
+      return {
+        passed: false,
+        reason: "duplicate_or_cooldown_image_dhash",
+      };
+    }
+  }
+  return { passed: true };
+}
+
+export function resolveSupplierEffectiveCostInputs(
+  supplier: AlibabaSupplierMatch,
+  competitorTitle: string,
+): {
+  supplierPriceCny: number;
+  shippingCostCny: number;
+  shippingEstimated: boolean;
+  weightKg: number;
+  weightEstimated: boolean;
+  shoeType: WomenShoeType;
+} {
+  const estimated = estimateWomenShoeWeight(`${competitorTitle} ${supplier.title}`);
+  const weightEstimated = supplier.weightKg === null || supplier.weightKg <= 0;
+  const shippingEstimated = supplier.shippingCostCny === null || supplier.shippingCostCny < 0;
+  return {
+    supplierPriceCny: supplier.supplierPriceCny,
+    shippingCostCny: shippingEstimated ? DEFAULT_ESTIMATED_DOMESTIC_SHIPPING_CNY : supplier.shippingCostCny!,
+    shippingEstimated,
+    weightKg: weightEstimated ? estimated.weightKg : supplier.weightKg!,
+    weightEstimated,
+    shoeType: estimated.shoeType,
+  };
+}
+
+export function selectBestSupplierIndex(
+  matches: readonly AlibabaSupplierMatch[],
+  maxMoq: number,
+  minCoreSizesCovered: number,
+): number {
+  if (matches.length === 0) return -1;
+  const scored = matches.map((match, index) => {
+    const moqOk = match.moq === null || match.moq <= maxMoq;
+    const sizeOk = match.coreSizeCoverage.covered >= minCoreSizesCovered;
+    const shipping = match.shippingCostCny ?? DEFAULT_ESTIMATED_DOMESTIC_SHIPPING_CNY;
+    const baseCost = match.supplierPriceCny + shipping;
+    return {
+      index,
+      moqOk,
+      sizeOk,
+      hasExactWeight: match.weightKg !== null && match.weightKg > 0,
+      baseCost,
+    };
+  });
+  scored.sort((a, b) => {
+    if (a.moqOk !== b.moqOk) return a.moqOk ? -1 : 1;
+    if (a.sizeOk !== b.sizeOk) return a.sizeOk ? -1 : 1;
+    if (a.hasExactWeight !== b.hasExactWeight) return a.hasExactWeight ? -1 : 1;
+    return a.baseCost - b.baseCost;
+  });
+  return scored[0]!.index;
+}
+
+export function computeCandidateRankScore(input: {
+  evaluation: ProductSelectionEvaluation;
+  competitor: SheinSearchCompetitorItem;
+  supplier: AlibabaSupplierMatch;
+  maxMoq: number;
+  minCoreSizesCovered: number;
+  keywordRankingType?: "popular" | "fast_growing" | "manual";
+}): number {
+  let score = 0;
+  if (input.evaluation.recommendation.recommended) score += 1000;
+  const moqOk = input.supplier.moq === null || input.supplier.moq <= input.maxMoq;
+  if (moqOk) score += 200;
+  if (input.supplier.coreSizeCoverage.covered >= input.minCoreSizesCovered) score += 80;
+  if (input.supplier.weightKg !== null) score += 40;
+  score += Math.round(input.evaluation.calculations.competitorMargin * 300);
+  score += Math.max(0, 50 - input.competitor.reviewCount);
+  if (input.keywordRankingType === "fast_growing") score += 30;
+  if (input.competitor.isNewArrival) score += 20;
+  return score;
+}
+
+export type HardGateCode =
+  | "GATE_MARGIN"
+  | "GATE_PRICE_RESILIENCE"
+  | "GATE_MOQ"
+  | "GATE_SIZE_GAP"
+  | "GATE_OFF_SEASON"
+  | "GATE_IP_RISK"
+  | "GATE_VISUAL_QUALITY";
+
+export type TrafficLightDecision = "green" | "yellow" | "red";
+
+export interface VlmComparisonResult {
+  status:
+    | "completed"
+    | "skipped_unconfigured"
+    | "skipped_disabled"
+    | "skipped_hard_gate"
+    | "error";
+  model?: string;
+  ipRisk?: "none" | "medium" | "high";
+  ipRiskNote?: string;
+  visualQuality?: "good" | "acceptable" | "poor";
+  diffDirection?: "upgrade" | "neutral" | "downgrade";
+  diffPoints?: string[];
+  summary?: string;
+  error?: string;
+}
+
+export interface ShoeTypePriceBand {
+  p25: number;
+  p50: number;
+  sampleSize: number;
+}
+
+export interface CandidateScoreBreakdown {
+  totalScore: number;
+  decision: TrafficLightDecision;
+  gateFailures: HardGateCode[];
+  stressedMargin10Pct: number;
+  shoeTypePriceBand: ShoeTypePriceBand | null;
+  largeSizesCovered: string[];
+  dimensions: {
+    market: number;
+    price: number;
+    supply: number;
+    vlm: number;
+  };
+  deductions: string[];
+  vlm: VlmComparisonResult;
+}
+
+export function extractLargeShoeSizes(availableSizes: readonly string[]): string[] {
+  const large: string[] = [];
+  for (const target of ["41", "42", "43"]) {
+    const found = availableSizes.some((size) => {
+      const normalized = size.toUpperCase().trim();
+      const match = normalized.match(/(?:CN|EU|码)?\s*(\d{2})(?:\b|[^\d])/i);
+      return match?.[1] === target || normalized === target;
+    });
+    if (found) large.push(target);
+  }
+  return large;
+}
+
+export function isOffSeasonShoe(title: string, now: Date): boolean {
+  // 美区女鞋预留约 5 周上架与物流窗口，按目标月判断明显反季款
+  const targetDate = new Date(now.getTime() + 35 * 24 * 60 * 60 * 1000);
+  const month = targetDate.getUTCMonth() + 1;
+  const text = title.toLowerCase();
+  const isHeavyWinterBoot = /\b(snow boots?|shearling|fleece lined|plush lined|fur lined)\b|雪地靴|加绒|棉靴|毛毛靴/i.test(text);
+  const isPureSummerBeach = /\b(flip[- ]?flops?|jelly sandals?|beach slippers?|thong sandals?)\b|人字拖|沙滩拖|果冻凉鞋/i.test(text);
+
+  if (month >= 4 && month <= 8 && isHeavyWinterBoot) return true;
+  if ((month === 11 || month === 12 || month === 1 || month === 2) && isPureSummerBeach) return true;
+  return false;
+}
+
+export function evaluateCandidateHardGates(input: {
+  evaluation: ProductSelectionEvaluation;
+  stressedMargin10Pct: number;
+  competitorTitle: string;
+  supplier: AlibabaSupplierMatch;
+  maxMoq: number;
+  minCoreSizesCovered: number;
+  enableSeasonGate?: boolean;
+  now?: Date;
+}): { passed: boolean; failures: HardGateCode[]; reasons: string[] } {
+  const failures: HardGateCode[] = [];
+  const reasons: string[] = [];
+
+  if (!input.evaluation.recommendation.recommended || input.evaluation.calculations.competitorMargin < 0.2) {
+    failures.push("GATE_MARGIN");
+    const pct = (input.evaluation.calculations.competitorMargin * 100).toFixed(1);
+    reasons.push(`毛利或采购上限未达标 (${pct}%)`);
+  }
+  if (input.stressedMargin10Pct < 0.15) {
+    failures.push("GATE_PRICE_RESILIENCE");
+    reasons.push(`压价10%后抗核价毛利仅 ${(input.stressedMargin10Pct * 100).toFixed(1)}% (<15%)`);
+  }
+  if (input.supplier.moq !== null && input.supplier.moq > input.maxMoq) {
+    failures.push("GATE_MOQ");
+    reasons.push(`起批量 ${input.supplier.moq} 高于上限 ${input.maxMoq}`);
+  }
+  if (
+    input.supplier.availableSizes.length > 0 &&
+    input.supplier.coreSizeCoverage.covered < input.minCoreSizesCovered
+  ) {
+    failures.push("GATE_SIZE_GAP");
+    reasons.push(
+      `核心码仅覆盖 ${input.supplier.coreSizeCoverage.covered}/${input.supplier.coreSizeCoverage.total}`,
+    );
+  }
+  if (input.enableSeasonGate !== false && isOffSeasonShoe(input.competitorTitle, input.now ?? new Date())) {
+    failures.push("GATE_OFF_SEASON");
+    reasons.push("命中美区反季款拦截窗口");
+  }
+
+  return {
+    passed: failures.length === 0,
+    failures,
+    reasons,
+  };
+}
+
+export function computeWeightedSelectionScore(input: {
+  evaluation: ProductSelectionEvaluation;
+  stressedMargin10Pct: number;
+  competitor: SheinSearchCompetitorItem;
+  supplier: AlibabaSupplierMatch;
+  maxMoq: number;
+  minCoreSizesCovered: number;
+  keywordRankingType?: "popular" | "fast_growing" | "manual";
+  rankSignal?: string | null;
+  shoeTypePriceBand?: ShoeTypePriceBand | null;
+  vlm: VlmComparisonResult;
+  enableSeasonGate?: boolean;
+  now?: Date;
+}): CandidateScoreBreakdown {
+  const localGate = evaluateCandidateHardGates({
+    evaluation: input.evaluation,
+    stressedMargin10Pct: input.stressedMargin10Pct,
+    competitorTitle: input.competitor.title,
+    supplier: input.supplier,
+    maxMoq: input.maxMoq,
+    minCoreSizesCovered: input.minCoreSizesCovered,
+    ...(input.enableSeasonGate !== undefined ? { enableSeasonGate: input.enableSeasonGate } : {}),
+    ...(input.now ? { now: input.now } : {}),
+  });
+
+  const gateFailures: HardGateCode[] = [...localGate.failures];
+  const deductions: string[] = [...localGate.reasons];
+
+  if (input.vlm.status === "completed") {
+    if (input.vlm.ipRisk === "high") {
+      gateFailures.push("GATE_IP_RISK");
+      deductions.push(input.vlm.ipRiskNote || "VLM 识别高侵权/仿款风险");
+    } else if (input.vlm.ipRisk === "medium") {
+      deductions.push(input.vlm.ipRiskNote || "VLM 提示存在中度外观相似风险");
+    }
+    if (input.vlm.visualQuality === "poor") {
+      gateFailures.push("GATE_VISUAL_QUALITY");
+      deductions.push("VLM 判定主图清晰度或工艺质感较差");
+    }
+    if (input.vlm.diffDirection === "downgrade") {
+      deductions.push("货源相比竞品呈负向降级");
+    }
+  }
+
+  // 1. 市场匹配与趋势 (0..30)
+  let market = 16;
+  if (input.rankSignal === "new_entry") market += 8;
+  else if (input.rankSignal?.startsWith("surging:+")) market += 7;
+  if (input.keywordRankingType === "fast_growing") market += 4;
+  else if (input.keywordRankingType === "popular") market += 2;
+  if (input.competitor.isNewArrival) market += 2;
+
+  if (input.competitor.reviewCount <= 30) market += 4;
+  else if (input.competitor.reviewCount <= 150) market += 2;
+  else if (input.competitor.reviewCount > 1000) {
+    market -= 7;
+    deductions.push(`评论数 ${input.competitor.reviewCount} 偏高，红海竞争激烈`);
+  } else if (input.competitor.reviewCount > 500) {
+    market -= 4;
+    deductions.push(`评论数 ${input.competitor.reviewCount} 超过 500`);
+  }
+  market = Math.max(0, Math.min(30, market));
+
+  // 2. 价格竞争力与抗核价 (0..25)
+  let price = input.stressedMargin10Pct >= 0.35
+    ? 18
+    : input.stressedMargin10Pct >= 0.25
+      ? 14
+      : input.stressedMargin10Pct >= 0.18
+        ? 10
+        : input.stressedMargin10Pct >= 0.15
+          ? 6
+          : 2;
+
+  const band = input.shoeTypePriceBand ?? null;
+  if (band && band.sampleSize >= 3) {
+    if (input.competitor.priceUsd >= band.p25 && input.competitor.priceUsd <= band.p50 * 1.15) {
+      price += 7;
+    } else if (input.competitor.priceUsd <= band.p50 * 1.35) {
+      price += 4;
+    } else {
+      price += 1;
+      deductions.push(`售价 $${input.competitor.priceUsd.toFixed(1)} 偏离同鞋型主流价格带 ($${band.p25.toFixed(1)}-$${band.p50.toFixed(1)})`);
+    }
+  } else {
+    price += input.competitor.priceUsd >= 15 && input.competitor.priceUsd <= 38 ? 5 : 3;
+  }
+  price = Math.max(0, Math.min(25, price));
+
+  // 3. 供应链与扩量潜力 (0..20)
+  let supply = 0;
+  if (input.supplier.moq === null || input.supplier.moq <= 1) supply += 7;
+  else if (input.supplier.moq <= input.maxMoq) supply += 5;
+
+  if (input.supplier.availableSizes.length === 0) {
+    supply += 2;
+    deductions.push("1688 卡片未明确返回尺码列表，需人工核对齐码");
+  } else if (input.supplier.coreSizeCoverage.covered >= 5) {
+    supply += 6;
+  } else if (input.supplier.coreSizeCoverage.covered >= input.minCoreSizesCovered) {
+    supply += 4;
+  }
+
+  const largeSizesCovered = extractLargeShoeSizes(input.supplier.availableSizes);
+  if (largeSizesCovered.length >= 2) supply += 4;
+  else if (largeSizesCovered.length === 1) supply += 2;
+  else if (input.supplier.availableSizes.length > 0) {
+    deductions.push("缺少 41-43 美区大码覆盖");
+  }
+
+  if (input.supplier.weightKg !== null && input.supplier.weightKg > 0) supply += 3;
+  else supply += 1;
+  supply = Math.max(0, Math.min(20, supply));
+
+  // 4. 视觉差异化与侵权 (0..25)
+  let vlmScore = 15;
+  if (input.vlm.status === "completed") {
+    vlmScore = input.vlm.diffDirection === "upgrade"
+      ? 24
+      : input.vlm.diffDirection === "downgrade"
+        ? 6
+        : 17;
+    if (input.vlm.visualQuality === "good") vlmScore += 1;
+    else if (input.vlm.visualQuality === "poor") vlmScore -= 10;
+    if (input.vlm.ipRisk === "medium") vlmScore -= 6;
+    else if (input.vlm.ipRisk === "high") vlmScore -= 20;
+  }
+  vlmScore = Math.max(0, Math.min(25, vlmScore));
+
+  const totalScore = Math.max(0, Math.min(100, Math.round(market + price + supply + vlmScore)));
+  const decision: TrafficLightDecision = gateFailures.length > 0
+    ? "red"
+    : totalScore >= 80
+      ? "green"
+      : totalScore >= 60
+        ? "yellow"
+        : "red";
+
+  return {
+    totalScore,
+    decision,
+    gateFailures,
+    stressedMargin10Pct: input.stressedMargin10Pct,
+    shoeTypePriceBand: band,
+    largeSizesCovered,
+    dimensions: {
+      market,
+      price,
+      supply,
+      vlm: vlmScore,
+    },
+    deductions: [...new Set(deductions)],
+    vlm: input.vlm,
+  };
+}

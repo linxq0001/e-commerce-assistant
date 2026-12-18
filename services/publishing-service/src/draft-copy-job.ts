@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
 import {
   readCollectedProduct,
   type CollectionServiceConnection,
 } from "./collection-service-import.js";
 import {
   applyGeneratedPlatformCopy,
+  canApplyGeneratedPlatformCopy,
   getPlatformProduct,
+  readCopyGeneration,
   setPlatformCopyGeneration,
+  type PlatformCopyGeneration,
   type PlatformProductContent,
 } from "./platform-products.js";
 import {
@@ -15,6 +18,7 @@ import {
   type DraftCopyAiBoundary,
   type DraftCopyEvidence,
 } from "./draft-copy-ai.js";
+import { draftCopyVisualBriefVersion, type DraftCopyVisionBoundary, type VisualStyleTagsResult } from "./draft-copy-vision.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
 import {
   claimPersistedJob,
@@ -32,6 +36,7 @@ export interface DraftCopyJobPayload {
   nextAttemptAt: string;
   platformProductId: string;
   baseRevisionId: string;
+  force?: boolean;
 }
 
 export function draftCopyJobId(platformProductId: string, baseRevisionId: string): string {
@@ -42,12 +47,12 @@ export function draftCopyJobId(platformProductId: string, baseRevisionId: string
  * 认领草稿时只排队，不等模型：外部接口变慢不能把领取动作一起拖住。
  * 没有配置文案 AI 时也照常排队，由 worker 记录一条可见的失败原因。
  */
-export function enqueueDraftCopyJob(
-  database: DatabaseSync,
+export async function enqueueDraftCopyJob(
+  database: AsyncDatabaseQueryable,
   platformProductId: string,
   baseRevisionId: string,
   now: Date,
-): void {
+): Promise<void> {
   const jobId = draftCopyJobId(platformProductId, baseRevisionId);
   const payload: DraftCopyJobPayload = {
     attempts: 0,
@@ -55,12 +60,12 @@ export function enqueueDraftCopyJob(
     platformProductId,
     baseRevisionId,
   };
-  database.prepare(`INSERT OR IGNORE INTO persisted_jobs (
+  await database.execute(`INSERT INTO persisted_jobs (
     job_id, kind, status, payload_json, created_at, updated_at
-  ) VALUES (?, ?, 'queued', ?, ?, ?)`).run(
+  ) VALUES ($1, $2, 'queued', $3, $4, $5) ON CONFLICT(job_id) DO NOTHING`, [
     jobId, DRAFT_COPY_JOB_KIND, JSON.stringify(payload), now.toISOString(), now.toISOString(),
-  );
-  setPlatformCopyGeneration(database, platformProductId, { status: "queued" }, now);
+  ]);
+  await setPlatformCopyGeneration(database, platformProductId, { status: "queued" }, now);
 }
 
 /**
@@ -68,96 +73,144 @@ export function enqueueDraftCopyJob(
  * 多个 worker 同时看到同一个作业时只有一个能真正执行它。
  */
 export async function processDraftCopyJobs(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   ai: DraftCopyAiBoundary | undefined,
   collectionService: CollectionServiceConnection | undefined,
   now: Date,
-  limit = 2,
+  limit = 3,
   maxAttempts = defaultDraftCopyMaxAttempts,
+  vision?: DraftCopyVisionBoundary,
 ): Promise<boolean> {
-  recoverStaleDraftCopyJobs(database, now);
-  let progressed = false;
+  await recoverStaleDraftCopyJobs(database, now);
+  const claimed: Array<DraftCopyJobPayload & { jobId: string }> = [];
   for (let index = 0; index < limit; index += 1) {
-    const job = claimNextDraftCopyJob(database, now);
+    const job = await claimNextDraftCopyJob(database, now);
     if (!job) break;
-    progressed = true;
+    claimed.push(job);
+  }
+  if (!claimed.length) return false;
+  await Promise.all(claimed.map(async (job) => {
     if (!ai) {
-      failDraftCopyJob(database, job.jobId, job.platformProductId, "draft_copy_ai_unavailable", now);
-      continue;
+      await failDraftCopyJob(database, job.jobId, job.platformProductId, "draft_copy_ai_unavailable", now);
+      return;
     }
     try {
-      await runDraftCopyJob(database, ai, collectionService, job, now);
-      completeJob(database, job.jobId, now);
+      await setPlatformCopyGeneration(database, job.platformProductId, {
+        status: "running",
+        baseRevisionId: job.baseRevisionId,
+      }, now);
+      await runDraftCopyJob(database, ai, collectionService, job, now, vision);
+      await completeJob(database, job.jobId, now);
     } catch (error) {
       if (error instanceof DraftCopyAiError && !error.retryable) {
-        failDraftCopyJob(database, job.jobId, job.platformProductId, error.code, now);
-        continue;
+        await failDraftCopyJob(database, job.jobId, job.platformProductId, error.code, now);
+        return;
       }
       const code = error instanceof DraftCopyAiError ? error.code : "draft_copy_ai_failed";
       const attempts = job.attempts + 1;
       if (attempts >= maxAttempts) {
-        failDraftCopyJob(database, job.jobId, job.platformProductId, code, now);
-        continue;
+        await failDraftCopyJob(database, job.jobId, job.platformProductId, code, now);
+        return;
       }
-      retryPersistedJob(database, { jobId: job.jobId, payload: job }, now, maxAttempts);
+      await retryPersistedJob(database, { jobId: job.jobId, payload: job }, now, maxAttempts);
     }
-  }
-  return progressed;
+  }));
+  return true;
 }
 
 /**
  * 服务重启或 worker 崩溃后，停在 running 的作业没有任何进程会推进它。
  * 超过租约就放回队列，草稿的文案生成不会永久卡在“生成中”。
  */
-export function recoverStaleDraftCopyJobs(database: DatabaseSync, now: Date): void {
+export async function recoverStaleDraftCopyJobs(database: AsyncServiceDatabase, now: Date): Promise<void> {
   const staleBefore = new Date(now.getTime() - runningLeaseMs).toISOString();
-  database.prepare(`
-    UPDATE persisted_jobs SET status = 'queued', updated_at = ?
-    WHERE kind = ? AND status = 'running' AND updated_at <= ?
-  `).run(now.toISOString(), DRAFT_COPY_JOB_KIND, staleBefore);
+  await database.execute(`
+    UPDATE persisted_jobs SET status = 'queued', updated_at = $1
+    WHERE kind = $2 AND status = 'running' AND updated_at <= $3
+  `, [now.toISOString(), DRAFT_COPY_JOB_KIND, staleBefore]);
 }
 
 async function runDraftCopyJob(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   ai: DraftCopyAiBoundary,
   collectionService: CollectionServiceConnection | undefined,
   job: DraftCopyJobPayload & { jobId: string },
   now: Date,
+  vision?: DraftCopyVisionBoundary,
 ): Promise<void> {
-  const product = getPlatformProduct(database, job.platformProductId);
+  const product = await getPlatformProduct(database, job.platformProductId);
   if (product.platform !== "shein-us-marketplace") {
     // 非 SHEIN 平台保持既有行为，不调用这个模型。
-    completeJob(database, job.jobId, now);
+    await completeJob(database, job.jobId, now);
     return;
   }
-  if (product.revisionId !== job.baseRevisionId) {
-    setPlatformCopyGeneration(database, job.platformProductId, {
+  const force = job.force === true;
+  const eligibility = await canApplyGeneratedPlatformCopy(database, product, job.baseRevisionId, { force });
+  if (!eligibility.ok) {
+    await setPlatformCopyGeneration(database, job.platformProductId, {
       status: "stale",
       baseRevisionId: job.baseRevisionId,
-      reason: "draft_revision_changed",
+      reason: eligibility.reason,
     }, now);
     return;
   }
-  const copy = await ai.generateCopy(await collectEvidence(database, collectionService, product));
-  const applied = applyGeneratedPlatformCopy(
-    database, job.platformProductId, copy, job.baseRevisionId, now,
+  const { evidence, collected } = await collectEvidence(collectionService, product);
+  let visualStyleTags: VisualStyleTagsResult | undefined = product.content.visualStyleTags;
+  if ((!visualStyleTags?.tags.length || visualStyleTags.briefVersion !== draftCopyVisualBriefVersion) && vision && collected) {
+    visualStyleTags = await vision.extractStyleTags(collected, now).catch(() => undefined) ?? visualStyleTags;
+  }
+  const hasStructuredBrief = Boolean(
+    visualStyleTags?.productPositioning
+    || visualStyleTags?.silhouetteAndDetails?.length
+    || visualStyleTags?.wearingOccasions?.length
+    || visualStyleTags?.occasionSuggestion
+    || visualStyleTags?.misleadingSourceTerms?.length,
   );
-  recordPublishingOperation(database, applied.applied
+  const enrichedEvidence: DraftCopyEvidence = {
+    ...evidence,
+    ...(visualStyleTags?.tags.length ? { visualTags: visualStyleTags.tags } : {}),
+    ...(hasStructuredBrief && visualStyleTags ? {
+      visualBrief: {
+        ...(visualStyleTags.productPositioning ? { productPositioning: visualStyleTags.productPositioning } : {}),
+        ...(visualStyleTags.silhouetteAndDetails?.length
+          ? { silhouetteAndDetails: visualStyleTags.silhouetteAndDetails }
+          : {}),
+        ...(visualStyleTags.wearingOccasions?.length
+          ? { wearingOccasions: visualStyleTags.wearingOccasions }
+          : {}),
+        ...(visualStyleTags.occasionSuggestion ? { occasionSuggestion: visualStyleTags.occasionSuggestion } : {}),
+        ...(visualStyleTags.misleadingSourceTerms?.length
+          ? { misleadingSourceTerms: visualStyleTags.misleadingSourceTerms }
+          : {}),
+      },
+    } : {}),
+  };
+  const copy = await ai.generateCopy(enrichedEvidence);
+  const applied = await applyGeneratedPlatformCopy(
+    database, job.platformProductId, copy, job.baseRevisionId, now,
+    { force, ...(visualStyleTags ? { visualStyleTags } : {}) },
+  );
+  await recordPublishingOperation(database, applied.applied
     ? "platform_draft_copy_generated"
     : "platform_draft_copy_discarded", "platform_draft", job.platformProductId, {
     provider: copy.provider,
     model: copy.model,
     promptVersion: copy.promptVersion,
     baseRevisionId: job.baseRevisionId,
+    ...(visualStyleTags?.tags.length ? { visualTagCount: visualStyleTags.tags.length } : {}),
     ...(applied.reason ? { reason: applied.reason } : {}),
   }, now);
 }
 
+const excludedCopyParamNames = /^(?:货源类别|库存类型|是否外贸|是否跨境.*|最快出货时间|最晚发货时间|发货时间|发货地|产地|货号|毛重|净重|包装体积|体积|上市年份.*|适用人群类型|是否带USB|包装|条码|起批量)$/i;
+
 async function collectEvidence(
-  database: DatabaseSync,
   collectionService: CollectionServiceConnection | undefined,
-  product: ReturnType<typeof getPlatformProduct>,
-): Promise<DraftCopyEvidence> {
+  product: Awaited<ReturnType<typeof getPlatformProduct>>,
+): Promise<{
+  evidence: DraftCopyEvidence;
+  collected: Awaited<ReturnType<typeof readCollectedProduct>> | undefined;
+}> {
   const collected = collectionService
     ? await readCollectedProduct(collectionService, product.sourceProductId)
     : undefined;
@@ -167,16 +220,23 @@ async function collectEvidence(
     sourceCategoryPath?: string[];
   };
   return {
-    platform: product.platform,
-    sourceTitle: collected?.title.text || content.sourceTitle || content.title.value,
-    standardCategoryId: collected?.standardCategoryId ?? null,
-    sourceParameters: (collected?.attributes ?? [])
-      .filter((attribute) => attribute.name && attribute.value)
-      .map((attribute) => ({ name: attribute.name, value: attribute.value })),
-    variantValues: content.variantAxes
-      ?.flatMap((axis) => axis.values?.map((value) => value.sourceLabel ?? value.valueId) ?? []) ?? [],
-    ...optionalEvidence("sourceCategoryName", collected?.sourceCategory?.name ?? content.sourceCategoryName),
-    ...optionalEvidence("sourceCategoryPath", collected?.sourceCategory?.path ?? content.sourceCategoryPath),
+    collected,
+    evidence: {
+      platform: product.platform,
+      sourceTitle: collected?.title.text || content.sourceTitle || content.title.value,
+      standardCategoryId: collected?.standardCategoryId ?? null,
+      sourceParameters: (collected?.attributes ?? [])
+        .filter((attribute) =>
+          attribute.name
+          && attribute.value
+          && attribute.value.trim() !== "其他"
+          && !excludedCopyParamNames.test(attribute.name.trim()))
+        .map((attribute) => ({ name: attribute.name, value: attribute.value })),
+      variantValues: content.variantAxes
+        ?.flatMap((axis) => axis.values?.map((value) => value.sourceLabel ?? value.valueId) ?? []) ?? [],
+      ...optionalEvidence("sourceCategoryName", collected?.sourceCategory?.name ?? content.sourceCategoryName),
+      ...optionalEvidence("sourceCategoryPath", collected?.sourceCategory?.path ?? content.sourceCategoryPath),
+    },
   };
 }
 
@@ -187,59 +247,133 @@ function optionalEvidence<K extends "sourceCategoryName" | "sourceCategoryPath">
   return value === undefined ? {} : { [key]: value } as Pick<DraftCopyEvidence, K>;
 }
 
-function claimNextDraftCopyJob(
-  database: DatabaseSync,
+async function claimNextDraftCopyJob(
+  database: AsyncServiceDatabase,
   now: Date,
-): (DraftCopyJobPayload & { jobId: string }) | undefined {
-  const rows = database.prepare(`
-    SELECT job_id AS jobId, payload_json AS payloadJson FROM persisted_jobs
-    WHERE kind = ? AND status = 'queued' ORDER BY created_at, job_id
-  `).all(DRAFT_COPY_JOB_KIND) as unknown as Array<{ jobId: string; payloadJson: string }>;
+): Promise<(DraftCopyJobPayload & { jobId: string }) | undefined> {
+  const rows = await database.query<{ jobId: string; payloadJson: string }>(`
+    SELECT job_id AS "jobId", payload_json AS "payloadJson" FROM persisted_jobs
+    WHERE kind = $1 AND status = 'queued' ORDER BY created_at, job_id
+  `, [DRAFT_COPY_JOB_KIND]);
   for (const row of rows) {
     const payload = JSON.parse(row.payloadJson) as DraftCopyJobPayload;
     if (Date.parse(payload.nextAttemptAt) > now.getTime()) continue;
-    if (claimPersistedJob(database, row.jobId, now)) return { jobId: row.jobId, ...payload };
+    if (await claimPersistedJob(database, row.jobId, now)) return { jobId: row.jobId, ...payload };
   }
   return undefined;
 }
 
-function failDraftCopyJob(
-  database: DatabaseSync,
+async function failDraftCopyJob(
+  database: AsyncServiceDatabase,
   jobId: string,
   platformProductId: string,
   reason: string,
   now: Date,
-): void {
-  setPlatformCopyGeneration(database, platformProductId, { status: "failed", reason }, now);
-  recordPublishingOperation(database, "platform_draft_copy_failed", "platform_draft", platformProductId, {
+): Promise<void> {
+  await setPlatformCopyGeneration(database, platformProductId, { status: "failed", reason }, now);
+  await recordPublishingOperation(database, "platform_draft_copy_failed", "platform_draft", platformProductId, {
     reason,
   }, now, "failed");
-  completeJob(database, jobId, now);
+  await completeJob(database, jobId, now);
 }
 
-function completeJob(database: DatabaseSync, jobId: string, now: Date): void {
-  completePersistedJob(database, jobId, "completed", now);
+async function completeJob(database: AsyncServiceDatabase, jobId: string, now: Date): Promise<void> {
+  await completePersistedJob(database, jobId, "completed", now);
 }
 
-/** 显式重新生成：以一个全新的作业身份排队，不覆盖既有候选中的人工结果。 */
-export function requestDraftCopyRegeneration(
-  database: DatabaseSync,
+/**
+ * 为先前因未配置 AI 密钥而失败、或因非文案类修订被误标 stale、或从未排队过的 SHEIN 草稿补排队。
+ * 只在标题仍是来源初始值且描述未被人工改写时触发，每个当前修订只补排一次。
+ */
+export async function enqueueMissingDraftCopyJobs(
+  database: AsyncServiceDatabase,
+  ai: DraftCopyAiBoundary | undefined,
+  now: Date,
+): Promise<void> {
+  if (!ai) return;
+  const activeJobs = await database.query<{ payloadJson: string }>(`
+    SELECT payload_json AS "payloadJson" FROM persisted_jobs
+    WHERE kind = $1 AND status IN ('queued', 'running')
+  `, [DRAFT_COPY_JOB_KIND]);
+  const activeProductIds = new Set<string>();
+  for (const row of activeJobs) {
+    try {
+      const payload = JSON.parse(String(row.payloadJson)) as Partial<DraftCopyJobPayload>;
+      if (typeof payload.platformProductId === "string" && payload.platformProductId) {
+        activeProductIds.add(payload.platformProductId);
+      }
+    } catch {
+      // ignore malformed legacy payload
+    }
+  }
+  const rows = await database.query<{
+    platformProductId: string;
+    revisionId: string;
+    contentJson: string;
+    copyGenerationJson: string | null;
+  }>(`
+    SELECT p.platform_product_id AS "platformProductId", p.current_revision_id AS "revisionId",
+      r.content_json AS "contentJson", p.copy_generation_json AS "copyGenerationJson"
+    FROM platform_products p
+    JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
+    WHERE p.platform = 'shein-us-marketplace'
+  `);
+  for (const row of rows) {
+    if (activeProductIds.has(row.platformProductId)) continue;
+    let content: PlatformProductContent;
+    try {
+      content = JSON.parse(String(row.contentJson)) as PlatformProductContent;
+    } catch {
+      continue;
+    }
+    const titleSource = content.title?.source ?? "collected_product";
+    const descriptionSource = content.description?.source ?? "collected_product";
+    if (titleSource !== "collected_product" || descriptionSource === "manual") continue;
+    const generation: PlatformCopyGeneration | undefined = readCopyGeneration(row.copyGenerationJson)
+      ?? content.copyGeneration;
+    const shouldBackfill = !generation
+      || (generation.status === "failed" && generation.reason === "draft_copy_ai_unavailable")
+      || (generation.status === "stale" && generation.reason === "draft_revision_changed");
+    if (!shouldBackfill) continue;
+    const jobId = `${DRAFT_COPY_JOB_KIND}:backfill:${row.platformProductId}:${row.revisionId}`;
+    const payload: DraftCopyJobPayload = {
+      attempts: 0,
+      nextAttemptAt: now.toISOString(),
+      platformProductId: row.platformProductId,
+      baseRevisionId: row.revisionId,
+    };
+    const inserted = await database.execute(`INSERT INTO persisted_jobs (
+      job_id, kind, status, payload_json, created_at, updated_at
+    ) VALUES ($1, $2, 'queued', $3, $4, $5) ON CONFLICT(job_id) DO NOTHING`, [
+      jobId, DRAFT_COPY_JOB_KIND, JSON.stringify(payload), now.toISOString(), now.toISOString(),
+    ]);
+    if (inserted.rowCount > 0) {
+      activeProductIds.add(row.platformProductId);
+      await setPlatformCopyGeneration(database, row.platformProductId, { status: "queued" }, now);
+    }
+  }
+}
+
+/** 显式重新生成：以一个全新的作业身份排队，即使当前已是人工编辑值也允许生成新的 AI 候选。 */
+export async function requestDraftCopyRegeneration(
+  database: AsyncServiceDatabase,
   platformProductId: string,
   now: Date,
-): { jobId: string } {
-  const product = getPlatformProduct(database, platformProductId);
+): Promise<{ jobId: string }> {
+  const product = await getPlatformProduct(database, platformProductId);
   const jobId = `${DRAFT_COPY_JOB_KIND}:${platformProductId}:${product.revisionId}:${randomUUID()}`;
   const payload: DraftCopyJobPayload = {
     attempts: 0,
     nextAttemptAt: now.toISOString(),
     platformProductId,
     baseRevisionId: product.revisionId,
+    force: true,
   };
-  database.prepare(`INSERT INTO persisted_jobs (
+  await database.execute(`INSERT INTO persisted_jobs (
     job_id, kind, status, payload_json, created_at, updated_at
-  ) VALUES (?, ?, 'queued', ?, ?, ?)`).run(
+  ) VALUES ($1, $2, 'queued', $3, $4, $5)`, [
     jobId, DRAFT_COPY_JOB_KIND, JSON.stringify(payload), now.toISOString(), now.toISOString(),
-  );
-  setPlatformCopyGeneration(database, platformProductId, { status: "queued" }, now);
+  ]);
+  await setPlatformCopyGeneration(database, platformProductId, { status: "queued" }, now);
   return { jobId };
 }

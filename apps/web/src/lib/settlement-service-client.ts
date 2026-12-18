@@ -1,25 +1,21 @@
 import "server-only";
+import { readServiceConnection, serviceFetch } from "@/lib/service-client";
 import type { OrderProfitReport } from "@/lib/order-profit-types";
 
 export type SettlementImportKind = "official-orders" | "forwarder-ledger";
 
+const settlementService = {
+  urlEnv: "SETTLEMENT_SERVICE_URL",
+  tokenEnv: "SETTLEMENT_SERVICE_TOKEN",
+  defaultUrl: "http://127.0.0.1:4105",
+} as const;
+
 export function settlementServiceConnection() {
-  return {
-    baseUrl: (process.env.SETTLEMENT_SERVICE_URL ?? "http://127.0.0.1:4105").replace(/\/$/, ""),
-    token: process.env.SETTLEMENT_SERVICE_TOKEN ?? "",
-  };
+  return readServiceConnection(settlementService);
 }
 
 export async function settlementServiceFetch(path: string, init?: RequestInit) {
-  const connection = settlementServiceConnection();
-  return fetch(`${connection.baseUrl}${path}`, {
-    ...init,
-    headers: {
-      authorization: `Bearer ${connection.token}`,
-      ...init?.headers,
-    },
-    cache: "no-store",
-  });
+  return serviceFetch(settlementService, path, init);
 }
 
 export interface OrderProfitReportResult {
@@ -28,9 +24,56 @@ export interface OrderProfitReportResult {
   error?: string;
 }
 
-export async function loadOrderProfitReport(): Promise<OrderProfitReportResult> {
+export interface OrderSyncStatus {
+  storeId: string;
+  storeName: string;
+  status: string;
+  lastSuccessAt: string | null;
+  nextSyncAt: string;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+export interface OrderSyncRun {
+  runId: string;
+  storeId: string;
+  storeName: string;
+  trigger: string;
+  status: string;
+  orderCount: number;
+  returnCount: number;
+  errorDetail: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface ReturnCase {
+  returnId: string;
+  storeId: string;
+  storeName: string;
+  returnNumber: string;
+  orderNumber: string;
+  status: string;
+  returnPackageStatus?: string;
+  reason: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string;
+  currency: string;
+  refundAmount: number;
+  carrier: string;
+  trackingNumber: string;
+  syncedAt: string;
+  items: Array<{
+    itemId: string; productCode: string; productName: string; sku: string; spec: string; quantity: number;
+  }>;
+}
+
+export async function loadOrderProfitReport({ allowMissingPricing = false } = {}): Promise<OrderProfitReportResult> {
   try {
-    const response = await settlementServiceFetch("/v1/order-profits");
+    const response = await settlementServiceFetch(allowMissingPricing
+      ? "/v1/order-profits?allowMissingPricing=true"
+      : "/v1/order-profits");
     if (!response.ok) {
       const detail = await readDetail(response);
       return { available: false, error: detail };
@@ -45,6 +88,7 @@ export async function importSettlementFile(
   kind: SettlementImportKind,
   fileName: string,
   bytes: Uint8Array,
+  store?: { storeId: string; storeName: string },
 ): Promise<{ ok: boolean; detail: string }> {
   try {
     const response = await settlementServiceFetch(`/v1/imports/${kind}`, {
@@ -52,6 +96,10 @@ export async function importSettlementFile(
       headers: {
         "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "x-file-name": encodeURIComponent(fileName),
+        ...(store ? {
+          "x-store-id": encodeURIComponent(store.storeId),
+          "x-store-name": encodeURIComponent(store.storeName),
+        } : {}),
       },
       body: new Uint8Array(bytes),
     });
@@ -66,6 +114,54 @@ export async function importSettlementFile(
     };
   } catch {
     return { ok: false, detail: `${fileName}：结算服务暂时不可用。` };
+  }
+}
+
+export async function loadOrderSyncData(): Promise<{
+  available: boolean; statuses: OrderSyncStatus[]; runs: OrderSyncRun[]; error?: string;
+}> {
+  try {
+    const [statuses, runs] = await Promise.all([
+      settlementServiceFetch("/v1/order-sync-statuses"),
+      settlementServiceFetch("/v1/order-sync-runs"),
+    ]);
+    if (!statuses.ok || !runs.ok) {
+      return { available: false, statuses: [], runs: [], error: "暂时无法读取订单同步状态。" };
+    }
+    const statusBody = await statuses.json() as { items?: OrderSyncStatus[] };
+    const runBody = await runs.json() as { items?: OrderSyncRun[] };
+    return { available: true, statuses: statusBody.items ?? [], runs: runBody.items ?? [] };
+  } catch {
+    return { available: false, statuses: [], runs: [], error: "结算服务当前不可用。" };
+  }
+}
+
+export async function loadReturns(storeId?: string): Promise<{
+  available: boolean; items: ReturnCase[]; error?: string;
+}> {
+  try {
+    const query = storeId ? `?storeId=${encodeURIComponent(storeId)}` : "";
+    const response = await settlementServiceFetch(`/v1/returns${query}`);
+    if (!response.ok) return { available: false, items: [], error: await readDetail(response) };
+    const body = await response.json() as { items?: ReturnCase[] };
+    return { available: true, items: body.items ?? [] };
+  } catch {
+    return { available: false, items: [], error: "结算服务当前不可用。" };
+  }
+}
+
+export async function triggerOrderSync(storeId: string): Promise<{ ok: boolean; detail: string }> {
+  try {
+    const response = await settlementServiceFetch("/v1/order-sync-runs", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ storeId }),
+    });
+    if (!response.ok) return { ok: false, detail: await readDetail(response) };
+    const body = await response.json() as { reused?: boolean };
+    return { ok: true, detail: body.reused ? "该店铺已有同步任务正在进行。" : "订单与售后退货同步已开始。" };
+  } catch {
+    return { ok: false, detail: "结算服务当前不可用。" };
   }
 }
 

@@ -4,3 +4,4 @@ CREATE DATABASE publishing;
 CREATE DATABASE store;
 CREATE DATABASE settlement;
 CREATE DATABASE maintenance;
+CREATE DATABASE logistics;

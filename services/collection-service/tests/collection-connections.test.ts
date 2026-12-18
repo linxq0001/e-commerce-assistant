@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { openAsyncServiceDatabase, type AsyncServiceDatabase } from "@commerce/service-runtime";
 import type { BrowserContext } from "playwright-core";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { close, listen } from "../../../tests/support/http-service.js";
@@ -139,9 +139,9 @@ describe("collection connections", () => {
       expect(options).toEqual({ waitForLogin: true, recoveryUrl });
       return "connected" as const;
     });
-    const database = new DatabaseSync(":memory:");
-    migrateCollectionConnections(database);
-    migrateCollectionStore(database);
+    const database = await openMemoryCollectionDatabase();
+    await migrateCollectionConnections(database);
+    await migrateCollectionStore(database);
 
     await expect(recoverCollectionConnection(database, "1688", {
       dataDir: "/tmp/collection",
@@ -151,31 +151,37 @@ describe("collection connections", () => {
     }, recoveryUrl)).resolves.toBe("connected");
 
     expect(visibility).toEqual([true]);
-    expect(listCollectionConnections(database)).toEqual(expect.arrayContaining([
+    expect(await listCollectionConnections(database)).toEqual(expect.arrayContaining([
       expect.objectContaining({ platform: "1688", status: "connected" }),
     ]));
-    database.close();
+    await database.close();
   });
 
   test("resumes every login-blocked item after the visible login succeeds", async () => {
     const boundary = createBoundary();
     const adapters = createAdapters({ "1688": "connected" });
-    const database = new DatabaseSync(":memory:");
-    migrateCollectionConnections(database);
-    migrateCollectionStore(database);
-    database.prepare(`
-      INSERT INTO collection_batches (
-        batch_id, kind, status, idempotency_key, request_sha256, created_at, updated_at
-      ) VALUES ('blocked-batch', 'details', 'needs_login', 'blocked-key', 'blocked-sha', ?, ?)
-    `).run("2026-08-21T00:00:00.000Z", "2026-08-21T00:00:00.000Z");
-    database.prepare(`
-      INSERT INTO collection_items (
-        item_id, batch_id, platform, submitted_url, canonical_url, status,
-        error_code, error_detail, created_at, updated_at
-      ) VALUES ('blocked-item', 'blocked-batch', '1688', 'https://detail.1688.com/offer/1.html',
-        'https://detail.1688.com/offer/1.html', 'needs_login',
-        'collection_connection_needs_login', 'Reconnect this source before retrying.', ?, ?)
-    `).run("2026-08-21T00:00:00.000Z", "2026-08-21T00:00:00.000Z");
+    const database = await openMemoryCollectionDatabase();
+    await migrateCollectionConnections(database);
+    await migrateCollectionStore(database);
+    await database.execute(
+      `
+        INSERT INTO collection_batches (
+          batch_id, kind, status, idempotency_key, request_sha256, created_at, updated_at
+        ) VALUES ('blocked-batch', 'details', 'needs_login', 'blocked-key', 'blocked-sha', $1, $2)
+      `,
+      ["2026-08-21T00:00:00.000Z", "2026-08-21T00:00:00.000Z"],
+    );
+    await database.execute(
+      `
+        INSERT INTO collection_items (
+          item_id, batch_id, platform, submitted_url, canonical_url, status,
+          error_code, error_detail, created_at, updated_at
+        ) VALUES ('blocked-item', 'blocked-batch', '1688', 'https://detail.1688.com/offer/1.html',
+          'https://detail.1688.com/offer/1.html', 'needs_login',
+          'collection_connection_needs_login', 'Reconnect this source before retrying.', $1, $2)
+      `,
+      ["2026-08-21T00:00:00.000Z", "2026-08-21T00:00:00.000Z"],
+    );
 
     await expect(recoverCollectionConnection(database, "1688", {
       dataDir: "/tmp/collection",
@@ -184,11 +190,11 @@ describe("collection connections", () => {
       now: () => new Date("2026-08-21T00:01:00.000Z"),
     })).resolves.toBe("connected");
 
-    expect(database.prepare(`
-      SELECT status, error_code AS errorCode, error_detail AS errorDetail
+    expect(await database.queryOne(`
+      SELECT status, error_code AS "errorCode", error_detail AS "errorDetail"
       FROM collection_items WHERE item_id = 'blocked-item'
-    `).get()).toEqual({ status: "queued", errorCode: null, errorDetail: null });
-    database.close();
+    `)).toEqual({ status: "queued", errorCode: null, errorDetail: null });
+    await database.close();
   });
 
   test("returns a stable conflict while the same profile lease is occupied", async () => {
@@ -260,39 +266,39 @@ describe("collection connections", () => {
     finishClose();
   });
 
-  test("renews a live profile lease so a second process cannot take it after the original expiry", () => {
-    const database = new DatabaseSync(":memory:");
-    migrateCollectionConnections(database);
-    const owner = acquireCollectionProfileLease(
+  test("renews a live profile lease so a second process cannot take it after the original expiry", async () => {
+    const database = await openMemoryCollectionDatabase();
+    await migrateCollectionConnections(database);
+    const owner = await acquireCollectionProfileLease(
       database,
       "1688",
       new Date("2026-08-20T00:00:00.000Z"),
     );
     expect(owner).toEqual(expect.any(String));
-    expect(renewCollectionProfileLease(
+    expect(await renewCollectionProfileLease(
       database,
       "1688",
       owner!,
       new Date("2026-08-20T00:10:00.000Z"),
     )).toBe(true);
-    expect(acquireCollectionProfileLease(
+    expect(await acquireCollectionProfileLease(
       database,
       "1688",
       new Date("2026-08-20T00:16:00.000Z"),
     )).toBeUndefined();
 
-    releaseCollectionProfileLease(database, "1688", owner!);
-    expect(acquireCollectionProfileLease(
+    await releaseCollectionProfileLease(database, "1688", owner!);
+    expect(await acquireCollectionProfileLease(
       database,
       "1688",
       new Date("2026-08-20T00:16:00.000Z"),
     )).toEqual(expect.any(String));
-    database.close();
+    await database.close();
   });
 
   test("owns profile context cleanup and lease release around a caller operation", async () => {
-    const database = new DatabaseSync(":memory:");
-    migrateCollectionConnections(database);
+    const database = await openMemoryCollectionDatabase();
+    await migrateCollectionConnections(database);
     const close = vi.fn();
     const boundary: BrowserSessionBoundary = {
       openPersistentContext: vi.fn(
@@ -319,18 +325,18 @@ describe("collection connections", () => {
     });
     expect(close).toHaveBeenCalledOnce();
     expect(
-      acquireCollectionProfileLease(
+      await acquireCollectionProfileLease(
         database,
         "1688",
         new Date("2026-08-21T00:00:00.000Z"),
       ),
     ).toEqual(expect.any(String));
-    database.close();
+    await database.close();
   });
 
   test("releases the profile lease when context cleanup fails", async () => {
-    const database = new DatabaseSync(":memory:");
-    migrateCollectionConnections(database);
+    const database = await openMemoryCollectionDatabase();
+    await migrateCollectionConnections(database);
     const boundary: BrowserSessionBoundary = {
       openPersistentContext: vi.fn(
         async () =>
@@ -356,19 +362,19 @@ describe("collection connections", () => {
       ),
     ).rejects.toThrow("context close failed");
     expect(
-      acquireCollectionProfileLease(
+      await acquireCollectionProfileLease(
         database,
         "1688",
         new Date("2026-08-21T00:00:00.000Z"),
       ),
     ).toEqual(expect.any(String));
-    database.close();
+    await database.close();
   });
 
   test("renews the profile lease while the context is closing", async () => {
     vi.useFakeTimers();
-    const database = new DatabaseSync(":memory:");
-    migrateCollectionConnections(database);
+    const database = await openMemoryCollectionDatabase();
+    await migrateCollectionConnections(database);
     let now = new Date("2026-08-21T00:00:00.000Z");
     let finishClose!: () => void;
     let closeStarted!: () => void;
@@ -403,21 +409,21 @@ describe("collection connections", () => {
       await vi.advanceTimersByTimeAsync(60_000);
 
       expect(
-        acquireCollectionProfileLease(database, "1688", now),
+        await acquireCollectionProfileLease(database, "1688", now),
       ).toBeUndefined();
 
       finishClose();
       await profile;
     } finally {
-      database.close();
+      await database.close();
       vi.useRealTimers();
     }
   });
 
   test("closes the context when profile lease renewal fails", async () => {
     vi.useFakeTimers();
-    const database = new DatabaseSync(":memory:");
-    migrateCollectionConnections(database);
+    const database = await openMemoryCollectionDatabase();
+    await migrateCollectionConnections(database);
     let finishWork!: () => void;
     let workStarted!: () => void;
     const started = new Promise<void>((resolve) => {
@@ -449,25 +455,26 @@ describe("collection connections", () => {
 
     try {
       await started;
-      database
-        .prepare(
-          "UPDATE collection_connections SET lease_owner = 'other-worker' WHERE platform = '1688'",
-        )
-        .run();
+      await database.execute(
+        "UPDATE collection_connections SET lease_owner = 'other-worker' WHERE platform = '1688'",
+      );
       await vi.advanceTimersByTimeAsync(60_000);
-
-      expect(closeContext).toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_000);
+      // Let the async PostgreSQL heartbeat query settle under fake timers.
+      await vi.waitFor(() => {
+        expect(closeContext).toHaveBeenCalled();
+      });
     } finally {
       finishWork();
       await profile.catch(() => undefined);
-      database.close();
+      await database.close();
       vi.useRealTimers();
     }
   });
 
   test("releases the lease without opening a context when preparation has no work", async () => {
-    const database = new DatabaseSync(":memory:");
-    migrateCollectionConnections(database);
+    const database = await openMemoryCollectionDatabase();
+    await migrateCollectionConnections(database);
     const boundary = createBoundary();
 
     const result = await withCollectionProfile(
@@ -486,15 +493,61 @@ describe("collection connections", () => {
     expect(result).toEqual({ acquired: true, opened: false });
     expect(boundary.openPersistentContext).not.toHaveBeenCalled();
     expect(
-      acquireCollectionProfileLease(
+      await acquireCollectionProfileLease(
         database,
         "1688",
         new Date("2026-08-21T00:00:00.000Z"),
       ),
     ).toEqual(expect.any(String));
-    database.close();
+    await database.close();
+  });
+
+  test("reclaims unexpired leases from dead local processes without preempting live or opaque owners", async () => {
+    const database = await openMemoryCollectionDatabase();
+    await migrateCollectionConnections(database);
+    const now = new Date("2026-08-21T00:00:00.000Z");
+
+    await database.execute(
+      `
+        UPDATE collection_connections
+        SET lease_owner = 'pid:999999999:dead-owner', lease_expires_at = '2999-01-01T00:00:00.000Z'
+        WHERE platform = '1688'
+      `,
+    );
+    const reclaimedOwner = await acquireCollectionProfileLease(database, "1688", now);
+    expect(reclaimedOwner).toMatch(new RegExp(`^pid:${process.pid}:`));
+
+    await database.execute(
+      `
+        UPDATE collection_connections
+        SET lease_owner = $1, lease_expires_at = '2999-01-01T00:00:00.000Z'
+        WHERE platform = '1688'
+      `,
+      [`pid:${process.pid}:live-owner`],
+    );
+    expect(await acquireCollectionProfileLease(database, "1688", now)).toBeUndefined();
+
+    await database.execute(
+      `
+        UPDATE collection_connections
+        SET lease_owner = 'other-worker', lease_expires_at = '2999-01-01T00:00:00.000Z'
+        WHERE platform = '1688'
+      `,
+    );
+    expect(await acquireCollectionProfileLease(database, "1688", now)).toBeUndefined();
+    await database.close();
   });
 });
+
+let memoryDbSeq = 0;
+
+async function openMemoryCollectionDatabase(): Promise<AsyncServiceDatabase> {
+  memoryDbSeq += 1;
+  return openAsyncServiceDatabase(
+    { serviceName: "collection-connections-test", apiTitle: "Connections Test" },
+    { dataDir: `/tmp/collection-connections-mem-${memoryDbSeq}` },
+  );
+}
 
 function createBoundary(): BrowserSessionBoundary {
   return {
@@ -530,7 +583,7 @@ async function startService({
   adapters: Record<SourcePlatform, CollectionSourceAdapter>;
 }) {
   const dataDir = await mkdtemp(join(tmpdir(), "collection-connections-test-"));
-  const service = createCollectionService({
+  const service = await createCollectionService({
     dataDir,
     token: "collection-secret",
     browserSessions: boundary,
@@ -540,7 +593,7 @@ async function startService({
   resources.push({
     close: async () => {
       await close(service.server);
-      service.close();
+      await service.close();
       await rm(dataDir, { recursive: true, force: true });
     },
   });

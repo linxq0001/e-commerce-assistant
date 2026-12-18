@@ -1,4 +1,7 @@
 import Link from "next/link";
+import { AlertBanner } from "@/components/ui/alert-banner";
+import { buttonVariants } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import {
   PlatformProductSpecSelector,
   type SkcImageGroup,
@@ -6,21 +9,34 @@ import {
 } from "@/components/platform-product-spec-selector";
 import { formatDate, platformLabel } from "@/components/publishing-ui-labels";
 import { loadCollectionProduct, type SharedProductDetails } from "@/lib/collection-service-client";
-import { draftSections } from "@/lib/draft-sections";
-import { loadPlatformProduct, type PlatformProduct } from "@/lib/publishing-service-client";
+import * as publishingServiceClient from "@/lib/publishing-service-client";
+import type { PlatformProduct } from "@/lib/publishing-service-client";
 
 export const dynamic = "force-dynamic";
 
 export default async function PlatformDraftEditPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ draftId: string }>;
+  searchParams?: Promise<{ success?: string; error?: string }>;
 }) {
-  const { draftId } = await params;
-  const platformProduct = await loadPlatformProduct(draftId);
+  const [{ draftId }, query] = await Promise.all([
+    params,
+    searchParams ?? Promise.resolve<{ success?: string; error?: string }>({}),
+  ]);
+  const platformProduct = await publishingServiceClient.loadPlatformProduct(draftId);
   if (!platformProduct) return <UnavailableDraft />;
 
-  const loaded = await loadCollectionProduct(platformProduct.sourceProductId);
+  const loadStores = () =>
+    "loadPublishingStoreOptions" in publishingServiceClient
+      && typeof publishingServiceClient.loadPublishingStoreOptions === "function"
+      ? publishingServiceClient.loadPublishingStoreOptions()
+      : Promise.resolve([]);
+  const [loaded, allStores] = await Promise.all([
+    loadCollectionProduct(platformProduct.sourceProductId),
+    loadStores(),
+  ]);
   if (!loaded) return <UnavailableDraft message="草稿存在，但暂时无法读取对应的 1688 来源商品。" />;
 
   const title = platformProduct.content.title?.value
@@ -28,72 +44,118 @@ export default async function PlatformDraftEditPage({
     || loaded.product.title.text;
   const sourceCategoryLabel = loaded.product.source.sourceCategory?.path?.join(" > ")
     || loaded.product.source.sourceCategory?.name;
+  const platformStores = allStores.filter((store) => store.platform === platformProduct.platform);
+  const imageGroups = buildSkcImageGroups(loaded.product, platformProduct);
+  const heroImageUrl = primaryProductImageUrl(loaded.product, imageGroups);
 
-  return <main className="garden-page min-h-[100dvh] bg-[var(--background)] px-4 py-7 text-[var(--garden-plum)] sm:px-7 sm:py-10 lg:px-10">
-    <div className="mx-auto max-w-[1180px]">
-      <header className="border-b border-[var(--garden-border)] pb-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <Link href="/publishing/drafts" className="garden-caption font-medium text-[var(--garden-rose)]">← 返回发布草稿</Link>
+  return (
+    <main className="min-h-[calc(100dvh-3rem)] bg-[var(--bg-canvas)] px-4 py-4 text-[var(--text-primary)] sm:px-6 lg:px-7">
+      <div className="mx-auto max-w-[1200px]">
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <Link
+            href="/publishing/drafts"
+            className="inline-flex items-center gap-1 font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--accent-brand)]"
+          >
+            ← 返回发布草稿
+          </Link>
           <Link
             href={`/collection/products/${encodeURIComponent(platformProduct.sourceProductId)}`}
-            className="garden-caption text-[var(--garden-muted)] underline underline-offset-4 hover:text-[var(--garden-plum)]"
-          >查看采集商品 ↗</Link>
+            className="font-medium text-[var(--accent-brand)] hover:underline"
+          >
+            查看采集商品 ↗
+          </Link>
         </div>
 
-        <div className="mt-6 flex flex-wrap items-end justify-between gap-x-10 gap-y-6">
-          <div className="min-w-0 max-w-3xl">
-            <p className="garden-caption font-medium text-[var(--garden-rose)]">发布商品</p>
-            <h1 className="mt-3 text-4xl font-semibold leading-none tracking-[-0.045em] sm:text-5xl">完善发布草稿</h1>
-            <p className="mt-4 text-sm leading-6 text-[var(--garden-muted)]">{title}</p>
-          </div>
-          <dl className="flex flex-wrap gap-x-8 gap-y-3">
-            <Meta label="来源商品" value={collectedProductCode(loaded.product)} />
-            <Meta label="目标平台" value={platformLabel(platformProduct.platform)} />
-            <Meta label="草稿版本" value={`v${platformProduct.version ?? 1}`} />
-            {platformProduct.revisionCreatedAt
-              ? <Meta label="最近修订" value={formatDate(platformProduct.revisionCreatedAt)} />
-              : null}
-          </dl>
-        </div>
-      </header>
-
-      <div className="mt-8 grid gap-8 lg:grid-cols-[12.5rem_minmax(0,1fr)]">
-        <nav aria-label="草稿章节" className="hidden lg:block">
-          <ol className="sticky top-8 space-y-px border-l border-[var(--garden-border)]">
-            {draftSections.map((section, index) => <li key={section.id}>
-              <a
-                href={`#${section.id}`}
-                className="-ml-px flex items-baseline gap-2 border-l-2 border-transparent py-2 pl-4 text-sm text-[var(--garden-muted)] transition-colors hover:border-[var(--garden-rose)] hover:text-[var(--garden-plum)]"
+        <header className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)] sm:px-5">
+          <div className="flex items-start gap-4">
+            {heroImageUrl ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={heroImageUrl}
+                alt=""
+                className="size-16 shrink-0 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] object-cover"
+              />
+            ) : (
+              <span
+                aria-hidden="true"
+                className="grid size-16 shrink-0 place-items-center rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-subtle)] text-xs text-[var(--text-subtle)]"
               >
-                <span className="garden-caption text-[var(--garden-border-strong)]">{String(index + 1).padStart(2, "0")}</span>
-                {section.label}
-              </a>
-            </li>)}
-          </ol>
-        </nav>
+                暂无图
+              </span>
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-semibold text-[var(--accent-brand)]">完善发布草稿</span>
+                <span className="text-[var(--border-strong)]" aria-hidden="true">·</span>
+                <span className="font-medium text-[var(--text-secondary)]">{platformLabel(platformProduct.platform)}</span>
+                <span className="rounded-md border border-[var(--border-cell)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono tabular-nums text-[var(--text-secondary)]">
+                  草稿版本 {`v${platformProduct.version ?? 1}`}
+                </span>
+              </div>
+              <h1 className="mt-1 line-clamp-1 text-lg font-bold tracking-tight text-[var(--text-primary)] sm:text-xl">
+                {title}
+              </h1>
+              <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)]">
+                <span>
+                  来源商品 <strong className="font-mono font-semibold tabular-nums text-[var(--text-secondary)]">{collectedProductCode(loaded.product)}</strong>
+                </span>
+                {sourceCategoryLabel ? (
+                  <>
+                    <span className="text-[var(--border-strong)]" aria-hidden="true">·</span>
+                    <span>1688 类目 {sourceCategoryLabel}</span>
+                  </>
+                ) : null}
+                {platformProduct.revisionCreatedAt ? (
+                  <>
+                    <span className="text-[var(--border-strong)]" aria-hidden="true">·</span>
+                    <span>最近修订 {formatDate(platformProduct.revisionCreatedAt)}</span>
+                  </>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        </header>
 
-        <PlatformProductSpecSelector
-          platformProduct={platformProduct}
-          variants={loaded.product.variants}
-          imageGroups={buildSkcImageGroups(loaded.product, platformProduct)}
-          sourceEvidence={{
-            productCode: collectedProductCode(loaded.product),
-            ...(sourceCategoryLabel ? { categoryLabel: sourceCategoryLabel } : {}),
-            attributes: loaded.product.attributes,
-          }}
-          sourcePackage={sourcePackageInfo(platformProduct, loaded.product)}
-          returnPath={`/publishing/drafts/${encodeURIComponent(draftId)}`}
-        />
+        {query.success || query.error ? (
+          <div className="mt-3 space-y-2">
+            {query.success ? <AlertBanner tone="success">{query.success}</AlertBanner> : null}
+            {query.error ? <AlertBanner tone="danger">{query.error}</AlertBanner> : null}
+          </div>
+        ) : null}
+
+        <div className="mt-5">
+          <PlatformProductSpecSelector
+            platformProduct={platformProduct}
+            variants={loaded.product.variants}
+            imageGroups={imageGroups}
+            sourceEvidence={{
+              productCode: collectedProductCode(loaded.product),
+              sourceTitle: loaded.product.title.text,
+              ...(loaded.product.source.canonicalUrl ? { canonicalUrl: loaded.product.source.canonicalUrl } : {}),
+              ...(sourceCategoryLabel ? { categoryLabel: sourceCategoryLabel } : {}),
+              purchasePrice: loaded.product.purchasePrice?.money ?? null,
+              attributes: loaded.product.attributes,
+            }}
+            sourcePackage={sourcePackageInfo(platformProduct, loaded.product)}
+            stores={platformStores}
+            returnPath={`/publishing/drafts/${encodeURIComponent(draftId)}`}
+          />
+        </div>
       </div>
-    </div>
-  </main>;
+    </main>
+  );
 }
 
-function Meta({ label, value }: { label: string; value: string }) {
-  return <div>
-    <dt className="garden-caption text-[var(--garden-muted)]">{label}</dt>
-    <dd className="mt-1 text-sm font-medium">{value}</dd>
-  </div>;
+function primaryProductImageUrl(
+  product: SharedProductDetails,
+  imageGroups: SkcImageGroup[],
+): string | undefined {
+  const mainResource = product.resources.find((item) => item.kind === "image" && item.role === "main")
+    ?? product.resources.find((item) => item.kind === "image");
+  if (mainResource) {
+    return `/api/collection/shared-products/${encodeURIComponent(product.sourceProductId)}/assets?ref=${encodeURIComponent(mainResource.resourceRef)}`;
+  }
+  return imageGroups[0]?.images[0]?.src;
 }
 
 function collectedProductCode(product: SharedProductDetails): string {
@@ -131,31 +193,88 @@ function buildSkcImageGroups(product: SharedProductDetails, platformProduct: Pla
     axis.values.map((value) => [value.valueId, value.label] as const),
   ));
   const resources = new Map(product.resources.map((resource) => [resource.resourceId, resource]));
+  const generatedByColor = new Map((platformProduct.content.generatedSkcMedia?.colors ?? []).map((entry) => [
+    entry.colorValueId,
+    entry,
+  ]));
   const groups = new Map<string, SkcImageGroup>();
+  const ensureGroup = (skcId: string): SkcImageGroup => {
+    const existing = groups.get(skcId);
+    if (existing) return existing;
+    const generated = generatedByColor.get(skcId);
+    const created: SkcImageGroup = {
+      skcId,
+      label: labels.get(skcId) ?? skcId,
+      images: [],
+      ...(generated?.square?.assetRef ? {
+        generatedSquareSrc: `/api/publishing/platform-drafts/${encodeURIComponent(platformProduct.platformProductId)}/generated-media?colorValueId=${encodeURIComponent(skcId)}&slot=square`,
+      } : {}),
+      ...(generated?.swatch?.assetRef ? {
+        generatedSwatchSrc: `/api/publishing/platform-drafts/${encodeURIComponent(platformProduct.platformProductId)}/generated-media?colorValueId=${encodeURIComponent(skcId)}&slot=swatch`,
+      } : {}),
+      ...(generated?.swatch?.color ? { generatedSwatchColor: generated.swatch.color } : {}),
+    };
+    groups.set(skcId, created);
+    return created;
+  };
+
   for (const media of platformProduct.content.media ?? []) {
     if (!media.sourceResourceId) continue;
+    const isManual = media.sourceResourceId.startsWith("manual-detail:")
+      || media.sourceAssetRef?.startsWith("platform-draft-media/") === true;
+    const isAiGenerated = media.sourceResourceId.startsWith("ai-gen:");
+    if (isManual || isAiGenerated) {
+      const skcId = media.colorValueId;
+      if (!skcId) continue;
+      const group = ensureGroup(skcId);
+      if (!group.images.some((image) => image.sourceResourceId === media.sourceResourceId)) {
+        group.images.push({
+          sourceResourceId: media.sourceResourceId,
+          src: `/api/publishing/platform-drafts/${encodeURIComponent(platformProduct.platformProductId)}/media/${encodeURIComponent(media.sourceResourceId)}`,
+          ...(media.sourceRole === "detail" ? { isDetail: true } : {}),
+          ...(isManual ? { isManual: true } : {}),
+          ...(isAiGenerated ? { isAiGenerated: true } : {}),
+        });
+      }
+      continue;
+    }
     const resource = resources.get(media.sourceResourceId);
     if (!resource || resource.kind !== "image") continue;
     const skcId = media.colorValueId ?? resource.skcId;
     if (!skcId) continue;
-    const group = groups.get(skcId) ?? { skcId, label: labels.get(skcId) ?? skcId, images: [] };
+    const group = ensureGroup(skcId);
     if (!group.images.some((image) => image.sourceResourceId === media.sourceResourceId)) {
       group.images.push({
         sourceResourceId: media.sourceResourceId,
         src: `/api/collection/shared-products/${encodeURIComponent(product.sourceProductId)}/assets?ref=${encodeURIComponent(resource.resourceRef)}`,
+        ...(media.sourceRole === "detail" ? { isDetail: true } : {}),
       });
     }
-    groups.set(skcId, group);
+  }
+  const colorAxisCode = platformProduct.content.mediaClassification?.colorAxisCode;
+  const colorAxis = product.variants.axes.find((axis) =>
+    (colorAxisCode && axis.code === colorAxisCode)
+    || axis.code === "color"
+    || /颜色|color|colour/i.test(axis.name ?? axis.code),
+  );
+  if (colorAxis) {
+    for (const value of colorAxis.values) {
+      ensureGroup(value.valueId);
+    }
   }
   return [...groups.values()];
 }
 
 function UnavailableDraft({ message = "草稿不存在，或发布服务当前不可用。" }: { message?: string }) {
-  return <main className="garden-page min-h-[100dvh] bg-[var(--background)] px-5 py-12 text-[var(--garden-plum)]">
-    <div className="mx-auto max-w-3xl rounded-[1.8rem] border border-[var(--garden-border)] bg-[var(--garden-surface)] p-8">
-      <h1 className="text-2xl font-semibold">无法读取发布草稿</h1>
-      <p className="mt-3 text-sm text-[var(--garden-muted)]">{message}</p>
-      <Link href="/publishing/drafts" className="mt-6 inline-block rounded-full bg-[var(--garden-rose)] px-4 py-2 text-sm text-white">返回发布草稿</Link>
-    </div>
-  </main>;
+  return (
+    <main className="min-h-[calc(100dvh-3rem)] bg-[var(--bg-canvas)] px-5 py-10 text-[var(--text-primary)]">
+      <Card className="mx-auto max-w-3xl p-8">
+        <h1 className="text-2xl font-semibold">无法读取发布草稿</h1>
+        <p className="mt-3 text-sm text-[var(--text-secondary)]">{message}</p>
+        <Link href="/publishing/drafts" prefetch={false} className={`${buttonVariants({ variant: "primary" })} mt-6`}>
+          返回发布草稿
+        </Link>
+      </Card>
+    </main>
+  );
 }

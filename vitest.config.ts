@@ -14,6 +14,8 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    globalSetup: ["./tests/support/postgres-test-setup.ts"],
+    maxWorkers: 4,
     include: [
       "apps/*/tests/**/*.test.{ts,tsx}",
       "packages/*/tests/**/*.test.ts",

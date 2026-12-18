@@ -18,7 +18,7 @@ const storeService = process.env.STORE_SERVICE_URL && process.env.STORE_SERVICE_
   : undefined;
 const categoryAi = createPlatformDraftAi();
 
-const service = createPublishingService({
+const service = await createPublishingService({
   dataDir: resolve(
     process.env.PUBLISHING_DATA_DIR ?? "../../data/publishing-service",
   ),
@@ -31,6 +31,14 @@ const service = createPublishingService({
         collectionService: {
           baseUrl: process.env.COLLECTION_SERVICE_URL,
           token: process.env.COLLECTION_SERVICE_TOKEN,
+        },
+      }
+    : {}),
+  ...(process.env.SELECTION_SERVICE_URL && process.env.SELECTION_SERVICE_TOKEN
+    ? {
+        selectionService: {
+          baseUrl: process.env.SELECTION_SERVICE_URL,
+          token: process.env.SELECTION_SERVICE_TOKEN,
         },
       }
     : {}),

@@ -1,6 +1,10 @@
 export function statusLabel(status: string) {
   const labels: Record<string, string> = {
-    connected: "已连接", needs_login: "需要登录", ready: "可以发布", needs_input: "需要补充",
+    connected: "已连接", needs_login: "需要登录", not_connected: "未连接",
+    waiting_login: "等待店铺登录", identity_mismatch: "店铺身份不匹配",
+    needs_attention: "需要处理", proxy_unavailable: "代理不可用",
+    connection_recovery_expired: "登录等待超时",
+    ready: "可以发布", needs_input: "需要补充",
     awaiting_manual_submit: "等待人工提交",
     platform_processing: "平台处理中", result_unknown: "结果未知", rejected: "审核拒绝",
     published: "已发布", queued: "等待处理", filling: "正在填表",
@@ -33,12 +37,6 @@ export function publicationTaskStatusLabel(task: {
   return known === task.status.replaceAll("_", " ") ? `${known}（未知状态）` : known;
 }
 
-export const publicationTaskGroupLabels: Record<string, string> = {
-  running: "正在进行",
-  queued: "排队中",
-  paused: "已暂停",
-};
-
 /** 发布步骤的中文名。界面是唯一定义这些文案的地方，服务端只返回稳定步骤标识。 */
 export const publicationStepLabels: Record<string, string> = {
   editor_binding: "浏览器绑定",
@@ -50,7 +48,7 @@ export const publicationStepLabels: Record<string, string> = {
   sku_verification: "校验 SKU",
   manual_review: "人工复核",
   automatic_submission: "自动提交",
-  status_sync: "状态同步",
+  status_sync: "查询商品审核结果",
   browser_form: "填写发布表单",
 };
 
@@ -76,15 +74,17 @@ export function publicationEligibilityLabel(code: string) {
  * 记录列表靠它提供扫读落点，未知结果退回中性色。
  */
 export function publicationResultTone(result: string) {
-  if (result === "published") return "bg-[#c24b61] text-white";
-  if (result === "rejected" || result === "failed") return "bg-[#fbe0d5] text-[#7b283a]";
-  if (result === "result_unknown") return "bg-[#f7e8cd] text-[#6b4a12]";
-  if (result === "platform_processing") return "bg-[#efd6d5] text-[#7b283a]";
-  return "bg-[#ece4e4] text-[#5d3a5a]";
+  if (result === "published") return "bg-emerald-50 text-emerald-800";
+  if (result === "rejected" || result === "failed") return "bg-red-50 text-red-800";
+  if (result === "result_unknown" || result === "platform_processing") return "bg-orange-50 text-orange-900";
+  return "bg-neutral-100 text-neutral-700";
 }
 
 const publicationTaskEventLabels: Record<string, string> = {
+  first_listing_enrolled: "登记首次上架计划",
   publication_confirmed: "确认发布",
+  publication_step_progress: "图片上传进度",
+  publication_status_sync_failed: "自动查询审核结果失败",
   publication_step_completed: "完成一个发布步骤",
   publication_step_deferred: "这一步在等待资源，稍后重试",
   publication_step_authorization_required: "需要确认上传授权",
@@ -117,7 +117,7 @@ const publicationFailureLabels: Record<string, string> = {
   draft_not_ready: "当前草稿还有待完善或待确认的内容，请完善草稿后重新检查。",
   not_found: "店铺不存在或已被删除，请刷新页面后重试。",
   platform_mismatch: "店铺平台与草稿平台不一致，无法发布。",
-  publication_already_active: "该店铺已有进行中的发布，请到发布调度台确认结果后再重试。",
+  publication_already_active: "该店铺已有进行中的发布，请到发布管理确认结果后再重试。",
   store_connection_required: "店铺登录态已失效，请到店铺管理重新连接。",
   store_proxy_unavailable: "店铺代理不可用，请检查设备绑定后重试。",
   invalid_connection_status: "店铺连接状态异常，请到店铺管理重新连接。",
@@ -134,6 +134,11 @@ const publicationFailureLabels: Record<string, string> = {
   unsupported_publication_scope: "该店铺的类目不在紫鸟自动发布范围内。",
   platform_rules_not_cached: "这个类目的字段方案还没有本地缓存，请先读取一次平台字段。",
   store_rules_unavailable: "暂时读不到该店铺的最新平台规则，请稍后重试。",
+  preflight_required: "请先对该草稿和店铺完成预检，再确认发布。",
+  publication_rejected_requires_revision: "这个修订已被平台审核拒绝，请先修改草稿形成新修订，再重新发布。",
+  draft_revision_changed: "草稿在预检后被修改，请刷新后重新预检。",
+  media_classification_pending: "商品图片颜色分类还在进行，请稍后重试。",
+  store_service_unavailable: "店铺服务暂不可用，请稍后重试。",
 };
 
 /** 未覆盖的错误码退回服务原文，避免把没见过的失败原因隐藏掉。 */
@@ -212,8 +217,11 @@ const publicationAttemptReasonLabels: Record<string, string> = {
   store_connection_recovery_cancelled: "这家店铺的登录恢复已被取消，如需继续请重新发起登录。",
   connection_check_timeout: "店铺登录检查超时，任务保持等待并会自动重试。",
   connection_check_failed: "店铺登录检查暂时失败，任务保持等待并会自动重试。",
+  connection_recovery_expired: "店铺登录等待已超时，请重新点击「连接 / 登录」。",
   browser_binding_required: "该店铺还没有绑定紫鸟店铺，请先在店铺管理完成绑定。",
   browser_binding_replaced: "店铺换绑后旧的登录恢复已停止，请重新发起登录。",
+  browser_provider_switched: "浏览器提供方已切换，旧的登录等待已停止，请重新连接验证。",
+  recovery_cancelled: "已取消本次店铺登录等待。",
   "The SHEIN store session needs login.": "SHEIN 店铺登录已失效，请重新登录。",
   "Reconnect this store first.": "店铺登录态已失效，请重新登录。",
   "The open SHEIN session belongs to a different store.":
@@ -253,6 +261,109 @@ export function storeConnectionProblemLabel(problem: { code?: string; detail?: s
   const mapped = problem.code ? storeConnectionProblemLabels[problem.code] : undefined;
   if (mapped) return mapped;
   return publicationAttemptReasonLabel(problem.detail) || "发布服务未能完成操作。";
+}
+
+const storeManagementProblemLabels: Record<string, string> = {
+  platform_store_id_required: "请填写 SHEIN 店铺唯一 ID。",
+  platform_store_id_exists: "该 SHEIN 店铺唯一 ID 已存在，无需重复添加。",
+  invalid_store_platform: "目前仅支持添加 SHEIN 店铺。",
+  invalid_target_platform: "目前仅支持添加 SHEIN 店铺。",
+  invalid_store_proxy: "固定美国住宅代理格式不正确，请填写如 http://127.0.0.1:7903 的代理地址。",
+  store_proxy_already_bound: "该住宅代理已被其他店铺占用，每家店铺必须使用独立代理端口。",
+  store_proxy_unavailable: "店铺代理暂时不可用，请检查代理服务或紫鸟设备绑定后重试。",
+  browser_binding_required: "该店铺还没有绑定紫鸟店铺，请先选择紫鸟店铺并点击「绑定」。",
+  browser_store_already_bound: "该紫鸟店铺已绑定到另一家目标店铺，请选择对应的紫鸟店铺。",
+  browser_store_not_found: "在紫鸟客户端中找不到所选店铺，请刷新页面后重新选择。",
+  browser_provider_unavailable: "当前店铺浏览器提供方不可用，请确认客户端已启动或前往应用设置检查。",
+  browser_provider_busy: "店铺浏览器正在执行其他任务或切换提供方，请稍后重试。",
+  store_has_publishing_history: "该店铺已有发布历史记录，请先到「发布管理」解除对应发布限制后再删除店铺。",
+  store_service_unavailable: "店铺服务暂不可用，请确认 store-service 已启动后重试。",
+  store_service_rejected: "店铺服务未能接受该请求，请检查店铺参数后重试。",
+  store_recovery_rejected: "无法启动店铺登录检查，请确认紫鸟绑定或住宅代理配置无误后重试。",
+  invalid_store_defaults: "请至少填写一项有效的店铺发布默认值。",
+  not_found: "店铺不存在或已被删除，请刷新页面后重试。",
+};
+
+const storesPageConnectionLabels: Record<string, string> = {
+  store_connection_recovery_started:
+    "已打开店铺窗口并开始等待登录：请在打开的浏览器窗口完成登录，验证成功后状态会自动更新。",
+  store_connection_needs_login:
+    "正在等待这家店铺的 SHEIN 登录：请在店铺窗口完成登录，验证成功后状态会自动更新。",
+  store_identity_mismatch:
+    "当前窗口登录的是另一家 SHEIN 店铺：请切换到本店对应的账号或紫鸟窗口，系统会自动继续验证。",
+  store_proxy_unavailable:
+    "店铺代理暂时不可用，请检查代理或设备绑定；恢复流程会继续自动检查。",
+  browser_binding_required: "该店铺还没有绑定紫鸟店铺，请先选择紫鸟店铺并点击「绑定」。",
+};
+
+/** 店铺管理页的所有表单动作（创建、连接、代理、绑定、默认值、删除）共用的中文错误映射。 */
+export function storeManagementProblemLabel(
+  problem: { code?: string; detail?: string },
+  options: { fromStoresPage?: boolean } = {},
+) {
+  if (options.fromStoresPage && problem.code && storesPageConnectionLabels[problem.code]) {
+    return storesPageConnectionLabels[problem.code]!;
+  }
+  if (problem.code && storeManagementProblemLabels[problem.code]) {
+    return storeManagementProblemLabels[problem.code]!;
+  }
+  return storeConnectionProblemLabel(problem);
+}
+
+const storeManagementRecoveryDetailLabels: Record<string, string> = {
+  store_connection_needs_login: "已打开专属浏览器窗口，正在等待完成 SHEIN 卖家登录；验证成功后本页会自动更新。",
+  store_connection_recovery_started: "已打开专属浏览器窗口，正在等待完成 SHEIN 卖家登录；验证成功后本页会自动更新。",
+  store_identity_mismatch: "当前窗口登录的是另一家 SHEIN 店铺，请切换到本店对应账号，系统会自动继续验证。",
+  store_proxy_unavailable: "店铺代理暂时不可达，请检查固定住宅代理或紫鸟设备绑定。",
+  connection_check_timeout: "上次店铺登录检查超时，后台正在自动重试；若窗口已关闭可点击「重新打开登录窗口」。",
+  connection_check_failed: "上次店铺登录检查未成功，后台正在自动重试；若窗口已关闭可点击「重新打开登录窗口」。",
+  connection_recovery_expired: "店铺登录等待已超过 5 分钟自动停止，如需登录请重新点击「连接 / 登录」。",
+  browser_binding_required: "该店铺尚未绑定紫鸟店铺，请先完成下方紫鸟店铺绑定后再发起连接。",
+  browser_binding_replaced: "紫鸟店铺绑定已变更，旧的登录等待已停止，请重新点击「连接 / 登录」验证新窗口。",
+  browser_provider_switched: "店铺浏览器提供方已切换，请点击「连接 / 登录」在当前提供方中验证登录态。",
+};
+
+/** 店铺卡片上的恢复状态提示文案：不借用发布任务语境，也绝不退回未翻译的英文状态名。 */
+export function storeRecoveryBannerLabel(recovery?: {
+  status: string;
+  detailCode?: string | null;
+  endedAt?: string | null;
+} | null): string {
+  if (!recovery || recovery.status === "connected" || recovery.status === "cancelled") return "";
+  if (recovery.detailCode && storeManagementRecoveryDetailLabels[recovery.detailCode]) {
+    return storeManagementRecoveryDetailLabels[recovery.detailCode]!;
+  }
+  if (recovery.detailCode) {
+    return publicationAttemptReasonLabel(recovery.detailCode);
+  }
+  if (recovery.status === "waiting_login") {
+    return "已打开专属浏览器窗口，正在等待完成 SHEIN 卖家登录；验证成功后本页会自动更新。";
+  }
+  if (recovery.status === "identity_mismatch") {
+    return storeManagementRecoveryDetailLabels.store_identity_mismatch!;
+  }
+  if (recovery.status === "proxy_unavailable") {
+    return storeManagementRecoveryDetailLabels.store_proxy_unavailable!;
+  }
+  return statusLabel(recovery.status);
+}
+
+export function storeConnectionStatusTone(
+  connectionStatus: string,
+  recovery?: { status: string; endedAt?: string | null } | null,
+): "success" | "warning" | "danger" | "info" | "neutral" {
+  const activeRecovery = recovery && !recovery.endedAt ? recovery : undefined;
+  if (activeRecovery) {
+    if (activeRecovery.status === "identity_mismatch" || activeRecovery.status === "proxy_unavailable") {
+      return "danger";
+    }
+    if (activeRecovery.status === "needs_attention") return "warning";
+    if (activeRecovery.status === "waiting_login") return "info";
+  }
+  if (connectionStatus === "connected") return "success";
+  if (connectionStatus === "needs_login") return "warning";
+  if (connectionStatus === "not_connected") return "neutral";
+  return "info";
 }
 
 // 排队中的尝试不是卡住，只是还没轮到店铺通道或正在等机器级资源。

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 启动本机系统：PostgreSQL 容器 + Web、五个 API 和三个 worker。
+# 启动本机系统：PostgreSQL 容器 + Web、七个 API 和三个 worker。
 set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,7 +9,7 @@ run_dir="$repo_dir/.run"
 pid_file="$run_dir/dev.pid"
 log_file="$run_dir/dev.log"
 web_port="${WEB_PORT:-3000}"
-service_ports=(4101 4102 4103 4104 4105)
+service_ports=(4101 4102 4103 4104 4105 4106 4107)
 wait_seconds="${START_WAIT_SECONDS:-90}"
 
 info() { printf '%s\n' "$*"; }
@@ -121,6 +121,8 @@ info "  发布       http://127.0.0.1:4102"
 info "  选品       http://127.0.0.1:4103"
 info "  店铺       http://127.0.0.1:4104"
 info "  结算       http://127.0.0.1:4105"
+info "  维护       http://127.0.0.1:4106"
+info "  采购物流   http://127.0.0.1:4107"
 info "  PostgreSQL 127.0.0.1:${POSTGRES_PORT:-5432}"
 info "  日志       $log_file"
 info "  停止       ./stop.sh"

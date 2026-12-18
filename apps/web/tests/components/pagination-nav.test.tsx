@@ -40,7 +40,8 @@ describe("pagination nav", () => {
         sizeSelectId="selection-page-size"
       />,
     );
-    expect(first).toContain('class="inline-flex min-h-9 items-center rounded-md border border-stone-200 px-3 text-sm text-stone-400">上一页</span>');
+    expect(first).toContain('<span aria-disabled="true"');
+    expect(first).toContain('>上一页</span>');
     expect(first).toContain('>下一页</a>');
 
     const last = renderToStaticMarkup(
@@ -55,6 +56,7 @@ describe("pagination nav", () => {
       />,
     );
     expect(last).toContain('>上一页</a>');
-    expect(last).toContain('class="inline-flex min-h-9 items-center rounded-md border border-stone-200 px-3 text-sm text-stone-400">下一页</span>');
+    expect(last).toContain('<span aria-disabled="true"');
+    expect(last).toContain('>下一页</span>');
   });
 });

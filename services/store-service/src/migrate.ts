@@ -1,7 +1,11 @@
 import { resolve } from "node:path";
-import { migrateLocalService } from "@commerce/service-runtime";
+import { migrateAsyncLocalService } from "@commerce/service-runtime";
 import { storeServiceDefinition } from "./definition.js";
+import { migrateStoreRecoveries } from "./store-recovery.js";
 import { migrateStores } from "./stores.js";
 
 const dataDir = resolve(process.env.STORE_DATA_DIR ?? "../../data/store-service");
-migrateLocalService(storeServiceDefinition, { dataDir }, { migrateDatabase: migrateStores });
+await migrateAsyncLocalService(storeServiceDefinition, { dataDir }, async (database) => {
+  await migrateStores(database);
+  await migrateStoreRecoveries(database);
+});

@@ -32,7 +32,7 @@ export async function runHttpServiceProcess(
     await new Promise<void>((resolve, reject) => {
       service.server.close((error) => (error ? reject(error) : resolve()));
     });
-    service.close();
+    await service.close();
   });
 }
 
@@ -63,12 +63,17 @@ async function waitForShutdown(
   close: () => void | Promise<void>,
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
+    // Keep the event loop alive while awaiting SIGINT/SIGTERM even if worker timers use unref().
+    const keepAlive = setInterval(() => undefined, 60_000);
     let closing = false;
     const shutdown = () => {
       if (closing) {
         return;
       }
       closing = true;
+      clearInterval(keepAlive);
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
       Promise.resolve(close()).then(resolve, reject);
     };
 

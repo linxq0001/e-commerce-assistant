@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import {
   finalizeTaskStop,
   listPendingProducts,
@@ -22,47 +22,47 @@ import type {
 const cn46BackfillPrice = "99";
 
 export async function runCn46BackfillTask(input: {
-  database: DatabaseSync;
+  database: AsyncServiceDatabase;
   taskId: string;
   gateway: StoreMaintenanceGateway;
   now: () => Date;
 }): Promise<void> {
   const { database, taskId, gateway, now } = input;
-  if (taskStatus(database, taskId) === "stop_requested") {
-    finalizeTaskStop(database, taskId, now());
+  if ((await taskStatus(database, taskId)) === "stop_requested") {
+    await finalizeTaskStop(database, taskId, now());
     return;
   }
-  setTaskStatus(database, taskId, "running", now());
+  await setTaskStatus(database, taskId, "running", now());
   try {
-    for (const store of listTaskStores(database, taskId)) {
-      if (stopIfRequested(database, taskId, now)) return;
+    for (const store of await listTaskStores(database, taskId)) {
+      if (await stopIfRequested(database, taskId, now)) return;
       if (store.status === "completed") continue;
       try {
         const list = await gateway.listOnlineProducts(store.storeId);
-        if (stopIfRequested(database, taskId, now)) return;
+        if (await stopIfRequested(database, taskId, now)) return;
         const unique = new Map(list.items.map((product) => [product.spu, product]));
         if (list.expectedCount !== unique.size) {
-          setStoreStatus(
+          await setStoreStatus(
             database, taskId, store.storeId, "failed",
             `平台显示 ${list.expectedCount} 件，实际只读取到 ${unique.size} 件。`,
           );
           continue;
         }
-        recordStoreScan(database, taskId, store.storeId, { ...list, items: [...unique.values()] }, now());
-        for (const product of listPendingProducts(database, taskId, store.storeId)) {
+        await recordStoreScan(database, taskId, store.storeId, { ...list, items: [...unique.values()] }, now());
+        for (const product of await listPendingProducts(database, taskId, store.storeId)) {
           const halt = await processProduct({ database, taskId, storeId: store.storeId, product, gateway, now });
-          if (stopIfRequested(database, taskId, now)) return;
+          if (await stopIfRequested(database, taskId, now)) return;
           if (halt) {
             const reason = `商品 ${product.itemCode} 页面操作失败，任务已停止，未继续处理下一件商品。`;
-            for (const pending of listPendingProducts(database, taskId, store.storeId)) {
-              setProductStatus(database, pending, "stopped", now(), {
+            for (const pending of await listPendingProducts(database, taskId, store.storeId)) {
+              await setProductStatus(database, pending, "stopped", now(), {
                 reasonCode: "task_halted_after_product_failure",
                 reason,
               });
             }
-            for (const taskStore of listTaskStores(database, taskId)) {
+            for (const taskStore of await listTaskStores(database, taskId)) {
               if (["completed", "failed", "stopped"].includes(taskStore.status)) continue;
-              setStoreStatus(
+              await setStoreStatus(
                 database,
                 taskId,
                 taskStore.storeId,
@@ -70,34 +70,34 @@ export async function runCn46BackfillTask(input: {
                 reason,
               );
             }
-            setTaskStatus(database, taskId, "failed", now());
+            await setTaskStatus(database, taskId, "failed", now());
             return;
           }
         }
-        setStoreStatus(database, taskId, store.storeId, "completed");
+        await setStoreStatus(database, taskId, store.storeId, "completed");
       } catch (error) {
-        if (stopIfRequested(database, taskId, now)) return;
+        if (await stopIfRequested(database, taskId, now)) return;
         if (error instanceof MaintenanceRequestError && error.retryable) {
-          setStoreStatus(database, taskId, store.storeId, "waiting_connection", error.message);
-          setTaskStatus(database, taskId, "waiting_connection", now());
+          await setStoreStatus(database, taskId, store.storeId, "waiting_connection", error.message);
+          await setTaskStatus(database, taskId, "waiting_connection", now());
           return;
         }
-        setStoreStatus(
+        await setStoreStatus(
           database, taskId, store.storeId, "failed",
           error instanceof Error ? error.message : "店铺页面操作失败。",
         );
       }
     }
-    setTaskStatus(database, taskId, "completed", now());
+    await setTaskStatus(database, taskId, "completed", now());
   } catch (error) {
-    if (stopIfRequested(database, taskId, now)) return;
-    setTaskStatus(database, taskId, "failed", now());
+    if (await stopIfRequested(database, taskId, now)) return;
+    await setTaskStatus(database, taskId, "failed", now());
     throw error;
   }
 }
 
 async function processProduct(input: {
-  database: DatabaseSync;
+  database: AsyncServiceDatabase;
   taskId: string;
   storeId: string;
   product: { taskId: string; storeId: string; spu: string; itemCode: string };
@@ -105,13 +105,13 @@ async function processProduct(input: {
   now: () => Date;
 }): Promise<boolean> {
   const { database, storeId, product, gateway, now } = input;
-  setProductStatus(database, product, "running", now());
+  await setProductStatus(database, product, "running", now());
   try {
     const initial = await gateway.readOnlineProduct(storeId, product);
-    if (stopProductIfRequested(database, product, now)) return false;
+    if (await stopProductIfRequested(database, product, now)) return false;
     const initialPlan = planFrom(initial, product);
     if (!initialPlan.ok) {
-      setProductStatus(database, product, initialPlan.status, now(), {
+      await setProductStatus(database, product, initialPlan.status, now(), {
         reasonCode: initialPlan.reasonCode,
         reason: initialPlan.reason,
         source: initial,
@@ -120,10 +120,10 @@ async function processProduct(input: {
     }
 
     const current = await gateway.readOnlineProduct(storeId, product);
-    if (stopProductIfRequested(database, product, now)) return false;
+    if (await stopProductIfRequested(database, product, now)) return false;
     const currentPlan = planFrom(current, product);
     if (!currentPlan.ok) {
-      setProductStatus(database, product, currentPlan.status, now(), {
+      await setProductStatus(database, product, currentPlan.status, now(), {
         reasonCode: currentPlan.reasonCode,
         reason: currentPlan.reason,
         source: current,
@@ -131,7 +131,7 @@ async function processProduct(input: {
       return false;
     }
     if (JSON.stringify(initialPlan.plan) !== JSON.stringify(currentPlan.plan)) {
-      setProductStatus(database, product, "failed", now(), {
+      await setProductStatus(database, product, "failed", now(), {
         reasonCode: "source_changed_before_submit",
         reason: "提交前 CN32 数据发生变化，请重新核对。",
         source: current,
@@ -144,7 +144,7 @@ async function processProduct(input: {
       target: currentPlan.plan,
       submitted: true,
     };
-    setProductStatus(database, product, "result_unknown", now(), {
+    await setProductStatus(database, product, "result_unknown", now(), {
       ...submissionDetail,
       reasonCode: "submission_result_unknown",
       reason: "提交请求已经开始，正在等待平台明确结果。",
@@ -172,9 +172,9 @@ async function processProduct(input: {
       ...submissionDetail,
     };
     if (result.state === "succeeded") {
-      setProductStatus(database, product, "succeeded", now(), detail);
+      await setProductStatus(database, product, "succeeded", now(), detail);
     } else if (result.state === "reviewing") {
-      setProductStatus(database, product, "reviewing", now(), detail);
+      await setProductStatus(database, product, "reviewing", now(), detail);
     } else if (result.state === "result_unknown") {
       await recordUnknownSubmission({
         database,
@@ -188,7 +188,7 @@ async function processProduct(input: {
         verification: result.verification,
       });
     } else {
-      setProductStatus(database, product, "failed", now(), {
+      await setProductStatus(database, product, "failed", now(), {
         ...detail, reasonCode: "platform_submission_failed",
       });
       return true;
@@ -196,7 +196,7 @@ async function processProduct(input: {
     return false;
   } catch (error) {
     if (error instanceof MaintenanceRequestError && error.retryable) throw error;
-    setProductStatus(database, product, "failed", now(), {
+    await setProductStatus(database, product, "failed", now(), {
       reasonCode: "browser_action_failed",
       reason: error instanceof Error ? error.message : "店铺页面操作失败。",
     });
@@ -204,27 +204,31 @@ async function processProduct(input: {
   }
 }
 
-function stopProductIfRequested(
-  database: DatabaseSync,
+async function stopProductIfRequested(
+  database: AsyncServiceDatabase,
   product: { taskId: string; storeId: string; spu: string },
   now: () => Date,
-): boolean {
-  if (taskStatus(database, product.taskId) !== "stop_requested") return false;
-  setProductStatus(database, product, "stopped", now(), {
+): Promise<boolean> {
+  if ((await taskStatus(database, product.taskId)) !== "stop_requested") return false;
+  await setProductStatus(database, product, "stopped", now(), {
     reasonCode: "task_stopped",
     reason: "任务已由用户停止，商品尚未提交。",
   });
   return true;
 }
 
-function stopIfRequested(database: DatabaseSync, taskId: string, now: () => Date): boolean {
-  if (taskStatus(database, taskId) !== "stop_requested") return false;
-  finalizeTaskStop(database, taskId, now());
+async function stopIfRequested(
+  database: AsyncServiceDatabase,
+  taskId: string,
+  now: () => Date,
+): Promise<boolean> {
+  if ((await taskStatus(database, taskId)) !== "stop_requested") return false;
+  await finalizeTaskStop(database, taskId, now());
   return true;
 }
 
 async function recordUnknownSubmission(input: {
-  database: DatabaseSync;
+  database: AsyncServiceDatabase;
   storeId: string;
   product: { taskId: string; storeId: string; spu: string; itemCode: string };
   gateway: StoreMaintenanceGateway;
@@ -242,7 +246,7 @@ async function recordUnknownSubmission(input: {
     // 提交结果已不确定；只读复核失败时保留未知状态，绝不再次提交。
   }
   if (source.productStatus === "reviewing") {
-    setProductStatus(database, product, "reviewing", now(), {
+    await setProductStatus(database, product, "reviewing", now(), {
       reasonCode: "platform_reviewing_after_submission",
       reason: "只读复核确认平台正在审核该商品。",
       source,
@@ -252,7 +256,7 @@ async function recordUnknownSubmission(input: {
     return;
   }
   const cn46Observed = source.sizes.includes("CN46");
-  setProductStatus(database, product, "result_unknown", now(), {
+  await setProductStatus(database, product, "result_unknown", now(), {
     reasonCode: "submission_result_unknown",
     reason: cn46Observed
       ? `${input.reason}；只读复核已看到 CN46，但尚未核对全部字段。`

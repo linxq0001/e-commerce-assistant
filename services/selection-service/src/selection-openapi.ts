@@ -71,6 +71,9 @@ export function extendSelectionOpenApi(document: Record<string, unknown>): void 
     parameter("limit", "query", { type: "integer", minimum: 1, maximum: 200 }),
     parameter("offset", "query", { type: "integer", minimum: 0, maximum: 1_000_000 }),
     parameter("productCode", "query", { type: "string", minLength: 1 }),
+    parameter("exactProductCode", "query", { type: "string", minLength: 1 }),
+    parameter("decision", "query", { type: "string", minLength: 1 }),
+    parameter("publishingDraftId", "query", { type: "string", minLength: 1 }),
     parameter("category", "query", { enum: ["women_apparel", "women_shoes"] }),
     parameter("recommended", "query", { type: "string", enum: ["true", "false"] }),
     parameter("createdDate", "query", { type: "string", format: "date" }),
@@ -90,7 +93,7 @@ export function extendSelectionOpenApi(document: Record<string, unknown>): void 
     parameters: [parameter("selectionId", "path", { type: "string" }, true)],
     requestBody: jsonBody({
       type: "object",
-      required: ["supplierPriceCny", "weightKg", "suggestedSalePriceUsd", "marketingDiscountRate"],
+      required: ["supplierPriceCny", "weightKg"],
       properties: {
         supplierPriceCny: { type: "number", exclusiveMinimum: 0 },
         shippingCostCny: { type: "number", minimum: 0 },
@@ -99,6 +102,33 @@ export function extendSelectionOpenApi(document: Record<string, unknown>): void 
         suggestedSalePriceUsd: { type: "number", exclusiveMinimum: 0 },
         marketingDiscountRate: { type: "number", exclusiveMinimum: 0, maximum: 1 },
         forwarderId: { type: ["string", "null"], description: "Explicit forwarder for this record; null follows the primary forwarder." },
+      },
+    }),
+  }));
+  const pricingPlanParameters = [
+    parameter("selectionId", "path", { type: "string" }, true),
+    parameter("forwarderId", "path", { type: "string" }, true),
+  ];
+  setOperation(paths, "listProductSelectionPricingPlans", operation("listProductSelectionPricingPlans", {
+    "200": { description: "Pricing plans for the selected product and forwarder." },
+    "404": { description: "Product selection not found." },
+  }, { parameters: pricingPlanParameters }));
+  setOperation(paths, "changeProductSelectionPricingPlans", operation("changeProductSelectionPricingPlans", {
+    "200": { description: "Updated pricing plans and product selection." },
+    "400": { description: "Invalid plan data." },
+    "404": { description: "Product selection or pricing plan not found." },
+    "409": { description: "The forwarder is unconfigured, the name is already used, or the plan is current." },
+  }, {
+    parameters: pricingPlanParameters,
+    requestBody: jsonBody({
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: { enum: ["create", "update", "delete", "activate"] },
+        planId: { type: "string" },
+        name: { type: "string", minLength: 1 },
+        quoteUsd: { type: "number", exclusiveMinimum: 0 },
+        discountRate: { type: "number", exclusiveMinimum: 0, maximum: 1 },
       },
     }),
   }));
@@ -163,6 +193,86 @@ export function extendSelectionOpenApi(document: Record<string, unknown>): void 
       required: ["forwarderId"],
       properties: { forwarderId: { type: "string", minLength: 1 } },
     }),
+  }));
+  setOperation(paths, "getAutoSelectionKeywords", operation("getAutoSelectionKeywords", {
+    "200": { description: "Latest market keyword snapshot and local CSV keywords returned." },
+  }));
+  setOperation(paths, "refreshAutoSelectionKeywords", operation("refreshAutoSelectionKeywords", {
+    "200": { description: "Market analysis keywords refreshed from store." },
+    "409": { description: "Store service unavailable or login required." },
+  }, {
+    requestBody: jsonBody({
+      type: "object",
+      required: ["storeId"],
+      properties: {
+        storeId: { type: "string" },
+        category: { enum: ["women_shoes", "women_apparel"] },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+      },
+    }),
+  }));
+  setOperation(paths, "createAutoSelectionRun", operation("createAutoSelectionRun", {
+    "201": { description: "Auto selection run queued." },
+  }, {
+    requestBody: jsonBody({
+      type: "object",
+      required: ["keywords"],
+      properties: { keywords: { type: "array" } },
+    }),
+  }));
+  setOperation(paths, "createTrendingProductsRun", operation("createTrendingProductsRun", {
+    "201": { description: "Seeded auto selection run created from SHEIN seller center trending products." },
+    "409": { description: "Store service unavailable or login required." },
+  }, {
+    requestBody: jsonBody({
+      type: "object",
+      required: ["storeId"],
+      properties: { storeId: { type: "string" } },
+    }),
+  }));
+  setOperation(paths, "importCompetitorsRun", operation("importCompetitorsRun", {
+    "201": { description: "Seeded auto selection run created from imported competitor CSV or list." },
+  }, {
+    requestBody: jsonBody({
+      type: "object",
+      properties: {
+        csvText: { type: "string" },
+        competitors: { type: "array" },
+      },
+    }),
+  }));
+  setOperation(paths, "listAutoSelectionRuns", operation("listAutoSelectionRuns", {
+    "200": { description: "Auto selection runs returned." },
+  }));
+  setOperation(paths, "getAutoSelectionRun", operation("getAutoSelectionRun", {
+    "200": { description: "Auto selection run returned." },
+    "404": { description: "Auto selection run not found." },
+  }, { parameters: [parameter("runId", "path", { type: "string" }, true)] }));
+  setOperation(paths, "resumeAutoSelectionRun", operation("resumeAutoSelectionRun", {
+    "200": { description: "Auto selection run resumed." },
+    "409": { description: "Run state cannot be resumed." },
+  }, { parameters: [parameter("runId", "path", { type: "string" }, true)] }));
+  setOperation(paths, "cancelAutoSelectionRun", operation("cancelAutoSelectionRun", {
+    "200": { description: "Auto selection run cancelled." },
+  }, { parameters: [parameter("runId", "path", { type: "string" }, true)] }));
+  setOperation(paths, "listAutoSelectionCandidates", operation("listAutoSelectionCandidates", {
+    "200": { description: "Auto selection candidates returned." },
+  }));
+  setOperation(paths, "updateAutoSelectionCandidate", operation("updateAutoSelectionCandidate", {
+    "200": { description: "Auto selection candidate updated and recalculated." },
+  }, {
+    parameters: [parameter("candidateId", "path", { type: "string" }, true)],
+    requestBody: jsonBody({ type: "object" }),
+  }));
+  setOperation(paths, "promoteAutoSelectionCandidate", operation("promoteAutoSelectionCandidate", {
+    "201": { description: "Candidate promoted to product selection and queued for collection." },
+  }, {
+    parameters: [parameter("candidateId", "path", { type: "string" }, true)],
+  }));
+  setOperation(paths, "rejectAutoSelectionCandidate", operation("rejectAutoSelectionCandidate", {
+    "200": { description: "Candidate rejected and placed in 30-day cooldown." },
+  }, {
+    parameters: [parameter("candidateId", "path", { type: "string" }, true)],
   }));
 }
 

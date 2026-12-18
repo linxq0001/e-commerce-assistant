@@ -1,4 +1,4 @@
-import { selectionRedirect } from "../route";
+import { selectionRedirect } from "@/lib/selection-route-response";
 import { selectionServiceFetch } from "@/lib/selection-service-client";
 
 export const runtime = "nodejs";

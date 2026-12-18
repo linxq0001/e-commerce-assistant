@@ -1,0 +1,31 @@
+import sharp from "sharp";
+import { StoreRequestError } from "./stores.js";
+
+export async function prepareUploadImage(input: Buffer, type: number) {
+  const invalid = (reason: string) => new StoreRequestError("invalid_request", reason, 422);
+  const image = sharp(input, { limitInputPixels: 32_000_000, failOn: "warning" });
+  const metadata = await image.metadata().catch(() => undefined);
+  if (!metadata || (metadata.pages ?? 1) > 1 || !["jpeg", "png", "webp"].includes(metadata.format)) {
+    throw invalid("无法读取静态图片，请换用 JPG 或 PNG。");
+  }
+  const { width, height } = metadata.autoOrient;
+  const limit = 3 * 1024 * 1024;
+  const portrait = (type === 1 || type === 2) && width === 1340 && height === 1785;
+  const square = Math.max(900, width, height);
+  if (type === 6 && (width !== 80 || height !== 80)) throw invalid("色块图必须是 80×80 像素。");
+  if (type !== 6 && square > 2200) throw invalid("图片超过 2200 像素，请替换。");
+  const pad = type !== 6 && !portrait && (width !== square || height !== square);
+  if (!pad && input.length <= limit && metadata.format !== "webp" && (metadata.orientation ?? 1) === 1) {
+    await image.stats().catch(() => { throw invalid("图片已损坏，请替换。"); });
+    return { data: input, extension: metadata.format === "jpeg" ? "jpg" : "png" };
+  }
+  image.autoOrient();
+  if (pad) {
+    const left = Math.floor((square - width) / 2);
+    const top = Math.floor((square - height) / 2);
+    image.extend({ top, left, right: square - width - left, bottom: square - height - top, background: "white" });
+  }
+  const data = await image.png({ compressionLevel: 9 }).toBuffer().catch(() => { throw invalid("图片解码失败，请替换。"); });
+  if (data.length > limit) throw invalid("无损处理后仍超过 3 MB，请替换图片。");
+  return { data, extension: "png" };
+}

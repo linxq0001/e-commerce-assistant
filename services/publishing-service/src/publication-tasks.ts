@@ -1,4 +1,5 @@
-import type { DatabaseSync } from "node:sqlite";
+import { listingSchedule } from "./first-listing-schedule.js";
+import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import { publicationSteps, type PublicationStep } from "@commerce/publishing-contracts";
 import {
   executionStateExpression,
@@ -24,7 +25,17 @@ export interface PublicationTask {
   status: string;
   controlState: string;
   executionState: string | null;
-  group: "running" | "queued" | "paused";
+  group: "running" | "queued" | "paused" | "failed" | "completed";
+  mediaUpload?: { total: number; completed: number; current: string; resourceId?: string };
+  listingSchedule?: ReturnType<typeof listingSchedule>;
+  listingStage?: string;
+  listingQuoteCents?: number;
+  listingPlanQuoteCents?: number;
+  listingPendingAction?: string;
+  listingReason?: string;
+  canRetryUpload?: boolean;
+  openApi?: boolean;
+  openApiReview: boolean;
   currentStep: string | null;
   nextStep: string | null;
   platformReason: string | null;
@@ -39,66 +50,82 @@ export interface PublicationTask {
     hasScreenshot: boolean;
   } | null;
   steps: Array<{ step: string; status: "completed" | "current" | "upcoming"; completedAt: string | null }>;
-  events: Array<{ action: string; result: string; occurredAt: string; step: string | null; reason: string | null }>;
+  events: Array<{ quoteUsd?: string; status?: string; stage?: string; count?: number; action: string; result: string; occurredAt: string; step: string | null; reason: string | null }>;
 }
 
 export type PublicationTaskAction = "pause" | "resume" | "cancel";
 
-const taskColumns = `
-  a.attempt_id AS attemptId,
+function taskColumns(): string {
+  return `
+  a.attempt_id AS "attemptId",
   -- 运营人员看到的是商品池里的发布草稿；店铺快照只是发布时的内部副本。
-  COALESCE(placement.platform_product_id, a.draft_id) AS draftId,
-  a.revision_id AS revisionId,
-  a.store_id AS storeId, a.status,
-  COALESCE(a.control_state, 'active') AS controlState,
-  a.current_step AS currentStep, a.submission_mode AS submissionMode,
+  COALESCE(placement.platform_product_id, a.draft_id) AS "draftId",
+  a.revision_id AS "revisionId",
+  a.store_id AS "storeId", a.status, a.console_dismissed_at AS "archivedAt", a.product_code AS "code",
+  COALESCE(a.control_state, 'active') AS "controlState",
+  a.binding_external_store_id AS "bindingProvider", a.current_step AS "currentStep", a.submission_mode AS "submissionMode",
   ${executionStateExpression()},
-  a.platform_reason AS platformReason, a.created_at AS createdAt,
-  a.locked_at AS lockedAt, a.heartbeat_at AS heartbeatAt,
-  a.browser_challenge_id AS browserChallengeId,
-  a.browser_challenge_message AS browserChallengeMessage,
-  a.browser_challenge_screenshot AS browserChallengeScreenshot,
-  a.browser_challenge_expires_at AS browserChallengeExpiresAt,
-  s.name AS storeName, s.platform AS platform,
-  r.content_json AS contentJson`;
+  a.platform_reason AS "platformReason", a.created_at AS "createdAt",
+  a.locked_at AS "lockedAt", a.heartbeat_at AS "heartbeatAt",
+  a.browser_challenge_id AS "browserChallengeId",
+  a.browser_challenge_message AS "browserChallengeMessage",
+  a.browser_challenge_screenshot AS "browserChallengeScreenshot",
+  a.browser_challenge_expires_at AS "browserChallengeExpiresAt",
+  a.submitted_at AS "submittedAt", fl.stage AS "listingStage", fl.quote_cents AS "listingQuoteCents", fl.reason AS "listingReason",
+  fl.stage_entered_at AS "enteredAt", fl.checked_at AS "lastCheckedAt", fl.next_check_at AS "nextCheckAt",
+  fl.manual_required AS "manualRequired", fl.alerted_at AS "alertedAt", settings.enabled AS "listingEnabled",
+  fl.pending_action AS "listingPendingAction", fl.plan_json AS "listingPlan",
+  s.name AS "storeName", s.platform AS platform,
+  r.content_json AS "contentJson"`;
+}
 
 const taskJoins = `
   FROM publication_attempts a
+  LEFT JOIN first_listing_stores settings ON settings.store_id = a.store_id
+  LEFT JOIN first_listing_runs fl ON fl.attempt_id = a.attempt_id
   JOIN target_stores s ON s.store_id = a.store_id
   JOIN draft_revisions r ON r.revision_id = a.revision_id
   LEFT JOIN publishing_drafts snapshot ON snapshot.draft_id = a.draft_id
   LEFT JOIN placement_tasks placement ON placement.task_id = snapshot.task_id`;
 
-export function listPublicationTasks(
-  database: DatabaseSync,
-  filters: { limit?: number } = {},
-): PublicationTask[] {
+export async function listPublicationTasks(
+  database: AsyncServiceDatabase,
+  filters: { limit?: number; includePublished?: boolean } = {},
+): Promise<PublicationTask[]> {
+  const orderColumn = "ctid";
   const requestedLimit = filters.limit ?? 200;
   const limit = Number.isFinite(requestedLimit)
     ? Math.min(500, Math.max(1, requestedLimit))
     : 200;
-  const rows = database.prepare(`
-    SELECT ${taskColumns} ${taskJoins}
-    WHERE a.status NOT IN (${finishedPublicationResults.map(() => "?").join(", ")})
-    ORDER BY a.created_at, a.rowid LIMIT ?
-  `).all(...finishedPublicationResults, limit) as Array<Record<string, unknown>>;
+  const rows = await database.query<Record<string, unknown>>(`
+    SELECT ${taskColumns()} ${taskJoins}
+    WHERE a.history_removed_at IS NULL AND a.console_dismissed_at IS NULL AND a.status <> 'cancelled'
+      AND (a.status <> 'published' OR fl.stage IS NOT NULL OR $1 = 1)
+    ORDER BY CASE WHEN a.status IN ('failed','rejected') THEN 1
+      WHEN a.status = 'published' AND (fl.stage IS NULL OR fl.stage = 'listed') THEN 2 ELSE 0 END,
+      a.created_at DESC, a.${orderColumn} DESC LIMIT $2
+  `, [Number(!!filters.includePublished), limit]);
   return projectTasks(database, rows);
 }
 
-export function getPublicationTask(database: DatabaseSync, attemptId: string): PublicationTask {
-  const row = database.prepare(`
-    SELECT ${taskColumns} ${taskJoins}
-    WHERE a.attempt_id = ?
-  `).get(attemptId) as Record<string, unknown> | undefined;
+export async function getPublicationTask(
+  database: AsyncServiceDatabase,
+  attemptId: string,
+): Promise<PublicationTask> {
+  const row = await database.queryOne<Record<string, unknown>>(`
+    SELECT ${taskColumns()} ${taskJoins}
+    WHERE a.attempt_id = $1 AND a.history_removed_at IS NULL
+  `, [attemptId]);
   if (!row) throw new PublishingRequestError("not_found", "The publication task does not exist.", 404);
-  return projectTasks(database, [row])[0]!;
+  return (await projectTasks(database, [row]))[0]!;
 }
 
-function projectTasks(
-  database: DatabaseSync,
+async function projectTasks(
+  database: AsyncServiceDatabase,
   rows: Array<Record<string, unknown>>,
-): PublicationTask[] {
+): Promise<PublicationTask[]> {
   if (!rows.length) return [];
+  const orderColumn = "ctid";
   const attemptIds = rows.map((row) => String(row.attemptId));
   const evidence = new Map<string, Map<string, string>>();
   const events = new Map<string, PublicationTask["events"]>();
@@ -106,33 +133,64 @@ function projectTasks(
     evidence.set(attemptId, new Map());
     events.set(attemptId, []);
   }
-  const placeholders = attemptIds.map(() => "?").join(", ");
-  const stepRows = database.prepare(`
-    SELECT attempt_id AS attemptId, step, completed_at AS completedAt
+  const placeholders = attemptIds.map((_, index) => `$${index + 1}`).join(", ");
+  const uploads = new Map<string, NonNullable<PublicationTask["mediaUpload"]>>();
+  const stepRows = await database.query<{ attemptId: string; step: string; completedAt: string; status: string; evidence: string }>(`
+    SELECT attempt_id AS "attemptId", step, status, completed_at AS "completedAt",
+      CASE WHEN step = 'media_upload' THEN evidence_json ELSE '{}' END AS evidence
     FROM publication_step_evidence WHERE attempt_id IN (${placeholders})
     ORDER BY completed_at, step
-  `).all(...attemptIds) as unknown as Array<{ attemptId: string; step: string; completedAt: string }>;
-  for (const step of stepRows) evidence.get(step.attemptId)?.set(step.step, step.completedAt);
-  const eventRows = database.prepare(`
-    SELECT target_id AS attemptId, action, result, details_json AS detailsJson,
-      occurred_at AS occurredAt
-    FROM publishing_operations
-    WHERE target_type = 'publication_attempt' AND target_id IN (${placeholders})
-    ORDER BY occurred_at, rowid
-  `).all(...attemptIds) as unknown as Array<{
+  `, attemptIds);
+  for (const step of stepRows) {
+    if (step.status === "completed") evidence.get(step.attemptId)?.set(step.step, step.completedAt);
+    if (step.step === "media_upload") {
+      const upload = JSON.parse(step.evidence).mediaUpload;
+      if (upload) uploads.set(step.attemptId, {
+        total: upload.total, completed: upload.completed, current: upload.current, resourceId: upload.resourceId,
+      });
+    }
+  }
+  const eventRows = await database.query<{
     attemptId: string; action: string; result: string;
     detailsJson: string; occurredAt: string;
-  }>;
+  }>(`
+    SELECT target_id AS "attemptId", action, result, details_json AS "detailsJson",
+      occurred_at AS "occurredAt"
+    FROM publishing_operations
+    WHERE target_type = 'publication_attempt' AND target_id IN (${placeholders})
+    ORDER BY occurred_at, ${orderColumn}
+  `, attemptIds);
   for (const event of eventRows) {
-    events.get(event.attemptId)?.push({
+    const history = events.get(event.attemptId)!;
+    const previous = history.at(-1);
+    const status = stringDetail(event.detailsJson, "status");
+    const stage = stringDetail(event.detailsJson, "stage");
+    const quoteUsd = stringDetail(event.detailsJson, "quoteUsd");
+    if (["first_listing_checked", "publication_status_synced"].includes(event.action) && previous?.action === event.action
+      && (previous.stage ?? null) === stage && previous.reason === stringDetail(event.detailsJson, "reason")
+      && (previous.status ?? null) === status && previous.step === stringDetail(event.detailsJson, "step")) {
+      previous.count = (previous.count ?? 1) + 1;
+      previous.occurredAt = event.occurredAt;
+      continue;
+    }
+    history.push({
+      ...(status ? { status } : {}),
+      ...(stage ? { stage } : {}),
+      ...(quoteUsd ? { quoteUsd } : {}),
       action: event.action,
       result: event.result,
       occurredAt: event.occurredAt,
       step: stringDetail(event.detailsJson, "step"),
-      reason: stringDetail(event.detailsJson, "reason"),
+      reason: event.action === "publication_step_completed" && stringDetail(event.detailsJson, "step") === "media_upload"
+        && uploads.has(event.attemptId) ? `已上传 ${uploads.get(event.attemptId)!.completed}/${uploads.get(event.attemptId)!.total} 张`
+        : stringDetail(event.detailsJson, "reason"),
     });
   }
-  return rows.map((row) => projectTask(row, evidence.get(String(row.attemptId))!, events.get(String(row.attemptId))!));
+  return rows.map((row) => {
+    const task = projectTask(row, evidence.get(String(row.attemptId))!, events.get(String(row.attemptId))!);
+    const upload = uploads.get(task.attemptId);
+    return upload ? { ...task, mediaUpload: upload } : task;
+  });
 }
 
 function projectTask(
@@ -152,14 +210,25 @@ function projectTask(
     draftId: String(row.draftId),
     revisionId: String(row.revisionId),
     storeId: String(row.storeId),
-    productCode: textValue(content.productCode),
+    productCode: typeof row.code === "string" ? row.code : textValue(content.productCode),
+    ...(row.archivedAt ? { archived: true } : {}),
     title: textValue(content.title),
     platform: String(row.platform),
     storeName: String(row.storeName),
     status,
     controlState,
     executionState,
-    group: taskGroup(status, controlState, executionState),
+    group: status === "failed" || status === "rejected" || row.listingStage === "rejected" ? "failed"
+      : status === "published" && (!row.listingStage || row.listingStage === "listed") ? "completed"
+        : taskGroup(status, controlState, executionState),
+    ...(typeof row.listingPlan === "string" ? { listingPlanQuoteCents: JSON.parse(row.listingPlan).quoteCents } : {}),
+    ...(typeof row.listingPendingAction === "string" ? { listingPendingAction: row.listingPendingAction } : {}),
+    ...(typeof row.listingQuoteCents === "number" ? { listingQuoteCents: row.listingQuoteCents } : {}),
+    ...(typeof row.listingStage === "string" ? { listingStage: row.listingStage, listingSchedule: listingSchedule(row, row.listingStage, row.listingPendingAction) } : {}),
+    ...(typeof row.listingReason === "string" ? { listingReason: row.listingReason } : {}),
+    canRetryUpload: status === "failed" && row.bindingProvider === "openapi" && currentStep === "media_upload" && !row.submittedAt,
+    openApi: row.bindingProvider === "openapi",
+    openApiReview: row.bindingProvider === "openapi" && status === "awaiting_manual_submit",
     currentStep,
     nextStep: finished ? null : nextStepFor(submissionMode, currentStep, completedSteps),
     platformReason: typeof row.platformReason === "string" ? row.platformReason : null,
@@ -282,4 +351,39 @@ function stringDetail(detailsJson: string, key: string): string | null {
 function latestTimestamp(values: unknown[]): string {
   const times = values.filter((value): value is string => typeof value === "string" && value.length > 0);
   return times.reduce((latest, value) => (value > latest ? value : latest), times[0] ?? "");
+}
+
+export async function retryUpload(database: AsyncServiceDatabase, attemptId: string) {
+  const result = await database.execute(`
+    UPDATE publication_attempts SET status = 'queued', platform_reason = NULL, next_attempt_at = NULL,
+      execution_state = NULL, console_dismissed_at = NULL
+    WHERE attempt_id = $1 AND status = 'failed' AND current_step = 'media_upload'
+      AND binding_external_store_id = 'openapi' AND binding_target_id IS NOT NULL
+      AND submitted_at IS NULL AND history_removed_at IS NULL AND locked_by IS NULL
+      AND COALESCE(control_state, 'active') = 'active'
+      AND revision_id = (SELECT current_revision_id FROM publishing_drafts WHERE draft_id = publication_attempts.draft_id)
+      AND NOT EXISTS (SELECT 1 FROM publication_attempts other
+        WHERE other.store_id = publication_attempts.store_id AND other.product_code = publication_attempts.product_code
+          AND other.attempt_id <> $1 AND other.history_removed_at IS NULL
+          AND (other.created_at > publication_attempts.created_at OR other.status NOT IN ('failed','rejected','cancelled')))
+  `, [attemptId]);
+  if (!result.rowCount) throw new PublishingRequestError("retry_unavailable", "任务已变化或草稿已更新，请刷新后从最新草稿发布。", 409);
+}
+
+export async function dismissTask(database: AsyncServiceDatabase, attemptId: string, now: Date) {
+  const result = await database.execute(`
+    UPDATE publication_attempts SET console_dismissed_at = $1 WHERE attempt_id = $2
+      AND (status IN ('failed','rejected') OR (status = 'published' AND NOT EXISTS (
+        SELECT 1 FROM first_listing_runs WHERE attempt_id = $2 AND stage NOT IN ('listed','rejected'))))
+  `, [now.toISOString(), attemptId]);
+  if (!result.rowCount) throw new PublishingRequestError("task_active", "进行中的任务不能移除。", 409);
+}
+
+export async function tasksForAttempts(database: AsyncServiceDatabase, ids: string[]) {
+  if (!ids.length) return [];
+  const rows = await database.query<Record<string, unknown>>(`
+    SELECT ${taskColumns()} ${taskJoins}
+    WHERE a.history_removed_at IS NULL AND a.attempt_id IN (${ids.map((_, i) => "$" + (i + 1)).join(", ")})
+  `, ids);
+  return projectTasks(database, rows);
 }

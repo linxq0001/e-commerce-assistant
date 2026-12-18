@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
 import { SelectionRequestError } from "./selection-errors.js";
 
 /** 升级时自动建出的货代档案，存量选品记录默认跟随它。 */
@@ -41,8 +41,8 @@ export const seedForwarderQuote: ForwarderQuote = {
   lastMileFeeCny: 42,
 };
 
-export function migrateForwarders(database: DatabaseSync, now: Date): void {
-  database.exec(`
+export async function migrateForwarders(database: AsyncServiceDatabase, now: Date): Promise<void> {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS forwarders (
       forwarder_id TEXT PRIMARY KEY,
       name TEXT NOT NULL UNIQUE,
@@ -53,60 +53,69 @@ export function migrateForwarders(database: DatabaseSync, now: Date): void {
       enabled INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
-    ) STRICT;
+    );
     CREATE TABLE IF NOT EXISTS selection_settings (
       settings_id TEXT PRIMARY KEY,
       primary_forwarder_id TEXT NOT NULL,
       updated_at TEXT NOT NULL
-    ) STRICT;
+    );
   `);
   const timestamp = now.toISOString();
-  const existingCount = Number((database.prepare("SELECT COUNT(*) AS total FROM forwarders").get() as { total: number }).total);
+  const existingRow = (await database.queryOne<{ total: number | string }>("SELECT COUNT(*) AS total FROM forwarders"))!;
+  const existingCount = Number(existingRow.total);
   if (existingCount === 0) {
-    // 迁移在 API 与 worker 启动时并行执行，因此用固定主键加 INSERT OR IGNORE 保证只建一条。
-    database.prepare(`
-      INSERT OR IGNORE INTO forwarders (
-        forwarder_id, name, international_freight_cny_per_kg, packing_fee_cny,
-        operation_fee_cny, last_mile_fee_cny, enabled, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
-    `).run(
-      defaultForwarderId,
-      defaultForwarderName,
-      seedForwarderQuote.internationalFreightCnyPerKg,
-      seedForwarderQuote.packingFeeCny,
-      seedForwarderQuote.operationFeeCny,
-      seedForwarderQuote.lastMileFeeCny,
-      timestamp,
-      timestamp,
+    // 迁移在 API 与 worker 启动时并行执行，因此用固定主键加 ON CONFLICT DO NOTHING 保证只建一条。
+    await database.execute(
+      `
+        INSERT INTO forwarders (
+          forwarder_id, name, international_freight_cny_per_kg, packing_fee_cny,
+          operation_fee_cny, last_mile_fee_cny, enabled, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)
+        ON CONFLICT(forwarder_id) DO NOTHING
+      `,
+      [
+        defaultForwarderId,
+        defaultForwarderName,
+        seedForwarderQuote.internationalFreightCnyPerKg,
+        seedForwarderQuote.packingFeeCny,
+        seedForwarderQuote.operationFeeCny,
+        seedForwarderQuote.lastMileFeeCny,
+        timestamp,
+        timestamp,
+      ],
     );
   }
-  const settings = database.prepare(
-    "SELECT primary_forwarder_id AS primaryForwarderId FROM selection_settings WHERE settings_id = 'default'",
-  ).get();
+  const settings = await database.queryOne(
+    `SELECT primary_forwarder_id AS "primaryForwarderId" FROM selection_settings WHERE settings_id = 'default'`,
+  );
   if (!settings) {
-    const first = database.prepare(
-      "SELECT forwarder_id AS forwarderId FROM forwarders ORDER BY created_at, forwarder_id LIMIT 1",
-    ).get() as { forwarderId: string } | undefined;
+    const first = await database.queryOne<{ forwarderId: string }>(
+      `SELECT forwarder_id AS "forwarderId" FROM forwarders ORDER BY created_at, forwarder_id LIMIT 1`,
+    );
     if (first) {
-      database.prepare(`
-        INSERT OR IGNORE INTO selection_settings (settings_id, primary_forwarder_id, updated_at)
-        VALUES ('default', ?, ?)
-      `).run(first.forwarderId, timestamp);
+      await database.execute(
+        `
+          INSERT INTO selection_settings (settings_id, primary_forwarder_id, updated_at)
+          VALUES ('default', $1, $2)
+          ON CONFLICT(settings_id) DO NOTHING
+        `,
+        [first.forwarderId, timestamp],
+      );
     }
   }
 }
 
-export function readForwarderDirectory(database: DatabaseSync): ForwarderDirectory {
-  const primary = database.prepare(
-    "SELECT primary_forwarder_id AS primaryForwarderId FROM selection_settings WHERE settings_id = 'default'",
-  ).get() as { primaryForwarderId: string } | undefined;
+export async function readForwarderDirectory(database: AsyncDatabaseQueryable): Promise<ForwarderDirectory> {
+  const primary = await database.queryOne<{ primaryForwarderId: string }>(
+    `SELECT primary_forwarder_id AS "primaryForwarderId" FROM selection_settings WHERE settings_id = 'default'`,
+  );
   const primaryForwarderId = primary?.primaryForwarderId ?? null;
-  const rows = database.prepare(`
-    SELECT forwarder_id AS forwarderId, name, international_freight_cny_per_kg AS internationalFreightCnyPerKg,
-      packing_fee_cny AS packingFeeCny, operation_fee_cny AS operationFeeCny,
-      last_mile_fee_cny AS lastMileFeeCny, enabled, created_at AS createdAt, updated_at AS updatedAt
+  const rows = await database.query<Omit<ForwarderRecord, "enabled" | "isPrimary"> & Record<string, unknown> & { enabled: number }>(`
+    SELECT forwarder_id AS "forwarderId", name, international_freight_cny_per_kg AS "internationalFreightCnyPerKg",
+      packing_fee_cny AS "packingFeeCny", operation_fee_cny AS "operationFeeCny",
+      last_mile_fee_cny AS "lastMileFeeCny", enabled, created_at AS "createdAt", updated_at AS "updatedAt"
     FROM forwarders ORDER BY created_at, forwarder_id
-  `).all() as Array<Omit<ForwarderRecord, "enabled" | "isPrimary"> & { enabled: number }>;
+  `);
   return {
     primaryForwarderId,
     items: rows.map((row) => ({ ...row, enabled: Boolean(row.enabled), isPrimary: row.forwarderId === primaryForwarderId })),
@@ -125,79 +134,92 @@ export function enabledForwarders(directory: ForwarderDirectory): ForwarderRecor
   return directory.items.filter((item) => item.enabled);
 }
 
-export function createForwarder(database: DatabaseSync, body: unknown, now: Date): ForwarderRecord {
+export async function createForwarder(database: AsyncDatabaseQueryable, body: unknown, now: Date): Promise<ForwarderRecord> {
   const values = forwarderBody(body);
   const name = requiredName(values.name);
-  requireUniqueName(database, name, null);
+  await requireUniqueName(database, name, null);
   const forwarderId = randomUUID();
   const timestamp = now.toISOString();
-  database.prepare(`
-    INSERT INTO forwarders (
-      forwarder_id, name, international_freight_cny_per_kg, packing_fee_cny,
-      operation_fee_cny, last_mile_fee_cny, enabled, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
-  `).run(
-    forwarderId,
-    name,
-    positiveNumber(values.internationalFreightCnyPerKg, "international freight per kilogram"),
-    nonNegativeNumber(values.packingFeeCny, "packing fee"),
-    nonNegativeNumber(values.operationFeeCny, "operation fee"),
-    nonNegativeNumber(values.lastMileFeeCny, "last mile fee"),
-    timestamp,
-    timestamp,
+  await database.execute(
+    `
+      INSERT INTO forwarders (
+        forwarder_id, name, international_freight_cny_per_kg, packing_fee_cny,
+        operation_fee_cny, last_mile_fee_cny, enabled, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)
+    `,
+    [
+      forwarderId,
+      name,
+      positiveNumber(values.internationalFreightCnyPerKg, "international freight per kilogram"),
+      nonNegativeNumber(values.packingFeeCny, "packing fee"),
+      nonNegativeNumber(values.operationFeeCny, "operation fee"),
+      nonNegativeNumber(values.lastMileFeeCny, "last mile fee"),
+      timestamp,
+      timestamp,
+    ],
   );
-  return readForwarderRecord(database, forwarderId)!;
+  return (await readForwarderRecord(database, forwarderId))!;
 }
 
-export function updateForwarder(database: DatabaseSync, forwarderId: string, body: unknown, now: Date): ForwarderRecord {
-  const existing = readForwarderRecord(database, forwarderId);
+export async function updateForwarder(database: AsyncDatabaseQueryable, forwarderId: string, body: unknown, now: Date): Promise<ForwarderRecord> {
+  const existing = await readForwarderRecord(database, forwarderId);
   if (!existing) throw new SelectionRequestError("not_found", "The forwarder does not exist.", 404);
   const values = forwarderBody(body);
   const name = Object.hasOwn(values, "name") ? requiredName(values.name) : existing.name;
-  if (name !== existing.name) requireUniqueName(database, name, forwarderId);
+  if (name !== existing.name) await requireUniqueName(database, name, forwarderId);
   const enabled = Object.hasOwn(values, "enabled") ? booleanValue(values.enabled) : existing.enabled;
   if (!enabled && existing.isPrimary) {
     throw new SelectionRequestError("invalid_request", "The primary forwarder cannot be disabled.", 400);
   }
-  database.prepare(`
-    UPDATE forwarders
-    SET name = ?, international_freight_cny_per_kg = ?, packing_fee_cny = ?,
-      operation_fee_cny = ?, last_mile_fee_cny = ?, enabled = ?, updated_at = ?
-    WHERE forwarder_id = ?
-  `).run(
-    name,
-    Object.hasOwn(values, "internationalFreightCnyPerKg")
-      ? positiveNumber(values.internationalFreightCnyPerKg, "international freight per kilogram")
-      : existing.internationalFreightCnyPerKg,
-    Object.hasOwn(values, "packingFeeCny") ? nonNegativeNumber(values.packingFeeCny, "packing fee") : existing.packingFeeCny,
-    Object.hasOwn(values, "operationFeeCny") ? nonNegativeNumber(values.operationFeeCny, "operation fee") : existing.operationFeeCny,
-    Object.hasOwn(values, "lastMileFeeCny") ? nonNegativeNumber(values.lastMileFeeCny, "last mile fee") : existing.lastMileFeeCny,
-    enabled ? 1 : 0,
-    now.toISOString(),
-    forwarderId,
+  await database.execute(
+    `
+      UPDATE forwarders
+      SET name = $1, international_freight_cny_per_kg = $2, packing_fee_cny = $3,
+        operation_fee_cny = $4, last_mile_fee_cny = $5, enabled = $6, updated_at = $7
+      WHERE forwarder_id = $8
+    `,
+    [
+      name,
+      Object.hasOwn(values, "internationalFreightCnyPerKg")
+        ? positiveNumber(values.internationalFreightCnyPerKg, "international freight per kilogram")
+        : existing.internationalFreightCnyPerKg,
+      Object.hasOwn(values, "packingFeeCny") ? nonNegativeNumber(values.packingFeeCny, "packing fee") : existing.packingFeeCny,
+      Object.hasOwn(values, "operationFeeCny") ? nonNegativeNumber(values.operationFeeCny, "operation fee") : existing.operationFeeCny,
+      Object.hasOwn(values, "lastMileFeeCny") ? nonNegativeNumber(values.lastMileFeeCny, "last mile fee") : existing.lastMileFeeCny,
+      enabled ? 1 : 0,
+      now.toISOString(),
+      forwarderId,
+    ],
   );
-  return readForwarderRecord(database, forwarderId)!;
+  return (await readForwarderRecord(database, forwarderId))!;
 }
 
-export function setPrimaryForwarder(database: DatabaseSync, forwarderId: string, now: Date): { primaryForwarderId: string } {
-  const forwarder = readForwarderRecord(database, forwarderId);
+export async function setPrimaryForwarder(database: AsyncDatabaseQueryable, forwarderId: string, now: Date): Promise<{ primaryForwarderId: string }> {
+  const forwarder = await readForwarderRecord(database, forwarderId);
   if (!forwarder) throw new SelectionRequestError("not_found", "The forwarder does not exist.", 404);
   if (!forwarder.enabled) {
     throw new SelectionRequestError("invalid_request", "Choose an enabled forwarder as the primary forwarder.", 400);
   }
-  const updated = database.prepare(
-    "UPDATE selection_settings SET primary_forwarder_id = ?, updated_at = ? WHERE settings_id = 'default'",
-  ).run(forwarderId, now.toISOString());
-  if (!Number(updated.changes)) {
-    database.prepare(
-      "INSERT OR IGNORE INTO selection_settings (settings_id, primary_forwarder_id, updated_at) VALUES ('default', ?, ?)",
-    ).run(forwarderId, now.toISOString());
+  const timestamp = now.toISOString();
+  const updated = await database.execute(
+    "UPDATE selection_settings SET primary_forwarder_id = $1, updated_at = $2 WHERE settings_id = 'default'",
+    [forwarderId, timestamp],
+  );
+  if (!updated.rowCount) {
+    await database.execute(
+      `
+        INSERT INTO selection_settings (settings_id, primary_forwarder_id, updated_at)
+        VALUES ('default', $1, $2)
+        ON CONFLICT(settings_id) DO NOTHING
+      `,
+      [forwarderId, timestamp],
+    );
   }
   return { primaryForwarderId: forwarderId };
 }
 
-export function readForwarderRecord(database: DatabaseSync, forwarderId: string): ForwarderRecord | undefined {
-  return readForwarderDirectory(database).items.find((item) => item.forwarderId === forwarderId);
+export async function readForwarderRecord(database: AsyncDatabaseQueryable, forwarderId: string): Promise<ForwarderRecord | undefined> {
+  return (await readForwarderDirectory(database)).items.find((item) => item.forwarderId === forwarderId);
 }
 
 function forwarderBody(body: unknown): Record<string, unknown> {
@@ -213,9 +235,11 @@ function requiredName(value: unknown): string {
   return name;
 }
 
-function requireUniqueName(database: DatabaseSync, name: string, exceptForwarderId: string | null): void {
-  const conflict = database.prepare("SELECT forwarder_id AS forwarderId FROM forwarders WHERE name = ?").get(name) as
-    { forwarderId: string } | undefined;
+async function requireUniqueName(database: AsyncDatabaseQueryable, name: string, exceptForwarderId: string | null): Promise<void> {
+  const conflict = await database.queryOne<{ forwarderId: string }>(
+    `SELECT forwarder_id AS "forwarderId" FROM forwarders WHERE name = $1`,
+    [name],
+  );
   if (conflict && conflict.forwarderId !== exceptForwarderId) {
     throw new SelectionRequestError("conflict", "A forwarder with this name already exists.", 409);
   }

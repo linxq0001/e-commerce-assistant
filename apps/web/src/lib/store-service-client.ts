@@ -1,4 +1,11 @@
 import "server-only";
+import { readServiceConnection, serviceFetch } from "@/lib/service-client";
+
+const storeService = {
+  urlEnv: "STORE_SERVICE_URL",
+  tokenEnv: "STORE_SERVICE_TOKEN",
+  defaultUrl: "http://127.0.0.1:4104",
+} as const;
 
 export interface ManagedStore {
   storeId: string;
@@ -8,12 +15,21 @@ export interface ManagedStore {
   connectionStatus: string;
   proxyUrl: string | null;
   createdAt: string;
+  submissionMode?: string;
+  firstListingEnabled?: boolean;
+  defaults?: Record<string, string>;
   browserBindings?: Record<string, {
     externalStoreId: string;
     externalStoreName: string;
     verifiedAt: string;
   }>;
-  /** 仍在进行的店铺连接恢复；店铺服务是它唯一的来源。 */
+  openApiReady?: boolean;
+  openApi?: {
+    openKeyId: string;
+    environment: "prod" | "test";
+    authorizedAt: string;
+  } | null;
+  /** 仍在进行的或最近需要关注的店铺连接恢复；店铺服务是它唯一的来源。 */
   connectionRecovery?: {
     recoveryId: string;
     status: string;
@@ -21,6 +37,7 @@ export interface ManagedStore {
     attempts: number;
     lastCheckedAt: string | null;
     nextCheckAt: string | null;
+    endedAt?: string | null;
   } | null;
 }
 
@@ -35,19 +52,11 @@ export interface ZiniaoStoreOption {
 }
 
 export function storeServiceConnection() {
-  return {
-    baseUrl: (process.env.STORE_SERVICE_URL ?? "http://127.0.0.1:4104").replace(/\/$/, ""),
-    token: process.env.STORE_SERVICE_TOKEN ?? "",
-  };
+  return readServiceConnection(storeService);
 }
 
 export function storeServiceFetch(path: string, init?: RequestInit): Promise<Response> {
-  const connection = storeServiceConnection();
-  return fetch(`${connection.baseUrl}${path}`, {
-    ...init,
-    headers: { authorization: `Bearer ${connection.token}`, ...init?.headers },
-    cache: "no-store",
-  });
+  return serviceFetch(storeService, path, init);
 }
 
 export async function loadManagedStores(): Promise<{ available: boolean; stores: ManagedStore[] }> {

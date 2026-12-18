@@ -8,7 +8,7 @@ cd "$repo_dir"
 run_dir="$repo_dir/.run"
 pid_file="$run_dir/dev.pid"
 web_port="${WEB_PORT:-3000}"
-service_ports=(4101 4102 4103 4104 4105)
+service_ports=(4101 4102 4103 4104 4105 4106 4107)
 grace_seconds="${STOP_GRACE_SECONDS:-20}"
 
 info() { printf '%s\n' "$*"; }
@@ -18,7 +18,7 @@ usage() {
   cat <<'USAGE'
 用法：./stop.sh [--postgres]
 
-  （无参数）    停止 Web、五个 API 和三个 worker，保留 PostgreSQL 容器
+  （无参数）    停止 Web、七个 API 和三个 worker，保留 PostgreSQL 容器
   --postgres   连同 PostgreSQL 容器一起停止（postgres-data 数据保留）
 USAGE
 }

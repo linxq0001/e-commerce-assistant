@@ -1,6 +1,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { DatabaseSync } from "node:sqlite";
-import { sendJson, sendProblem, type LocalServiceExtension } from "@commerce/service-runtime";
+import {
+  sendJson,
+  sendProblem,
+  type AsyncLocalServiceExtension,
+  type AsyncServiceDatabase,
+} from "@commerce/service-runtime";
 import { runCn46BackfillTask } from "./cn46-backfill.js";
 import { MaintenanceRequestError } from "./maintenance-errors.js";
 import {
@@ -8,6 +12,7 @@ import {
   finalizeTaskStop,
   getTask,
   listStopRequestedTaskIds,
+  listTasks,
   migrateMaintenance,
   requestTaskStop,
   stopUnattendedTasks,
@@ -25,9 +30,9 @@ export interface MaintenanceRouteDependencies {
 
 export function createMaintenanceServiceExtension(
   dependencies: MaintenanceRouteDependencies,
-): LocalServiceExtension {
+): AsyncLocalServiceExtension {
   const active = new Set<string>();
-  const schedule = (database: DatabaseSync, taskId: string) => {
+  const schedule = (database: AsyncServiceDatabase, taskId: string) => {
     if (active.has(taskId)) return;
     active.add(taskId);
     queueMicrotask(() => void runCn46BackfillTask({
@@ -38,9 +43,9 @@ export function createMaintenanceServiceExtension(
     }).catch(() => undefined).finally(() => active.delete(taskId)));
   };
   return {
-    migrateDatabase(database) {
-      migrateMaintenance(database);
-      stopUnattendedTasks(database, dependencies.now());
+    async migrateDatabase(database) {
+      await migrateMaintenance(database);
+      await stopUnattendedTasks(database, dependencies.now());
     },
     extendOpenApi(document) {
       const paths = document.paths as Record<string, unknown>;
@@ -57,6 +62,12 @@ export function createMaintenanceServiceExtension(
     },
     handleRequest: async (request, response, database) => {
       const url = new URL(request.url ?? "/", "http://maintenance-service.local");
+      if (request.method === "GET" && url.pathname === "/v1/cn46-backfills") {
+        const limitParam = Number.parseInt(url.searchParams.get("limit") ?? "10", 10);
+        const items = await listTasks(database, Number.isFinite(limitParam) ? limitParam : 10);
+        sendJson(response, 200, { items });
+        return true;
+      }
       if (request.method === "POST" && url.pathname === "/v1/cn46-backfills") {
         try {
           const body = await readJson(request) as { storeNames?: unknown };
@@ -75,8 +86,8 @@ export function createMaintenanceServiceExtension(
             }
             return { ...store, name };
           });
-          const created = createTask(database, idempotencyKey, stores, dependencies.now());
-          const task = getTask(database, created.taskId)!;
+          const created = await createTask(database, idempotencyKey, stores, dependencies.now());
+          const task = (await getTask(database, created.taskId))!;
           if (!created.idempotent || ["queued", "running", "waiting_connection"].includes(task.status)) {
             schedule(database, created.taskId);
           }
@@ -90,25 +101,25 @@ export function createMaintenanceServiceExtension(
       const stop = /^\/v1\/cn46-backfills\/([^/]+)\/stop$/.exec(url.pathname);
       if (request.method === "POST" && stop) {
         const taskId = decodeURIComponent(stop[1]!);
-        const status = requestTaskStop(database, taskId, dependencies.now());
+        const status = await requestTaskStop(database, taskId, dependencies.now());
         if (!status) {
           sendMaintenanceError(response, new MaintenanceRequestError("task_not_found", "找不到补码任务。", 404));
         } else {
           if (status === "stop_requested") {
-            for (const stoppingTaskId of listStopRequestedTaskIds(database)) {
+            for (const stoppingTaskId of await listStopRequestedTaskIds(database)) {
               if (!active.has(stoppingTaskId)) {
-                finalizeTaskStop(database, stoppingTaskId, dependencies.now());
+                await finalizeTaskStop(database, stoppingTaskId, dependencies.now());
               }
             }
           }
-          sendJson(response, 200, { task: getTask(database, taskId)! });
+          sendJson(response, 200, { task: (await getTask(database, taskId))! });
         }
         return true;
       }
 
       const detail = /^\/v1\/cn46-backfills\/([^/]+)$/.exec(url.pathname);
       if (request.method === "GET" && detail) {
-        const task = getTask(database, decodeURIComponent(detail[1]!));
+        const task = await getTask(database, decodeURIComponent(detail[1]!));
         if (!task) {
           sendMaintenanceError(response, new MaintenanceRequestError("task_not_found", "找不到补码任务。", 404));
         } else {

@@ -8,6 +8,9 @@ export function extendPublishingOpenApi(document: Record<string, unknown>): void
     route("POST", "/v1/target-stores/{storeId}/rules", "readTargetStoreRules"),
     route("POST", "/v1/target-stores/{storeId}/submission-mode", "setSubmissionMode"),
     route("PUT", "/v1/target-stores/{storeId}/defaults", "setTargetStoreDefaults"),
+    route("GET", "/v1/stores/{storeId}/first-listing", "getFirstListingSettings"),
+    route("PUT", "/v1/stores/{storeId}/first-listing", "setFirstListingSettings"),
+    route("POST", "/v1/stores/{storeId}/first-listing/scan", "scanFirstListings"),
     route("POST", "/v1/claims", "claimCollectedProducts"),
     route("GET", "/v1/platform-products", "listPlatformProducts"),
     route("POST", "/v1/platform-products/claims", "claimPlatformProducts"),
@@ -20,6 +23,9 @@ export function extendPublishingOpenApi(document: Record<string, unknown>): void
     route("POST", "/v1/platform-drafts/claims", "claimPlatformDrafts"),
     route("GET", "/v1/platform-drafts/{draftId}", "getPlatformDraft"),
     route("POST", "/v1/platform-drafts/{draftId}/revisions", "savePlatformDraftRevision"),
+    route("POST", "/v1/platform-drafts/{draftId}/media", "uploadPlatformDraftMedia"),
+    route("GET", "/v1/platform-drafts/{draftId}/media/{resourceId}", "getPlatformDraftMedia"),
+    route("GET", "/v1/platform-drafts/{draftId}/generated-media", "getPlatformDraftGeneratedMedia"),
     route("POST", "/v1/platform-drafts/{draftId}/field-schema", "preparePlatformDraftFieldSchema"),
     route("POST", "/v1/platform-drafts/{draftId}/category-resolution", "resolvePlatformDraftCategory"),
     route("GET", "/v1/category-catalogs/{platform}", "getLocalCategoryCatalog"),
@@ -49,6 +55,7 @@ export function extendPublishingOpenApi(document: Record<string, unknown>): void
     route("GET", "/v1/publication-attempts/{attemptId}", "getPublicationAttempt"),
     route("POST", "/v1/publication-attempts/{attemptId}/manual-result", "recordManualPublicationResult"),
     route("POST", "/v1/publication-attempts/{attemptId}/sync", "syncPublicationAttempt"),
+    route("POST", "/v1/publication-attempts/{attemptId}/first-listing/list", "listFirstListingProduct"),
     route("POST", "/v1/publication-attempts/{attemptId}/browser-authorization", "confirmBrowserAuthorization"),
     route("GET", "/v1/operations", "listPublishingOperations"),
     route("GET", "/v1/publication-tasks", "listPublicationTasks"),
@@ -57,6 +64,7 @@ export function extendPublishingOpenApi(document: Record<string, unknown>): void
     route("POST", "/v1/publication-tasks/{attemptId}/resume", "resumePublicationTask"),
     route("POST", "/v1/publication-tasks/{attemptId}/cancel", "cancelPublicationTask"),
     route("GET", "/v1/publication-history", "listPublicationHistory"),
+    route("GET", "/v1/publication-history/blocks", "listPublicationBlocks"),
     route("GET", "/v1/publication-history/eligibility", "getStorePublicationEligibility"),
     route("DELETE", "/v1/publication-history/{historyId}", "removePublicationHistory"),
     route("POST", "/v1/backups", "createPublishingBackup"),
@@ -116,12 +124,24 @@ export function extendPublishingOpenApi(document: Record<string, unknown>): void
   const taskListPath = paths["/v1/publication-tasks"] as { get: Record<string, unknown> };
   taskListPath.get = {
     ...taskListPath.get,
-    parameters: [queryParameter("limit", { type: "integer", minimum: 1, maximum: 500 })],
+    parameters: [
+      queryParameter("limit", { type: "integer", minimum: 1, maximum: 500 }),
+      queryParameter("view", { type: "string", enum: ["products", "records"] }),
+      queryParameter("range", { type: "string", enum: ["daily", "day", "all", "archived"] }),
+      queryParameter("tab", { type: "string", enum: ["all", "attention", "active", "done", "ended"] }),
+      queryParameter("page", { type: "integer", minimum: 1 }),
+      ...["platform", "storeId", "productCode", "result", "stage", "attemptId"].map(name => queryParameter(name, { type: "string" })),
+    ],
     responses: {
-      "200": jsonResponse("Non-terminal publication tasks grouped for operators.", {
+      "200": jsonResponse("Publication tasks or paged management results, counted by product or attempt.", {
         type: "object",
         required: ["items"],
-        properties: { items: { type: "array", items: taskSchema() } },
+        properties: {
+          items: { type: "array", items: taskSchema() }, selected: taskSchema(),
+          counts: { type: "object", additionalProperties: { type: "integer" } },
+          page: { type: "integer" }, pageSize: { type: "integer" }, total: { type: "integer" },
+          hasMore: { type: "boolean" }, timeline: { type: "array", items: { type: "object" } },
+        },
       }),
     },
   };
@@ -224,7 +244,9 @@ export function extendPublishingOpenApi(document: Record<string, unknown>): void
   removeHistoryPath.delete = {
     ...removeHistoryPath.delete,
     operationId: "removePublicationHistory",
-    parameters: [pathParameter("historyId")],
+    parameters: [pathParameter("historyId"), {
+      in: "query", name: "scope", schema: { type: "string", enum: ["record", "store", "product"], default: "record" },
+    }],
     responses: {
       "200": jsonResponse("The record is removed from the default history view.", {
         type: "object",
@@ -236,10 +258,7 @@ export function extendPublishingOpenApi(document: Record<string, unknown>): void
         },
       }),
       "404": { description: "The publication history record does not exist." },
-      "409": {
-        description:
-          "The record still has no final result. Stable code: publication_history_not_deletable.",
-      },
+      "400": { description: "Invalid deletion scope." },
     },
   };
   // 批量发布与自动文案的契约：限制、修订绑定、幂等头和逐组合结果都要写清楚。
@@ -451,7 +470,9 @@ function taskSchema() {
         enum: ["active", "pause_requested", "paused", "cancel_requested", "cancelled"],
       },
       executionState: { type: ["string", "null"] },
-      group: { type: "string", enum: ["running", "queued", "paused"] },
+      group: { type: "string", enum: ["running", "queued", "paused", "completed", "failed"] },
+      bucket: { type: "string", enum: ["attention", "active", "done", "ended"] },
+      archived: { type: "boolean" }, attention: { type: "boolean" }, history: historyRecordSchema(),
       currentStep: { type: ["string", "null"] },
       nextStep: { type: ["string", "null"] },
       platformReason: { type: ["string", "null"] },

@@ -1,4 +1,4 @@
-import type { PublishingWorkspaceData } from "@/lib/publishing-service-client";
+import type { PublishingOperation } from "@/lib/publishing-service-client";
 import { formatDate } from "./publishing-ui-labels";
 
 /**
@@ -6,7 +6,7 @@ import { formatDate } from "./publishing-ui-labels";
  * 避免和发布历史自己的筛选参数互相覆盖。
  */
 export function PublishingOperationLog({ operations, showFilters = true }: {
-  operations: PublishingWorkspaceData["operations"];
+  operations: PublishingOperation[];
   showFilters?: boolean;
 }) {
   return (
@@ -21,7 +21,7 @@ export function PublishingOperationLog({ operations, showFilters = true }: {
           <input name="from" type="datetime-local" aria-label="开始时间" className={filterClass} />
           <input name="to" type="datetime-local" aria-label="结束时间" className={filterClass} />
           <select name="result" defaultValue="" className={filterClass}>
-            <option value="">全部结果</option><option value="succeeded">成功</option><option value="failed">失败</option>
+            <option value="">全部结果</option><option value="succeeded">成功</option><option value="failed">失败</option><option value="pending">发送时待确认</option>
           </select>
           <button className="rounded-full bg-white px-3 py-2 text-xs font-semibold text-[#351b35]">筛选</button>
         </form> : null}
@@ -34,7 +34,7 @@ export function PublishingOperationLog({ operations, showFilters = true }: {
               <span className="font-mono text-[#f0c3c7]">{operation.action}</span>
               <span className="truncate text-white/80">
                 {href ? <a className="underline underline-offset-4" href={href}>{operation.targetType} · {operation.targetId}</a> : `${operation.targetType} · ${operation.targetId}`}
-                <span className="ml-2 text-white/45">{operation.service} · {operation.result}</span>
+                <span className="ml-2 text-white/45">{operation.service} · {operation.result === "pending" ? "发送时待确认" : operation.result}</span>
               </span>
               <time className="text-white/50">{formatDate(operation.occurredAt)}</time>
             </div>

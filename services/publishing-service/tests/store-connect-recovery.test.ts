@@ -53,6 +53,29 @@ describe("target store connection recovery entry", () => {
     expect(mismatch.status).toBe(409);
     expect(await mismatch.json()).toMatchObject({ code: "store_identity_mismatch" });
   });
+
+  test("rolls back store-service creation when local target-store persistence fails", async () => {
+    const deleteStore = vi.fn(async () => undefined);
+    const baseUrl = await startService({
+      deleteStore,
+      startConnectionRecovery: async (storeId) => recoveryView(storeId, "waiting_login"),
+    });
+    await createSheinStore(baseUrl);
+
+    // 用新的幂等键提交已存在的 platformStoreId，模拟 store-service 先成功但本地唯一约束拒绝。
+    const duplicate = await request(baseUrl, "/v1/target-stores", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "duplicate-platform-id" },
+      body: JSON.stringify({
+        name: "女鞋-重复",
+        platform: "shein-us-marketplace",
+        platformStoreId: "GS2871826",
+      }),
+    });
+    expect(duplicate.status).toBe(409);
+    expect(await duplicate.json()).toMatchObject({ code: "platform_store_id_exists" });
+    expect(deleteStore).toHaveBeenCalledTimes(1);
+  });
 });
 
 function recoveryView(
@@ -75,11 +98,12 @@ function recoveryView(
 }
 
 async function startService(overrides: {
+  deleteStore?: (storeId: string) => Promise<void>;
   setConnectionStatus?: (storeId: string, status: string) => Promise<void>;
   startConnectionRecovery: (storeId: string) => Promise<StoreConnectionRecoveryView>;
 }): Promise<string> {
   const dataDir = await mkdtemp(join(tmpdir(), "publishing-store-connect-"));
-  const service = createPublishingService({
+  const service = await createPublishingService({
     dataDir,
     token: "publishing-secret",
     adapters: {
@@ -87,8 +111,8 @@ async function startService(overrides: {
       "shein-us-marketplace": stubAdapter("shein-us-marketplace"),
     },
     storeService: {
-      createStore: async () => ({ storeId: "unused", idempotent: false }),
-      deleteStore: async () => undefined,
+      createStore: async (_body, _key, storeId) => ({ storeId, idempotent: false }),
+      deleteStore: overrides.deleteStore ?? (async () => undefined),
       setConnectionStatus: overrides.setConnectionStatus ?? (async () => undefined),
       startConnectionRecovery: overrides.startConnectionRecovery,
       readConnectionRecovery: async (): Promise<StoreConnectionStateView | undefined> => undefined,
@@ -98,7 +122,7 @@ async function startService(overrides: {
   resources.push({
     close: async () => {
       await close(service.server);
-      service.close();
+      await service.close();
       await rm(dataDir, { recursive: true, force: true });
     },
   });

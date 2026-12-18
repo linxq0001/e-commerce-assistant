@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
-import type { DatabaseSync } from "node:sqlite";
 import type { BrowserContext } from "playwright-core";
-import { sendJson, sendProblem } from "@commerce/service-runtime";
+import { sendJson, sendProblem, type AsyncServiceDatabase } from "@commerce/service-runtime";
 import {
   collectionProfileDirectory,
   sourcePlatforms,
@@ -25,80 +24,92 @@ export interface CollectionConnectionDependencies extends CollectionProfileDepen
   adapters: Record<SourcePlatform, CollectionSourceAdapter>;
 }
 
-export function migrateCollectionConnections(database: DatabaseSync): void {
-  database.exec(`
+export async function migrateCollectionConnections(database: AsyncServiceDatabase): Promise<void> {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS collection_connections (
       platform TEXT PRIMARY KEY,
       status TEXT NOT NULL,
       last_verified_at TEXT,
       lease_owner TEXT,
       lease_expires_at TEXT
-    ) STRICT;
+    );
   `);
-  const insert = database.prepare(`
-    INSERT OR IGNORE INTO collection_connections (platform, status)
-    VALUES (?, 'not_connected')
-  `);
+  const insertSql = `
+    INSERT INTO collection_connections (platform, status)
+    VALUES ($1, 'not_connected')
+    ON CONFLICT(platform) DO NOTHING
+  `;
   for (const platform of sourcePlatforms) {
-    insert.run(platform);
+    await database.execute(insertSql, [platform]);
   }
 }
 
-export function listCollectionConnections(database: DatabaseSync) {
-  return database
-    .prepare(`
-      SELECT platform, status, last_verified_at AS lastVerifiedAt
-      FROM collection_connections
-      ORDER BY CASE platform WHEN '1688' THEN 1 WHEN 'shein' THEN 2 ELSE 3 END
-    `)
-    .all();
+export async function listCollectionConnections(database: AsyncServiceDatabase) {
+  return await database.query(`
+    SELECT platform, status, last_verified_at AS "lastVerifiedAt"
+    FROM collection_connections
+    ORDER BY CASE platform WHEN '1688' THEN 1 WHEN 'shein' THEN 2 ELSE 3 END
+  `);
+}
+
+export interface ConnectCollectionSourceOptions {
+  forceVisible?: boolean;
+  recoveryUrl?: string;
 }
 
 export async function connectCollectionSource(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   response: ServerResponse,
   platform: SourcePlatform,
   dependencies: CollectionConnectionDependencies,
+  options: ConnectCollectionSourceOptions = {},
 ): Promise<void> {
-  const backgroundCheck = await withCollectionProfile(
-    database,
-    platform,
-    dependencies,
-    false,
-    async (context, leaseOwner) => {
-      const status = await dependencies.adapters[platform].connect(context);
-      if (status === "connected") {
-        sendVerifiedConnection(database, response, platform, leaseOwner, dependencies);
-      }
-      return status;
-    },
-  );
+  const forceVisible = options.forceVisible === true || Boolean(options.recoveryUrl);
+  let status: "connected" | "needs_login" | undefined;
+  if (!forceVisible) {
+    const backgroundCheck = await withCollectionProfile(
+      database,
+      platform,
+      dependencies,
+      false,
+      async (context, leaseOwner) => {
+        const result = await dependencies.adapters[platform].connect(context);
+        if (result === "connected") {
+          await sendVerifiedConnection(database, response, platform, leaseOwner, dependencies);
+        }
+        return result;
+      },
+    );
 
-  if (!backgroundCheck.acquired) {
-    sendProblem(response, {
-      type: "urn:commerce-assistant:problem:profile-in-use",
-      title: "Collection profile in use",
-      status: 409,
-      code: "profile_in_use",
-      detail: `The ${platform} collection profile is already in use.`,
-      retryable: true,
-    });
-    return;
+    if (!backgroundCheck.acquired) {
+      sendProblem(response, {
+        type: "urn:commerce-assistant:problem:profile-in-use",
+        title: "Collection profile in use",
+        status: 409,
+        code: "profile_in_use",
+        detail: `The ${platform} collection profile is already in use.`,
+        retryable: true,
+      });
+      return;
+    }
+
+    if (backgroundCheck.value === "connected") return;
+    status = backgroundCheck.value;
   }
 
-  if (backgroundCheck.value === "connected") return;
-
-  let status = backgroundCheck.value;
-  if (status === "needs_login") {
+  if (forceVisible || status === "needs_login") {
     const visibleLogin = await withCollectionProfile(
       database,
       platform,
       dependencies,
       true,
       async (context, leaseOwner) => {
-        const result = await dependencies.adapters[platform].connect(context, { waitForLogin: true });
+        const result = await dependencies.adapters[platform].connect(context, {
+          waitForLogin: true,
+          ...(options.recoveryUrl ? { recoveryUrl: options.recoveryUrl } : {}),
+        });
         if (result === "connected") {
-          sendVerifiedConnection(database, response, platform, leaseOwner, dependencies);
+          await sendVerifiedConnection(database, response, platform, leaseOwner, dependencies);
         }
         return result;
       },
@@ -120,9 +131,10 @@ export async function connectCollectionSource(
   if (status !== "needs_login") {
     throw new Error(`The ${platform} connection verification returned no status.`);
   }
-  database
-    .prepare("UPDATE collection_connections SET status = 'needs_login' WHERE platform = ?")
-    .run(platform);
+  await database.execute(
+    "UPDATE collection_connections SET status = 'needs_login' WHERE platform = $1",
+    [platform],
+  );
   sendProblem(response, {
     type: "urn:commerce-assistant:problem:collection-connection-needs-login",
     title: "Collection connection needs login",
@@ -134,7 +146,7 @@ export async function connectCollectionSource(
 }
 
 export async function recoverCollectionConnection(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   platform: SourcePlatform,
   dependencies: CollectionConnectionDependencies,
   recoveryUrl?: string,
@@ -150,27 +162,28 @@ export async function recoverCollectionConnection(
         ...(recoveryUrl ? { recoveryUrl } : {}),
       });
       if (status === "connected") {
-        markVerifiedConnection(database, platform, leaseOwner, dependencies);
+        await markVerifiedConnection(database, platform, leaseOwner, dependencies);
       }
       return status;
     },
   );
   if (!visibleLogin.acquired) return "profile_in_use";
   if (visibleLogin.value === "connected") return "connected";
-  database
-    .prepare("UPDATE collection_connections SET status = 'needs_login' WHERE platform = ?")
-    .run(platform);
+  await database.execute(
+    "UPDATE collection_connections SET status = 'needs_login' WHERE platform = $1",
+    [platform],
+  );
   return "needs_login";
 }
 
-function sendVerifiedConnection(
-  database: DatabaseSync,
+async function sendVerifiedConnection(
+  database: AsyncServiceDatabase,
   response: ServerResponse,
   platform: SourcePlatform,
   leaseOwner: string,
   dependencies: CollectionConnectionDependencies,
-): void {
-  const verifiedAt = markVerifiedConnection(
+): Promise<void> {
+  const verifiedAt = await markVerifiedConnection(
     database,
     platform,
     leaseOwner,
@@ -190,23 +203,22 @@ function sendVerifiedConnection(
   sendJson(response, 200, { platform, status: "connected", lastVerifiedAt: verifiedAt });
 }
 
-function markVerifiedConnection(
-  database: DatabaseSync,
+async function markVerifiedConnection(
+  database: AsyncServiceDatabase,
   platform: SourcePlatform,
   leaseOwner: string,
   dependencies: CollectionConnectionDependencies,
-): string | undefined {
+): Promise<string | undefined> {
   const verifiedAt = dependencies.now().toISOString();
-  const verified = database
-    .prepare(
-      "UPDATE collection_connections SET status = 'connected', last_verified_at = ? WHERE platform = ? AND lease_owner = ?",
-    )
-    .run(verifiedAt, platform, leaseOwner);
-  if (verified.changes !== 1) {
+  const verified = await database.execute(
+    "UPDATE collection_connections SET status = 'connected', last_verified_at = $1 WHERE platform = $2 AND lease_owner = $3",
+    [verifiedAt, platform, leaseOwner],
+  );
+  if (verified.rowCount !== 1) {
     return undefined;
   }
-  resumeLoginBlockedCollection(database, platform, dependencies.now());
-  recordCollectionOperation(
+  await resumeLoginBlockedCollection(database, platform, dependencies.now());
+  await recordCollectionOperation(
     database,
     "collection_connection_verified",
     "collection_connection",
@@ -217,42 +229,51 @@ function markVerifiedConnection(
   return verifiedAt;
 }
 
-function resumeLoginBlockedCollection(
-  database: DatabaseSync,
+async function resumeLoginBlockedCollection(
+  database: AsyncServiceDatabase,
   platform: SourcePlatform,
   now: Date,
-): void {
+): Promise<void> {
   const timestamp = now.toISOString();
-  database.prepare(`
-    UPDATE collection_items
-    SET status = 'queued', error_code = NULL, error_detail = NULL, updated_at = ?
-    WHERE platform = ? AND status = 'needs_login'
-  `).run(timestamp, platform);
-  database.prepare(`
-    UPDATE collection_batches
-    SET status = 'queued', discovery_status = 'queued',
-      discovery_error_code = NULL, discovery_error_detail = NULL, updated_at = ?
-    WHERE platform = ? AND status = 'needs_login'
-  `).run(timestamp, platform);
-  database.prepare(`
-    UPDATE collection_batches
-    SET status = 'queued', updated_at = ?
-    WHERE status = 'needs_login' AND batch_id IN (
-      SELECT DISTINCT batch_id FROM collection_items
-      WHERE platform = ? AND status = 'queued'
-    )
-  `).run(timestamp, platform);
+  await database.execute(
+    `
+      UPDATE collection_items
+      SET status = 'queued', error_code = NULL, error_detail = NULL, updated_at = $1
+      WHERE platform = $2 AND status = 'needs_login'
+    `,
+    [timestamp, platform],
+  );
+  await database.execute(
+    `
+      UPDATE collection_batches
+      SET status = 'queued', discovery_status = 'queued',
+        discovery_error_code = NULL, discovery_error_detail = NULL, updated_at = $1
+      WHERE platform = $2 AND status = 'needs_login'
+    `,
+    [timestamp, platform],
+  );
+  await database.execute(
+    `
+      UPDATE collection_batches
+      SET status = 'queued', updated_at = $1
+      WHERE status = 'needs_login' AND batch_id IN (
+        SELECT DISTINCT batch_id FROM collection_items
+        WHERE platform = $2 AND status = 'queued'
+      )
+    `,
+    [timestamp, platform],
+  );
 }
 
 export async function withCollectionProfile<T>(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   platform: SourcePlatform,
   dependencies: CollectionProfileDependencies,
   visible: boolean,
   work: (context: BrowserContext, leaseOwner: string) => Promise<T>,
-  prepare?: () => boolean,
+  prepare?: () => boolean | Promise<boolean>,
 ): Promise<{ acquired: boolean; opened: boolean; value?: T }> {
-  const leaseOwner = acquireCollectionProfileLease(
+  const leaseOwner = await acquireCollectionProfileLease(
     database,
     platform,
     dependencies.now(),
@@ -272,7 +293,7 @@ export async function withCollectionProfile<T>(
     },
   );
   try {
-    if (prepare && !prepare()) return { acquired: true, opened: false };
+    if (prepare && !(await prepare())) return { acquired: true, opened: false };
     context = await dependencies.browserSessions.openPersistentContext({
       platform,
       profileDirectory: collectionProfileDirectory(
@@ -294,57 +315,94 @@ export async function withCollectionProfile<T>(
       await context?.close();
     } finally {
       stopLeaseHeartbeat();
-      releaseCollectionProfileLease(database, platform, leaseOwner);
+      await releaseCollectionProfileLease(database, platform, leaseOwner);
     }
   }
 }
 
-export function acquireCollectionProfileLease(
-  database: DatabaseSync,
+export async function acquireCollectionProfileLease(
+  database: AsyncServiceDatabase,
   platform: SourcePlatform,
   now: Date,
-): string | undefined {
-  const owner = randomUUID();
+): Promise<string | undefined> {
+  await reclaimDeadProcessLeaseIfNeeded(database, platform);
+  const owner = `pid:${process.pid}:${randomUUID()}`;
   const expiresAt = new Date(now.getTime() + profileLeaseMilliseconds).toISOString();
-  const result = database
-    .prepare(`
-      UPDATE collection_connections SET lease_owner = ?, lease_expires_at = ?
-      WHERE platform = ? AND (lease_owner IS NULL OR lease_expires_at <= ?)
-    `)
-    .run(owner, expiresAt, platform, now.toISOString());
-  return result.changes === 1 ? owner : undefined;
+  const result = await database.execute(
+    `
+      UPDATE collection_connections SET lease_owner = $1, lease_expires_at = $2
+      WHERE platform = $3 AND (lease_owner IS NULL OR lease_expires_at <= $4)
+    `,
+    [owner, expiresAt, platform, now.toISOString()],
+  );
+  return result.rowCount === 1 ? owner : undefined;
 }
 
-export function renewCollectionProfileLease(
-  database: DatabaseSync,
-  platform: SourcePlatform,
-  owner: string,
-  now: Date,
-): boolean {
-  const expiresAt = new Date(now.getTime() + profileLeaseMilliseconds).toISOString();
-  return database
-    .prepare(`
-      UPDATE collection_connections SET lease_expires_at = ?
-      WHERE platform = ? AND lease_owner = ?
-    `)
-    .run(expiresAt, platform, owner).changes === 1;
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
-export function releaseCollectionProfileLease(
-  database: DatabaseSync,
+async function reclaimDeadProcessLeaseIfNeeded(
+  database: AsyncServiceDatabase,
   platform: SourcePlatform,
-  owner: string,
-): void {
-  database
-    .prepare(`
+): Promise<void> {
+  const rows = await database.query<{ leaseOwner: string | null }>(
+    `SELECT lease_owner AS "leaseOwner" FROM collection_connections WHERE platform = $1`,
+    [platform],
+  );
+  const currentOwner = rows[0]?.leaseOwner;
+  if (!currentOwner) return;
+  const match = /^pid:(\d+):/.exec(currentOwner);
+  if (!match?.[1]) return;
+  if (isProcessAlive(Number(match[1]))) return;
+  await database.execute(
+    `
       UPDATE collection_connections SET lease_owner = NULL, lease_expires_at = NULL
-      WHERE platform = ? AND lease_owner = ?
-    `)
-    .run(platform, owner);
+      WHERE platform = $1 AND lease_owner = $2
+    `,
+    [platform, currentOwner],
+  );
+}
+
+export async function renewCollectionProfileLease(
+  database: AsyncServiceDatabase,
+  platform: SourcePlatform,
+  owner: string,
+  now: Date,
+): Promise<boolean> {
+  const expiresAt = new Date(now.getTime() + profileLeaseMilliseconds).toISOString();
+  const result = await database.execute(
+    `
+      UPDATE collection_connections SET lease_expires_at = $1
+      WHERE platform = $2 AND lease_owner = $3
+    `,
+    [expiresAt, platform, owner],
+  );
+  return result.rowCount === 1;
+}
+
+export async function releaseCollectionProfileLease(
+  database: AsyncServiceDatabase,
+  platform: SourcePlatform,
+  owner: string,
+): Promise<void> {
+  await database.execute(
+    `
+      UPDATE collection_connections SET lease_owner = NULL, lease_expires_at = NULL
+      WHERE platform = $1 AND lease_owner = $2
+    `,
+    [platform, owner],
+  );
 }
 
 export function startCollectionProfileLeaseHeartbeat(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   platform: SourcePlatform,
   owner: string,
   now: () => Date,
@@ -352,14 +410,16 @@ export function startCollectionProfileLeaseHeartbeat(
 ): () => void {
   let leaseLost = false;
   const timer = setInterval(() => {
-    if (leaseLost) return;
-    try {
-      if (renewCollectionProfileLease(database, platform, owner, now())) return;
-    } catch {
-      // Treat database renewal failures as a lost lease.
-    }
-    leaseLost = true;
-    onLeaseLost?.();
+    void (async () => {
+      if (leaseLost) return;
+      try {
+        if (await renewCollectionProfileLease(database, platform, owner, now())) return;
+      } catch {
+        // Treat database renewal failures as a lost lease.
+      }
+      leaseLost = true;
+      onLeaseLost?.();
+    })();
   }, profileLeaseRenewalMilliseconds);
   timer.unref();
   return () => clearInterval(timer);

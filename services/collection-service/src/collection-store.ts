@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import {
+  addAsyncColumnIfMissing,
+  type AsyncDatabaseQueryable,
+  type AsyncServiceDatabase,
+} from "@commerce/service-runtime";
 import { normalizeSourceUrl, type NormalizedSourceUrl } from "./collection-url.js";
 import { migrateOperationLog, recordCollectionOperation } from "./operation-log.js";
 import { extractPackageParameters } from "./package-parameters.js";
@@ -29,8 +33,8 @@ export class CollectionRequestError extends Error {
   }
 }
 
-export function migrateCollectionStore(database: DatabaseSync): void {
-  database.exec(`
+export async function migrateCollectionStore(database: AsyncServiceDatabase): Promise<void> {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS collection_batches (
       batch_id TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
@@ -47,7 +51,7 @@ export function migrateCollectionStore(database: DatabaseSync): void {
       discovery_error_detail TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
-    ) STRICT;
+    );
 
     CREATE TABLE IF NOT EXISTS collection_items (
       item_id TEXT PRIMARY KEY,
@@ -64,7 +68,7 @@ export function migrateCollectionStore(database: DatabaseSync): void {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       UNIQUE(batch_id, canonical_url)
-    ) STRICT;
+    );
 
     CREATE INDEX IF NOT EXISTS collection_items_work_idx
       ON collection_items(status, platform, created_at);
@@ -73,12 +77,12 @@ export function migrateCollectionStore(database: DatabaseSync): void {
       hint_id TEXT PRIMARY KEY,
       decision TEXT NOT NULL,
       decided_at TEXT NOT NULL
-    ) STRICT;
+    );
   `);
-  migrateCollectedProductTables(database);
-  backfillCollectedPackageParameters(database);
-  migrateOperationLog(database);
-  database.exec(`
+  await migrateCollectedProductTables(database);
+  await backfillCollectedPackageParameters(database);
+  await migrateOperationLog(database);
+  await database.exec(`
     UPDATE collection_items
     SET status = 'interrupted', error_code = 'process_interrupted',
       error_detail = 'The collection process stopped before this item completed.',
@@ -89,13 +93,35 @@ export function migrateCollectionStore(database: DatabaseSync): void {
     SET discovery_status = 'queued', status = 'interrupted',
       updated_at = CURRENT_TIMESTAMP
     WHERE discovery_status = 'discovering';
+
+    UPDATE collection_batches
+    SET status = CASE
+      WHEN EXISTS (
+        SELECT 1 FROM collection_items i
+        WHERE i.batch_id = collection_batches.batch_id AND i.status IN ('succeeded', 'duplicate')
+      ) AND NOT EXISTS (
+        SELECT 1 FROM collection_items i
+        WHERE i.batch_id = collection_batches.batch_id AND i.status IN ('failed', 'interrupted', 'cancelled')
+      ) THEN 'succeeded'
+      ELSE 'failed'
+    END,
+    updated_at = CURRENT_TIMESTAMP
+    WHERE kind = 'details'
+      AND status = 'queued'
+      AND NOT EXISTS (
+        SELECT 1 FROM collection_items i
+        WHERE i.batch_id = collection_batches.batch_id AND i.status IN ('queued', 'collecting', 'needs_login')
+      );
   `);
 }
 
-function migrateCollectedProductTables(database: DatabaseSync): void {
-  const existingColumns = database.prepare(
-    "PRAGMA table_info(source_products)",
-  ).all() as Array<{ name: string }>;
+async function migrateCollectedProductTables(database: AsyncServiceDatabase): Promise<void> {
+  const existingColumns = await database.query<{ name: string }>(`
+    SELECT column_name AS name
+    FROM information_schema.columns
+    WHERE table_schema = current_schema()
+      AND table_name = 'source_products'
+  `);
   if (
     existingColumns.length > 0 &&
     !existingColumns.some(({ name }) => name === "canonical_url")
@@ -106,7 +132,7 @@ function migrateCollectedProductTables(database: DatabaseSync): void {
     );
   }
 
-  database.exec(`
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS source_products (
       source_product_id TEXT PRIMARY KEY,
       platform TEXT NOT NULL,
@@ -114,25 +140,22 @@ function migrateCollectedProductTables(database: DatabaseSync): void {
       canonical_url TEXT NOT NULL,
       submitted_url TEXT NOT NULL,
       parser_version TEXT NOT NULL,
-      source_category_json TEXT
-        CHECK (source_category_json IS NULL OR json_valid(source_category_json)),
+      source_category_json TEXT,
       standard_category_id TEXT,
       title_language TEXT NOT NULL,
       title_text TEXT NOT NULL,
-      attributes_json TEXT NOT NULL CHECK (json_valid(attributes_json)),
-      variant_axes_json TEXT NOT NULL CHECK (json_valid(variant_axes_json)),
-      skus_json TEXT NOT NULL CHECK (json_valid(skus_json)),
-      purchase_price_json TEXT
-        CHECK (purchase_price_json IS NULL OR json_valid(purchase_price_json)),
-      package_json TEXT
-        CHECK (package_json IS NULL OR json_valid(package_json)),
-      quality_issues_json TEXT NOT NULL CHECK (json_valid(quality_issues_json)),
+      attributes_json TEXT NOT NULL,
+      variant_axes_json TEXT NOT NULL,
+      skus_json TEXT NOT NULL,
+      purchase_price_json TEXT,
+      package_json TEXT,
+      quality_issues_json TEXT NOT NULL,
       collected_at TEXT NOT NULL,
       archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       UNIQUE(platform, platform_product_id)
-    ) STRICT;
+    );
 
     CREATE TABLE IF NOT EXISTS collected_resources (
       source_product_id TEXT NOT NULL
@@ -151,7 +174,7 @@ function migrateCollectedProductTables(database: DatabaseSync): void {
       height INTEGER CHECK (height IS NULL OR height > 0),
       PRIMARY KEY (source_product_id, resource_id),
       UNIQUE (source_product_id, resource_ref)
-    ) STRICT;
+    );
 
     CREATE TABLE IF NOT EXISTS collected_evidence (
       source_product_id TEXT NOT NULL
@@ -168,54 +191,50 @@ function migrateCollectedProductTables(database: DatabaseSync): void {
       byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
       PRIMARY KEY (source_product_id, evidence_id),
       UNIQUE (source_product_id, evidence_ref)
-    ) STRICT;
+    );
 
     CREATE INDEX IF NOT EXISTS source_products_pool_idx
       ON source_products(archived, created_at DESC);
     CREATE INDEX IF NOT EXISTS source_products_category_idx
       ON source_products(standard_category_id, archived, created_at DESC);
   `);
-  const productColumns = database.prepare(
-    "PRAGMA table_info(source_products)",
-  ).all() as Array<{ name: string }>;
-  if (!productColumns.some(({ name }) => name === "package_json")) {
-    database.exec("ALTER TABLE source_products ADD COLUMN package_json TEXT;");
-  }
+  await addAsyncColumnIfMissing(database, "source_products", "package_json", "TEXT");
 }
 
 // 包装参数是从已保存的来源属性整理出的派生数据，历史采集商品无需重新采集。
-function backfillCollectedPackageParameters(database: DatabaseSync): void {
-  const rows = database.prepare(`
-    SELECT source_product_id AS sourceProductId, attributes_json AS attributesJson
+async function backfillCollectedPackageParameters(database: AsyncServiceDatabase): Promise<void> {
+  const rows = await database.query<{ sourceProductId: string; attributesJson: string }>(`
+    SELECT source_product_id AS "sourceProductId", attributes_json AS "attributesJson"
     FROM source_products WHERE package_json IS NULL
-  `).all() as Array<{ sourceProductId: string; attributesJson: string }>;
+  `);
   if (!rows.length) return;
-  const update = database.prepare(
-    "UPDATE source_products SET package_json = ? WHERE source_product_id = ?",
-  );
   for (const row of rows) {
     const parameters = extractPackageParameters(JSON.parse(row.attributesJson));
-    if (parameters) update.run(JSON.stringify(parameters), row.sourceProductId);
+    if (parameters) {
+      await database.execute(
+        "UPDATE source_products SET package_json = $1 WHERE source_product_id = $2",
+        [JSON.stringify(parameters), row.sourceProductId],
+      );
+    }
   }
 }
 
-export function createCollectionBatch(
-  database: DatabaseSync,
+export async function createCollectionBatch(
+  database: AsyncServiceDatabase,
   body: unknown,
   idempotencyKey: string,
   now: Date,
-): { batchId: string; idempotent: boolean } {
+): Promise<{ batchId: string; idempotent: boolean }> {
   const parsed = parseBatchRequest(body);
   const requestJson = JSON.stringify(parsed);
   const requestSha256 = sha256(requestJson);
-  const existing = database
-    .prepare(`
-      SELECT batch_id AS batchId, request_sha256 AS requestSha256
-      FROM collection_batches WHERE idempotency_key = ?
-    `)
-    .get(idempotencyKey) as
-    | { batchId: string; requestSha256: string }
-    | undefined;
+  const existing = await database.queryOne<{ batchId: string; requestSha256: string }>(
+    `
+      SELECT batch_id AS "batchId", request_sha256 AS "requestSha256"
+      FROM collection_batches WHERE idempotency_key = $1
+    `,
+    [idempotencyKey],
+  );
   if (existing) {
     if (existing.requestSha256 !== requestSha256) {
       throw new CollectionRequestError(
@@ -229,17 +248,16 @@ export function createCollectionBatch(
 
   const batchId = randomUUID();
   const timestamp = now.toISOString();
-  database.exec("BEGIN IMMEDIATE;");
-  try {
+  await database.transaction(async (tx) => {
     if (parsed.kind === "list") {
-      database
-        .prepare(`
+      await tx.execute(
+        `
           INSERT INTO collection_batches (
             batch_id, kind, platform, status, idempotency_key, request_sha256,
             list_url, discovery_status, created_at, updated_at
-          ) VALUES (?, 'list', ?, 'queued', ?, ?, ?, 'queued', ?, ?)
-        `)
-        .run(
+          ) VALUES ($1, 'list', $2, 'queued', $3, $4, $5, 'queued', $6, $7)
+        `,
+        [
           batchId,
           parsed.url.platform,
           idempotencyKey,
@@ -247,38 +265,37 @@ export function createCollectionBatch(
           parsed.url.canonicalUrl,
           timestamp,
           timestamp,
-        );
+        ],
+      );
     } else {
-      database
-        .prepare(`
+      await tx.execute(
+        `
           INSERT INTO collection_batches (
             batch_id, kind, status, idempotency_key, request_sha256,
             created_at, updated_at
-          ) VALUES (?, 'details', 'queued', ?, ?, ?, ?)
-        `)
-        .run(batchId, idempotencyKey, requestSha256, timestamp, timestamp);
+          ) VALUES ($1, 'details', 'queued', $2, $3, $4, $5)
+        `,
+        [batchId, idempotencyKey, requestSha256, timestamp, timestamp],
+      );
       for (const input of parsed.urls) {
         if (input.url) {
-          insertCollectionItem(database, batchId, input.original, input.url, timestamp);
+          await insertCollectionItem(tx, batchId, input.original, input.url, timestamp);
         } else {
-          database
-            .prepare(`
+          await tx.execute(
+            `
               INSERT INTO collection_items (
                 item_id, batch_id, platform, submitted_url, canonical_url,
                 status, error_code, error_detail, created_at, updated_at
-              ) VALUES (?, ?, 'unsupported', ?, ?, 'failed',
-                'unsupported_source_url', 'The submitted URL is not a supported product detail URL.', ?, ?)
-            `)
-            .run(randomUUID(), batchId, input.original, input.original, timestamp, timestamp);
+              ) VALUES ($1, $2, 'unsupported', $3, $4, 'failed',
+                'unsupported_source_url', 'The submitted URL is not a supported product detail URL.', $5, $6)
+            `,
+            [randomUUID(), batchId, input.original, input.original, timestamp, timestamp],
+          );
         }
       }
     }
-    database.exec("COMMIT;");
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
-  recordCollectionOperation(
+  });
+  await recordCollectionOperation(
     database,
     "collection_batch_created",
     "collection_batch",
@@ -289,28 +306,32 @@ export function createCollectionBatch(
   return { batchId, idempotent: false };
 }
 
-export function insertCollectionItem(
-  database: DatabaseSync,
+export async function insertCollectionItem(
+  database: AsyncDatabaseQueryable,
   batchId: string,
   submittedUrl: string,
   url: NormalizedSourceUrl,
   timestamp: string,
-): boolean {
+): Promise<boolean> {
   const existing = url.productId
-    ? database.prepare(`
-        SELECT source_product_id AS sourceProductId
-        FROM source_products
-        WHERE platform = ? AND platform_product_id = ?
-      `).get(url.platform, url.productId) as { sourceProductId: string } | undefined
+    ? await database.queryOne<{ sourceProductId: string }>(
+        `
+          SELECT source_product_id AS "sourceProductId"
+          FROM source_products
+          WHERE platform = $1 AND platform_product_id = $2
+        `,
+        [url.platform, url.productId],
+      )
     : undefined;
-  const result = database
-    .prepare(`
-      INSERT OR IGNORE INTO collection_items (
+  const result = await database.execute(
+    `
+      INSERT INTO collection_items (
         item_id, batch_id, platform, submitted_url, canonical_url,
         platform_product_id, status, source_product_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-    .run(
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      ON CONFLICT(batch_id, canonical_url) DO NOTHING
+    `,
+    [
       randomUUID(),
       batchId,
       url.platform,
@@ -321,30 +342,34 @@ export function insertCollectionItem(
       existing?.sourceProductId ?? null,
       timestamp,
       timestamp,
-    );
-  return result.changes === 1;
+    ],
+  );
+  return result.rowCount === 1;
 }
 
-export function getCollectionBatch(database: DatabaseSync, batchId: string) {
-  const batch = database
-    .prepare(`
-      SELECT batch_id AS batchId, kind, status, discovered_count AS discoveredCount,
-        capped, discovery_status AS discoveryStatus, created_at AS createdAt,
-        discovery_error_code AS discoveryErrorCode,
-        discovery_error_detail AS discoveryErrorDetail, updated_at AS updatedAt
-      FROM collection_batches WHERE batch_id = ?
-    `)
-    .get(batchId) as Record<string, unknown> | undefined;
+export async function getCollectionBatch(database: AsyncServiceDatabase, batchId: string) {
+  const batch = await database.queryOne(
+    `
+      SELECT batch_id AS "batchId", kind, status, discovered_count AS "discoveredCount",
+        capped, discovery_status AS "discoveryStatus", created_at AS "createdAt",
+        discovery_error_code AS "discoveryErrorCode",
+        discovery_error_detail AS "discoveryErrorDetail", updated_at AS "updatedAt"
+      FROM collection_batches WHERE batch_id = $1
+    `,
+    [batchId],
+  );
   if (!batch) return undefined;
-  const items = database
-    .prepare(`
-      SELECT item_id AS itemId, platform, submitted_url AS submittedUrl,
-        canonical_url AS canonicalUrl, platform_product_id AS productId,
-        status, retry_count AS retryCount, error_code AS errorCode,
-        error_detail AS errorDetail, source_product_id AS sourceProductId
-      FROM collection_items WHERE batch_id = ? ORDER BY created_at, rowid
-    `)
-    .all(batchId) as Array<Record<string, unknown>>;
+  const rowOrder = "ctid";
+  const items = await database.query(
+    `
+      SELECT item_id AS "itemId", platform, submitted_url AS "submittedUrl",
+        canonical_url AS "canonicalUrl", platform_product_id AS "productId",
+        status, retry_count AS "retryCount", error_code AS "errorCode",
+        error_detail AS "errorDetail", source_product_id AS "sourceProductId"
+      FROM collection_items WHERE batch_id = $1 ORDER BY created_at, ${rowOrder}
+    `,
+    [batchId],
+  );
   const counts = {
     queued: 0,
     collecting: 0,
@@ -372,64 +397,70 @@ export function getCollectionBatch(database: DatabaseSync, batchId: string) {
   };
 }
 
-export function listCollectionBatches(database: DatabaseSync, limit = 20) {
-  const ids = database
-    .prepare(`
-      SELECT batch_id AS batchId FROM collection_batches
-      ORDER BY created_at DESC, rowid DESC LIMIT ?
-    `)
-    .all(limit) as Array<{ batchId: string }>;
-  return ids.map(({ batchId }) => getCollectionBatch(database, batchId));
+export async function listCollectionBatches(database: AsyncServiceDatabase, limit = 20) {
+  const rowOrder = "ctid";
+  const ids = await database.query<{ batchId: string }>(
+    `
+      SELECT batch_id AS "batchId" FROM collection_batches
+      ORDER BY created_at DESC, ${rowOrder} DESC LIMIT $1
+    `,
+    [limit],
+  );
+  return await Promise.all(ids.map(({ batchId }) => getCollectionBatch(database, batchId)));
 }
 
-export function retryCollectionItem(
-  database: DatabaseSync,
+export async function retryCollectionItem(
+  database: AsyncServiceDatabase,
   itemId: string,
   now: Date,
-): void {
-  const result = database
-    .prepare(`
+): Promise<void> {
+  const result = await database.execute(
+    `
       UPDATE collection_items
       SET status = 'queued', retry_count = retry_count + 1,
-        error_code = NULL, error_detail = NULL, updated_at = ?
-      WHERE item_id = ? AND status IN ('failed', 'interrupted', 'needs_login')
-    `)
-    .run(now.toISOString(), itemId);
-  if (result.changes === 0) {
-    const found = database
-      .prepare("SELECT 1 FROM collection_items WHERE item_id = ?")
-      .get(itemId);
+        error_code = NULL, error_detail = NULL, updated_at = $1
+      WHERE item_id = $2 AND status IN ('failed', 'interrupted', 'needs_login')
+    `,
+    [now.toISOString(), itemId],
+  );
+  if (result.rowCount === 0) {
+    const found = await database.queryOne(
+      "SELECT 1 FROM collection_items WHERE item_id = $1",
+      [itemId],
+    );
     throw new CollectionRequestError(
       found ? "item_not_retryable" : "not_found",
       found ? "Only failed, interrupted, or login-blocked items can be retried." : "The collection item does not exist.",
       found ? 409 : 404,
     );
   }
-  recordCollectionOperation(database, "collection_item_retried", "collection_item", itemId, {}, now);
+  await recordCollectionOperation(database, "collection_item_retried", "collection_item", itemId, {}, now);
 }
 
-export function cancelCollectionItem(
-  database: DatabaseSync,
+export async function cancelCollectionItem(
+  database: AsyncServiceDatabase,
   itemId: string,
   now: Date,
-): void {
-  const result = database
-    .prepare(`
-      UPDATE collection_items SET status = 'cancelled', updated_at = ?
-      WHERE item_id = ? AND status = 'queued'
-    `)
-    .run(now.toISOString(), itemId);
-  if (result.changes === 0) {
-    const found = database
-      .prepare("SELECT 1 FROM collection_items WHERE item_id = ?")
-      .get(itemId);
+): Promise<void> {
+  const result = await database.execute(
+    `
+      UPDATE collection_items SET status = 'cancelled', updated_at = $1
+      WHERE item_id = $2 AND status = 'queued'
+    `,
+    [now.toISOString(), itemId],
+  );
+  if (result.rowCount === 0) {
+    const found = await database.queryOne(
+      "SELECT 1 FROM collection_items WHERE item_id = $1",
+      [itemId],
+    );
     throw new CollectionRequestError(
       found ? "item_not_retryable" : "not_found",
       found ? "Only a queued collection item can be cancelled." : "The collection item does not exist.",
       found ? 409 : 404,
     );
   }
-  recordCollectionOperation(database, "collection_item_cancelled", "collection_item", itemId, {}, now);
+  await recordCollectionOperation(database, "collection_item_cancelled", "collection_item", itemId, {}, now);
 }
 
 function parseBatchRequest(body: unknown):

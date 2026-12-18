@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import { addAsyncColumnIfMissing, type AsyncServiceDatabase } from "@commerce/service-runtime";
 import { getStore, setStoreConnectionStatus, StoreRequestError } from "./stores.js";
 import type { ManagedStoreBrowser, StoreBrowserInput, StoreConnectionCheck } from "./store-browser.js";
 import type { StoreLaneQueue } from "./store-lanes.js";
@@ -32,20 +32,21 @@ export interface StoreConnectionRecovery {
   endedAt: string | null;
 }
 
-export function migrateStoreRecoveries(database: DatabaseSync): void {
-  database.exec(`
+export async function migrateStoreRecoveries(database: AsyncServiceDatabase): Promise<void> {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS store_connection_recoveries (
       recovery_id TEXT PRIMARY KEY,
       store_id TEXT NOT NULL REFERENCES stores(store_id) ON DELETE CASCADE,
       status TEXT NOT NULL,
       detail_code TEXT,
       attempts INTEGER NOT NULL DEFAULT 0,
+      reopen_requested INTEGER NOT NULL DEFAULT 1,
       last_checked_at TEXT,
       next_check_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       ended_at TEXT
-    ) STRICT;
+    );
     CREATE TABLE IF NOT EXISTS store_connection_recovery_events (
       event_id TEXT PRIMARY KEY,
       recovery_id TEXT NOT NULL,
@@ -54,10 +55,16 @@ export function migrateStoreRecoveries(database: DatabaseSync): void {
       status TEXT NOT NULL,
       detail_code TEXT,
       occurred_at TEXT NOT NULL
-    ) STRICT;
+    );
   `);
+  await addAsyncColumnIfMissing(
+    database,
+    "store_connection_recoveries",
+    "reopen_requested",
+    "INTEGER NOT NULL DEFAULT 1",
+  );
   // 一家店铺同时只有一条进行中的恢复：重复点击重新登录只会复用同一条记录。
-  database.exec(`
+  await database.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS store_connection_recoveries_active_unique
       ON store_connection_recoveries(store_id) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS store_connection_recoveries_due_idx
@@ -65,82 +72,143 @@ export function migrateStoreRecoveries(database: DatabaseSync): void {
   `);
 }
 
-export function startStoreConnectionRecovery(
-  database: DatabaseSync,
+export async function startStoreConnectionRecovery(
+  database: AsyncServiceDatabase,
   storeId: string,
   now: Date,
-): { recovery: StoreConnectionRecovery; reused: boolean } {
+): Promise<{ recovery: StoreConnectionRecovery; reused: boolean }> {
   // 不存在的店铺要按 404 返回，而不是给一条永远检查不了的恢复记录。
-  getStore(database, storeId);
-  const active = findActiveStoreConnectionRecovery(database, storeId);
-  if (active) return { recovery: active, reused: true };
+  await getStore(database, storeId);
   const timestamp = now.toISOString();
+  const active = await findActiveStoreConnectionRecovery(database, storeId);
+  if (active) {
+    // 再次发起登录时保持同一条恢复记录幂等，但要求下一次检查立即执行并在窗口被关闭时重开。
+    await database.execute(
+      `
+        UPDATE store_connection_recoveries
+        SET reopen_requested = 1, next_check_at = $1, updated_at = $2
+        WHERE recovery_id = $3 AND ended_at IS NULL
+      `,
+      [timestamp, timestamp, active.recoveryId],
+    );
+    const refreshed = await findActiveStoreConnectionRecovery(database, storeId);
+    return { recovery: refreshed ?? active, reused: true };
+  }
   const recoveryId = randomUUID();
   try {
-    database.prepare(`
-      INSERT INTO store_connection_recoveries (
-        recovery_id, store_id, status, attempts, next_check_at, created_at, updated_at
-      ) VALUES (?, ?, 'waiting_login', 0, ?, ?, ?)
-    `).run(recoveryId, storeId, timestamp, timestamp, timestamp);
+    await database.execute(
+      `
+        INSERT INTO store_connection_recoveries (
+          recovery_id, store_id, status, attempts, reopen_requested, next_check_at, created_at, updated_at
+        ) VALUES ($1, $2, 'waiting_login', 0, 1, $3, $4, $5)
+      `,
+      [recoveryId, storeId, timestamp, timestamp, timestamp],
+    );
   } catch (error) {
     // 并发发起时唯一索引会拦住第二条；复用先到的那条即可。
-    const concurrent = findActiveStoreConnectionRecovery(database, storeId);
+    const concurrent = await findActiveStoreConnectionRecovery(database, storeId);
     if (concurrent) return { recovery: concurrent, reused: true };
     throw error;
   }
-  const recovery = findActiveStoreConnectionRecovery(database, storeId)!;
-  recordRecoveryEvent(database, recovery, "store_connection_recovery_started", timestamp);
+  const recovery = (await findActiveStoreConnectionRecovery(database, storeId))!;
+  await recordRecoveryEvent(database, recovery, "store_connection_recovery_started", timestamp);
   return { recovery, reused: false };
 }
 
-export function getStoreConnectionRecovery(
-  database: DatabaseSync,
+export async function getStoreConnectionRecovery(
+  database: AsyncServiceDatabase,
   storeId: string,
-): StoreConnectionRecovery | undefined {
-  const active = findActiveStoreConnectionRecovery(database, storeId);
+): Promise<StoreConnectionRecovery | undefined> {
+  const active = await findActiveStoreConnectionRecovery(database, storeId);
   if (active) return active;
-  return database.prepare(`
-    SELECT ${recoveryColumns} FROM store_connection_recoveries
-    WHERE store_id = ? ORDER BY updated_at DESC LIMIT 1
-  `).get(storeId) as StoreConnectionRecovery | undefined;
+  return await database.queryOne<StoreConnectionRecovery & Record<string, unknown>>(
+    `
+      SELECT ${recoveryColumns} FROM store_connection_recoveries
+      WHERE store_id = $1 ORDER BY updated_at DESC LIMIT 1
+    `,
+    [storeId],
+  );
 }
 
-export function listActiveStoreConnectionRecoveries(
-  database: DatabaseSync,
-): StoreConnectionRecovery[] {
-  return database.prepare(`
+export async function listActiveStoreConnectionRecoveries(
+  database: AsyncServiceDatabase,
+): Promise<StoreConnectionRecovery[]> {
+  return await database.query<StoreConnectionRecovery & Record<string, unknown>>(`
     SELECT ${recoveryColumns} FROM store_connection_recoveries
     WHERE ended_at IS NULL
-  `).all() as unknown as StoreConnectionRecovery[];
+  `);
 }
 
-export function cancelStoreConnectionRecovery(
-  database: DatabaseSync,
+/**
+ * 店铺管理页展示的恢复投影：除了进行中的恢复外，也保留最近一次因超时、换绑或提供方切换而停止的
+ * `needs_attention` 记录，避免 5 分钟过期或换绑后提示在界面上无声消失。
+ */
+export async function listDisplayableStoreConnectionRecoveries(
+  database: AsyncServiceDatabase,
+): Promise<StoreConnectionRecovery[]> {
+  const active = await listActiveStoreConnectionRecoveries(database);
+  const activeStoreIds = new Set(active.map((item) => item.storeId));
+  const stopped = await database.query<StoreConnectionRecovery & Record<string, unknown>>(`
+    SELECT ${recoveryColumns} FROM store_connection_recoveries r
+    WHERE r.ended_at IS NOT NULL
+      AND r.status = 'needs_attention'
+      AND NOT EXISTS (
+        SELECT 1 FROM store_connection_recoveries newer
+        WHERE newer.store_id = r.store_id
+          AND (newer.updated_at > r.updated_at
+            OR (newer.updated_at = r.updated_at AND newer.recovery_id > r.recovery_id))
+      )
+  `);
+  return [
+    ...active,
+    ...stopped.filter((item) => !activeStoreIds.has(item.storeId)),
+  ];
+}
+
+export async function nudgeActiveStoreConnectionRecovery(
+  database: AsyncServiceDatabase,
   storeId: string,
   now: Date,
-): StoreConnectionRecovery | undefined {
-  const active = findActiveStoreConnectionRecovery(database, storeId);
+): Promise<boolean> {
+  const timestamp = now.toISOString();
+  const result = await database.execute(
+    `
+      UPDATE store_connection_recoveries
+      SET reopen_requested = 1, next_check_at = $1, updated_at = $2
+      WHERE store_id = $3 AND ended_at IS NULL
+    `,
+    [timestamp, timestamp, storeId],
+  );
+  return result.rowCount > 0;
+}
+
+export async function cancelStoreConnectionRecovery(
+  database: AsyncServiceDatabase,
+  storeId: string,
+  now: Date,
+): Promise<StoreConnectionRecovery | undefined> {
+  const active = await findActiveStoreConnectionRecovery(database, storeId);
   if (!active) return undefined;
   const timestamp = now.toISOString();
-  endRecovery(database, active, "cancelled", "recovery_cancelled", timestamp);
-  return getStoreConnectionRecovery(database, storeId);
+  await endRecovery(database, active, "cancelled", "recovery_cancelled", timestamp);
+  return await getStoreConnectionRecovery(database, storeId);
 }
 
 /**
  * 店铺被删除、紫鸟绑定被替换或浏览器提供方被换掉时，旧恢复不能再认这个窗口。
  */
-export function stopStoreConnectionRecovery(
-  database: DatabaseSync,
+export async function stopStoreConnectionRecovery(
+  database: AsyncServiceDatabase,
   storeId: string,
   now: Date,
   detailCode: string,
-): StoreConnectionRecovery | undefined {
-  const active = findActiveStoreConnectionRecovery(database, storeId);
+): Promise<StoreConnectionRecovery | undefined> {
+  const active = await findActiveStoreConnectionRecovery(database, storeId);
   if (!active) return undefined;
   const timestamp = now.toISOString();
-  endRecovery(database, active, "needs_attention", detailCode, timestamp);
-  recordRecoveryEvent(database, active, "store_connection_recovery_stopped", timestamp, detailCode);
-  return getStoreConnectionRecovery(database, storeId);
+  await endRecovery(database, active, "needs_attention", detailCode, timestamp);
+  await recordRecoveryEvent(database, active, "store_connection_recovery_stopped", timestamp, detailCode);
+  return await getStoreConnectionRecovery(database, storeId);
 }
 
 export interface ConnectionCheckOutcome {
@@ -153,52 +221,62 @@ export interface RecoveryBackoff {
   maxMs: number;
 }
 
-export function applyStoreConnectionCheck(
-  database: DatabaseSync,
+export async function applyStoreConnectionCheck(
+  database: AsyncServiceDatabase,
   recoveryId: string,
   outcome: ConnectionCheckOutcome,
   now: Date,
   backoff: RecoveryBackoff,
-): StoreConnectionRecovery | undefined {
-  const row = database.prepare(
-    "SELECT store_id AS storeId, attempts FROM store_connection_recoveries WHERE recovery_id = ? AND ended_at IS NULL",
-  ).get(recoveryId) as { storeId: string; attempts: number } | undefined;
+  options: { clearReopenRequest?: boolean } = {},
+): Promise<StoreConnectionRecovery | undefined> {
+  const row = await database.queryOne<{ storeId: string; attempts: number }>(
+    `SELECT store_id AS "storeId", attempts FROM store_connection_recoveries WHERE recovery_id = $1 AND ended_at IS NULL`,
+    [recoveryId],
+  );
   // 恢复已经被取消或已经结束时，迟到的检查结果不能把它复活。
   if (!row) return undefined;
   const timestamp = now.toISOString();
   const attempts = Number(row.attempts) + 1;
   if (outcome.status === "connected") {
-    database.prepare(`
-      UPDATE store_connection_recoveries
-      SET status = 'connected', detail_code = NULL, attempts = ?, last_checked_at = ?,
-        next_check_at = NULL, updated_at = ?, ended_at = ?
-      WHERE recovery_id = ? AND ended_at IS NULL
-    `).run(attempts, timestamp, timestamp, timestamp, recoveryId);
+    await database.execute(
+      `
+        UPDATE store_connection_recoveries
+        SET status = 'connected', detail_code = NULL, attempts = $1, reopen_requested = 0,
+          last_checked_at = $2, next_check_at = NULL, updated_at = $3, ended_at = $4
+        WHERE recovery_id = $5 AND ended_at IS NULL
+      `,
+      [attempts, timestamp, timestamp, timestamp, recoveryId],
+    );
   } else {
     const delayMs = Math.min(backoff.maxMs, backoff.baseMs * 2 ** Math.min(attempts - 1, 4));
-    database.prepare(`
-      UPDATE store_connection_recoveries
-      SET status = ?, detail_code = ?, attempts = ?, last_checked_at = ?,
-        next_check_at = ?, updated_at = ?
-      WHERE recovery_id = ? AND ended_at IS NULL
-    `).run(
-      outcome.status, outcome.detailCode ?? null, attempts, timestamp,
-      new Date(now.getTime() + delayMs).toISOString(), timestamp, recoveryId,
+    const clearReopenSql = options.clearReopenRequest ? ", reopen_requested = 0" : "";
+    await database.execute(
+      `
+        UPDATE store_connection_recoveries
+        SET status = $1, detail_code = $2, attempts = $3, last_checked_at = $4,
+          next_check_at = $5, updated_at = $6${clearReopenSql}
+        WHERE recovery_id = $7 AND ended_at IS NULL
+      `,
+      [
+        outcome.status, outcome.detailCode ?? null, attempts, timestamp,
+        new Date(now.getTime() + delayMs).toISOString(), timestamp, recoveryId,
+      ],
     );
   }
-  const recovery = database.prepare(
-    `SELECT ${recoveryColumns} FROM store_connection_recoveries WHERE recovery_id = ?`,
-  ).get(recoveryId) as StoreConnectionRecovery | undefined;
+  const recovery = await database.queryOne<StoreConnectionRecovery & Record<string, unknown>>(
+    `SELECT ${recoveryColumns} FROM store_connection_recoveries WHERE recovery_id = $1`,
+    [recoveryId],
+  );
   if (recovery) {
     // 店铺服务是店铺连接状态的唯一权威来源，恢复结果必须落到 stores 上。
     const connectionStatus = connectionStatusFor(outcome.status);
     try {
-      if (connectionStatus) setStoreConnectionStatus(database, recovery.storeId, connectionStatus);
+      if (connectionStatus) await setStoreConnectionStatus(database, recovery.storeId, connectionStatus);
     } catch (error) {
       // 店铺刚好在这条检查结束后被删除时忽略即可，恢复记录已经随店铺级联删除。
       if (!(error instanceof StoreRequestError && error.code === "not_found")) throw error;
     }
-    recordRecoveryEvent(
+    await recordRecoveryEvent(
       database, recovery,
       outcome.status === "connected" ? "store_connection_recovery_connected" : "store_connection_recovery_checked",
       timestamp, outcome.detailCode,
@@ -217,68 +295,86 @@ function connectionStatusFor(status: StoreConnectionRecoveryStatus): string | un
   return undefined;
 }
 
-export function dueStoreConnectionRecoveries(
-  database: DatabaseSync,
+export type DueStoreConnectionRecovery = StoreConnectionRecovery & {
+  reopenRequested?: number | boolean;
+};
+
+export async function dueStoreConnectionRecoveries(
+  database: AsyncServiceDatabase,
   now: Date,
   limit: number,
-): StoreConnectionRecovery[] {
+): Promise<DueStoreConnectionRecovery[]> {
+  const rowOrder = "ctid";
   // 连接成功、取消和换绑都会写 ended_at，所以它本身就是“还有没有未结束的恢复”。
-  return database.prepare(`
-    SELECT ${recoveryColumns} FROM store_connection_recoveries
-    WHERE ended_at IS NULL AND (next_check_at IS NULL OR next_check_at <= ?)
-    ORDER BY updated_at, rowid LIMIT ?
-  `).all(now.toISOString(), limit) as unknown as StoreConnectionRecovery[];
+  return await database.query<DueStoreConnectionRecovery & Record<string, unknown>>(
+    `
+      SELECT ${recoveryColumns}, reopen_requested AS "reopenRequested"
+      FROM store_connection_recoveries
+      WHERE ended_at IS NULL AND (next_check_at IS NULL OR next_check_at <= $1)
+      ORDER BY updated_at, ${rowOrder} LIMIT $2
+    `,
+    [now.toISOString(), limit],
+  );
 }
 
 const recoveryColumns = `
-  recovery_id AS recoveryId, store_id AS storeId, status, detail_code AS detailCode,
-  attempts, last_checked_at AS lastCheckedAt, next_check_at AS nextCheckAt,
-  created_at AS createdAt, updated_at AS updatedAt, ended_at AS endedAt`;
+  recovery_id AS "recoveryId", store_id AS "storeId", status, detail_code AS "detailCode",
+  attempts, last_checked_at AS "lastCheckedAt", next_check_at AS "nextCheckAt",
+  created_at AS "createdAt", updated_at AS "updatedAt", ended_at AS "endedAt"`;
 
-function findActiveStoreConnectionRecovery(
-  database: DatabaseSync,
+async function findActiveStoreConnectionRecovery(
+  database: AsyncServiceDatabase,
   storeId: string,
-): StoreConnectionRecovery | undefined {
-  return database.prepare(`
-    SELECT ${recoveryColumns} FROM store_connection_recoveries
-    WHERE store_id = ? AND ended_at IS NULL LIMIT 1
-  `).get(storeId) as StoreConnectionRecovery | undefined;
+): Promise<StoreConnectionRecovery | undefined> {
+  return await database.queryOne<StoreConnectionRecovery & Record<string, unknown>>(
+    `
+      SELECT ${recoveryColumns} FROM store_connection_recoveries
+      WHERE store_id = $1 AND ended_at IS NULL LIMIT 1
+    `,
+    [storeId],
+  );
 }
 
-function endRecovery(
-  database: DatabaseSync,
+async function endRecovery(
+  database: AsyncServiceDatabase,
   recovery: StoreConnectionRecovery,
   status: StoreConnectionRecoveryStatus,
   detailCode: string,
   timestamp: string,
-): void {
-  database.prepare(`
-    UPDATE store_connection_recoveries
-    SET status = ?, detail_code = ?, next_check_at = NULL, updated_at = ?, ended_at = ?
-    WHERE recovery_id = ? AND ended_at IS NULL
-  `).run(status, detailCode, timestamp, timestamp, recovery.recoveryId);
+): Promise<void> {
+  await database.execute(
+    `
+      UPDATE store_connection_recoveries
+      SET status = $1, detail_code = $2, next_check_at = NULL, updated_at = $3, ended_at = $4
+      WHERE recovery_id = $5 AND ended_at IS NULL
+    `,
+    [status, detailCode, timestamp, timestamp, recovery.recoveryId],
+  );
 }
 
-function recordRecoveryEvent(
-  database: DatabaseSync,
+async function recordRecoveryEvent(
+  database: AsyncServiceDatabase,
   recovery: StoreConnectionRecovery,
   action: string,
   timestamp: string,
   detailCode?: string,
-): void {
-  database.prepare(`
-    INSERT INTO store_connection_recovery_events (
-      event_id, recovery_id, store_id, action, status, detail_code, occurred_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    randomUUID(), recovery.recoveryId, recovery.storeId, action, recovery.status,
-    detailCode ?? recovery.detailCode ?? null, timestamp,
+): Promise<void> {
+  await database.execute(
+    `
+      INSERT INTO store_connection_recovery_events (
+        event_id, recovery_id, store_id, action, status, detail_code, occurred_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+    `,
+    [
+      randomUUID(), recovery.recoveryId, recovery.storeId, action, recovery.status,
+      detailCode ?? recovery.detailCode ?? null, timestamp,
+    ],
   );
 }
 
 export interface StoreConnectionRecoveryDependencies {
   /** 数据库由服务容器在迁移阶段交付，所以这里用取值函数而不是实例。 */
-  database: () => DatabaseSync | undefined;
+  database: () => AsyncServiceDatabase | undefined;
   lanes: StoreLaneQueue;
   now: () => Date;
   /** 解析当前生效的浏览器提供方与该店铺的绑定，供恢复流程打开正确窗口。 */
@@ -322,7 +418,7 @@ export function createStoreConnectionRecoveryRunner(
       try {
         const database = dependencies.database();
         if (!database) return false;
-        const due = dueStoreConnectionRecoveries(database, dependencies.now(), batchSize);
+        const due = await dueStoreConnectionRecoveries(database, dependencies.now(), batchSize);
         for (const recovery of due) {
           await checkStoreConnectionRecovery(dependencies, recovery, checkTimeoutMs, backoff);
         }
@@ -336,18 +432,22 @@ export function createStoreConnectionRecoveryRunner(
 
 async function checkStoreConnectionRecovery(
   dependencies: StoreConnectionRecoveryDependencies,
-  recovery: StoreConnectionRecovery,
+  recovery: DueStoreConnectionRecovery,
   checkTimeoutMs: number,
   backoff: RecoveryBackoff,
 ): Promise<void> {
   const now = dependencies.now();
   const database = dependencies.database();
   if (!database) return;
+  if (now.getTime() - Date.parse(recovery.createdAt) >= 5 * 60_000) {
+    await stopStoreConnectionRecovery(database, recovery.storeId, now, "connection_recovery_expired");
+    return;
+  }
   let resolved: { adapter: ManagedStoreBrowser; input: StoreBrowserInput };
   try {
     resolved = await dependencies.resolveBrowser(recovery.storeId);
   } catch (error) {
-    applyStoreConnectionCheck(
+    await applyStoreConnectionCheck(
       database, recovery.recoveryId,
       { status: "needs_attention", detailCode: recoveryErrorCode(error, "browser_binding_required") },
       now, backoff,
@@ -355,7 +455,7 @@ async function checkStoreConnectionRecovery(
     return;
   }
   if (!resolved.adapter.checkConnection) {
-    applyStoreConnectionCheck(
+    await applyStoreConnectionCheck(
       database, recovery.recoveryId,
       { status: "needs_attention", detailCode: "browser_action_unavailable" },
       now, backoff,
@@ -365,14 +465,28 @@ async function checkStoreConnectionRecovery(
   let result: StoreConnectionCheck;
   try {
     result = await withCheckTimeout(
-      dependencies.lanes.run(recovery.storeId, () => resolved.adapter.checkConnection!(resolved.input)),
+      dependencies.lanes.run(recovery.storeId, async () => {
+        const current = await database.queryOne<{ recoveryId: string; reopenRequested: number | boolean }>(
+          `
+            SELECT recovery_id AS "recoveryId", reopen_requested AS "reopenRequested"
+            FROM store_connection_recoveries
+            WHERE store_id = $1 AND ended_at IS NULL LIMIT 1
+          `,
+          [recovery.storeId],
+        );
+        if (current?.recoveryId !== recovery.recoveryId) {
+          return "needs_login" as const;
+        }
+        const shouldOpen = recovery.attempts === 0 || Boolean(current.reopenRequested) || Boolean(recovery.reopenRequested);
+        return resolved.adapter.checkConnection!({ ...resolved.input, openIfMissing: shouldOpen });
+      }),
       checkTimeoutMs,
     );
   } catch (error) {
     const code = error instanceof StoreRequestError && error.code === "store_proxy_unavailable"
       ? "store_proxy_unavailable"
       : recoveryErrorCode(error, "connection_check_failed");
-    applyStoreConnectionCheck(
+    await applyStoreConnectionCheck(
       database, recovery.recoveryId,
       {
         status: code === "store_proxy_unavailable" ? "proxy_unavailable" : "needs_attention",
@@ -382,8 +496,8 @@ async function checkStoreConnectionRecovery(
     );
     return;
   }
-  applyStoreConnectionCheck(
-    database, recovery.recoveryId, recoveryOutcome(result), now, backoff,
+  await applyStoreConnectionCheck(
+    database, recovery.recoveryId, recoveryOutcome(result), now, backoff, { clearReopenRequest: true },
   );
 }
 

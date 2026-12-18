@@ -1,5 +1,7 @@
+import { validPadGroups } from "@commerce/publishing-contracts";
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
+import { addAsyncColumnIfMissing } from "@commerce/service-runtime";
 import type { PublishingAdapters, TargetPlatform } from "./publishing-browser.js";
 import {
   PublishingRequestError,
@@ -8,43 +10,43 @@ import {
 } from "./target-store.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
 import { hashJson } from "./json-hash.js";
-import {
-  addSqliteColumnIfMissing,
-} from "@commerce/service-runtime";
 import { settlePendingPublicationControls, settlePublicationControl } from "./publication-control.js";
-import { isPostgresDatabase } from "@commerce/service-runtime/service-database";
 import {
   isPublicationStep,
   type BrowserExecutionIdentity,
   type PublicationStep,
 } from "@commerce/publishing-contracts";
 import type { BrowserActionResult, BrowserBinding } from "./publishing-browser.js";
+import { firstListingMedia } from "./first-listing-rules.js";
+import { advanceReviewedListing, enrollFirstListing, migrateFirstListing, refreshFirstListingQuote, type FirstListingBrowser, type ReviewBatch, type FirstListingPlan } from "./first-listing-workflow.js";
 export type { PublicationStep } from "@commerce/publishing-contracts";
 
 /**
  * 发布尝试的对外投影。读取路径共用同一份列清单，避免两处 SELECT 各写一遍后走样。
  */
-const attemptColumns = `
-  a.attempt_id AS attemptId, a.draft_id AS draftId, a.revision_id AS revisionId,
-  a.store_id AS storeId, a.submission_mode AS submissionMode, a.status,
-  a.current_step AS currentStep, a.next_attempt_at AS nextAttemptAt,
-  a.heartbeat_at AS heartbeatAt, a.locked_by AS lockedBy,
+function attemptColumns(): string {
+  return `
+  a.attempt_id AS "attemptId", a.draft_id AS "draftId", a.revision_id AS "revisionId",
+  a.store_id AS "storeId", a.submission_mode AS "submissionMode", a.status,
+  a.current_step AS "currentStep", a.next_attempt_at AS "nextAttemptAt",
+  a.heartbeat_at AS "heartbeatAt", a.locked_by AS "lockedBy",
   ${executionStateExpression()},
-  a.platform_product_id AS platformProductId, a.platform_reason AS platformReason,
-  a.browser_challenge_id AS browserChallengeId,
-  a.browser_challenge_kind AS browserChallengeKind,
-  a.browser_challenge_message AS browserChallengeMessage,
-  a.browser_challenge_screenshot AS browserChallengeScreenshot,
-  a.browser_challenge_expires_at AS browserChallengeExpiresAt,
-  a.binding_external_store_id AS bindingExternalStoreId,
-  a.binding_platform_store_id AS bindingPlatformStoreId,
-  a.binding_target_id AS bindingTargetId,
-  a.binding_revision_id AS bindingRevisionId,
-  a.binding_product_code AS bindingProductCode,
-  a.submitted_at AS submittedAt, a.last_synced_at AS lastSyncedAt, a.created_at AS createdAt`;
+  a.platform_product_id AS "platformProductId", a.platform_reason AS "platformReason",
+  a.browser_challenge_id AS "browserChallengeId",
+  a.browser_challenge_kind AS "browserChallengeKind",
+  a.browser_challenge_message AS "browserChallengeMessage",
+  a.browser_challenge_screenshot AS "browserChallengeScreenshot",
+  a.browser_challenge_expires_at AS "browserChallengeExpiresAt",
+  a.binding_external_store_id AS "bindingExternalStoreId",
+  a.binding_platform_store_id AS "bindingPlatformStoreId",
+  a.binding_target_id AS "bindingTargetId",
+  a.binding_revision_id AS "bindingRevisionId",
+  a.binding_product_code AS "bindingProductCode",
+  a.submitted_at AS "submittedAt", a.last_synced_at AS "lastSyncedAt", a.created_at AS "createdAt"`;
+}
 
-export function migratePublicationLifecycle(database: DatabaseSync): void {
-  database.exec(`
+export async function migratePublicationLifecycle(database: AsyncServiceDatabase): Promise<void> {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS publication_attempts (
       attempt_id TEXT PRIMARY KEY,
       draft_id TEXT NOT NULL REFERENCES publishing_drafts(draft_id),
@@ -59,7 +61,7 @@ export function migratePublicationLifecycle(database: DatabaseSync): void {
       submitted_at TEXT,
       last_synced_at TEXT,
       created_at TEXT NOT NULL
-    ) STRICT;
+    );
     CREATE TABLE IF NOT EXISTS publication_observations (
       observation_id TEXT PRIMARY KEY,
       attempt_id TEXT NOT NULL REFERENCES publication_attempts(attempt_id),
@@ -67,7 +69,7 @@ export function migratePublicationLifecycle(database: DatabaseSync): void {
       platform_product_id TEXT,
       reason TEXT,
       observed_at TEXT NOT NULL
-    ) STRICT;
+    );
     CREATE TABLE IF NOT EXISTS publication_step_evidence (
       attempt_id TEXT NOT NULL REFERENCES publication_attempts(attempt_id),
       step TEXT NOT NULL,
@@ -75,29 +77,30 @@ export function migratePublicationLifecycle(database: DatabaseSync): void {
       evidence_json TEXT NOT NULL,
       completed_at TEXT NOT NULL,
       PRIMARY KEY (attempt_id, step)
-    ) STRICT;
+    );
     CREATE INDEX IF NOT EXISTS publication_attempts_store_status_idx
       ON publication_attempts(store_id, status, created_at DESC);
     CREATE INDEX IF NOT EXISTS publication_observations_attempt_time_idx
       ON publication_observations(attempt_id, observed_at DESC);
   `);
-  addSqliteColumnIfMissing(database, "publication_attempts", "browser_challenge_id", "TEXT");
-  addSqliteColumnIfMissing(database, "publication_attempts", "browser_challenge_kind", "TEXT");
-  addSqliteColumnIfMissing(database, "publication_attempts", "browser_challenge_message", "TEXT");
-  addSqliteColumnIfMissing(database, "publication_attempts", "browser_challenge_screenshot", "TEXT");
-  addSqliteColumnIfMissing(database, "publication_attempts", "browser_challenge_expires_at", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "browser_challenge_id", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "browser_challenge_kind", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "browser_challenge_message", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "browser_challenge_screenshot", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "browser_challenge_expires_at", "TEXT");
   // 调度器状态与业务状态分开保存：业务状态表达发布进度，下面的列只表达
   // 谁在执行、执行到哪一步、下次何时可以再领取，以及为什么在等待资源。
-  addSqliteColumnIfMissing(database, "publication_attempts", "current_step", "TEXT");
-  addSqliteColumnIfMissing(database, "publication_attempts", "execution_state", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "current_step", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "console_dismissed_at", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "execution_state", "TEXT");
   // 控制状态（暂停/继续/结束）与业务状态并存：业务状态描述发布进度，
   // 控制状态描述运营人员是否要求停止继续执行，两者不互相覆盖。
-  addSqliteColumnIfMissing(database, "publication_attempts", "control_state", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "control_state", "TEXT");
   // 货号是运营人员的重复发布判断维度；在绑定时固化，避免每次查询解析修订内容。
-  addSqliteColumnIfMissing(database, "publication_attempts", "product_code", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "product_code", "TEXT");
   // 发布历史的软删除标记：保留尝试、步骤证据和审计，只解除本地重复发布限制。
-  addSqliteColumnIfMissing(database, "publication_attempts", "history_removed_at", "TEXT");
-  database.exec(`
+  await addAsyncColumnIfMissing(database, "publication_attempts", "history_removed_at", "TEXT");
+  await database.exec(`
     DROP INDEX IF EXISTS publication_attempts_draft_revision_unique;
     -- 同一草稿修订默认只保留一条有效尝试；已结束或已从历史移除的尝试不再占用这个身份，
     -- 这样“删除历史后重新发布”才能创建全新尝试，而不是复用旧记录。
@@ -107,46 +110,50 @@ export function migratePublicationLifecycle(database: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS publication_attempts_product_code_idx
       ON publication_attempts(store_id, product_code, history_removed_at);
   `);
-  backfillPublicationProductCodes(database);
-  addSqliteColumnIfMissing(database, "publication_attempts", "locked_by", "TEXT");
-  addSqliteColumnIfMissing(database, "publication_attempts", "locked_at", "TEXT");
-  addSqliteColumnIfMissing(database, "publication_attempts", "heartbeat_at", "TEXT");
-  addSqliteColumnIfMissing(database, "publication_attempts", "next_attempt_at", "TEXT");
+  await backfillPublicationProductCodes(database);
+  await addAsyncColumnIfMissing(database, "publication_attempts", "locked_by", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "locked_at", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "heartbeat_at", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "next_attempt_at", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "next_status_sync_at", "TEXT");
   // 浏览器执行绑定：首次进入编辑器时由店铺服务返回，这里只做查询与比对。
-  addSqliteColumnIfMissing(database, "publication_attempts", "binding_external_store_id", "TEXT");
-  addSqliteColumnIfMissing(database, "publication_attempts", "binding_platform_store_id", "TEXT");
-  addSqliteColumnIfMissing(database, "publication_attempts", "binding_target_id", "TEXT");
-  addSqliteColumnIfMissing(database, "publication_attempts", "binding_revision_id", "TEXT");
-  addSqliteColumnIfMissing(database, "publication_attempts", "binding_product_code", "TEXT");
-  database.exec(`
+  await addAsyncColumnIfMissing(database, "publication_attempts", "binding_external_store_id", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "binding_platform_store_id", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "binding_target_id", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "binding_revision_id", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "binding_product_code", "TEXT");
+  await database.exec(`
     CREATE INDEX IF NOT EXISTS publication_attempts_claim_idx
       ON publication_attempts(status, next_attempt_at, created_at);
   `);
+  await migrateFirstListing(database);
 }
 
-export function confirmPublication(
-  database: DatabaseSync,
+export async function confirmPublication(
+  database: AsyncServiceDatabase,
   draftId: string,
   idempotencyKey: string,
   body: unknown,
   now: Date,
+  firstListing?: FirstListingPlan,
+  openApi = false,
 ) {
   if ((body as { confirmed?: unknown })?.confirmed !== true) {
     throw new PublishingRequestError("publication_confirmation_required", "Confirm this revision explicitly.", 400);
   }
-  const draft = database.prepare(`
-    SELECT d.status, d.current_revision_id AS revisionId, r.content_json AS contentJson,
-      t.store_id AS storeId, s.submission_mode AS submissionMode,
-      r.content_hash AS contentHash
+  const draft = await database.queryOne<{
+    status: string; revisionId: string; storeId: string;
+    submissionMode: string; contentHash: string; contentJson: string;
+  }>(`
+    SELECT d.status, d.current_revision_id AS "revisionId", r.content_json AS "contentJson",
+      t.store_id AS "storeId", s.submission_mode AS "submissionMode",
+      r.content_hash AS "contentHash"
     FROM publishing_drafts d
     JOIN placement_tasks t ON t.task_id = d.task_id
     JOIN target_stores s ON s.store_id = t.store_id
     JOIN draft_revisions r ON r.revision_id = d.current_revision_id
-    WHERE d.draft_id = ?
-  `).get(draftId) as {
-    status: string; revisionId: string; storeId: string;
-    submissionMode: string; contentHash: string; contentJson: string;
-  } | undefined;
+    WHERE d.draft_id = $1
+  `, [draftId]);
   if (!draft) throw new PublishingRequestError("not_found", "The draft does not exist.", 404);
   const openingManualEditor = (body as { openEditor?: unknown })?.openEditor === true
     && draft.submissionMode === "manual";
@@ -154,35 +161,43 @@ export function confirmPublication(
     throw new PublishingRequestError("draft_not_ready", "The current draft revision is not ready.", 409);
   }
   const requestHash = hashJson({ draftId, revisionId: draft.revisionId, contentHash: draft.contentHash });
-  const existing = database.prepare(`
-    SELECT attempt_id AS attemptId, request_hash AS requestHash
-    FROM publication_attempts WHERE idempotency_key = ?
-  `).get(idempotencyKey) as { attemptId: string; requestHash: string } | undefined;
+  const existing = await database.queryOne<{ attemptId: string; requestHash: string }>(`
+    SELECT attempt_id AS "attemptId", request_hash AS "requestHash"
+    FROM publication_attempts WHERE idempotency_key = $1
+  `, [idempotencyKey]);
   if (existing) {
     if (existing.requestHash !== requestHash) {
       throw new PublishingRequestError("idempotency_key_reused", "The idempotency key was reused.", 409);
     }
-    return { attemptId: requeueRetryableAttempt(database, existing.attemptId), idempotent: true };
+    await assertNotRejected(database, existing.attemptId);
+    return { attemptId: await requeueRetryableAttempt(database, existing.attemptId), idempotent: true };
   }
-  const existingRevision = findLiveRevisionAttempt(database, draftId, draft.revisionId);
+  const existingRevision = await findLiveRevisionAttempt(database, draftId, draft.revisionId);
   if (existingRevision) {
-    return { attemptId: requeueRetryableAttempt(database, existingRevision.attemptId), idempotent: true };
+    await assertNotRejected(database, existingRevision.attemptId);
+    return { attemptId: await requeueRetryableAttempt(database, existingRevision.attemptId), idempotent: true };
   }
   const attemptId = randomUUID();
-  const inserted = database.prepare(`
+  const inserted = await database.transaction(async (tx) => {
+    const result = await tx.execute(`
     INSERT INTO publication_attempts (
       attempt_id, draft_id, revision_id, store_id, idempotency_key,
-      request_hash, submission_mode, status, product_code, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+      request_hash, submission_mode, status, product_code, binding_external_store_id, created_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', $8, $9, $10)
     ON CONFLICT DO NOTHING
-  `).run(
+  `, [
     attemptId, draftId, draft.revisionId, draft.storeId, idempotencyKey,
     requestHash, draft.submissionMode,
-    normalizeProductCode(productCodeFromContent(draft.contentJson)), now.toISOString(),
-  );
-  if (inserted.changes === 1) return { attemptId, idempotent: false };
+    normalizeProductCode(productCodeFromContent(draft.contentJson)),
+    openApi ? "openapi" : null,
+    now.toISOString(),
+  ]);
+    if (result.rowCount === 1 && firstListing) await enrollFirstListing(tx, attemptId, draft.storeId, firstListing);
+    return result;
+  });
+  if (inserted.rowCount === 1) return { attemptId, idempotent: false };
   // 并发确认时唯一索引只放一条进来；另一个请求收敛到赢家，不会产生第二条有效尝试。
-  const winner = findLiveRevisionAttempt(database, draftId, draft.revisionId);
+  const winner = await findLiveRevisionAttempt(database, draftId, draft.revisionId);
   if (!winner) {
     throw new PublishingRequestError(
       "publication_already_active",
@@ -207,86 +222,113 @@ function productCodeFromContent(contentJson: string): string {
   }
 }
 
-function findLiveRevisionAttempt(
-  database: DatabaseSync,
+async function findLiveRevisionAttempt(
+  database: AsyncDatabaseQueryable,
   draftId: string,
   revisionId: string,
-): { attemptId: string } | undefined {
-  return database.prepare(`
-    SELECT attempt_id AS attemptId FROM publication_attempts
-    WHERE draft_id = ? AND revision_id = ?
+): Promise<{ attemptId: string } | undefined> {
+  return database.queryOne<{ attemptId: string }>(`
+    SELECT attempt_id AS "attemptId" FROM publication_attempts
+    WHERE draft_id = $1 AND revision_id = $2
       AND history_removed_at IS NULL AND status <> 'cancelled'
     LIMIT 1
-  `).get(draftId, revisionId) as { attemptId: string } | undefined;
+  `, [draftId, revisionId]);
+}
+
+/** 审核拒绝的尝试保持原样；商家必须修改内容形成新修订后才能产生新的发布尝试。 */
+async function assertNotRejected(database: AsyncDatabaseQueryable, attemptId: string): Promise<void> {
+  const row = await database.queryOne<{ status: string }>(
+    "SELECT status FROM publication_attempts WHERE attempt_id = $1",
+    [attemptId],
+  );
+  if (row?.status === "rejected") {
+    throw new PublishingRequestError(
+      "publication_rejected_requires_revision",
+      "This revision was rejected by the platform. Edit the draft to create a new revision first.",
+      409,
+    );
+  }
 }
 
 /** 历史列上线前的尝试也要能按货号查询，否则旧记录会在发布历史里失去身份。 */
-export function backfillPublicationProductCodes(database: DatabaseSync): void {
-  const rows = database.prepare(`
-    SELECT a.attempt_id AS attemptId, r.content_json AS contentJson
+export async function backfillPublicationProductCodes(database: AsyncDatabaseQueryable): Promise<void> {
+  const rows = await database.query<{ attemptId: string; contentJson: string }>(`
+    SELECT a.attempt_id AS "attemptId", r.content_json AS "contentJson"
     FROM publication_attempts a
     JOIN draft_revisions r ON r.revision_id = a.revision_id
     WHERE a.product_code IS NULL
-  `).all() as unknown as Array<{ attemptId: string; contentJson: string }>;
-  const update = database.prepare("UPDATE publication_attempts SET product_code = ? WHERE attempt_id = ?");
-  for (const row of rows) update.run(normalizeProductCode(productCodeFromContent(row.contentJson)), row.attemptId);
+  `);
+  for (const row of rows) {
+    await database.execute(
+      "UPDATE publication_attempts SET product_code = $1 WHERE attempt_id = $2 AND history_removed_at IS NULL",
+      [normalizeProductCode(productCodeFromContent(row.contentJson)), row.attemptId],
+    );
+  }
 }
 
 /**
  * 一份草稿 revision 只保留一条尝试记录，再次确认同一次发布时复用它。
- * awaiting_connection 是店铺会话没建立起来就中断，failed / rejected 是提交没有成功过，
- * 这三种状态都要重新排队：否则界面会显示「已启动」，但浏览器不会重新打开，用户只看到没反应。
+ * awaiting_connection 是店铺会话没建立起来就中断，failed 是提交没有成功过，
+ * 这两种状态都要重新排队：否则界面会显示「已启动」，但浏览器不会重新打开，用户只看到没反应。
+ * rejected 是平台已经给出的结果，原尝试和原因保持不变，不在这里被改写。
  * 已经开始提交或已有结果的尝试（queued/filling/submitting/result_unknown/published 等）不动。
  */
-function requeueRetryableAttempt(database: DatabaseSync, attemptId: string): string {
-  database.prepare(`
+async function requeueRetryableAttempt(database: AsyncDatabaseQueryable, attemptId: string): Promise<string> {
+  await database.execute(`
     UPDATE publication_attempts SET status = 'queued', platform_reason = NULL,
       current_step = NULL, execution_state = NULL, next_attempt_at = NULL,
       locked_by = NULL, locked_at = NULL, heartbeat_at = NULL
-    WHERE attempt_id = ? AND status IN ('awaiting_connection', 'failed', 'rejected')
-  `).run(attemptId);
+    WHERE attempt_id = $1 AND history_removed_at IS NULL AND status IN ('awaiting_connection', 'failed')
+  `, [attemptId]);
   return attemptId;
 }
 
-export function getPublicationAttempt(database: DatabaseSync, attemptId: string) {
-  const row = database.prepare(`
-    SELECT ${attemptColumns}
-    FROM publication_attempts a WHERE a.attempt_id = ?
-  `).get(attemptId);
+export async function getPublicationAttempt(database: AsyncServiceDatabase, attemptId: string) {
+  const row = await database.queryOne<Record<string, unknown>>(`
+    SELECT ${attemptColumns()}
+    FROM publication_attempts a WHERE a.attempt_id = $1
+  `, [attemptId]);
   if (!row) throw new PublishingRequestError("not_found", "The publication attempt does not exist.", 404);
   return withPublicationSteps(
     database,
     attemptId,
-    withBrowserChallenge(withBrowserBinding(row as Record<string, unknown>)),
+    withBrowserChallenge(withBrowserBinding(row)),
   );
 }
 
-export function listPublicationAttempts(
-  database: DatabaseSync,
+export async function listPublicationAttempts(
+  database: AsyncServiceDatabase,
   filters: { storeId?: string | null; status?: string | null; limit?: number },
 ) {
-  const clauses: string[] = [];
+  const orderColumn = "ctid";
+  const clauses: string[] = ["a.history_removed_at IS NULL"];
   const values: Array<string | number> = [];
-  if (filters.storeId) { clauses.push("a.store_id = ?"); values.push(filters.storeId); }
-  if (filters.status) { clauses.push("a.status = ?"); values.push(filters.status); }
+  if (filters.storeId) {
+    values.push(filters.storeId);
+    clauses.push(`a.store_id = $${values.length}`);
+  }
+  if (filters.status) {
+    values.push(filters.status);
+    clauses.push(`a.status = $${values.length}`);
+  }
   const requestedLimit = filters.limit ?? 100;
   values.push(Number.isFinite(requestedLimit)
     ? Math.min(500, Math.max(1, requestedLimit))
     : 100);
-  return database.prepare(`
-    SELECT ${attemptColumns}
+  const rows = await database.query<Record<string, unknown>>(`
+    SELECT ${attemptColumns()}
     FROM publication_attempts a
     ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
-    ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?
-  `).all(...values).map((row) => {
-    const raw = row as Record<string, unknown>;
-    const attempt = withBrowserChallenge(withBrowserBinding(raw));
-    return withPublicationSteps(database, String(raw.attemptId), attempt);
-  });
+    ORDER BY a.created_at DESC, a.${orderColumn} DESC LIMIT $${values.length}
+  `, values);
+  return Promise.all(rows.map((row) => {
+    const attempt = withBrowserChallenge(withBrowserBinding(row));
+    return withPublicationSteps(database, String(row.attemptId), attempt);
+  }));
 }
 
 export async function confirmBrowserAuthorization(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   attemptId: string,
@@ -301,7 +343,7 @@ export async function confirmBrowserAuthorization(
       400,
     );
   }
-  const context = getAttemptContext(database, attemptId);
+  const context = await getAttemptContext(database, attemptId);
   if (context.status !== "awaiting_upload_authorization" ||
     context.browserChallengeId !== input.challengeId) {
     throw new PublishingRequestError(
@@ -312,7 +354,7 @@ export async function confirmBrowserAuthorization(
   }
   if (context.browserChallengeExpiresAt &&
     new Date(context.browserChallengeExpiresAt).getTime() <= now.getTime()) {
-    clearBrowserChallenge(database, attemptId, "queued");
+    await clearBrowserChallenge(database, attemptId, "queued");
     throw new PublishingRequestError(
       "browser_authorization_expired",
       "The browser authorization challenge expired and will be regenerated.",
@@ -327,7 +369,7 @@ export async function confirmBrowserAuthorization(
       409,
     );
   }
-  const result = await withTargetStoreProfile(database, context.storeId, now, () =>
+  const result = await withPublicationProfile(database, context.storeId, attemptId, now, () =>
     adapter.confirmAuthorization!({
       storeId: context.storeId,
       platformStoreId: context.platformStoreId,
@@ -337,53 +379,143 @@ export async function confirmBrowserAuthorization(
       challengeId: input.challengeId as string,
       maxPages: 2,
     }));
-  applyBrowserActionResult(database, attemptId, result);
+  await saveFirstListingUploadProgress(database, attemptId, result, now);
+  await applyBrowserActionResult(database, attemptId, result);
   return getPublicationAttempt(database, attemptId);
 }
 
-export function recordManualResult(
-  database: DatabaseSync,
+export async function recordManualResult(
+  database: AsyncServiceDatabase,
   attemptId: string,
   body: unknown,
   now: Date,
 ) {
   const input = body as { state?: unknown; platformProductId?: unknown; reason?: unknown };
+  if (input.state === "submit_openapi") {
+    const queued = await database.execute(`
+      UPDATE publication_attempts SET status = 'queued', current_step = 'automatic_submission', next_attempt_at = NULL
+      WHERE attempt_id = $1 AND status = 'awaiting_manual_submit' AND submission_mode = 'manual'
+        AND binding_external_store_id = 'openapi' AND COALESCE(control_state, 'active') = 'active'
+    `, [attemptId]);
+    if (!queued.rowCount) throw new PublishingRequestError("attempt_not_waiting_manual", "该任务无法再次确认提交。", 409);
+    return getPublicationAttempt(database, attemptId);
+  }
   if (!["platform_processing", "result_unknown"].includes(String(input.state))) {
     throw new PublishingRequestError("invalid_request", "Record processing or result_unknown.", 400);
   }
-  const result = database.prepare(`
-    UPDATE publication_attempts SET status = ?, platform_product_id = ?,
-      platform_reason = ?, submitted_at = ?
-    WHERE attempt_id = ? AND status = 'awaiting_manual_submit'
-  `).run(
+  const result = await database.execute(`
+    UPDATE publication_attempts SET status = $1, platform_product_id = $2,
+      platform_reason = $3, submitted_at = $4
+    WHERE attempt_id = $5 AND status = 'awaiting_manual_submit' AND COALESCE(binding_external_store_id, '') <> 'openapi'
+  `, [
     String(input.state), typeof input.platformProductId === "string" ? input.platformProductId : null,
     typeof input.reason === "string" ? input.reason : null, now.toISOString(), attemptId,
-  );
-  if (result.changes !== 1) throw new PublishingRequestError("attempt_not_waiting_manual", "The attempt is not waiting for manual submission.", 409);
+  ]);
+  if (result.rowCount !== 1) throw new PublishingRequestError("attempt_not_waiting_manual", "The attempt is not waiting for manual submission.", 409);
   return getPublicationAttempt(database, attemptId);
 }
 
+export async function syncDueApiPublications(
+  database: AsyncServiceDatabase, dataDir: string, adapters: PublishingAdapters, now: Date,
+  observe?: FirstListingBrowser["observeFirstListing"],
+) {
+  const interval = 15 * 60_000;
+  const due = `binding_external_store_id = 'openapi' AND binding_target_id IS NOT NULL
+    AND status IN ('platform_processing', 'result_unknown') AND history_removed_at IS NULL
+    AND COALESCE(control_state, 'active') = 'active' AND locked_by IS NULL
+    AND NOT EXISTS (SELECT 1 FROM first_listing_runs r WHERE r.attempt_id = publication_attempts.attempt_id)
+    AND COALESCE(last_synced_at, submitted_at, created_at) <= $1
+    AND (next_status_sync_at IS NULL OR next_status_sync_at <= $2)`;
+  const times = [new Date(now.getTime() - interval).toISOString(), now.toISOString()];
+  const rows = await database.query<{ id: string }>(`
+    SELECT attempt_id AS id FROM publication_attempts WHERE ${due}
+    ORDER BY COALESCE(next_status_sync_at, last_synced_at, submitted_at, created_at) LIMIT 10
+  `, times);
+  for (const { id } of rows) {
+    const claimed = await database.execute(`
+      UPDATE publication_attempts SET next_status_sync_at = $3 WHERE attempt_id = $4 AND ${due}
+    `, [...times, new Date(now.getTime() + interval).toISOString(), id]);
+    if (!claimed.rowCount) continue;
+    try {
+      const result = await syncPublicationAttempt(database, dataDir, adapters, id, now, observe);
+      if ("reconciliation" in result && result.reconciliation === "quote") continue;
+      await recordPublishingOperation(database, "publication_status_synced", "publication_attempt", id,
+        { status: "reconciliation" in result && result.reconciliation === "not_found" ? "not_found" : String((result as { status?: string }).status ?? "not_found"), step: "status_sync" }, now);
+    } catch (error) {
+      const reason = errorMessage(error);
+      await recordPublishingOperation(database, "publication_status_sync_failed", "publication_attempt", id,
+        { step: "status_sync", reason }, now, "failed");
+      if (/IP is not in the whitelist/i.test(reason)) {
+        await database.execute(
+          "UPDATE publication_attempts SET next_status_sync_at = $1 WHERE attempt_id = $2",
+          [new Date(now.getTime() + 30 * 60_000).toISOString(), id],
+        );
+        break;
+      }
+      const lastSynced = await database.queryOne<{ occurredAt: string }>(`
+        SELECT occurred_at AS "occurredAt" FROM publishing_operations
+        WHERE target_type = 'publication_attempt' AND target_id = $1 AND action = 'publication_status_synced'
+        ORDER BY occurred_at DESC LIMIT 1
+      `, [id]);
+      const failedCount = await database.queryOne<{ count: number | string }>(`
+        SELECT COUNT(*) AS count FROM publishing_operations
+        WHERE target_type = 'publication_attempt' AND target_id = $1
+          AND action = 'publication_status_sync_failed'
+          AND ($2 = '' OR occurred_at > $2)
+      `, [id, lastSynced?.occurredAt ?? ""]);
+      const failures = Number(failedCount?.count ?? 1);
+      const backoffMs = Math.min(120 * 60_000, interval * 2 ** Math.min(Math.max(failures - 1, 0), 3));
+      await database.execute(
+        "UPDATE publication_attempts SET next_status_sync_at = $1 WHERE attempt_id = $2",
+        [new Date(now.getTime() + backoffMs).toISOString(), id],
+      );
+    }
+  }
+  return rows.length > 0;
+}
+
+export function listingReviewer(database: AsyncServiceDatabase, dataDir: string, adapters: PublishingAdapters) {
+  return async (id: string, batch: ReviewBatch, now: Date) => {
+    await syncPublicationAttempt(database, dataDir, adapters, id, now, undefined, batch);
+  };
+}
+
 export async function syncPublicationAttempt(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   attemptId: string,
   now: Date,
+  observe?: FirstListingBrowser["observeFirstListing"],
+  leasedBatch?: ReviewBatch,
 ) {
-  const context = getAttemptContext(database, attemptId);
+  const context = await getAttemptContext(database, attemptId);
   if (!["platform_processing", "result_unknown", "rejected"].includes(context.status)) {
     throw new PublishingRequestError("attempt_not_syncable", "The attempt is not awaiting platform status.", 409);
   }
   if (context.connectionStatus !== "connected") {
     throw new PublishingRequestError("store_connection_required", "Reconnect this store first.", 409);
   }
-  setCurrentStep(database, attemptId, "status_sync");
+  if (observe && context.bindingExternalStoreId === "openapi" && context.status === "platform_processing") {
+    try {
+      if (await refreshFirstListingQuote(database, context.storeId, attemptId, now, observe)) {
+        return { ...(await getPublicationAttempt(database, attemptId)), reconciliation: "quote" };
+      }
+    } catch {
+      await recordPublishingOperation(database, "first_listing_quote_sync_failed", "publication_attempt", attemptId, {}, now, "failed");
+    }
+  }
+  await setCurrentStep(database, attemptId, "status_sync");
   const adapter = adapters[context.platform];
   const productCode = publicationProductCode(context.content) ?? "";
+  const underLease = <T>(run: () => Promise<T>) => leasedBatch ? run() : withPublicationProfile(database, context.storeId, attemptId, now, run);
   const stepResult = adapter.runPublicationStep
-    ? await withTargetStoreProfile(database, context.storeId, now, () => adapter.runPublicationStep!({
+    ? await underLease(() => adapter.runPublicationStep!({
       attemptId,
+      ...(leasedBatch && context.platformProductId && leasedBatch.spus.includes(context.platformProductId)
+        ? { reviewBatch: leasedBatch } : {}),
       step: "status_sync",
+      ...(context.bindingExternalStoreId === "openapi" ? { openApiTarget: context.bindingTargetId ?? "" } : {}),
       storeId: context.storeId,
       platformStoreId: context.platformStoreId,
       profileDirectory: targetStoreProfileDirectory(
@@ -402,7 +534,7 @@ export async function syncPublicationAttempt(
     }))
     : undefined;
   if (stepResult && !isPublicationObservationStep(stepResult)) {
-    recordBrowserFailure(database, context, "status_sync", stepResult, now);
+    await recordBrowserFailure(database, context, "status_sync", stepResult, now);
     throw new PublishingRequestError(
       stepResult.state === "identity_mismatch" ? "store_identity_mismatch" : "status_sync_failed",
       stepResult.reason ?? ((stepResult.mismatches ?? []).join(", ") || "The browser status step failed."),
@@ -411,7 +543,7 @@ export async function syncPublicationAttempt(
   }
   const observation = stepResult
     ? publicationObservationFromStep(stepResult)
-    : await withTargetStoreProfile(database, context.storeId, now, () => adapter.syncStatus({
+    : await underLease(() => adapter.syncStatus({
       storeId: context.storeId,
       platformStoreId: context.platformStoreId,
       profileDirectory: targetStoreProfileDirectory(
@@ -424,16 +556,30 @@ export async function syncPublicationAttempt(
       maxPages: 2,
     }));
   if (observation.state === "not_found") {
-    completePublicationStep(database, attemptId, "status_sync", executionIdentity(context, "status_sync", stepResult), now);
-    return { ...getPublicationAttempt(database, attemptId), reconciliation: "not_found" };
+    if (leasedBatch) await recordPublishingOperation(database, "publication_status_synced", "publication_attempt", attemptId,
+      { status: "not_found", step: leasedBatch.manual ? "manual" : "status_sync" }, now);
+    await completePublicationStep(database, attemptId, "status_sync", executionIdentity(context, "status_sync", stepResult), now);
+    return { ...(await getPublicationAttempt(database, attemptId)), reconciliation: "not_found" };
   }
-  applyObservation(database, attemptId, observation, now);
-  completePublicationStep(database, attemptId, "status_sync", executionIdentity(context, "status_sync", stepResult), now);
+  if (leasedBatch && context.platformProductId && observation.platformProductId && context.platformProductId !== observation.platformProductId) {
+    throw new PublishingRequestError("first_listing_identity_missing", "审核返回的 SPU 与原发布记录不一致。", 409);
+  }
+  await database.transaction(async (tx) => {
+    await applyObservation(tx, attemptId, observation, now);
+    if (leasedBatch) {
+      await recordPublishingOperation(tx, "publication_status_synced", "publication_attempt", attemptId,
+        { status: observation.state, step: leasedBatch.manual ? "manual" : "status_sync", reason: observation.reason }, now);
+      if (observation.state !== "result_unknown") await tx.execute(
+        "UPDATE publication_attempts SET submitted_at = COALESCE(submitted_at, $1) WHERE attempt_id = $2 AND history_removed_at IS NULL", [now.toISOString(), attemptId]);
+    }
+    if (!leasedBatch && observation.state === "published") await advanceReviewedListing(tx, context.storeId, attemptId, now);
+  });
+  await completePublicationStep(database, attemptId, "status_sync", executionIdentity(context, "status_sync", stepResult), now);
   return getPublicationAttempt(database, attemptId);
 }
 
-export function setSubmissionMode(
-  database: DatabaseSync,
+export async function setSubmissionMode(
+  database: AsyncServiceDatabase,
   storeId: string,
   body: unknown,
   now: Date,
@@ -447,18 +593,18 @@ export function setSubmissionMode(
     if (input.confirmed !== true) {
       throw new PublishingRequestError("submission_mode_confirmation_required", "Confirm automatic mode.", 400);
     }
-    const eligible = database.prepare(`
-      SELECT attempt_id AS attemptId FROM publication_attempts
-      WHERE store_id = ? AND submission_mode = 'manual' AND status = 'published'
+    const eligible = await database.queryOne<{ attemptId: string }>(`
+      SELECT attempt_id AS "attemptId" FROM publication_attempts
+      WHERE store_id = $1 AND submission_mode = 'manual' AND status = 'published'
         AND submitted_at IS NOT NULL AND last_synced_at IS NOT NULL LIMIT 1
-    `).get(storeId) as { attemptId: string } | undefined;
+    `, [storeId]);
     if (!eligible) throw new PublishingRequestError("automatic_endpoint_gate_not_met", "Complete one manual published loop first.", 409);
     gateAttemptId = eligible.attemptId;
   }
-  const result = database.prepare(`
-    UPDATE target_stores SET submission_mode = ? WHERE store_id = ?
-  `).run(input.mode, storeId);
-  if (result.changes !== 1) throw new PublishingRequestError("not_found", "The store does not exist.", 404);
+  const result = await database.execute(`
+    UPDATE target_stores SET submission_mode = $1 WHERE store_id = $2
+  `, [input.mode, storeId]);
+  if (result.rowCount !== 1) throw new PublishingRequestError("not_found", "The store does not exist.", 404);
   return {
     storeId,
     submissionMode: input.mode,
@@ -503,6 +649,11 @@ export function publicationConcurrency(): number {
   return initialPublicationConcurrency;
 }
 
+export function openApiPublicationConcurrency(): number {
+  const parsed = Number(process.env.PUBLICATION_OPENAPI_CONCURRENCY);
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.min(10, Math.trunc(parsed)) : 7;
+}
+
 export function claimLeaseMs(): number {
   return positiveNumberFromEnv("PUBLICATION_CLAIM_LEASE_MS", claimLeaseDefaultMs);
 }
@@ -528,86 +679,87 @@ export type PublicationExecutionState =
  * `limit` 家不同店铺。领取是条件更新而不是「先查再无条件写」，所以多个 worker
  * 同时看到同一个候选时只有一个能真正执行它。
  */
-export function claimDuePublications(
-  database: DatabaseSync,
+export async function claimDuePublications(
+  database: AsyncServiceDatabase,
   owner: string,
   now: Date,
-  limit = publicationConcurrency(),
-): ClaimedPublication[] {
+  limit?: number,
+): Promise<ClaimedPublication[]> {
+  const baseLimit = limit ?? publicationConcurrency();
   const nowIso = now.toISOString();
   const staleBefore = new Date(now.getTime() - claimLeaseMs()).toISOString();
-  database.exec("BEGIN IMMEDIATE;");
-  try {
-    // PostgreSQL 的普通 BEGIN 不会像 SQLite BEGIN IMMEDIATE 一样串行化写入者，
-    // 因此用事务级 advisory lock 保护同一份全局容量。
-    if (isPostgresDatabase(database)) {
-      database.exec("SELECT pg_advisory_xact_lock(hashtext('publication-attempt-claims'));");
-    }
-    const liveClaims = database.prepare(`
+  const orderColumn = "ctid";
+  return database.transaction(async (tx) => {
+    // PostgreSQL 的普通 BEGIN 需要事务级 advisory lock 保护同一份全局容量。
+    await tx.query("SELECT pg_advisory_xact_lock(hashtext('publication-attempt-claims'));");
+    const liveClaims = await tx.queryOne<{ count: number | string }>(`
       SELECT COUNT(DISTINCT store_id) AS count FROM publication_attempts
-      WHERE locked_by IS NOT NULL AND COALESCE(heartbeat_at, locked_at) > ?
-    `).get(staleBefore) as { count: number } | undefined;
-    const available = Math.max(0, limit - Number(liveClaims?.count ?? 0));
-    if (!available) {
-      database.exec("COMMIT;");
-      return [];
-    }
-    const candidates = database.prepare(`
-      SELECT a.attempt_id AS attemptId, a.store_id AS storeId
-      FROM publication_attempts a
-      WHERE a.status = 'queued'
-        AND COALESCE(a.control_state, 'active') = 'active'
-        AND (a.next_attempt_at IS NULL OR a.next_attempt_at <= ?)
-        AND NOT EXISTS (
-          SELECT 1 FROM publication_attempts earlier
-          WHERE earlier.store_id = a.store_id AND earlier.status = 'queued'
-            AND (earlier.created_at < a.created_at
-              OR (earlier.created_at = a.created_at AND earlier.rowid < a.rowid))
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM publication_attempts busy
-          WHERE busy.store_id = a.store_id AND busy.locked_by IS NOT NULL
-            AND COALESCE(busy.heartbeat_at, busy.locked_at) > ?
-        )
-      ORDER BY a.created_at, a.rowid LIMIT ?
-    `).all(nowIso, staleBefore, available) as unknown as ClaimedPublication[];
-    const claim = database.prepare(`
-      UPDATE publication_attempts
-      SET locked_by = ?, locked_at = ?, heartbeat_at = ?, execution_state = 'running'
-      WHERE attempt_id = ? AND status = 'queued'
-        AND COALESCE(control_state, 'active') = 'active'
-        AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-        AND (locked_by IS NULL OR COALESCE(heartbeat_at, locked_at) <= ?)
-        AND NOT EXISTS (
-          SELECT 1 FROM publication_attempts earlier
-          WHERE earlier.store_id = publication_attempts.store_id
-            AND earlier.status = 'queued'
-            AND (earlier.created_at < publication_attempts.created_at
-              OR (earlier.created_at = publication_attempts.created_at
-                AND earlier.rowid < publication_attempts.rowid))
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM publication_attempts busy
-          WHERE busy.store_id = publication_attempts.store_id
-            AND busy.attempt_id <> publication_attempts.attempt_id
-            AND busy.locked_by IS NOT NULL
-            AND COALESCE(busy.heartbeat_at, busy.locked_at) > ?
-        )
-    `);
-    const claimed: ClaimedPublication[] = [];
-    for (const candidate of candidates) {
-      if (claim.run(
-        owner, nowIso, nowIso, candidate.attemptId, nowIso, staleBefore, staleBefore,
-      ).changes === 1) {
-        claimed.push(candidate);
+      WHERE locked_by IS NOT NULL AND COALESCE(heartbeat_at, locked_at) > $1
+    `, [staleBefore]);
+    const liveCount = Number(liveClaims?.count ?? 0);
+    const available = Math.max(0, baseLimit - liveCount);
+    const claimCandidates = async (openApiOnly: boolean, maxCount: number): Promise<ClaimedPublication[]> => {
+      if (maxCount <= 0) return [];
+      const openApiClause = openApiOnly ? "AND a.binding_external_store_id = 'openapi'" : "";
+      const candidates = await tx.query<{ attemptId: string; storeId: string }>(`
+        SELECT a.attempt_id AS "attemptId", a.store_id AS "storeId"
+        FROM publication_attempts a
+        WHERE a.status = 'queued'
+          AND COALESCE(a.control_state, 'active') = 'active'
+          AND (a.next_attempt_at IS NULL OR a.next_attempt_at <= $1)
+          ${openApiClause}
+          AND NOT EXISTS (
+            SELECT 1 FROM publication_attempts earlier
+            WHERE earlier.store_id = a.store_id AND earlier.status = 'queued'
+              AND (earlier.created_at < a.created_at
+                OR (earlier.created_at = a.created_at AND earlier.${orderColumn} < a.${orderColumn}))
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM publication_attempts busy
+            WHERE busy.store_id = a.store_id AND busy.locked_by IS NOT NULL
+              AND COALESCE(busy.heartbeat_at, busy.locked_at) > $2
+          )
+        ORDER BY a.created_at, a.${orderColumn} LIMIT $3
+      `, [nowIso, staleBefore, maxCount]);
+      const claimed: ClaimedPublication[] = [];
+      for (const candidate of candidates) {
+        const result = await tx.execute(`
+          UPDATE publication_attempts
+          SET locked_by = $1, locked_at = $2, heartbeat_at = $3, execution_state = 'running'
+          WHERE attempt_id = $4 AND status = 'queued'
+            AND COALESCE(control_state, 'active') = 'active'
+            AND (next_attempt_at IS NULL OR next_attempt_at <= $5)
+            AND (locked_by IS NULL OR COALESCE(heartbeat_at, locked_at) <= $6)
+            AND NOT EXISTS (
+              SELECT 1 FROM publication_attempts earlier
+              WHERE earlier.store_id = publication_attempts.store_id
+                AND earlier.status = 'queued'
+                AND (earlier.created_at < publication_attempts.created_at
+                  OR (earlier.created_at = publication_attempts.created_at
+                    AND earlier.${orderColumn} < publication_attempts.${orderColumn}))
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM publication_attempts busy
+              WHERE busy.store_id = publication_attempts.store_id
+                AND busy.attempt_id <> publication_attempts.attempt_id
+                AND busy.locked_by IS NOT NULL
+                AND COALESCE(busy.heartbeat_at, busy.locked_at) > $7
+            )
+        `, [owner, nowIso, nowIso, candidate.attemptId, nowIso, staleBefore, staleBefore]);
+        if (result.rowCount === 1) claimed.push(candidate);
+      }
+      return claimed;
+    };
+    const claimed = await claimCandidates(false, available);
+    if (limit === undefined) {
+      const openApiLimit = openApiPublicationConcurrency();
+      const extraAvailable = Math.max(0, openApiLimit - liveCount - claimed.length);
+      if (extraAvailable > 0) {
+        claimed.push(...await claimCandidates(true, extraAvailable));
       }
     }
-    database.exec("COMMIT;");
     return claimed;
-  } catch (error) {
-    database.exec("ROLLBACK;");
-    throw error;
-  }
+  });
 }
 
 interface ClaimRelease {
@@ -616,38 +768,37 @@ interface ClaimRelease {
 }
 
 /** 每条结束路径都清空 claim 归属，店铺通道不会因为某次异常永久泄漏。 */
-function releasePublicationClaim(
-  database: DatabaseSync,
+async function releasePublicationClaim(
+  database: AsyncDatabaseQueryable,
   attemptId: string,
   owner: string,
   release: ClaimRelease = {},
-): void {
-  database.prepare(`
+): Promise<void> {
+  await database.execute(`
     UPDATE publication_attempts
     SET locked_by = NULL, locked_at = NULL, heartbeat_at = NULL,
-      execution_state = ?, next_attempt_at = ?
-    WHERE attempt_id = ? AND locked_by = ?
-  `).run(release.executionState ?? null, release.nextAttemptAt ?? null, attemptId, owner);
+      execution_state = $1, next_attempt_at = $2
+    WHERE attempt_id = $3 AND locked_by = $4
+  `, [release.executionState ?? null, release.nextAttemptAt ?? null, attemptId, owner]);
 }
 
 /** 长浏览器步骤期间持续刷新心跳，健康工作不会被当成陈旧 claim 回收。 */
-function startClaimHeartbeat(
-  database: DatabaseSync,
+async function startClaimHeartbeat(
+  database: AsyncDatabaseQueryable,
   attemptId: string,
   owner: string,
   now: Date,
-): () => void {
-  const refresh = (at: Date) => {
-    database.prepare(`
-      UPDATE publication_attempts SET heartbeat_at = ?
-      WHERE attempt_id = ? AND locked_by = ?
-    `).run(at.toISOString(), attemptId, owner);
+): Promise<() => void> {
+  const refresh = async (at: Date) => {
+    await database.execute(`
+      UPDATE publication_attempts SET heartbeat_at = $1
+      WHERE attempt_id = $2 AND locked_by = $3
+    `, [at.toISOString(), attemptId, owner]);
   };
-  refresh(now);
-  const interval = setInterval(
-    () => refresh(new Date()),
-    positiveNumberFromEnv("PUBLICATION_HEARTBEAT_MS", heartbeatDefaultMs),
-  );
+  await refresh(now);
+  const interval = setInterval(() => {
+    void refresh(new Date()).catch(() => undefined);
+  }, positiveNumberFromEnv("PUBLICATION_HEARTBEAT_MS", heartbeatDefaultMs));
   interval.unref?.();
   return () => clearInterval(interval);
 }
@@ -657,56 +808,72 @@ function startClaimHeartbeat(
  * 另一个仍存活的 worker 的进行中工作不能被抢走。提交前的陈旧工作可以安全重排队；
  * 已经进入提交流程的陈旧工作可能到达过 SHEIN，只能标成结果未知，不能自动重试。
  */
-export function recoverInterruptedPublications(database: DatabaseSync, now: Date = new Date()): void {
+export async function recoverInterruptedPublications(
+  database: AsyncServiceDatabase,
+  now: Date = new Date(),
+): Promise<void> {
   const staleBefore = new Date(now.getTime() - claimLeaseMs()).toISOString();
-  const stale = "locked_by IS NOT NULL AND COALESCE(heartbeat_at, locked_at) <= ?";
+  const stale = "locked_by IS NOT NULL AND COALESCE(heartbeat_at, locked_at) <= $1";
   // 进程崩溃时仍挂在任务上的暂停/结束请求不能在陈旧 claim 清掉后失去收尾机会。
-  database.prepare(`
+  await database.execute(`
     UPDATE publication_attempts
     SET locked_by = NULL, locked_at = NULL, heartbeat_at = NULL
     WHERE ${stale} AND COALESCE(control_state, 'active') IN ('pause_requested', 'cancel_requested')
-  `).run(staleBefore);
-  database.prepare(`
+  `, [staleBefore]);
+  await database.execute(`
     UPDATE publication_attempts
     SET status = 'queued', platform_reason = NULL, execution_state = NULL,
       locked_by = NULL, locked_at = NULL, heartbeat_at = NULL, next_attempt_at = NULL
     WHERE ${stale} AND status IN ('queued', 'filling')
-  `).run(staleBefore);
-  database.prepare(`
+  `, [staleBefore]);
+  await database.execute(`
     UPDATE publication_attempts
-    SET status = 'result_unknown', platform_reason = ?, execution_state = NULL,
+    SET status = 'result_unknown', platform_reason = $1, execution_state = NULL,
       locked_by = NULL, locked_at = NULL, heartbeat_at = NULL
-    WHERE ${stale} AND status = 'submitting'
-  `).run("The worker stopped while the platform submission was in flight.", staleBefore);
-  settlePendingPublicationControls(database, now);
+    WHERE locked_by IS NOT NULL AND COALESCE(heartbeat_at, locked_at) <= $2 AND status = 'submitting'
+  `, ["The worker stopped while the platform submission was in flight.", staleBefore]);
+  await settlePendingPublicationControls(database, now);
 }
 
 export async function processPublicationBatch(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   now: Date,
   owner: string = randomUUID(),
 ): Promise<boolean> {
-  recoverInterruptedPublications(database, now);
-  const claimed = claimDuePublications(database, owner, now);
+  await recoverInterruptedPublications(database, now);
+  const claimed = await claimDuePublications(database, owner, now);
   if (!claimed.length) return false;
   // 一家店铺失败不能取消另一家店铺的状态持久化，所以按店铺分别收敛。
   const results = await Promise.allSettled(claimed.map((claim) =>
     processClaimedPublication(database, dataDir, adapters, claim, owner, now)));
   let progressed = false;
-  results.forEach((result, index) => {
+  for (let index = 0; index < results.length; index += 1) {
+    const result = results[index]!;
     progressed = true;
-    if (result.status === "fulfilled") return;
+    if (result.status === "fulfilled") continue;
     const attemptId = claimed[index]!.attemptId;
-    setAttemptStatus(database, attemptId, "failed", errorMessage(result.reason));
-    releasePublicationClaim(database, attemptId, owner);
-    recordPublishingOperation(database, "publication_browser_failed", "publication_attempt", attemptId, {
+    await setAttemptStatus(database, attemptId, "failed", errorMessage(result.reason));
+    await releasePublicationClaim(database, attemptId, owner);
+    await recordPublishingOperation(database, "publication_browser_failed", "publication_attempt", attemptId, {
       status: "failed",
       reason: errorMessage(result.reason),
     }, now);
-  });
+  }
   return progressed;
+}
+
+async function withPublicationProfile<T>(
+  database: AsyncServiceDatabase, storeId: string, attemptId: string, now: Date, run: () => Promise<T>,
+): Promise<T> {
+  return withTargetStoreProfile(database, storeId, now, async () => {
+    const active = await database.queryOne(
+      "SELECT 1 FROM publication_attempts WHERE attempt_id = $1 AND history_removed_at IS NULL", [attemptId],
+    );
+    if (!active) throw new PublishingRequestError("not_found", "Publication removed.", 404);
+    return run();
+  });
 }
 
 /**
@@ -714,7 +881,7 @@ export async function processPublicationBatch(
  * 所以完成、失败、阻塞和等待资源都不会留下泄漏的店铺通道。
  */
 async function processClaimedPublication(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   claim: ClaimedPublication,
@@ -722,52 +889,68 @@ async function processClaimedPublication(
   now: Date,
 ): Promise<boolean> {
   const attemptId = claim.attemptId;
-  const context = getAttemptContext(database, attemptId);
   let release: ClaimRelease = {};
-  const stopHeartbeat = startClaimHeartbeat(database, attemptId, owner, now);
+  const stopHeartbeat = await startClaimHeartbeat(database, attemptId, owner, now);
   try {
-    if (context.connectionStatus !== "connected") {
-      setAttemptStatus(database, attemptId, "awaiting_connection", "Reconnect this store first.");
-      return true;
+    for (let stepRuns = 0; stepRuns < 100; stepRuns += 1) {
+      release = {};
+      const context = await getAttemptContext(database, attemptId);
+      if (context.connectionStatus !== "connected") {
+        await setAttemptStatus(database, attemptId, "awaiting_connection", "Reconnect this store first.");
+        return true;
+      }
+      if (context.currentStep === "automatic_submission") {
+        await runSubmissionStep(database, dataDir, adapters, context, now, (next) => {
+          release = next;
+        });
+        break;
+      }
+      if (adapters[context.platform].runPublicationStep) {
+        await runDurableBrowserStep(database, dataDir, adapters, context, now, (next) => {
+          release = next;
+        });
+      } else {
+        await runFormStep(database, dataDir, adapters, context, now, (next) => {
+          release = next;
+        });
+      }
+      if (context.bindingExternalStoreId !== "openapi" || release.nextAttemptAt || release.executionState) {
+        break;
+      }
+      const nextState = await database.queryOne<{ status: string; controlState: string | null }>(`
+        SELECT status, control_state AS "controlState" FROM publication_attempts
+        WHERE attempt_id = $1 AND history_removed_at IS NULL
+      `, [attemptId]);
+      if (!nextState || nextState.status !== "queued" || (nextState.controlState ?? "active") !== "active") {
+        break;
+      }
     }
-    if (context.currentStep === "automatic_submission") {
-      return await runSubmissionStep(database, dataDir, adapters, context, now, (next) => {
-        release = next;
-      });
-    }
-    if (adapters[context.platform].runPublicationStep) {
-      return await runDurableBrowserStep(database, dataDir, adapters, context, now, (next) => {
-        release = next;
-      });
-    }
-    return await runFormStep(database, dataDir, adapters, context, now, (next) => {
-      release = next;
-    });
+    return true;
   } catch (error) {
     if (error instanceof PublishingRequestError && error.code === "store_profile_busy") {
       // 店铺档案租约是纵深防御；真正的排序由店铺通道和 claim 负责。
-      setAttemptStatus(database, attemptId, "queued", null);
+      await setAttemptStatus(database, attemptId, "queued", null);
       release = defer(now, "waiting_for_store_lane");
       return true;
     }
     // 已经进入提交流程的失败可能是平台已经收单，只能记成结果未知。
-    const failed = currentStatus(database, attemptId) === "submitting" ? "result_unknown" : "failed";
-    setAttemptStatus(database, attemptId, failed, errorMessage(error));
-    recordPublishingOperation(database, "publication_browser_failed", "publication_attempt", attemptId, {
+    const failed = (await currentStatus(database, attemptId)) === "submitting" ? "result_unknown" : "failed";
+    await setAttemptStatus(database, attemptId, failed, errorMessage(error));
+    await recordPublishingOperation(database, "publication_browser_failed", "publication_attempt", attemptId, {
       status: failed,
       reason: errorMessage(error),
     }, now);
     return true;
   } finally {
     stopHeartbeat();
-    releasePublicationClaim(database, attemptId, owner, release);
+    await releasePublicationClaim(database, attemptId, owner, release);
     // claim 释放后才算安全停点：这里把挂起的暂停/结束请求落成稳定状态。
-    settlePublicationControl(database, attemptId, now);
+    await settlePublicationControl(database, attemptId, now);
   }
 }
 
 async function runDurableBrowserStep(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   context: AttemptContext,
@@ -776,11 +959,17 @@ async function runDurableBrowserStep(
 ): Promise<boolean> {
   const attemptId = context.attemptId;
   const step = browserStepFor(context);
-  setCurrentStep(database, attemptId, step);
+  await setCurrentStep(database, attemptId, step);
   const productCode = publicationProductCode(context.content) ?? "";
-  const result = await withTargetStoreProfile(database, context.storeId, now, () =>
+  const mediaReceipts = await readApiReceipts(database, context, step);
+  const uploadProgress = step === "media_upload" && Array.isArray(context.content.firstListingPadResourceIds)
+    ? await readFirstListingUploadProgress(database, attemptId) : undefined;
+  const result = await withPublicationProfile(database, context.storeId, attemptId, now, () =>
     adapters[context.platform].runPublicationStep!({
       attemptId,
+      ...(context.bindingExternalStoreId === "openapi" && (step !== "editor_binding" || context.bindingTargetId)
+        ? { openApiTarget: context.bindingTargetId ?? "" } : {}),
+      ...(mediaReceipts ? { mediaReceipts } : {}),
       step,
       storeId: context.storeId,
       platformStoreId: context.platformStoreId,
@@ -788,39 +977,40 @@ async function runDurableBrowserStep(
         dataDir, context.platform, context.platformStoreId, context.storeId,
       ),
       categoryId: context.categoryId,
-      content: context.content,
+      content: uploadProgress?.length ? { ...context.content, firstListingUploadProgress: uploadProgress } : context.content,
       maxPages: 2,
       submissionMode: context.submissionMode === "automatic" ? "automatic" : "manual",
       revisionId: context.revisionId,
       productCode,
     }));
+  if (step === "media_upload" && result.verified !== true) await saveFirstListingUploadProgress(database, attemptId, result, now);
   if (result.state === "upload_busy") {
     onRelease(defer(now, "waiting_for_upload_dialog"));
-    recordStepWait(database, context, step, result, "waiting_for_upload_dialog", now);
+    await recordStepWait(database, context, step, result, "waiting_for_upload_dialog", now);
     return true;
   }
   if (result.state === "provider_busy") {
     onRelease(defer(now, "waiting_for_provider_switch"));
-    recordStepWait(database, context, step, result, "waiting_for_provider_switch", now);
+    await recordStepWait(database, context, step, result, "waiting_for_provider_switch", now);
     return true;
   }
   // 命令超时是外部资源的可重试等待：保留当前步骤，退避后从页面已落位结果继续。
   if (result.state === "resource_timeout") {
     onRelease(defer(now, "waiting_for_upload_dialog"));
-    recordStepWait(database, context, step, result, "waiting_for_upload_dialog", now);
+    await recordStepWait(database, context, step, result, "waiting_for_upload_dialog", now);
     return true;
   }
   // 有界的媒体进度单元：这一步确实完成了一个文件，但整个步骤还没完成。
   // 保持当前步骤并立刻重新排队，让长任务在调度台持续有可见进展。
   if (result.state === "progressed") {
-    recordStepProgress(database, context, step, result, now);
-    setAttemptStatus(database, attemptId, "queued", null);
+    await recordStepProgress(database, context, step, result, now);
+    await setAttemptStatus(database, attemptId, "queued", null);
     onRelease({ executionState: null, nextAttemptAt: null });
     return true;
   }
   if (result.state === "authorization_required" && result.challenge) {
-    saveBrowserChallenge(database, attemptId, result.challenge);
-    recordPublishingOperation(
+    await saveBrowserChallenge(database, attemptId, result.challenge);
+    await recordPublishingOperation(
       database,
       "publication_step_authorization_required",
       "publication_attempt",
@@ -831,31 +1021,38 @@ async function runDurableBrowserStep(
     return true;
   }
   if (result.state === "connection_required") {
-    clearBrowserChallenge(database, attemptId, "awaiting_connection", result.reason);
-    recordBrowserFailure(database, context, step, result, now);
+    await clearBrowserChallenge(database, attemptId, "awaiting_connection", result.reason);
+    await recordBrowserFailure(database, context, step, result, now);
     return true;
   }
   if (result.state === "result_unknown") {
-    clearBrowserChallenge(database, attemptId, "result_unknown", result.reason);
-    recordBrowserFailure(database, context, step, result, now);
+    await clearBrowserChallenge(database, attemptId, "result_unknown", result.reason);
+    await recordBrowserFailure(database, context, step, result, now);
     return true;
   }
   if (result.state === "identity_mismatch") {
-    setAttemptStatus(database, attemptId, "failed", result.reason ?? "The browser target identity changed.");
-    recordBrowserFailure(database, context, step, result, now);
+    await setAttemptStatus(database, attemptId, "failed", result.reason ?? "The browser target identity changed.");
+    await recordBrowserFailure(database, context, step, result, now);
+    return true;
+  }
+  if (step === "media_upload" && result.verified && Array.isArray(context.content.firstListingPadResourceIds)
+    && !hasOrderedPadReceipts(context.content.firstListingPadResourceIds, result)) {
+    const reason = "垫图上传凭证缺失或未按选择顺序置顶，已停止提交。";
+    await setAttemptStatus(database, attemptId, "failed", reason);
+    await recordBrowserFailure(database, context, step, { state: "mismatch", verified: false, reason }, now);
     return true;
   }
   if (!result.verified) {
     const reason = (result.mismatches ?? []).join(", ");
-    setAttemptStatus(database, attemptId, "failed", reason);
-    recordBrowserFailure(database, context, step, result, now);
+    await setAttemptStatus(database, attemptId, "failed", reason);
+    await recordBrowserFailure(database, context, step, result, now);
     return true;
   }
   if (result.binding) {
     const mismatch = bindingMismatch(context, result.binding);
     if (mismatch) {
-      setAttemptStatus(database, attemptId, "failed", mismatch);
-      recordBrowserFailure(database, context, step, {
+      await setAttemptStatus(database, attemptId, "failed", mismatch);
+      await recordBrowserFailure(database, context, step, {
         state: "identity_mismatch",
         verified: false,
         reason: mismatch,
@@ -863,22 +1060,26 @@ async function runDurableBrowserStep(
       }, now);
       return true;
     }
-    saveBrowserBinding(database, attemptId, result.binding);
+    await saveBrowserBinding(database, attemptId, result.binding);
+    if (step === "editor_binding" && context.platform === "shein-us-marketplace"
+      && result.binding.externalStoreId === "openapi" && result.binding.targetId?.startsWith("openapi:")) {
+      await database.execute("UPDATE publication_attempts SET submission_mode = 'automatic' WHERE attempt_id = $1 AND history_removed_at IS NULL", [attemptId]);
+    }
   }
-  completePublicationStep(database, attemptId, step, result.identity, now);
-  recordPublishingOperation(database, "publication_step_completed", "publication_attempt", attemptId, {
+  await completePublicationStep(database, attemptId, step, result.identity, now, result);
+  await recordPublishingOperation(database, "publication_step_completed", "publication_attempt", attemptId, {
     step,
     ...flatExecutionIdentity(executionIdentity(context, step, result)),
     // 适配器在步骤成功时给出的说明也要留在证据里：例如包装数据缺项、本次填的是系统默认值。
     ...(result.reason ? { reason: result.reason } : {}),
   }, now);
   if (step === "manual_review") {
-    setAttemptStatus(database, attemptId, "awaiting_manual_submit", null);
+    await setAttemptStatus(database, attemptId, "awaiting_manual_submit", null);
     return true;
   }
   const next = nextPublicationStep(context.submissionMode, step);
-  setAttemptStatus(database, attemptId, "queued", null);
-  if (next) setCurrentStep(database, attemptId, next);
+  await setAttemptStatus(database, attemptId, "queued", null);
+  if (next) await setCurrentStep(database, attemptId, next);
   return true;
 }
 
@@ -908,31 +1109,85 @@ export function nextPublicationStep(
   return null;
 }
 
-function completePublicationStep(
-  database: DatabaseSync,
+export function hasOrderedPadReceipts(ids: string[], result: BrowserActionResult) {
+  const pads = ids.map(id => result.firstListingPads?.find(pad => pad.resourceId === id));
+  if (ids.some(id => id.startsWith("library:"))) {
+    return result.firstListingPads?.length === ids.length && pads.every(Boolean)
+      && validPadGroups(pads as NonNullable<BrowserActionResult["firstListingPads"]>, result.firstListingGalleries ?? []);
+  }
+  if (ids.length !== 3 || result.firstListingPads?.length !== 3 || pads.some(pad => !pad?.platformImageId)
+    || new Set(pads.map(pad => pad?.platformImageId)).size !== 3) return false;
+  return pads.every((pad, index) => {
+    const offset = pads.slice(0, index).filter(other => other?.color === pad!.color).length;
+    const galleries = result.firstListingGalleries?.filter(gallery => gallery.color === pad!.color);
+    return galleries?.length === 1 && galleries[0]!.platformImageIds[offset] === pad!.platformImageId;
+  });
+}
+
+async function completePublicationStep(
+  database: AsyncDatabaseQueryable,
   attemptId: string,
   step: PublicationStep,
   identity: BrowserExecutionIdentity | undefined,
   now: Date,
-): void {
-  database.prepare(`
+  result?: BrowserActionResult,
+): Promise<void> {
+  await database.execute(`
     INSERT INTO publication_step_evidence (
       attempt_id, step, status, evidence_json, completed_at
-    ) VALUES (?, ?, 'completed', ?, ?)
+    ) VALUES ($1, $2, 'completed', $3, $4)
     ON CONFLICT (attempt_id, step) DO UPDATE SET
       status = 'completed', evidence_json = excluded.evidence_json,
       completed_at = excluded.completed_at
-  `).run(attemptId, step, JSON.stringify({ ...(identity ? { identity } : {}) }), now.toISOString());
+  `, [attemptId, step, JSON.stringify({ ...(identity ? { identity } : {}),
+    ...(result?.mediaUpload ? { mediaUpload: result.mediaUpload } : {}),
+    ...(result?.firstListingPads ? { firstListingPads: result.firstListingPads } : {}),
+    ...(result?.firstListingGalleries ? { firstListingGalleries: result.firstListingGalleries } : {}) }), now.toISOString()]);
 }
 
-function recordBrowserFailure(
-  database: DatabaseSync,
+async function readApiReceipts(database: AsyncDatabaseQueryable, context: AttemptContext, step: PublicationStep) {
+  if (context.bindingExternalStoreId !== "openapi" ||
+      !["media_upload", "sku_verification", "manual_review", "automatic_submission"].includes(step)) return;
+  // 同店同授权的失败快照可复用未替换的图片，提交阶段只允许读取本次已完成的证据。
+  const row = await database.queryOne<{ evidence: string }>(`
+    SELECT e.evidence_json AS evidence FROM publication_step_evidence e
+    JOIN publication_attempts a ON a.attempt_id = e.attempt_id
+    JOIN publication_attempts current_attempt ON current_attempt.attempt_id = $1
+    WHERE e.step = 'media_upload' AND a.draft_id = current_attempt.draft_id
+      AND a.binding_target_id = current_attempt.binding_target_id AND a.store_id = current_attempt.store_id
+      AND ((a.attempt_id = $1 AND ($2 = 'media_upload' OR e.status = 'completed'))
+        OR ($2 = 'media_upload' AND a.status = 'failed' AND a.current_step = 'media_upload'
+          AND a.created_at < current_attempt.created_at AND a.submitted_at IS NULL))
+    ORDER BY a.created_at DESC LIMIT 1`, [context.attemptId, step]);
+  const receipts = row ? JSON.parse(row.evidence).mediaUpload?.receipts as Record<string, string> | undefined : undefined;
+  return receipts ?? (step === "media_upload" ? {} : undefined);
+}
+
+async function readFirstListingUploadProgress(database: AsyncDatabaseQueryable, attemptId: string) {
+  const row = await database.queryOne<{ evidenceJson: string }>(`SELECT evidence_json AS "evidenceJson"
+    FROM publication_step_evidence WHERE attempt_id = $1 AND step = 'media_upload' AND status = 'progressed'`, [attemptId]);
+  return row ? (JSON.parse(row.evidenceJson) as { firstListingPads?: BrowserActionResult["firstListingPads"] }).firstListingPads : undefined;
+}
+
+async function saveFirstListingUploadProgress(database: AsyncDatabaseQueryable, attemptId: string, result: BrowserActionResult, now: Date) {
+  if (!result.firstListingPads?.length && !result.mediaUpload) return;
+  const prior = await readFirstListingUploadProgress(database, attemptId);
+  const pads = new Map([...(prior ?? []), ...(result.firstListingPads ?? [])].map((pad) => [pad.resourceId, pad]));
+  await database.execute(`INSERT INTO publication_step_evidence (attempt_id, step, status, evidence_json, completed_at)
+    VALUES ($1, 'media_upload', 'progressed', $2, $3)
+    ON CONFLICT (attempt_id, step) DO UPDATE SET evidence_json = excluded.evidence_json, completed_at = excluded.completed_at
+    WHERE publication_step_evidence.status = 'progressed'`,
+  [attemptId, JSON.stringify({ firstListingPads: [...pads.values()], mediaUpload: result.mediaUpload }), now.toISOString()]);
+}
+
+async function recordBrowserFailure(
+  database: AsyncDatabaseQueryable,
   context: AttemptContext,
   step: PublicationStep,
   result: BrowserActionResult,
   now: Date,
-): void {
-  recordPublishingOperation(database, "publication_browser_failed", "publication_attempt", context.attemptId, {
+): Promise<void> {
+  await recordPublishingOperation(database, "publication_browser_failed", "publication_attempt", context.attemptId, {
     step,
     reason: result.reason ?? ((result.mismatches ?? []).join(", ") || "unknown"),
     identity: executionIdentity(context, step, result),
@@ -941,15 +1196,15 @@ function recordBrowserFailure(
   }, now, "failed");
 }
 
-function recordStepWait(
-  database: DatabaseSync,
+async function recordStepWait(
+  database: AsyncDatabaseQueryable,
   context: AttemptContext,
   step: PublicationStep,
   result: BrowserActionResult,
   executionState: PublicationExecutionState,
   now: Date,
-): void {
-  recordPublishingOperation(database, "publication_step_deferred", "publication_attempt", context.attemptId, {
+): Promise<void> {
+  await recordPublishingOperation(database, "publication_step_deferred", "publication_attempt", context.attemptId, {
     step,
     executionState,
     reason: result.reason ?? "The browser resource is busy.",
@@ -961,14 +1216,14 @@ function recordStepWait(
  * 媒体上传按「一个文件」推进：每个成功进度都留一条操作记录，
  * 调度台的最近进展时间和原因因此能反映当前颜色与槽位。
  */
-function recordStepProgress(
-  database: DatabaseSync,
+async function recordStepProgress(
+  database: AsyncDatabaseQueryable,
   context: AttemptContext,
   step: PublicationStep,
   result: BrowserActionResult,
   now: Date,
-): void {
-  recordPublishingOperation(database, "publication_step_progress", "publication_attempt", context.attemptId, {
+): Promise<void> {
+  await recordPublishingOperation(database, "publication_step_progress", "publication_attempt", context.attemptId, {
     step,
     reason: result.reason ?? "The step advanced one file.",
     identity: executionIdentity(context, step, result),
@@ -1008,7 +1263,7 @@ function flatExecutionIdentity(identity: BrowserExecutionIdentity): Record<strin
 }
 
 async function runFormStep(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   context: AttemptContext,
@@ -1016,8 +1271,8 @@ async function runFormStep(
   onRelease: (release: ClaimRelease) => void,
 ): Promise<boolean> {
   const attemptId = context.attemptId;
-  setCurrentStep(database, attemptId, "browser_form");
-  const verified = await withTargetStoreProfile(database, context.storeId, now, () =>
+  await setCurrentStep(database, attemptId, "browser_form");
+  const verified = await withPublicationProfile(database, context.storeId, attemptId, now, () =>
     adapters[context.platform].fillAndVerify({
       attemptId,
       storeId: context.storeId,
@@ -1043,59 +1298,61 @@ async function runFormStep(
     return true;
   }
   if (verified.state === "identity_mismatch") {
-    setAttemptStatus(database, attemptId, "failed", verified.reason ?? "The browser target identity changed.");
-    recordPublishingOperation(database, "publication_identity_mismatch", "publication_attempt", attemptId, {
+    await setAttemptStatus(database, attemptId, "failed", verified.reason ?? "The browser target identity changed.");
+    await recordPublishingOperation(database, "publication_identity_mismatch", "publication_attempt", attemptId, {
       reason: verified.reason ?? "unknown",
     }, now);
     return true;
   }
   if (verified.state === "authorization_required" && verified.challenge) {
-    saveBrowserChallenge(database, attemptId, verified.challenge);
+    await saveBrowserChallenge(database, attemptId, verified.challenge);
     return true;
   }
   if (verified.state === "connection_required") {
-    clearBrowserChallenge(database, attemptId, "awaiting_connection", verified.reason);
+    await clearBrowserChallenge(database, attemptId, "awaiting_connection", verified.reason);
     return true;
   }
   if (verified.state === "result_unknown") {
-    clearBrowserChallenge(database, attemptId, "result_unknown", verified.reason);
+    await clearBrowserChallenge(database, attemptId, "result_unknown", verified.reason);
     return true;
   }
   if (!verified.verified) {
-    database.prepare(`UPDATE publication_attempts SET status = 'failed', platform_reason = ? WHERE attempt_id = ?`)
-      .run((verified.mismatches ?? []).join(", "), attemptId);
-    recordPublishingOperation(database, "publication_form_failed", "publication_attempt", attemptId, {
+    await database.execute(
+      "UPDATE publication_attempts SET status = 'failed', platform_reason = $1 WHERE attempt_id = $2 AND history_removed_at IS NULL",
+      [(verified.mismatches ?? []).join(", "), attemptId],
+    );
+    await recordPublishingOperation(database, "publication_form_failed", "publication_attempt", attemptId, {
       mismatchCount: verified.mismatches?.length ?? 0,
     }, now);
     return true;
   }
   if (verified.binding) {
-    // 浏览器绑定必须与这次认领的修订/货号/店铺一致，否则同一店铺的两个商品可能串填。
+    // 浏览器绑定必须与这次认领的身份一致：
     const mismatch = bindingMismatch(context, verified.binding);
     if (mismatch) {
-      setAttemptStatus(database, attemptId, "failed", mismatch);
-      recordPublishingOperation(
+      await setAttemptStatus(database, attemptId, "failed", mismatch);
+      await recordPublishingOperation(
         database, "publication_binding_mismatch", "publication_attempt", attemptId, { mismatch }, now,
       );
       return true;
     }
-    saveBrowserBinding(database, attemptId, verified.binding);
+    await saveBrowserBinding(database, attemptId, verified.binding);
   }
   if (context.submissionMode === "manual") {
-    setAttemptStatus(database, attemptId, "awaiting_manual_submit");
-    recordPublishingOperation(database, "publication_form_verified", "publication_attempt", attemptId, {
+    await setAttemptStatus(database, attemptId, "awaiting_manual_submit");
+    await recordPublishingOperation(database, "publication_form_verified", "publication_attempt", attemptId, {
       endpoint: "manual",
     }, now);
     return true;
   }
   // 自动终点：本周期只完成填表，提交留到下一个周期，步骤进度已经持久化。
-  setAttemptStatus(database, attemptId, "queued", null);
-  setCurrentStep(database, attemptId, "automatic_submission");
+  await setAttemptStatus(database, attemptId, "queued", null);
+  await setCurrentStep(database, attemptId, "automatic_submission");
   return true;
 }
 
 async function runSubmissionStep(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   context: AttemptContext,
@@ -1103,12 +1360,15 @@ async function runSubmissionStep(
   onRelease: (release: ClaimRelease) => void,
 ): Promise<boolean> {
   const attemptId = context.attemptId;
-  setAttemptStatus(database, attemptId, "submitting", null);
+  await setAttemptStatus(database, attemptId, "submitting", null);
   const adapter = adapters[context.platform];
   const productCode = publicationProductCode(context.content) ?? "";
+  const mediaReceipts = await readApiReceipts(database, context, "automatic_submission");
   const stepResult = adapter.runPublicationStep
-    ? await withTargetStoreProfile(database, context.storeId, now, () => adapter.runPublicationStep!({
+    ? await withPublicationProfile(database, context.storeId, attemptId, now, () => adapter.runPublicationStep!({
       attemptId,
+      ...(context.bindingExternalStoreId === "openapi" ? { openApiTarget: context.bindingTargetId ?? "" } : {}),
+      ...(mediaReceipts ? { mediaReceipts } : {}),
       step: "automatic_submission",
       storeId: context.storeId,
       platformStoreId: context.platformStoreId,
@@ -1125,21 +1385,23 @@ async function runSubmissionStep(
     : undefined;
   if (stepResult && !isPublicationObservationStep(stepResult)) {
     if (stepResult.state === "connection_required") {
-      setAttemptStatus(database, attemptId, "awaiting_connection", stepResult.reason);
+      await setAttemptStatus(database, attemptId, "awaiting_connection", stepResult.reason);
     } else {
-      setAttemptStatus(
+      // 只有点击提交之前就能确定的失败（目标身份不一致）才算失败；其余异常可能发生在平台收单之后，
+      // 只能记成结果未知，不能被当成可重试的失败。
+      await setAttemptStatus(
         database,
         attemptId,
-        "failed",
+        stepResult.state === "identity_mismatch" ? "failed" : "result_unknown",
         stepResult.reason ?? ((stepResult.mismatches ?? []).join(", ") || "The automatic submission step failed."),
       );
     }
-    recordBrowserFailure(database, context, "automatic_submission", stepResult, now);
+    await recordBrowserFailure(database, context, "automatic_submission", stepResult, now);
     return true;
   }
   const observation = stepResult
     ? publicationObservationFromStep(stepResult)
-    : await withTargetStoreProfile(database, context.storeId, now, () => adapter.submit({
+    : await withPublicationProfile(database, context.storeId, attemptId, now, () => adapter.submit({
       attemptId,
       storeId: context.storeId,
       platformStoreId: context.platformStoreId,
@@ -1151,19 +1413,19 @@ async function runSubmissionStep(
       maxPages: 2,
     }));
   if (observation.state === "provider_busy") {
-    setAttemptStatus(database, attemptId, "queued", null);
+    await setAttemptStatus(database, attemptId, "queued", null);
     onRelease(defer(now, "waiting_for_provider_switch"));
     return true;
   }
-  applyObservation(database, attemptId, observation, now, true);
-  completePublicationStep(
+  await applyObservation(database, attemptId, observation, now, true);
+  await completePublicationStep(
     database,
     attemptId,
     "automatic_submission",
     executionIdentity(context, "automatic_submission", stepResult),
     now,
   );
-  recordPublishingOperation(database, "browser_submission_recorded", "publication_attempt", attemptId, {
+  await recordPublishingOperation(database, "browser_submission_recorded", "publication_attempt", attemptId, {
     status: observation.state,
     step: "automatic_submission",
     ...flatExecutionIdentity(executionIdentity(context, "automatic_submission", stepResult)),
@@ -1203,34 +1465,42 @@ function defer(now: Date, executionState: PublicationExecutionState): ClaimRelea
   };
 }
 
-function setAttemptStatus(
-  database: DatabaseSync,
+async function setAttemptStatus(
+  database: AsyncDatabaseQueryable,
   attemptId: string,
   status: string,
   reason?: string | null,
-): void {
-  if (status === "awaiting_connection") markAttemptStoreNeedsLogin(database, attemptId);
+): Promise<void> {
+  if (status === "awaiting_connection") await markAttemptStoreNeedsLogin(database, attemptId);
   if (reason === undefined) {
-    database.prepare(`UPDATE publication_attempts SET status = ? WHERE attempt_id = ?`)
-      .run(status, attemptId);
+    await database.execute(
+      "UPDATE publication_attempts SET status = $1 WHERE attempt_id = $2 AND history_removed_at IS NULL",
+      [status, attemptId],
+    );
     return;
   }
-  database.prepare(`UPDATE publication_attempts SET status = ?, platform_reason = ? WHERE attempt_id = ?`)
-    .run(status, reason, attemptId);
+  await database.execute(
+    "UPDATE publication_attempts SET status = $1, platform_reason = $2 WHERE attempt_id = $3 AND history_removed_at IS NULL",
+    [status, reason, attemptId],
+  );
 }
 
-function setCurrentStep(
-  database: DatabaseSync,
+async function setCurrentStep(
+  database: AsyncDatabaseQueryable,
   attemptId: string,
   step: PublicationStep | "browser_form",
-): void {
-  database.prepare(`UPDATE publication_attempts SET current_step = ? WHERE attempt_id = ?`)
-    .run(step, attemptId);
+): Promise<void> {
+  await database.execute(
+    "UPDATE publication_attempts SET current_step = $1 WHERE attempt_id = $2 AND history_removed_at IS NULL",
+    [step, attemptId],
+  );
 }
 
-function currentStatus(database: DatabaseSync, attemptId: string): string {
-  const row = database.prepare(`SELECT status FROM publication_attempts WHERE attempt_id = ?`)
-    .get(attemptId) as { status: string } | undefined;
+async function currentStatus(database: AsyncDatabaseQueryable, attemptId: string): Promise<string> {
+  const row = await database.queryOne<{ status: string }>(
+    "SELECT status FROM publication_attempts WHERE attempt_id = $1",
+    [attemptId],
+  );
   return row?.status ?? "unknown";
 }
 
@@ -1283,54 +1553,68 @@ interface AttemptContext {
   bindingTargetId: string | null;
 }
 
-function getAttemptContext(database: DatabaseSync, attemptId: string): AttemptContext {
-  const row = database.prepare(`
-    SELECT a.attempt_id AS attemptId, a.status, a.store_id AS storeId,
-      a.submission_mode AS submissionMode, a.revision_id AS revisionId,
-      a.current_step AS currentStep,
-      a.platform_product_id AS platformProductId, a.submitted_at AS submittedAt,
-      s.platform, s.platform_store_id AS platformStoreId,
-      s.connection_status AS connectionStatus,
-      t.category_id AS categoryId, r.content_json AS contentJson,
-      t.source_product_id AS sourceProductId,
-      a.browser_challenge_id AS browserChallengeId,
-      a.browser_challenge_expires_at AS browserChallengeExpiresAt,
-      a.binding_external_store_id AS bindingExternalStoreId,
-      a.binding_target_id AS bindingTargetId
+async function getAttemptContext(
+  database: AsyncDatabaseQueryable,
+  attemptId: string,
+): Promise<AttemptContext> {
+  const row = await database.queryOne<{
+    attemptId: string; status: string; storeId: string; submissionMode: string;
+    revisionId: string; currentStep: string | null;
+    platformProductId: string | null; submittedAt: string | null;
+    platform: TargetPlatform; platformStoreId: string; connectionStatus: string;
+    categoryId: string; contentJson: string; firstListingPlan: string | null;
+    sourceProductId: string;
+    browserChallengeId: string | null; browserChallengeExpiresAt: string | null;
+    bindingExternalStoreId: string | null; bindingTargetId: string | null;
+  }>(`
+    SELECT a.attempt_id AS "attemptId", a.status, a.store_id AS "storeId",
+      a.submission_mode AS "submissionMode", a.revision_id AS "revisionId",
+      a.current_step AS "currentStep",
+      a.platform_product_id AS "platformProductId", a.submitted_at AS "submittedAt",
+      s.platform, s.platform_store_id AS "platformStoreId",
+      s.connection_status AS "connectionStatus",
+      t.category_id AS "categoryId", r.content_json AS "contentJson", f.plan_json AS "firstListingPlan",
+      t.source_product_id AS "sourceProductId",
+      a.browser_challenge_id AS "browserChallengeId",
+      a.browser_challenge_expires_at AS "browserChallengeExpiresAt",
+      a.binding_external_store_id AS "bindingExternalStoreId",
+      a.binding_target_id AS "bindingTargetId"
     FROM publication_attempts a
     JOIN target_stores s ON s.store_id = a.store_id
     JOIN publishing_drafts d ON d.draft_id = a.draft_id
     JOIN placement_tasks t ON t.task_id = d.task_id
     JOIN draft_revisions r ON r.revision_id = a.revision_id
-    WHERE a.attempt_id = ?
-  `).get(attemptId) as {
-    attemptId: string; status: string; storeId: string; submissionMode: string;
-    revisionId: string; currentStep: string | null;
-    platformProductId: string | null; submittedAt: string | null;
-    platform: TargetPlatform; platformStoreId: string; connectionStatus: string;
-    categoryId: string; contentJson: string;
-    sourceProductId: string;
-    browserChallengeId: string | null; browserChallengeExpiresAt: string | null;
-    bindingExternalStoreId: string | null; bindingTargetId: string | null;
-  } | undefined;
+    LEFT JOIN first_listing_runs f ON f.attempt_id = a.attempt_id
+    WHERE a.attempt_id = $1 AND a.history_removed_at IS NULL
+  `, [attemptId]);
   if (!row) throw new PublishingRequestError("not_found", "The publication attempt does not exist.", 404);
+  const content = JSON.parse(row.contentJson) as PublicationContent;
+  if (!row.submittedAt && row.firstListingPlan && ["queued", "filling", "submitting"].includes(row.status)) {
+    const ids = (JSON.parse(row.firstListingPlan) as FirstListingPlan).padResourceIds;
+    content.firstListingPadResourceIds = ids;
+    if (Array.isArray(content.media)) content.media = firstListingMedia(content.media, ids).initial;
+  }
   return {
     ...row,
     currentStep: isPublicationStep(row.currentStep) ? row.currentStep : null,
-    content: JSON.parse(row.contentJson) as PublicationContent,
+    content,
   };
 }
 
-function saveBrowserBinding(database: DatabaseSync, attemptId: string, binding: BrowserBinding): void {
-  database.prepare(`
+async function saveBrowserBinding(
+  database: AsyncDatabaseQueryable,
+  attemptId: string,
+  binding: BrowserBinding,
+): Promise<void> {
+  await database.execute(`
     UPDATE publication_attempts
-    SET binding_external_store_id = ?, binding_platform_store_id = ?,
-      binding_target_id = ?, binding_revision_id = ?, binding_product_code = ?
-    WHERE attempt_id = ?
-  `).run(
+    SET binding_external_store_id = $1, binding_platform_store_id = $2,
+      binding_target_id = $3, binding_revision_id = $4, binding_product_code = $5
+    WHERE attempt_id = $6 AND history_removed_at IS NULL
+  `, [
     binding.externalStoreId, binding.platformStoreId, binding.targetId,
     binding.revisionId, binding.productCode, attemptId,
-  );
+  ]);
 }
 
 function withBrowserBinding(row: Record<string, unknown>) {
@@ -1363,67 +1647,70 @@ export function executionStateExpression(): string {
         AND earlier.status IN ('queued', 'filling')
         AND earlier.attempt_id <> a.attempt_id
         AND (earlier.created_at < a.created_at
-          OR (earlier.created_at = a.created_at AND earlier.rowid < a.rowid))
-    ) THEN 'waiting_for_store_lane' ELSE a.execution_state END AS executionState`;
+          OR (earlier.created_at = a.created_at AND earlier.ctid < a.ctid))
+    ) THEN 'waiting_for_store_lane' ELSE a.execution_state END AS "executionState"`;
 }
 
-function saveBrowserChallenge(
-  database: DatabaseSync,
+async function saveBrowserChallenge(
+  database: AsyncDatabaseQueryable,
   attemptId: string,
-  challenge: NonNullable<BrowserActionResult['challenge']>,
-) {
-  database.prepare(`
+  challenge: NonNullable<BrowserActionResult["challenge"]>,
+): Promise<void> {
+  await database.execute(`
     UPDATE publication_attempts SET status = 'awaiting_upload_authorization',
-      browser_challenge_id = ?, browser_challenge_kind = ?,
-      browser_challenge_message = ?, browser_challenge_screenshot = ?,
-      browser_challenge_expires_at = ?, platform_reason = NULL
-    WHERE attempt_id = ?
-  `).run(
+      browser_challenge_id = $1, browser_challenge_kind = $2,
+      browser_challenge_message = $3, browser_challenge_screenshot = $4,
+      browser_challenge_expires_at = $5, platform_reason = NULL
+    WHERE attempt_id = $6 AND history_removed_at IS NULL
+  `, [
     challenge.challengeId, challenge.kind, challenge.message,
     challenge.screenshotFilePath ?? null, challenge.expiresAt, attemptId,
-  );
+  ]);
 }
 
-function clearBrowserChallenge(
-  database: DatabaseSync,
+async function clearBrowserChallenge(
+  database: AsyncDatabaseQueryable,
   attemptId: string,
   status: string,
   reason?: string,
-) {
-  if (status === "awaiting_connection") markAttemptStoreNeedsLogin(database, attemptId);
-  database.prepare(`
-    UPDATE publication_attempts SET status = ?, platform_reason = ?,
+): Promise<void> {
+  if (status === "awaiting_connection") await markAttemptStoreNeedsLogin(database, attemptId);
+  await database.execute(`
+    UPDATE publication_attempts SET status = $1, platform_reason = $2,
       browser_challenge_id = NULL, browser_challenge_kind = NULL,
       browser_challenge_message = NULL, browser_challenge_screenshot = NULL,
       browser_challenge_expires_at = NULL
-    WHERE attempt_id = ?
-  `).run(status, reason ?? null, attemptId);
+    WHERE attempt_id = $3 AND history_removed_at IS NULL
+  `, [status, reason ?? null, attemptId]);
 }
 
-function markAttemptStoreNeedsLogin(database: DatabaseSync, attemptId: string): void {
-  database.prepare(`
+async function markAttemptStoreNeedsLogin(database: AsyncDatabaseQueryable, attemptId: string): Promise<void> {
+  await database.execute(`
     UPDATE target_stores SET connection_status = 'needs_login'
     WHERE store_id = (
-      SELECT store_id FROM publication_attempts WHERE attempt_id = ?
+      SELECT store_id FROM publication_attempts WHERE attempt_id = $1
     )
-  `).run(attemptId);
+  `, [attemptId]);
 }
 
-function applyBrowserActionResult(
-  database: DatabaseSync,
+async function applyBrowserActionResult(
+  database: AsyncDatabaseQueryable,
   attemptId: string,
   result: BrowserActionResult,
-) {
+): Promise<void> {
   if (result.verified) {
-    clearBrowserChallenge(database, attemptId, "queued");
+    await clearBrowserChallenge(database, attemptId, "queued");
   } else if (result.state === "authorization_required" && result.challenge) {
-    saveBrowserChallenge(database, attemptId, result.challenge);
+    await saveBrowserChallenge(database, attemptId, result.challenge);
   } else if (result.state === "connection_required") {
-    clearBrowserChallenge(database, attemptId, "awaiting_connection", result.reason ?? "Reconnect this store first.");
+    await clearBrowserChallenge(database, attemptId, "awaiting_connection", result.reason ?? "Reconnect this store first.");
   } else if (result.state === "result_unknown") {
-    clearBrowserChallenge(database, attemptId, "result_unknown", result.reason ?? "The browser result is unknown.");
+    await clearBrowserChallenge(database, attemptId, "result_unknown", result.reason ?? "The browser result is unknown.");
+  } else if ((result.mismatches ?? []).some((item) => /authorization expired/i.test(item))) {
+    // 授权过期（含店铺服务重启后丢失待确认挑战）不是发布失败：重新排队以生成新的授权挑战。
+    await clearBrowserChallenge(database, attemptId, "queued");
   } else {
-    clearBrowserChallenge(database, attemptId, "failed", (result.mismatches ?? []).join(", "));
+    await clearBrowserChallenge(database, attemptId, "failed", (result.mismatches ?? []).join(", "));
   }
 }
 
@@ -1450,15 +1737,15 @@ function withBrowserChallenge(row: Record<string, unknown>) {
   };
 }
 
-function withPublicationSteps(
-  database: DatabaseSync,
+async function withPublicationSteps(
+  database: AsyncDatabaseQueryable,
   attemptId: string,
   attempt: Record<string, unknown>,
 ) {
-  const steps = database.prepare(`
+  const steps = await database.query<{ step: string; status: string }>(`
     SELECT step, status FROM publication_step_evidence
-    WHERE attempt_id = ? ORDER BY completed_at, step
-  `).all(attemptId) as unknown as Array<{ step: string; status: string }>;
+    WHERE attempt_id = $1 AND status = 'completed' ORDER BY completed_at, step
+  `, [attemptId]);
   return { ...attempt, steps };
 }
 
@@ -1468,27 +1755,27 @@ interface PublicationContent {
   [key: string]: unknown;
 }
 
-function applyObservation(
-  database: DatabaseSync,
+async function applyObservation(
+  database: AsyncDatabaseQueryable,
   attemptId: string,
   observation: { state: string; platformProductId?: string; reason?: string },
   now: Date,
   submitted = false,
-) {
-  database.prepare(`
-    UPDATE publication_attempts SET status = ?, platform_product_id = COALESCE(?, platform_product_id),
-      platform_reason = ?, last_synced_at = ?, submitted_at = COALESCE(submitted_at, ?)
-    WHERE attempt_id = ?
-  `).run(
+): Promise<void> {
+  await database.execute(`
+    UPDATE publication_attempts SET status = $1, platform_product_id = COALESCE($2, platform_product_id),
+      platform_reason = $3, last_synced_at = $4, submitted_at = COALESCE(submitted_at, $5)
+    WHERE attempt_id = $6 AND history_removed_at IS NULL
+  `, [
     observation.state, observation.platformProductId ?? null, observation.reason ?? null,
     now.toISOString(), submitted ? now.toISOString() : null, attemptId,
-  );
-  database.prepare(`
+  ]);
+  await database.execute(`
     INSERT INTO publication_observations (
       observation_id, attempt_id, status, platform_product_id, reason, observed_at
-    ) VALUES (?, ?, ?, ?, ?, ?)
-  `).run(
+    ) VALUES ($1, $2, $3, $4, $5, $6)
+  `, [
     randomUUID(), attemptId, observation.state, observation.platformProductId ?? null,
     observation.reason ?? null, now.toISOString(),
-  );
+  ]);
 }

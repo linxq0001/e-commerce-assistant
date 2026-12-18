@@ -1,233 +1,209 @@
 "use client";
 
+import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { ProductSelectionDialog } from "@/components/product-selection-dialog";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
+import { checkboxControlClass, compactInputControlClass } from "@/components/ui/form-field";
 import { PaginationNav } from "@/components/ui/pagination-nav";
 import type { CollectionWorkspaceFilters, SharedProduct } from "@/lib/collection-service-client";
 import { isSelectedSharedProduct } from "@/lib/shared-product-selection";
 
+export type PoolFilters = CollectionWorkspaceFilters & { q?: string; stage?: string };
+type Item = { id: string; code: string; draft: string | null };
 interface SharedProductPoolProps {
   available: boolean;
   products: SharedProduct[];
-  filters?: CollectionWorkspaceFilters;
+  filters?: PoolFilters;
   page?: number;
   pageCount?: number;
   pageSize?: number;
   notice?: string;
   error?: string;
   selectedSupplierProductIds?: string[];
+  items?: Item[];
+  total?: number;
+  pending?: number;
+  unavailable?: boolean;
 }
 
-const targetPlatform = "shein-us-marketplace";
-const defaultPageSize = 20;
+function queryFor(filters: PoolFilters, page: number, size: number) {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) if (value) query.set(key, String(value));
+  if (page > 1) query.set("page", String(page));
+  if (size !== 20) query.set("limit", String(size));
+  return query.toString();
+}
+
+const link = "text-xs font-medium text-[var(--accent-primary)] hover:underline";
+const muted = "text-xs text-[var(--text-subtle)]";
+const deleteUrl = "/api/collection/shared-products/delete";
 
 export function SharedProductPool({
-  available,
-  products,
-  filters = {},
-  page = 1,
-  pageCount = 1,
-  pageSize = defaultPageSize,
-  notice,
-  error,
-  selectedSupplierProductIds = [],
+  available, products, filters = {}, page = 1, pageCount = 1, pageSize = 20,
+  notice, error, items = products.map(p => ({ id: p.sourceProductId, code: p.source.productId, draft: null })),
+  total = items.length, pending = total, selectedSupplierProductIds = [], unavailable = false,
 }: SharedProductPoolProps) {
   const router = useRouter();
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [claimingProductId, setClaimingProductId] = useState<string | null>(null);
-  const [evaluatingProduct, setEvaluatingProduct] = useState<SharedProduct>();
-  const [savedNotice, setSavedNotice] = useState("");
-  const selected = useMemo(() => new Set(selectedIds), [selectedIds]);
-  const selectedSupplierIds = useMemo(() => new Set(selectedSupplierProductIds), [selectedSupplierProductIds]);
-  const allSelected = products.length > 0 && products.every((product) => selected.has(product.sourceProductId));
-  const toggleProduct = (sourceProductId: string) => {
-    setSelectedIds((current) => current.includes(sourceProductId)
-      ? current.filter((id) => id !== sourceProductId)
-      : [...current, sourceProductId]);
+  const [ids, setIds] = useState<string[]>([]);
+  const [evaluating, setEvaluating] = useState<SharedProduct>();
+  const [message, setMessage] = useState("");
+  const [failures, setFailures] = useState<Array<{ item: Item; detail: string }>>([]);
+  const [running, setRunning] = useState(false);
+  const selected = new Set(ids);
+  const suppliers = new Set(selectedSupplierProductIds);
+  const byId = new Map(items.map(item => [item.id, item]));
+  const chosen = items.filter(item => selected.has(item.id));
+  const ready = chosen.filter(item => !item.draft);
+  const visible = new Set(products.map(p => p.sourceProductId));
+  const all = products.length > 0 && products.every(p => selected.has(p.sourceProductId));
+  const returnSearch = queryFor(filters, page, pageSize);
+  const stage = filters.stage ?? (filters.q || unavailable ? "all" : "pending");
+  const fields = Object.entries(filters).map(([name, value]) => ({ name, value: String(value) }));
+  const pageHref = (n: number) => {
+    const query = queryFor(filters, n, pageSize);
+    return "/shared-products" + (query ? "?" + query : "");
   };
-  const statusNotice = savedNotice || notice;
-  const returnSearch = poolQuery(filters, page, pageSize);
 
-  return (
-    <main className="garden-page min-h-[100dvh] bg-[var(--background)] text-[var(--garden-plum)]">
-      <div className="mx-auto max-w-[1480px] px-4 py-5 sm:px-7 lg:px-10">
-        <header className="border-b border-[var(--garden-border)] pb-5">
-          <div>
-            <p className="garden-caption font-medium text-[var(--garden-rose)]">采集商品</p>
-            <h1 className="mt-3 text-4xl font-semibold leading-none tracking-[-0.045em] sm:text-5xl">独立共享商品池</h1>
-            <p className="mt-3 max-w-3xl text-sm leading-6 text-[var(--garden-muted)]">按行查看已校验采集商品，选择目标平台后直接生成发布草稿；不再需要的商品可以删除。</p>
-          </div>
-        </header>
+  async function claim(queue: Item[]) {
+    if (running || !queue.length || unavailable) return;
+    setRunning(true);
+    setFailures([]);
+    const failed = [];
+    const done = new Set<string>();
+    for (const [i, item] of queue.entries()) {
+      setMessage(`正在认领 ${i + 1} / ${queue.length} · ${item.code}`);
+      try {
+        const form = new FormData();
+        form.set("sourceProductId", item.id);
+        form.set("platform", "shein-us-marketplace");
+        const response = await fetch("/api/publishing/shared-product-claims", {
+          method: "POST", body: form, headers: { accept: "application/json" },
+        });
+        const result = await response.json();
+        if (!response.ok || !result.draftId) throw new Error(result.detail || "请刷新核对草稿");
+        done.add(item.id);
+      } catch (cause) {
+        failed.push({ item, detail: cause instanceof Error ? cause.message : "认领失败" });
+      }
+    }
+    setIds(current => current.filter(id => !done.has(id)));
+    setFailures(failed);
+    setMessage(`已认领 ${done.size} 件${failed.length ? "，失败 " + failed.length + " 件" : "，可在发布草稿中查看"}`);
+    setRunning(false);
+    router.refresh();
+  }
 
-        {statusNotice ? <p role="status" className="mt-5 flex flex-wrap items-center gap-2 rounded-[var(--radius)] border border-[var(--garden-leaf)] bg-[var(--garden-surface)] px-4 py-3 text-sm text-[var(--garden-leaf-ink)]"><span>{statusNotice}</span><Link href={savedNotice ? "/selections" : "/publishing/drafts"} className="font-semibold text-[var(--garden-leaf-ink)] underline underline-offset-4">{savedNotice ? "查看已入选商品" : "前往发布草稿"}</Link></p> : null}
-        {error ? <p role="alert" className="mt-5 rounded-[var(--radius)] border border-[var(--garden-peach)] bg-[var(--garden-cream)] px-4 py-3 text-sm text-[var(--garden-plum)]">{error}</p> : null}
-
-        {!available ? (
-          <Card className="mt-6 p-6">
-            <h2 className="garden-heading text-2xl font-semibold">采集服务当前不可用</h2>
-            <p className="mt-2 text-sm text-[var(--garden-muted)]">共享商品池数据仍由采集服务拥有。启动 collection-service 后刷新本页。</p>
-          </Card>
-        ) : (
-          <>
-            <PoolFilters filters={filters} />
-            <form id="shared-product-bulk-claim" action="/api/publishing/shared-product-claims" method="post" className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-3 rounded-[var(--radius)] bg-[var(--garden-plum)] p-4 text-[var(--garden-cream)]">
-              <input type="hidden" name="returnSearch" value={returnSearch} />
-              <span className="text-sm font-semibold">已选择 {selectedIds.length} 件</span>
-              <label className="ml-auto flex items-center gap-2 text-xs">
-                目标平台
-                <select name="platform" defaultValue={targetPlatform} className="min-h-10 rounded-xl border border-white/25 bg-[#4b2c4b] px-3 py-2 text-[var(--garden-cream)] outline-none focus:border-[var(--garden-peach)]">
-                  <option value={targetPlatform}>SHEIN US Marketplace</option>
-                </select>
-              </label>
-              <Button type="submit" variant="primary" disabled={!selectedIds.length} className="text-xs">批量生成发布草稿</Button>
-              <button
-                type="submit"
-                formAction="/api/collection/shared-products/delete"
-                disabled={!selectedIds.length}
-                onClick={(event) => {
-                  if (!window.confirm(`确定删除所选的 ${selectedIds.length} 件商品吗？删除后不可恢复。`)) event.preventDefault();
-                }}
-                className="inline-flex min-h-10 items-center justify-center rounded-lg border border-white/30 px-4 text-xs font-medium text-[var(--garden-cream)] transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--garden-peach)] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-45"
-              >批量删除</button>
-            </form>
-
-            {products.length ? (
-              <Card className="mt-5 overflow-hidden">
-                <div className="selection-table-scroll overflow-x-auto">
-                  <table className="w-full min-w-[1040px] border-collapse text-left text-sm">
-                    <thead className="garden-caption bg-[var(--garden-cream)] text-[var(--garden-muted)]">
-                      <tr>
-                        <th scope="col" className="w-14 px-4 py-3">
-                          <input aria-label="全选本页" type="checkbox" checked={allSelected} onChange={() => setSelectedIds(allSelected ? [] : products.map((product) => product.sourceProductId))} className={checkboxClass} />
-                        </th>
-                        <th scope="col" className="w-24 px-3 py-3 font-medium">商品图</th>
-                        <th scope="col" className="px-3 py-3 font-medium">来源</th>
-                        <th scope="col" className="min-w-72 px-3 py-3 font-medium">商品</th>
-                        <th scope="col" className="px-3 py-3 font-medium">类目 / 价格</th>
-                        <th scope="col" className="px-3 py-3 font-medium">SKU / 媒体</th>
-                        <th scope="col" className="min-w-72 px-4 py-3 font-medium">操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {products.map((product) => <ProductRow key={product.sourceProductId} product={product} returnSearch={returnSearch} selected={selected.has(product.sourceProductId)} claiming={claimingProductId === product.sourceProductId} alreadySelected={isSelectedSharedProduct(product, selectedSupplierIds)} onToggle={() => toggleProduct(product.sourceProductId)} onClaim={() => setClaimingProductId(product.sourceProductId)} onCancelClaim={() => setClaimingProductId(null)} onEvaluate={() => setEvaluatingProduct(product)} />)}
-                    </tbody>
-                  </table>
-                </div>
-                <PaginationNav
-                  ariaLabel="商品池分页"
-                  page={page}
-                  pageCount={pageCount}
-                  pageSize={pageSize}
-                  hrefForPage={(target) => poolPageHref(filters, target, pageSize)}
-                  formAction="/shared-products"
-                  sizeSelectId="shared-pool-page-size"
-                  hiddenFields={[
-                    ...(filters.platform ? [{ name: "platform", value: filters.platform }] : []),
-                    ...(filters.standardCategoryId ? [{ name: "standardCategoryId", value: filters.standardCategoryId }] : []),
-                    ...(filters.selectionStatus ? [{ name: "selectionStatus", value: filters.selectionStatus }] : []),
-                  ]}
-                />
-              </Card>
-            ) : (
-              <Card className="mt-5 border-dashed px-6 py-14 text-center">
-                <h2 className="garden-heading text-2xl font-semibold">没有符合筛选条件的采集商品</h2>
-                <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-[var(--garden-muted)]">调整来源平台、类目或入选状态筛选；也可以前往采集工作台新增商品。</p>
-                <Link href="/collection" className={`${buttonVariants({ variant: "outline" })} mt-5 text-xs`}>前往采集工作台</Link>
-              </Card>
-            )}
-          </>
-        )}
+  return <main className="mx-auto max-w-[1340px] px-4 py-5 text-[var(--text-primary)] lg:px-8">
+    <header className="mb-5 flex flex-wrap items-center justify-between gap-3">
+      <h1 className="text-2xl font-semibold">共享商品池</h1>
+      <Link className={link} href="/publishing/drafts">查看发布草稿 ↗</Link>
+    </header>
+    {(notice || message) && <p role="status" className="mb-3 text-sm">{message || notice}</p>}
+    {(error || !available || unavailable) && <p role="alert" className="mb-3 text-sm text-[var(--status-danger-text)]">
+      {error} {!available && "采集服务不可用。"} {unavailable && "无法读取认领状态，请稍后刷新。"}
+    </p>}
+    {failures.length > 0 && <section className="mb-3 rounded-lg bg-[var(--status-danger-bg)] p-3 text-sm">
+      {failures.map(({ item, detail }) => <p key={item.id}>{item.code} · {detail}</p>)}
+      <Button size="sm" disabled={running || unavailable} onClick={() => claim(failures.map(f => f.item))}>重试失败项</Button>
+    </section>}
+    {available && <div className="overflow-hidden rounded-xl border border-[var(--border-default)] bg-white shadow-xs">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <nav aria-label="认领状态" className="flex gap-1 text-sm">
+          {(["pending", "claimed", "all"] as const).map(key => <Link key={key} prefetch={false}
+            href={`/shared-products?${queryFor({ ...filters, stage: key }, 1, pageSize)}`} aria-current={stage === key ? "page" : undefined}
+            className="rounded-md px-2 py-2 font-medium text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] aria-[current=page]:bg-[var(--accent-brand-soft)] aria-[current=page]:text-[var(--accent-primary)] sm:px-3">
+            {key === "all" ? "全部" : key === "pending" ? "待认领" : "已认领"} <span className="ml-1 text-xs tabular-nums">{key === "all" ? total : unavailable ? "—" : key === "pending" ? pending : total - pending}</span>
+          </Link>)}
+        </nav>
+        <form action="/shared-products" method="get" className="flex w-full items-center gap-2 sm:w-[420px]">
+          <input type="search" aria-label="搜索商品" className={compactInputControlClass} name="q" defaultValue={filters.q} placeholder="搜索货号、标题或 1688 链接" />
+          <Button size="sm" className="shrink-0" type="submit">搜索</Button>
+          {fields.some(f => f.name !== "stage") && <Link className={link + " shrink-0"} href="/shared-products">清空</Link>}
+        </form>
       </div>
-      {evaluatingProduct ? <ProductSelectionDialog product={evaluatingProduct} onClose={() => setEvaluatingProduct(undefined)} onSaved={(text) => { setEvaluatingProduct(undefined); setSavedNotice(text); router.refresh(); }} /> : null}
-    </main>
-  );
+      {chosen.length > 0 && <form method="post" action={deleteUrl} className="flex flex-wrap items-center gap-3 bg-[var(--bg-subtle)] px-4 py-2 text-sm"
+        onSubmit={e => { if (!window.confirm(`确定永久删除选中的 ${chosen.length} 件商品（含其他页）？删除后不可恢复。`)) e.preventDefault(); }}>
+        <input type="hidden" name="returnSearch" value={returnSearch} />
+        {chosen.map(item => <input key={item.id} type="hidden" name="sourceProductId" value={item.id} />)}
+        <strong>已选 {chosen.length} 件</strong>
+        {chosen.length < items.length && <button type="button" className={link} disabled={running} onClick={() => setIds(items.map(i => i.id))}>全选 {items.length} 件</button>}
+        <button type="button" className={muted} disabled={running} onClick={() => setIds([])}>取消选择</button>
+        <button type="submit" disabled={running} className="ml-auto text-xs text-[var(--status-danger-text)]">批量删除</button>
+        <Button type="button" size="sm" variant="primary" disabled={running || unavailable || !ready.length} onClick={() => claim(ready)}>批量认领（{ready.length}）</Button>
+      </form>}
+      {products.length ? <>
+        <div key={page} className="max-h-[calc(100dvh-250px)] min-h-72 overflow-auto">
+          <table className="w-full text-left">
+            <thead className="sticky top-0 z-20 bg-[var(--bg-table-head)]">
+              <tr><th className="w-10 px-3 py-3"><input aria-label="全选本页" type="checkbox" className={checkboxControlClass} checked={all}
+                onChange={() => setIds(all ? ids.filter(id => !visible.has(id)) : [...new Set([...ids, ...visible])])} disabled={running} /></th>
+                <th className="px-3">商品</th><th className="hidden w-48 px-4 sm:table-cell">类目 / 规格</th><th className="w-28 px-2 text-center sm:w-44">操作</th></tr>
+            </thead>
+            <tbody>{products.map(p => {
+              const id = p.sourceProductId;
+              const item = byId.get(id)!;
+              return <ProductRow key={id} p={p} item={item} selected={selected.has(id)} running={running} unavailable={unavailable}
+                alreadySelected={isSelectedSharedProduct(p, suppliers)} returnSearch={returnSearch}
+                onToggle={() => setIds(selected.has(id) ? ids.filter(value => value !== id) : [...ids, id])}
+                onEvaluate={() => setEvaluating(p)} onClaim={() => claim([item])} />;
+            })}</tbody>
+          </table>
+        </div>
+        <PaginationNav ariaLabel="商品池分页" page={page} pageCount={pageCount} pageSize={pageSize} hrefForPage={pageHref}
+          formAction="/shared-products" sizeSelectId="shared-pool-page-size" hiddenFields={fields} />
+      </> : <div className="border-t border-[var(--border-cell)] p-12 text-center text-sm">{stage === "pending" ? "暂无待认领商品" : "没有符合条件的商品"}　<Link href="/shared-products?stage=all" className={link}>查看全部</Link></div>}
+    </div>}
+    {evaluating && <ProductSelectionDialog product={evaluating} onClose={() => setEvaluating(undefined)} onSaved={text => { setEvaluating(undefined); setMessage(text); router.refresh(); }} />}
+  </main>;
 }
 
-function PoolFilters({ filters }: { filters: CollectionWorkspaceFilters }) {
-  return <form method="get" className="mt-6 grid gap-2 rounded-[var(--radius)] border border-[var(--garden-border)] bg-[var(--garden-surface)] p-3 sm:grid-cols-2 xl:grid-cols-4">
-    <select name="platform" defaultValue={filters.platform ?? ""} aria-label="来源平台筛选" className={filterClass}><option value="">全部来源</option><option value="1688">1688</option><option value="shein">SHEIN</option><option value="aliexpress">AliExpress</option></select>
-    <select name="standardCategoryId" defaultValue={filters.standardCategoryId ?? ""} aria-label="类目筛选" className={filterClass}><option value="">全部类目</option><option value="women-apparel">女装</option><option value="women-shoes">女鞋</option></select>
-    <select name="selectionStatus" defaultValue={filters.selectionStatus ?? ""} aria-label="入选状态筛选" className={filterClass}><option value="">全部入选状态</option><option value="unselected">未入选商品</option><option value="selected">已入选商品</option></select>
-    <Button type="submit" variant="default">筛选商品池</Button>
-  </form>;
-}
-
-function ProductRow({
-  product,
-  returnSearch,
-  selected,
-  claiming,
-  alreadySelected,
-  onToggle,
-  onClaim,
-  onCancelClaim,
-  onEvaluate,
-}: {
-  product: SharedProduct;
-  returnSearch: string;
-  selected: boolean;
-  claiming: boolean;
-  alreadySelected: boolean;
-  onToggle: () => void;
-  onClaim: () => void;
-  onCancelClaim: () => void;
-  onEvaluate: () => void;
+function ProductRow({ p, item, selected, running, unavailable, alreadySelected, returnSearch, onToggle, onEvaluate, onClaim }: {
+  p: SharedProduct; item: Item; selected: boolean; running: boolean; unavailable: boolean; alreadySelected: boolean;
+  returnSearch: string; onToggle: () => void; onEvaluate: () => void; onClaim: () => void;
 }) {
-  const [selectedPlatform, setSelectedPlatform] = useState(false);
-  const price = product.purchasePrice ? `${product.purchasePrice.money.currency} ${product.purchasePrice.money.amount}` : "价格待核对";
-  const sourceCategory = product.source.sourceCategory;
-  const categoryAttribute = product.attributes?.find(({ name }) => name === "产品类别")?.value;
-  // 来源页面（1688）的官方类目优先；标准类目和卖家自填属性只作为回退。
-  const sourceCategoryName = sourceCategory?.path.length ? sourceCategory.path.join(" / ") : sourceCategory?.name;
-  const category = sourceCategoryName ?? product.standardCategoryId ?? categoryAttribute ?? "类目待补充";
-  const sourceHref = product.source.canonicalUrl;
-  const mainImageUrl = product.media
-    ? `/api/collection/shared-products/${encodeURIComponent(product.sourceProductId)}/assets?ref=${encodeURIComponent(product.media.resourceRef)}`
-    : null;
-  return <tr className="border-t border-[var(--garden-border)] align-top transition-colors hover:bg-[var(--garden-cream)]">
-    <td className="px-4 py-4"><input form="shared-product-bulk-claim" name="sourceProductId" value={product.sourceProductId} aria-label={`选择 ${product.title.text}`} type="checkbox" checked={selected} onChange={onToggle} className={checkboxClass} /></td>
-    <td className="px-3 py-4">
-      {mainImageUrl ? <img src={mainImageUrl} alt="" loading="lazy" decoding="async" className="h-16 w-16 rounded-lg border border-[var(--garden-border)] object-cover" /> : <div aria-label="暂无商品图" className="flex h-16 w-16 items-center justify-center rounded-lg border border-dashed border-[var(--garden-border-strong)] bg-[var(--garden-surface)] text-[10px] text-[var(--garden-muted)]">暂无图</div>}
+  const source = p.source;
+  const standard = p.standardCategoryId === "women-shoes" ? "女鞋" : p.standardCategoryId === "women-apparel" ? "女装" : p.standardCategoryId;
+  const category = source.sourceCategory?.path.join(" / ") || source.sourceCategory?.name || p.standardCategoryLabel || standard || p.attributes?.find(a => a.name === "产品类别")?.value || "—";
+  const image = p.media && `/api/collection/shared-products/${encodeURIComponent(item.id)}/assets?ref=${encodeURIComponent(p.media.resourceRef)}`;
+  const detail = `/collection/products/${encodeURIComponent(item.id)}`;
+  return <tr className={selected ? "bg-[var(--accent-brand-soft)]" : ""}>
+    <td className="px-3"><input type="checkbox" name="sourceProductId" value={item.id} aria-label={`选择 ${p.title.text}`} checked={selected} disabled={running} onChange={onToggle} className={checkboxControlClass} /></td>
+    <td className="px-2 py-2 sm:px-3">
+      <div className="flex items-center gap-3">
+        <Link className="hidden shrink-0 overflow-hidden rounded-md border border-[var(--border-cell)] sm:block" href={detail} aria-label="查看商品详情">
+          {image ? <Image unoptimized src={image} alt="" width={56} height={56} className="size-14 object-cover" /> : <span className="grid size-14 place-items-center text-xs">暂无图</span>}
+        </Link>
+        <div className="min-w-0">
+          <Link className="line-clamp-2 break-all font-medium hover:text-[var(--accent-primary)] sm:line-clamp-1" title={p.title.text} href={detail}>{p.title.text}</Link>
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs">
+            {source.canonicalUrl ? <a href={source.canonicalUrl} target="_blank" rel="noreferrer" title="在来源平台查看商品" className={link}>{source.platform} ↗</a> : source.platform}
+            <span className="select-all font-mono text-[var(--text-muted)]">{source.productId}</span>
+          </div>
+        </div>
+      </div>
     </td>
-    <td className={cellClass}>{sourceHref ? <a href={sourceHref} target="_blank" rel="noreferrer" title="在来源平台查看商品" className="block focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--garden-rose)]"><p className="garden-caption uppercase tracking-[0.12em] text-[var(--garden-rose-hover)]">{product.source.platform}</p><p className="mt-1 text-xs text-[var(--garden-muted)]">{product.source.productId} ↗</p></a> : <><p className="garden-caption uppercase tracking-[0.12em] text-[var(--garden-rose-hover)]">{product.source.platform}</p><p className="mt-1 text-xs text-[var(--garden-muted)]">{product.source.productId}</p></>}</td>
-    <td className={cellClass}><p className="font-medium text-[var(--garden-plum)]">{product.title.text}</p><Link href={`/collection/products/${encodeURIComponent(product.sourceProductId)}`} className={linkClass}>查看详情</Link></td>
-    <td className={cellClass}>
-      <p>{category}</p>
-      {sourceCategoryName ? <p className="garden-caption mt-1 text-[var(--garden-muted)]">来源类目</p> : null}
-      <p className="mt-2 font-medium tabular-nums text-[var(--garden-muted)]">{price}</p>
-    </td>
-    <td className={`${cellClass} text-[var(--garden-muted)]`}>{product.skuCount} 个 SKU<br />{product.imageCount} 图 / {product.videoCount} 视频</td>
-    <td className="px-4 py-4">
-      <div className="flex flex-wrap items-start gap-2">
-        {product.source.platform === "1688" ? (alreadySelected ? <Link href="/selections" className={buttonVariants({ variant: "outline", className: "text-xs" })}>已入选商品</Link> : <Button type="button" variant="outline" onClick={onEvaluate} className="text-xs">选品评估</Button>) : null}
-        {claiming ? <form action="/api/publishing/shared-product-claims" method="post" className="w-56 rounded-xl border border-[var(--garden-rose)] bg-[var(--garden-cream)] p-3"><input type="hidden" name="sourceProductId" value={product.sourceProductId} /><input type="hidden" name="returnSearch" value={returnSearch} /><p className="garden-caption tracking-[0.12em] text-[var(--garden-rose-hover)]">选择认领平台</p><label className="mt-2 flex items-center gap-2 text-xs font-medium text-[var(--garden-plum)]"><input type="checkbox" name="platform" value={targetPlatform} checked={selectedPlatform} onChange={(event) => setSelectedPlatform(event.currentTarget.checked)} className={checkboxClass} />SHEIN US Marketplace</label><div className="mt-3 flex gap-2"><Button type="submit" variant="primary" disabled={!selectedPlatform} className="flex-1 text-xs">确认认领</Button><Button type="button" variant="outline" onClick={onCancelClaim} className="text-xs">取消</Button></div></form> : <Button type="button" variant="primary" onClick={onClaim} className="text-xs">认领</Button>}
-        <form action="/api/collection/shared-products/delete" method="post" onSubmit={(event) => { if (!window.confirm(`确定删除“${product.title.text}”吗？删除后不可恢复。`)) event.preventDefault(); }}><input type="hidden" name="sourceProductId" value={product.sourceProductId} /><input type="hidden" name="returnSearch" value={returnSearch} /><Button type="submit" variant="outline" className="text-xs text-[var(--garden-rose-hover)]">删除</Button></form>
+    <td className="hidden px-4 sm:table-cell" title={source.sourceCategory ? "来源类目" : undefined}><p>{category}</p><p className={muted + " mt-1"}>{p.skuCount} 个 SKU</p></td>
+    <td className="px-2">
+      <div className="flex items-center justify-center gap-1 whitespace-nowrap">
+        {item.draft ? <Link className={buttonVariants({ size: "sm", variant: "outline", className: "w-20 text-xs" })} href={`/publishing/drafts/${encodeURIComponent(item.draft)}`}>查看草稿</Link> :
+          <Button size="sm" variant="primary" className="w-20" disabled={running || unavailable} onClick={onClaim}>认领</Button>}
+        <details className="relative" onToggle={e => { if (e.currentTarget.open) e.currentTarget.lastElementChild?.scrollIntoView({ block: "nearest" }); }}
+          onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false; }}>
+          <summary className="cursor-pointer list-none p-1 font-bold sm:p-2" aria-label="更多操作">···</summary>
+          <div className="absolute right-0 z-10 grid min-w-28 gap-3 rounded-lg border border-[var(--border-default)] bg-white p-3 text-center shadow-lg">
+            <Link className={link} href={detail}>查看详情</Link>
+            {source.platform === "1688" && (alreadySelected ? <Link className={link} href={`/selections?productCode=${encodeURIComponent(item.code)}`}>已入选商品</Link> :
+              <button className={link} onClick={onEvaluate}>选品评估</button>)}
+            <form action={deleteUrl} method="post" onSubmit={e => { if (!window.confirm(`确定删除“${p.title.text}”吗？删除后不可恢复。`)) e.preventDefault(); }}>
+              <input type="hidden" name="sourceProductId" value={item.id} /><input type="hidden" name="returnSearch" value={returnSearch} />
+              <button disabled={running} className="text-xs text-[var(--status-danger-text)]">删除</button>
+            </form>
+          </div>
+        </details>
       </div>
     </td>
   </tr>;
 }
-
-function poolPageHref(filters: CollectionWorkspaceFilters, page: number, pageSize: number): string {
-  const query = poolQuery(filters, page, pageSize);
-  return `/shared-products${query ? `?${query}` : ""}`;
-}
-
-function poolQuery(filters: CollectionWorkspaceFilters, page = 1, pageSize = defaultPageSize): string {
-  const query = new URLSearchParams();
-  for (const key of ["platform", "standardCategoryId", "selectionStatus"] as const) {
-    const value = filters[key];
-    if (value) query.set(key, value);
-  }
-  if (page > 1) query.set("page", String(page));
-  if (pageSize !== defaultPageSize) query.set("limit", String(pageSize));
-  return query.toString();
-}
-
-const cellClass = "px-3 py-4 text-xs";
-const checkboxClass = "size-4 accent-[var(--garden-rose)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--garden-rose)]";
-const linkClass = "mt-2 inline-block text-xs font-semibold text-[var(--garden-rose-hover)] underline underline-offset-4 hover:text-[var(--garden-plum)]";
-const filterClass = "min-h-10 w-full rounded-xl border border-[var(--garden-border-strong)] bg-[var(--garden-surface)] px-3 py-2 text-sm text-[var(--garden-plum)] outline-none focus:border-[var(--garden-rose)] focus:ring-2 focus:ring-[var(--garden-rose)]/20";

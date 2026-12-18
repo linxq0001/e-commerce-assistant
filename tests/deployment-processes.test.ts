@@ -111,6 +111,146 @@ describe("independent deployment processes", () => {
       "collection-service",
     );
   }, 15_000);
+
+  test("starts selection, store, settlement, maintenance, and logistics APIs plus selection worker concurrently", async () => {
+    const rootDirectory = resolve(import.meta.dirname, "..");
+    const dataRoot = await mkdtemp(join(tmpdir(), "deployment-process-all-test-"));
+    temporaryDirectories.push(dataRoot);
+    await Promise.all(
+      [
+        "@commerce/selection-service",
+        "@commerce/store-service",
+        "@commerce/settlement-service",
+        "@commerce/maintenance-service",
+        "@commerce/logistics-service",
+      ].map((workspace) =>
+        execFile("npm", ["run", "build", "--workspace", workspace], {
+          cwd: rootDirectory,
+        }),
+      ),
+    );
+
+    const sharedTokens = {
+      COLLECTION_SERVICE_TOKEN: "collection-process-secret",
+      COLLECTION_SERVICE_URL: "http://127.0.0.1:1",
+      PUBLISHING_SERVICE_TOKEN: "publishing-process-secret",
+      PUBLISHING_SERVICE_URL: "http://127.0.0.1:1",
+      SELECTION_SERVICE_TOKEN: "selection-process-secret",
+      SELECTION_SERVICE_URL: "http://127.0.0.1:1",
+      STORE_SERVICE_TOKEN: "store-process-secret",
+      STORE_SERVICE_URL: "http://127.0.0.1:1",
+      SETTLEMENT_SERVICE_TOKEN: "settlement-process-secret",
+      MAINTENANCE_SERVICE_TOKEN: "maintenance-process-secret",
+      LOGISTICS_SERVICE_TOKEN: "logistics-process-secret",
+      STORE_RECOVERY_INTERVAL_MS: "0",
+      SETTLEMENT_SYNC_POLL_INTERVAL_MS: "0",
+      LOGISTICS_SYNC_INTERVAL_MINUTES: "0",
+    };
+
+    const selectionEnvironment = {
+      ...sharedTokens,
+      SELECTION_DATA_DIR: join(dataRoot, "selection"),
+      SELECTION_SERVICE_PORT: "0",
+    };
+    const selectionApi = startProcess(
+      rootDirectory,
+      "services/selection-service/dist/main.js",
+      selectionEnvironment,
+    );
+    const selectionWorker = startProcess(
+      rootDirectory,
+      "services/selection-service/dist/worker.js",
+      selectionEnvironment,
+    );
+    const storeApi = startProcess(
+      rootDirectory,
+      "services/store-service/dist/main.js",
+      {
+        ...sharedTokens,
+        STORE_DATA_DIR: join(dataRoot, "store"),
+        STORE_SERVICE_PORT: "0",
+      },
+    );
+    const settlementApi = startProcess(
+      rootDirectory,
+      "services/settlement-service/dist/main.js",
+      {
+        ...sharedTokens,
+        SETTLEMENT_DATA_DIR: join(dataRoot, "settlement"),
+        SETTLEMENT_SERVICE_PORT: "0",
+      },
+    );
+    const maintenanceApi = startProcess(
+      rootDirectory,
+      "services/maintenance-service/dist/main.js",
+      {
+        ...sharedTokens,
+        MAINTENANCE_DATA_DIR: join(dataRoot, "maintenance"),
+        MAINTENANCE_SERVICE_PORT: "0",
+      },
+    );
+    const logisticsApi = startProcess(
+      rootDirectory,
+      "services/logistics-service/dist/main.js",
+      {
+        ...sharedTokens,
+        LOGISTICS_DATA_DIR: join(dataRoot, "logistics"),
+        LOGISTICS_SERVICE_PORT: "0",
+      },
+    );
+    processes.push(
+      selectionApi,
+      selectionWorker,
+      storeApi,
+      settlementApi,
+      maintenanceApi,
+      logisticsApi,
+    );
+
+    const [
+      selectionEvent,
+      storeEvent,
+      settlementEvent,
+      maintenanceEvent,
+      logisticsEvent,
+    ] = await Promise.all([
+      waitForEvent(selectionApi, "service_listening"),
+      waitForEvent(storeApi, "service_listening"),
+      waitForEvent(settlementApi, "service_listening"),
+      waitForEvent(maintenanceApi, "service_listening"),
+      waitForEvent(logisticsApi, "service_listening"),
+      waitForEvent(selectionWorker, "worker_ready"),
+    ]);
+
+    expect(selectionWorker.child.exitCode).toBeNull();
+    await Promise.all([
+      expectHealth(
+        `http://127.0.0.1:${selectionEvent.port}`,
+        "selection-process-secret",
+        "selection-service",
+      ),
+      expectHealthWithoutWorker(
+        `http://127.0.0.1:${storeEvent.port}`,
+        "store-process-secret",
+        "store-service",
+      ),
+      expectHealthWithoutWorker(
+        `http://127.0.0.1:${settlementEvent.port}`,
+        "settlement-process-secret",
+        "settlement-service",
+      ),
+      expectHealthWithoutWorker(
+        `http://127.0.0.1:${maintenanceEvent.port}`,
+        "maintenance-process-secret",
+        "maintenance-service",
+      ),
+      expectHealthWithoutWorker(
+        `http://127.0.0.1:${logisticsEvent.port}`,
+        "logistics-process-secret",
+        "logistics-service",
+      ),
+    ]);
+  }, 20_000);
 });
 
 function startProcess(
@@ -172,6 +312,22 @@ async function expectHealth(
     service,
     status: "available",
     worker: "ready",
+  });
+}
+
+async function expectHealthWithoutWorker(
+  baseUrl: string,
+  token: string,
+  service: string,
+): Promise<void> {
+  const response = await fetch(`${baseUrl}/v1/health`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    service,
+    status: "available",
+    database: "ready",
   });
 }
 

@@ -139,6 +139,18 @@ describe("draft copy states", () => {
     expect(pending).toContain("确认或自己改写后才能发布");
     expect(pending).toContain("确认 AI 文案");
 
+    const emptyWithAction = renderToStaticMarkup(<PlatformDraftCopyActions
+      draftId="draft-1" generation={undefined} hasAiCopy={false} allowGenerateWhenEmpty
+    />);
+    expect(emptyWithAction).toContain("生成英文标题和描述");
+
+    const compactInline = renderToStaticMarkup(<PlatformDraftCopyActions
+      draftId="draft-1" generation={{ status: "pending_confirmation" }} hasAiCopy compact
+    />);
+    expect(compactInline).toContain("AI 文案待确认");
+    expect(compactInline).toContain("确认 AI 文案");
+    expect(compactInline).toContain("inline-flex");
+
     const stale = renderToStaticMarkup(<PlatformDraftCopyActions
       draftId="draft-1" generation={{ status: "stale" }} hasAiCopy={false}
     />);

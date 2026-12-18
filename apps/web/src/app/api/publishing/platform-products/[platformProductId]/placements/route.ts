@@ -21,8 +21,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
       if (item?.ok !== true) throw new Error("Unexpected placement result");
       return Response.json({ ok: true });
     }
-    if (!response.ok) return publishingActionRedirect(request.url, response, "派发店铺草稿失败");
-    return Response.redirect(new URL("/publishing/platform-products?success=已派发到店铺草稿箱", request.url), 303);
+    if (!response.ok) return publishingActionRedirect(request.url, response, "派发发布草稿失败");
+    return Response.redirect(new URL("/publishing/platform-products?success=已派发到发布草稿", request.url), 303);
   } catch (error) {
     if (!wantsJson) throw error;
     return Response.json({ ok: false, resultUnknown: true, detail: "未能确认添加结果，请关闭弹窗并刷新列表确认后再操作。" }, { status: 502 });

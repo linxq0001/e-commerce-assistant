@@ -79,11 +79,10 @@ describe("platform draft edit page", () => {
     expect(html).toContain("售价与库存");
     expect(html).toMatch(/name="unifiedPrice"[^>]*value="99"/);
     expect(html).toMatch(/name="unifiedInventory"[^>]*value="0"/);
-    expect(html).toContain("1688 来源类目");
-    expect(html).toContain("乐福鞋");
-    expect(html).toContain("1688 来源参数");
-    expect(html).toContain("鞋面材质");
-    expect(html).toContain("PU");
+    expect(html).toContain("1688 类目 乐福鞋");
+    expect(html).toContain("1688 对照 (1)");
+    // 完整 1688 来源参数收进右侧滑出抽屉，底部不再重复渲染第 07 节「来源证据」。
+    expect(html).not.toContain('<section id="source"');
     expect(html).toContain("包装信息");
     expect(html).toContain("含包装重量");
     expect(html).toContain('name="packageWeight"');
@@ -299,7 +298,139 @@ describe("platform draft edit page", () => {
       params: Promise.resolve({ draftId: "platform-product-4" }),
     }));
 
+    expect(html).toContain('value="88.50"');
     expect(html).toMatch(/name="unifiedPrice"[^>]*value="88\.50"/);
     expect(html).toMatch(/name="unifiedInventory"[^>]*value="12"/);
+  });
+
+  test("renders English copy actions, empty color SKC upload targets, and manual detail images", async () => {
+    loadPlatformProduct.mockResolvedValue({
+      platformProductId: "platform-product-5",
+      sourceProductId: "source-product-5",
+      platform: "shein-us-marketplace",
+      copyGeneration: { status: "failed", reason: "draft_copy_ai_unavailable" },
+      content: {
+        title: { value: "女鞋", source: "collected_product" },
+        skus: [],
+        media: [
+          { sourceResourceId: "manual-detail:img-1", sourceRole: "detail", colorValueId: "white" },
+        ],
+      },
+    });
+    loadCollectionProduct.mockResolvedValue({ product: {
+      sourceProductId: "source-product-5",
+      source: { platform: "1688", productId: "1067223815883" },
+      title: { text: "女鞋" },
+      attributes: [],
+      resources: [],
+      variants: {
+        axes: [
+          {
+            code: "color",
+            name: "颜色",
+            values: [
+              { valueId: "white", label: "白色" },
+              { valueId: "pink", label: "粉色" },
+            ],
+          },
+        ],
+        skus: [],
+      },
+    } });
+
+    const html = renderToStaticMarkup(await PlatformDraftEditPage({
+      params: Promise.resolve({ draftId: "platform-product-5" }),
+    }));
+
+    expect(html).toContain("文案生成失败（未配置文案 AI 密钥）");
+    expect(html).toContain("重新生成标题和描述");
+    expect(html).toContain("/api/publishing/platform-drafts/platform-product-5/media/manual-detail%3Aimg-1");
+    expect(html).toContain("本地上传");
+    expect(html).toContain('aria-label="为 白色 上传详情图"');
+    expect(html).toContain('aria-label="为 粉色 上传详情图"');
+    expect(html).toContain("当前颜色暂无详情图，可点击右上角“上传详情图”添加本地图片。");
+  });
+
+  test("renders the two-column workspace with sticky left chapter rail, product identity thumbnail, single-line category control, purchase price reference, editable package sizes, and generated media previews", async () => {
+    loadPlatformProduct.mockResolvedValue({
+      platformProductId: "platform-product-6",
+      revisionId: "rev-6",
+      sourceProductId: "source-product-6",
+      platform: "shein-us-marketplace",
+      content: {
+        title: { value: "Women Flat Loafers", source: "manual" },
+        description: { value: "Comfortable loafers.", source: "manual" },
+        visualStyleTags: {
+          briefVersion: "visual-brief-v2",
+          productPositioning: "minimalist square-toe loafers",
+          tags: ["square toe"],
+          misleadingSourceTerms: ["新款"],
+          extractedAt: "2026-12-08T10:00:00.000Z",
+          model: "Qwen/Qwen3-VL-8B-Instruct",
+        },
+        categoryId: "1881",
+        categoryResolution: {
+          confidence: "high",
+          selectedCategoryId: "1881",
+          candidates: [{ categoryId: "1881", label: "女士平底单鞋", path: ["女鞋", "乐福鞋", "女士平底单鞋"], reason: "match" }],
+        },
+        skus: [{ sourceSkuId: "sku-36", name: "36", enabled: true, inventory: 5, price: { amount: "29.99", confirmed: true } }],
+        mediaClassification: { status: "ready", colorAxisCode: "color", version: 1 },
+        media: [
+          { sourceResourceId: "white-1", colorValueId: "white" },
+          { sourceResourceId: "white-2", colorValueId: "white" },
+        ],
+        generatedSkcMedia: {
+          version: 1,
+          colors: [{
+            colorValueId: "white",
+            square: { assetRef: "/tmp/square.jpg", width: 800, height: 800 },
+            swatch: { assetRef: "/tmp/swatch.jpg", width: 80, height: 80, color: "#f5f5f5" },
+          }],
+        },
+      },
+    });
+    loadCollectionProduct.mockResolvedValue({ product: {
+      sourceProductId: "source-product-6",
+      source: { platform: "1688", productId: "1067223815884", sourceCategory: { name: "乐福鞋", path: ["女鞋", "乐福鞋"] } },
+      title: { text: "新款韩版女士平底乐福鞋" },
+      purchasePrice: { money: { amount: "38.00", currency: "CNY" } },
+      attributes: [{ name: "鞋面材质", value: "超纤皮" }],
+      resources: [
+        { resourceId: "white-1", kind: "image", role: "sku", skcId: "white", resourceRef: "sku/white-1.jpg" },
+        { resourceId: "white-2", kind: "image", role: "detail", skcId: "white", resourceRef: "detail/white-2.jpg" },
+      ],
+      variants: {
+        axes: [{ code: "color", name: "颜色", values: [{ valueId: "white", label: "白色" }] }],
+        skus: [{ sourceSkuId: "sku-36", selections: [{ axisCode: "color", valueId: "white" }] }],
+      },
+    } });
+
+    const html = renderToStaticMarkup(await PlatformDraftEditPage({
+      params: Promise.resolve({ draftId: "platform-product-6" }),
+    }));
+
+    expect(html).not.toContain("<aside");
+    expect(html).toContain("lg:grid-cols-[220px_minmax(0,1fr)]");
+    expect(html).toMatch(/<img[^>]*src="\/api\/collection\/shared-products\/source-product-6\/assets\?ref=sku%2Fwhite-1\.jpg"[^>]*class="size-16 /);
+    expect(html).toContain('aria-label="草稿章节"');
+    expect(html).toContain("1688 对照 (1)");
+    expect(html).toContain("检查已就绪");
+    expect(html).toContain("女鞋 &gt; 乐福鞋 &gt; 女士平底单鞋");
+    expect(html).toContain('name="categoryId"');
+    expect(html).toContain("换候选 / 重识别");
+    expect(html).toContain("新款韩版女士平底乐福鞋");
+    expect(html).toContain("CNY 38.00");
+    expect(html).toContain("18 / 150 字");
+    expect(html).toContain("主规格图 · 1");
+    expect(html).toContain("细节图 · 2");
+    expect(html).toContain("/api/publishing/platform-drafts/platform-product-6/generated-media?colorValueId=white&amp;slot=square");
+    expect(html).toContain("/api/publishing/platform-drafts/platform-product-6/generated-media?colorValueId=white&amp;slot=swatch");
+    expect(html).toContain('name="packageWidth" value="15"');
+    expect(html).toContain('name="packageHeight" value="10"');
+    expect(html).toContain("视觉买手定位：");
+    expect(html).toContain("minimalist square-toe loafers");
+    expect(html).toContain("已忽略 1688 冲突词：");
+    expect(html).toContain("发布到店铺");
   });
 });

@@ -27,3 +27,22 @@ export function forwarderFormValues(formData: FormData) {
     lastMileFeeCny: Number(formData.get("lastMileFeeCny") ?? 0),
   };
 }
+
+export async function selectionRedirect(
+  requestUrl: string,
+  response: Response,
+  notice: string,
+  pathname: string,
+) {
+  const url = new URL(pathname, requestUrl);
+  if (response.ok) {
+    url.searchParams.set("notice", notice);
+  } else {
+    const body = await response.json().catch(() => undefined) as { detail?: unknown } | undefined;
+    url.searchParams.set("error", typeof body?.detail === "string" ? body.detail : "选品服务暂时无法完成这项操作。");
+  }
+  return new Response(null, {
+    status: 303,
+    headers: { location: `${url.pathname}${url.search}` },
+  });
+}

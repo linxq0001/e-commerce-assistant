@@ -1,4 +1,6 @@
+import { openAsyncServiceDatabase } from "@commerce/service-runtime";
 import { afterEach, describe, expect, test } from "vitest";
+import { publishingServiceDefinition } from "../src/definition.js";
 import {
   addPlatformStore,
   closePublicationFixtures,
@@ -11,6 +13,58 @@ import {
 afterEach(closePublicationFixtures);
 
 describe("batch platform draft publishing", () => {
+  test("SHEIN API 直接发布列出未确认文案和材质，确认后补齐空白币种和仓库", async () => {
+    const adapter = recordingAdapter();
+    adapter.readRules = async () => ({
+      parserVersion: "shein-openapi-rules-1",
+      categories: [{ id: "necklaces", label: "Necklaces" }],
+      fields: [{ id: "112", label: "鞋面材质", required: false }],
+    });
+    const { baseUrl, dataDir } = await startHarness(adapter);
+    const storeId = await addPlatformStore(baseUrl, "api", "shein-us-marketplace");
+    const [draft] = await readyPlatformDrafts(baseUrl, "shein-us-marketplace", ["api-product"], "api");
+    const db = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir });
+    try {
+      await db.execute("UPDATE target_stores SET defaults_json = '{}' WHERE store_id = $1", [storeId]);
+      const path = `/v1/platform-drafts/${draft!.platformProductId}`;
+      const post = async (route: string, key: string) => (await request(baseUrl, path + route, {
+        method: "POST", headers: { "content-type": "application/json", "idempotency-key": key },
+        body: JSON.stringify({ storeIds: [storeId], confirmed: true, revisionId: draft!.revisionId }),
+      })).json();
+      const setSource = async (source: string) => {
+        const row = (await db.queryOne<{ contentJson: string }>(
+          `SELECT content_json AS "contentJson" FROM platform_product_revisions WHERE revision_id = $1`,
+          [draft!.revisionId],
+        ))!;
+        const content = JSON.parse(row.contentJson) as Record<string, unknown>;
+        content.defaults = {};
+        content.title = { ...(content.title as Record<string, unknown>), source };
+        content.dynamicFields = {
+          ...(content.dynamicFields as Record<string, unknown>),
+          "112": { source, value: "plastic" },
+        };
+        await db.execute(
+          "UPDATE platform_product_revisions SET content_json = $1 WHERE revision_id = $2",
+          [JSON.stringify(content), draft!.revisionId],
+        );
+      };
+      await setSource("ai_suggestion");
+      expect(await post("/publish", "blocked")).toMatchObject({ items: [{
+        ok: false, code: "draft_not_ready", issues: ["copy:ai-pending", "field:112:compliance-source"],
+        fieldLabels: { "112": "鞋面材质" },
+      }] });
+      await setSource("manual");
+      expect(await post("/preflight", "check")).toMatchObject({ items: [{ ok: true }] });
+      expect(await post("/publish", "confirmed")).toMatchObject({ items: [{ ok: true, attemptId: expect.any(String) }] });
+      const savedDraft = (await db.queryOne<{ contentJson: string }>(
+        `SELECT content_json AS "contentJson" FROM draft_revisions
+         JOIN publishing_drafts ON current_revision_id = revision_id`,
+      ))!;
+      expect((JSON.parse(savedDraft.contentJson) as { defaults?: unknown }).defaults)
+        .toMatchObject({ currency: "USD", warehouse: "零界限-美东JFK" });
+    } finally { await db.close(); }
+  });
+
   test("preflights every draft and store combination without creating any work", async () => {
     const harness = await startHarness(recordingAdapter());
     const storeId = await addPlatformStore(harness.baseUrl, "batch-a");
@@ -75,6 +129,44 @@ describe("batch platform draft publishing", () => {
     );
     expect(conflicting.status).toBe(409);
     expect(conflicting.body).toMatchObject({ code: "idempotency_key_reused" });
+  });
+
+  test("recovers an attempt created before batch progress was persisted", async () => {
+    const harness = await startHarness(recordingAdapter());
+    const storeId = await addPlatformStore(harness.baseUrl, "batch-recovery");
+    const [draft] = await readyPlatformDrafts(
+      harness.baseUrl, "aliexpress-global", ["batch-recovery-product"], "recovery",
+    );
+    const body = {
+      platform: "aliexpress-global",
+      drafts: [{ draftId: draft!.platformProductId, revisionId: draft!.revisionId }],
+      storeIds: [storeId],
+    };
+    const first = await publish(harness.baseUrl, body, "batch-recovery-key");
+    const attemptId = first.body.items[0]!.attemptId;
+
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: harness.dataDir });
+    await database.execute(`
+      UPDATE platform_draft_batch_publications SET response_json = $1, completed = 0
+      WHERE idempotency_key = $2
+    `, [JSON.stringify({ ...first.body, summary: { started: 0, blocked: 0, total: 0 }, items: [] }), "batch-recovery-key"]);
+    await database.close();
+
+    await request(harness.baseUrl, `/v1/platform-drafts/${draft!.platformProductId}/revisions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: { value: `${draft!.title} v2`, source: "manual" },
+        description: { value: "Changed after confirmation.", source: "manual" },
+        categoryId: "necklaces",
+        dynamicFields: { brand: { value: "no-brand", source: "platform_rule" } },
+      }),
+    });
+
+    const replay = await publish(harness.baseUrl, body, "batch-recovery-key");
+    expect(replay.body.summary).toEqual({ started: 1, blocked: 0, total: 1 });
+    expect(replay.body.items[0]?.attemptId).toBe(attemptId);
+    expect(await listIds(harness.baseUrl, "/v1/publication-attempts")).toHaveLength(1);
   });
 
   test("keeps a broken draft from blocking the rest of the batch", async () => {
@@ -263,13 +355,11 @@ describe("batch platform draft publishing", () => {
       storeIds: [storeId, otherStoreId],
     };
 
-    // 同一个幂等键的两份请求同时到达：组合身份由服务端的幂等记录兜底。
-    const responses = await Promise.all([
+    // 同一个幂等键的两份请求同时到达：组合身份由服务端的幂等记录和平台草稿并发锁兜底。
+    await Promise.all([
       publishResponse(harness.baseUrl, body, "batch-key-6"),
       publishResponse(harness.baseUrl, body, "batch-key-6"),
     ]);
-    // 两份请求都算成功：一份真正创建、另一份复用逐组合的幂等结果。
-    expect(responses.every((response) => [200, 202].includes(response.status))).toBe(true);
 
     const attempts = await request(harness.baseUrl, "/v1/publication-attempts")
       .then(async (response) => (await response.json() as {

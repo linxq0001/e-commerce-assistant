@@ -21,6 +21,8 @@ export interface OrderProfitSummary {
 
 /** 一行官方订单：无论货代是否已签收都在同一张表里。 */
 export interface OfficialOrderRow {
+  storeId: string;
+  storeName: string;
   orderNumber: string;
   /** 官方订单导出里的行序，用于「按官方订单顺序」排序。 */
   officialRow: number;
@@ -41,6 +43,8 @@ export interface OfficialOrderRow {
   received: boolean;
   receivedOn: string;
   receivedLabel: string;
+  forwarderCode: string;
+  forwarderName: string;
   internalOrderId: string;
   forwarderProductCode: string;
   weightKg: number;
@@ -50,6 +54,7 @@ export interface OfficialOrderRow {
   lastMileFreightSource: "official_fulfillment_fee" | "forwarder_ledger" | "default" | null;
   intlFreightCny: number | null;
   lastMileCny: number | null;
+  operationFeeCny: number | null;
   packingCny: number | null;
   forwarderCostCny: number | null;
   supplierPriceCny: number | null;
@@ -61,6 +66,8 @@ export interface OfficialOrderRow {
 }
 
 export interface InvalidOrderRow {
+  storeId: string;
+  storeName: string;
   orderNumber: string;
   orderStatus: string;
   orderCreatedAt: string;
@@ -75,6 +82,7 @@ export interface InvalidOrderRow {
 }
 
 export interface OrderProfitReport {
+  pricingUnavailable?: boolean;
   parameters: OrderProfitParameters;
   summary: OrderProfitSummary;
   /** 全部有效官方订单，按下单时间倒序。 */
@@ -83,6 +91,7 @@ export interface OrderProfitReport {
   byReceivedDay: Array<{
     receivedLabel: string;
     receivedOn: string;
+    forwarderNames: string[];
     packageCount: number;
     lineCount: number;
     forwarderCostCny: number;
@@ -105,5 +114,9 @@ export interface SettlementImportItem {
   fileName: string;
   rowCount: number;
   receivedLabel: string;
+  storeId: string;
+  storeName: string;
+  forwarderCode: string;
+  forwarderName: string;
   importedAt: string;
 }

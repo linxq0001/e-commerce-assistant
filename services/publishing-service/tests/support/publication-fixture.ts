@@ -5,7 +5,10 @@ import { expect, vi } from "vitest";
 import { close, listen } from "../../../../tests/support/http-service.js";
 import type { PublishingPlatformAdapter } from "../../src/publishing-browser.js";
 import type { DraftCopyAiBoundary } from "../../src/draft-copy-ai.js";
-import type { StoreConnectionRecoveryBoundary } from "../../src/store-service-client.js";
+import type { DraftCopyVisionBoundary } from "../../src/draft-copy-vision.js";
+import type { ImageGenAiBoundary } from "../../src/image-gen-ai.js";
+import type { StoreConnectionRecoveryBoundary, StoreServiceClient } from "../../src/store-service-client.js";
+import type { SelectionServiceConnection } from "../../src/selection-service-client.js";
 import { createPublishingService } from "../../src/service.js";
 import { createPublishingWorker } from "../../src/worker-runtime.js";
 import { startCollectionFixture } from "../collection-fixture.js";
@@ -44,8 +47,13 @@ async function startHarness(
   options: {
     now?: () => Date;
     draftCopyAi?: DraftCopyAiBoundary;
+    draftCopyVision?: DraftCopyVisionBoundary;
+    imageGenAi?: ImageGenAiBoundary;
     /** 店铺连接恢复的测试替身：worker 用它判断店铺是否已经确认连接。 */
     storeService?: StoreConnectionRecoveryBoundary;
+    /** HTTP 服务侧的店铺服务客户端替身（如 GET /v1/target-stores 连接状态同步）。 */
+    httpStoreService?: StoreServiceClient;
+    selectionService?: SelectionServiceConnection;
     /** 打开后 worker 能读取采集商品，用于验证发布前补齐包装数据这类兜底。 */
     withCollectionService?: boolean;
   } = {},
@@ -56,30 +64,34 @@ async function startHarness(
     "aliexpress-global": adapter,
     "shein-us-marketplace": { ...adapter, platform: "shein-us-marketplace" as const },
   };
-  const service = createPublishingService({
+  const { withCollectionService, httpStoreService, selectionService, ...workerOptions } = options;
+  const service = await createPublishingService({
     dataDir, token: "publishing-secret", adapters,
     collectionService: { baseUrl: collection.baseUrl, token: "collection-secret" },
+    ...(httpStoreService ? { storeService: httpStoreService } : {}),
+    ...(selectionService ? { selectionService } : {}),
+    ...(options.imageGenAi ? { imageGenConfigured: true } : {}),
   });
-  const { withCollectionService, ...workerOptions } = options;
   const collectionService = { baseUrl: collection.baseUrl, token: "collection-secret" };
-  const workers = [createPublishingWorker({
+  const workers = [await createPublishingWorker({
     dataDir, adapters, ...workerOptions,
     ...(withCollectionService ? { collectionService } : {}),
   })];
   const worker = workers[0]!;
   const baseUrl = await listen(service.server);
   resources.push({ close: async () => {
-    for (const started of workers) started.close();
-    await close(service.server); service.close();
+    for (const started of workers) await started.close();
+    await close(service.server);
+    await service.close();
     await rm(dataDir, { recursive: true, force: true });
   } });
   // 第二个 worker 连同一个数据库文件，用来验证跨进程 claim 不会重复执行。
-  const startWorker = () => {
-    const extra = createPublishingWorker({ dataDir, adapters, ...options });
+  const startWorker = async () => {
+    const extra = await createPublishingWorker({ dataDir, adapters, ...workerOptions });
     workers.push(extra);
     return extra;
   };
-  return { baseUrl, worker, startWorker };
+  return { baseUrl, dataDir, worker, startWorker };
 }
 
 async function confirmDraft(baseUrl: string, draftId: string, key: string): Promise<string> {

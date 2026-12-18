@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@commerce/service-runtime": "*",
-    "fflate": "0.8.3"
+    "fflate": "0.8.3",
+    "xls-reader": "0.7.0"
   }
 }

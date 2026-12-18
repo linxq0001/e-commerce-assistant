@@ -2,24 +2,23 @@
 
 ## 项目结构与模块组织
 
-本仓库采用 npm workspaces。统一前端位于 `apps/web/`，采集与发布微服务位于 `services/`，无领域所有权的服务运行基础位于 `packages/service-runtime/`。每个部署单元的测试放在自身 `tests/` 并镜像对应 `src/`；跨部署验收测试放在根 `tests/`。架构决策记录在 `docs/adr/`，Agent 配置放在 `docs/agents/`。
+本仓库采用 npm workspaces。统一前端位于 `apps/web/`，七个领域微服务位于 `services/`，无领域所有权的服务运行基础位于 `packages/service-runtime/`，跨服务发布契约位于 `packages/publishing-contracts/`。每个部署单元的测试放在自身 `tests/` 并镜像对应 `src/`；跨部署验收测试放在根 `tests/`。架构决策记录在 `docs/adr/`，Agent 配置放在 `docs/agents/`。
 
 生成文件、本地凭据、依赖目录和临时文件不应提交到版本控制。本地 issue 资料放在 `.scratch/<feature-slug>/`。
 
 ## 技术约束（不得擅自变更）
 
-- 运行数据库固定为 PostgreSQL 18 单实例，各服务分别使用 `collection`、`selection`、`publishing`、`store`、`settlement`、`maintenance` 逻辑库，连接串来自各自的 `*_DATABASE_URL`。用户已确认这一选择（见 `docs/adr/0019-use-postgresql-as-the-only-runtime-database.md` 与 `docs/adr/0021-separate-platform-product-maintenance.md`），不得更换数据库产品或回退到 SQLite；确需变更时先取得用户明确同意并新增 ADR。
-- `openServiceDatabase` 在缺少 `*_DATABASE_URL` 时的 SQLite 分支只服务单元测试和一次性历史数据迁移，不是可用的运行库。
+- 运行数据库固定为 PostgreSQL 18 单实例，各服务分别使用 `collection`、`selection`、`publishing`、`store`、`settlement`、`maintenance`、`logistics` 逻辑库，连接串来自各自的 `*_DATABASE_URL`。用户已确认这一选择（见 `docs/adr/0019-use-postgresql-as-the-only-runtime-database.md`、`docs/adr/0021-separate-platform-product-maintenance.md` 与 `docs/adr/0022-separate-procurement-logistics-sync.md`），不得更换数据库产品；确需变更时先取得用户明确同意并新增 ADR。
+- 仓库已彻底移除 SQLite 支持；运行态与 `npm test` 单元测试均直连 PostgreSQL 18。
 
 ## 构建、测试与开发命令
 
-- `npm run dev`：启动统一前端、两个微服务 API 和各自 worker。
+- `npm run dev`：启动统一前端、七个微服务 API 和三个 worker（`collection`、`selection`、`publishing`）。
 - `npm test`：运行完整测试套件。
 - `npm run typecheck`：检查所有 workspace 的 TypeScript 类型。
 - `npm run lint`：检查格式和静态分析规则。
-- `npm run build`：生成三个可独立运行的部署产物。
-- `npm run migrate:collection`：只迁移采集服务数据库。
-- `npm run migrate:publishing`：只迁移发布服务数据库。
+- `npm run build`：生成八个可独立运行的部署产物（`web` 与七个微服务）。
+- `npm run migrate:collection` / `migrate:selection` / `migrate:publishing` / `migrate:store` / `migrate:settlement` / `migrate:maintenance` / `migrate:logistics`：分别迁移对应服务数据库。
 
 本文记录的命令必须能从仓库根目录运行。
 

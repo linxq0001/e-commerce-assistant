@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import {
   completePersistedJob,
   enqueuePersistedJob,
@@ -55,12 +55,12 @@ export function categoryCollectionJobId(
  * 填写发布范围名（女鞋、女装）时取该范围的全部末级类目。
  * 匹配只依赖本地类目树和本地范围词表，读到什么就以什么为准，不做模糊猜测的兜底。
  */
-export function categoryCollectionLeaves(
-  database: DatabaseSync,
+export async function categoryCollectionLeaves(
+  database: AsyncServiceDatabase,
   platform: string,
   categoryQuery?: string,
-): CatalogCategory[] {
-  const catalog = localPlatformCategoryCatalog(database, platform);
+): Promise<CatalogCategory[]> {
+  const catalog = await localPlatformCategoryCatalog(database, platform);
   const leaves = catalog.categories.filter((category) => category.leaf !== false);
   const query = categoryQuery?.trim();
   if (!query) return leaves;
@@ -87,14 +87,14 @@ export function categoryCollectionLeaves(
 }
 
 /** 为本次请求的末级类目排队采集字段方案：每个类目一个作业，读到的字段方案立即写入本地库。 */
-export function enqueueCategoryCollectionJobs(
-  database: DatabaseSync,
+export async function enqueueCategoryCollectionJobs(
+  database: AsyncServiceDatabase,
   platform: string,
   options: { storeId: string; category?: string; refresh?: boolean },
   now: Date,
-): CategoryCollectionPlan {
-  const leaves = categoryCollectionLeaves(database, platform, options.category);
-  const collected = collectedCategoryIds(database, platform);
+): Promise<CategoryCollectionPlan> {
+  const leaves = await categoryCollectionLeaves(database, platform, options.category);
+  const collected = await collectedCategoryIds(database, platform);
   let queued = 0;
   let skipped = 0;
   for (const category of leaves) {
@@ -104,8 +104,10 @@ export function enqueueCategoryCollectionJobs(
       continue;
     }
     const jobId = categoryCollectionJobId(platform, options.storeId, category.id);
-    const before = database.prepare("SELECT status FROM persisted_jobs WHERE job_id = ?")
-      .get(jobId) as { status: string } | undefined;
+    const before = await database.queryOne<{ status: string }>(
+      "SELECT status FROM persisted_jobs WHERE job_id = $1",
+      [jobId],
+    );
     const payload: CategoryCollectionPayload = {
       platform,
       storeId: options.storeId,
@@ -115,13 +117,14 @@ export function enqueueCategoryCollectionJobs(
       attempts: 0,
       nextAttemptAt: now.toISOString(),
     };
-    enqueuePersistedJob(database, jobId, CATEGORY_COLLECTION_JOB_KIND, payload, now);
+    await enqueuePersistedJob(database, jobId, CATEGORY_COLLECTION_JOB_KIND, payload, now);
     // 之前失败或取消过的类目重新提交时再排一次。
     if (before && before.status === "completed") {
       // 完成后的 payload 只剩结果字段，必须写回完整的排队信息，否则调度器读不到 nextAttemptAt。
-      database.prepare(
-        "UPDATE persisted_jobs SET status = 'queued', payload_json = ?, updated_at = ? WHERE job_id = ?",
-      ).run(JSON.stringify(payload), now.toISOString(), jobId);
+      await database.execute(
+        "UPDATE persisted_jobs SET status = 'queued', payload_json = $1, updated_at = $2 WHERE job_id = $3",
+        [JSON.stringify(payload), now.toISOString(), jobId],
+      );
     }
     if (before?.status === "queued") skipped += 1;
     else queued += 1;
@@ -134,31 +137,32 @@ export function enqueueCategoryCollectionJobs(
 }
 
 /** 停掉排队中的采集作业；已经写进本地库的字段方案保留。 */
-export function cancelCategoryCollectionJobs(
-  database: DatabaseSync,
+export async function cancelCategoryCollectionJobs(
+  database: AsyncServiceDatabase,
   platform: string,
   now: Date,
-): number {
-  const jobs = database.prepare(`
-    SELECT job_id AS jobId FROM persisted_jobs
-    WHERE kind = ? AND status = 'queued' AND job_id LIKE ?
-  `).all(CATEGORY_COLLECTION_JOB_KIND, `${CATEGORY_COLLECTION_JOB_KIND}:${platform}:%`) as
-    Array<{ jobId: string }>;
-  for (const job of jobs) completePersistedJob(database, job.jobId, "cancelled", now);
+): Promise<number> {
+  const jobs = await database.query<{ jobId: string }>(`
+    SELECT job_id AS "jobId" FROM persisted_jobs
+    WHERE kind = $1 AND status = 'queued' AND job_id LIKE $2
+  `, [CATEGORY_COLLECTION_JOB_KIND, `${CATEGORY_COLLECTION_JOB_KIND}:${platform}:%`]);
+  for (const job of jobs) await completePersistedJob(database, job.jobId, "cancelled", now);
   return jobs.length;
 }
 
 export async function processCategoryCollectionJob(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   now: Date,
 ): Promise<boolean> {
-  const job = nextPersistedJob<CategoryCollectionPayload>(database, CATEGORY_COLLECTION_JOB_KIND, now);
+  const job = await nextPersistedJob<CategoryCollectionPayload>(
+    database, CATEGORY_COLLECTION_JOB_KIND, now,
+  );
   if (!job) return false;
   const platform = job.payload.platform as TargetPlatform;
-  if (!job.payload.refresh && collectedCategoryIds(database, platform).has(job.payload.categoryId)) {
-    completePersistedJob(database, job.jobId, "already-collected", now);
+  if (!job.payload.refresh && (await collectedCategoryIds(database, platform)).has(job.payload.categoryId)) {
+    await completePersistedJob(database, job.jobId, "already-collected", now);
     return true;
   }
   try {
@@ -169,7 +173,7 @@ export async function processCategoryCollectionJob(
         ...(job.payload.categoryLabel ? { categoryLabel: job.payload.categoryLabel } : {}),
       },
     );
-    completePersistedJob(database, job.jobId, "collected", now);
+    await completePersistedJob(database, job.jobId, "collected", now);
   } catch (error) {
     if (error instanceof PublishingRequestError && [
       "store_connection_required",
@@ -181,17 +185,17 @@ export async function processCategoryCollectionJob(
       "ziniao_cli_failed",
     ].includes(error.code)) {
       // 采集是长任务：退避封顶 90 秒，避免一个类目把整条队列拖成几小时。
-      retryPersistedJob(database, job, now, 40, { maxDelayMs: 90_000 });
+      await retryPersistedJob(database, job, now, 40, { maxDelayMs: 90_000 });
     } else if (error instanceof PublishingRequestError
       && error.code === "platform_rules_unrecognized") {
       // 页面偶尔没渲染完子类：按用户经验刷新重选，这里给两次补救机会。
-      retryPersistedJob(database, job, now, 2);
+      await retryPersistedJob(database, job, now, 2);
     } else if (!(error instanceof PublishingRequestError)) {
       // 服务重启、连接中断这类意外错误给有限次重试，一次抖动不该让类目永久失败。
-      retryPersistedJob(database, job, now, 3);
+      await retryPersistedJob(database, job, now, 3);
     } else {
       // 该末级类目页面读不出来（例如已被平台下架）时不无限重试，改为失败。
-      completePersistedJob(database, job.jobId, `failed:${error instanceof PublishingRequestError
+      await completePersistedJob(database, job.jobId, `failed:${error instanceof PublishingRequestError
         ? error.code
         : "unknown"}`, now);
     }
@@ -199,18 +203,17 @@ export async function processCategoryCollectionJob(
   return true;
 }
 
-export function categoryCollectionProgress(
-  database: DatabaseSync,
+export async function categoryCollectionProgress(
+  database: AsyncServiceDatabase,
   platform: string,
-): CategoryCollectionProgress {
-  const catalog = localPlatformCategoryCatalog(database, platform);
+): Promise<CategoryCollectionProgress> {
+  const catalog = await localPlatformCategoryCatalog(database, platform);
   const leaves = catalog.categories.filter((category) => category.leaf !== false);
-  const collected = collectedCategoryIds(database, platform);
-  const jobs = database.prepare(`
-    SELECT status, payload_json AS payloadJson FROM persisted_jobs
-    WHERE kind = ? AND job_id LIKE ?
-  `).all(CATEGORY_COLLECTION_JOB_KIND, `${CATEGORY_COLLECTION_JOB_KIND}:${platform}:%`) as
-    Array<{ status: string; payloadJson: string }>;
+  const collected = await collectedCategoryIds(database, platform);
+  const jobs = await database.query<{ status: string; payloadJson: string }>(`
+    SELECT status, payload_json AS "payloadJson" FROM persisted_jobs
+    WHERE kind = $1 AND job_id LIKE $2
+  `, [CATEGORY_COLLECTION_JOB_KIND, `${CATEGORY_COLLECTION_JOB_KIND}:${platform}:%`]);
   const failedCount = jobs.filter((job) => job.status === "completed"
     && (JSON.parse(job.payloadJson) as { result?: string }).result?.startsWith("failed") === true).length;
   return {
@@ -222,13 +225,13 @@ export function categoryCollectionProgress(
 }
 
 /** 本地已经存过字段方案的末级类目；同一平台的所有店铺共用一份，避免重复读同一张页面。 */
-function collectedCategoryIds(database: DatabaseSync, platform: string): Set<string> {
-  const rows = database.prepare(`
-    SELECT DISTINCT rule.category_id AS categoryId
+async function collectedCategoryIds(database: AsyncServiceDatabase, platform: string): Promise<Set<string>> {
+  const rows = await database.query<{ categoryId: string }>(`
+    SELECT DISTINCT rule.category_id AS "categoryId"
     FROM platform_rule_versions rule
     JOIN target_stores store ON store.store_id = rule.store_id
-    WHERE store.platform = ?
-  `).all(platform) as Array<{ categoryId: string }>;
+    WHERE store.platform = $1
+  `, [platform]);
   return new Set(rows.map((row) => row.categoryId));
 }
 

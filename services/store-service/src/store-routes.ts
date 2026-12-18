@@ -1,5 +1,6 @@
-import { isPublicationStep, type BrowserExecutionIdentity } from "@commerce/publishing-contracts";
-import { sendJson, sendProblem, type LocalServiceExtension } from "@commerce/service-runtime";
+import { validPadGroups } from "@commerce/publishing-contracts";
+import { isPublicationStep, type BrowserExecutionIdentity, type FirstListingAction, type FirstListingTarget } from "@commerce/publishing-contracts";
+import { sendJson, sendProblem, type AsyncLocalServiceExtension, type AsyncServiceDatabase } from "@commerce/service-runtime";
 import type {
   BrowserActionResult,
   BrowserProvider,
@@ -9,9 +10,11 @@ import type {
 } from "./store-browser.js";
 import { requireBrowserAction, runStorePublicationStep } from "./store-browser-actions.js";
 import { createStoreLaneQueue } from "./store-lanes.js";
+import type { SheinOpenApiClient } from "./shein-openapi.js";
 import {
-  createStore, deleteStore, getActiveBrowserProvider, getBrowserSettings,
-  getStore, getStoreBrowserBinding, listStores, migrateStores,
+  createStore, deleteStore, deleteStoreOpenApiCredentials, getActiveBrowserProvider,
+  getBrowserSettings, getStore, getStoreBrowserBinding, getStoreOpenApiCredentials,
+  invalidateConnectedStores, listStores, migrateStores, saveStoreOpenApiCredentials,
   setActiveBrowserProvider, setStoreBrowserBinding, setStoreConnectionStatus, setStoreProxyUrl,
   storeProfileDirectory, StoreRequestError,
 } from "./stores.js";
@@ -20,32 +23,34 @@ import {
   createStoreConnectionRecoveryRunner,
   getStoreConnectionRecovery,
   listActiveStoreConnectionRecoveries,
+  listDisplayableStoreConnectionRecoveries,
   migrateStoreRecoveries,
+  nudgeActiveStoreConnectionRecovery,
   startStoreConnectionRecovery,
   stopStoreConnectionRecovery,
   type StoreConnectionRecoveryOptions,
 } from "./store-recovery.js";
-import type { DatabaseSync } from "node:sqlite";
 
 interface Dependencies {
   dataDir: string;
   adapters: StoreAdapters;
   providerAdapters: Partial<Record<BrowserProvider, StoreAdapters>>;
   now: () => Date;
+  sheinOpenApi?: SheinOpenApiClient;
   recovery?: StoreConnectionRecoveryOptions;
   /** 发起恢复后是否立刻跑一次检查；测试关掉它以便手动驱动调度。 */
   kickRecoveryOnStart?: boolean;
 }
 
-export interface StoreServiceExtension extends LocalServiceExtension {
+export interface StoreServiceExtension extends AsyncLocalServiceExtension {
   /** 后台连接恢复调度；服务进程按固定间隔调用它，测试可以直接驱动。 */
   tickRecoveries: () => Promise<boolean>;
 }
 
 export function createStoreServiceExtension(dependencies: Dependencies): StoreServiceExtension {
   const lanes = createStoreLaneQueue();
-  // 数据库由 createLocalService 内部创建后回传，迁移阶段把它固定下来供后台调度使用。
-  let recoveryDatabase: DatabaseSync | undefined;
+  // 数据库由 createAsyncLocalService 内部创建后回传，迁移阶段把它固定下来供后台调度使用。
+  let recoveryDatabase: AsyncServiceDatabase | undefined;
   const availableProviders = (): BrowserProvider[] => [
     ...(dependencies.providerAdapters.cloak ? ["cloak" as const] : []),
     ...(dependencies.providerAdapters.ziniao ? ["ziniao" as const] : []),
@@ -81,9 +86,9 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
   });
   return {
     tickRecoveries: recoveries.tick,
-    migrateDatabase: (database) => {
-      migrateStores(database);
-      migrateStoreRecoveries(database);
+    migrateDatabase: async (database) => {
+      await migrateStores(database);
+      await migrateStoreRecoveries(database);
       recoveryDatabase = database;
     },
     extendOpenApi: (document) => {
@@ -105,13 +110,27 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
       paths["/v1/stores/{storeId}/browser-bindings/ziniao"] = { put: { operationId: "bindZiniaoStore", responses: { "200": { description: "Ziniao binding saved" } } } };
       paths["/v1/stores/{storeId}/rules"] = { post: { operationId: "readStoreRules", responses: { "200": { description: "Platform rules" } } } };
       paths["/v1/stores/{storeId}/category-catalog"] = { post: { operationId: "readStoreCategoryCatalog", responses: { "200": { description: "Platform category catalog" } } } };
+      paths["/v1/stores/{storeId}/category-suggestions"] = { post: { operationId: "suggestStoreCategories", responses: { "200": { description: "Platform category suggestions" } } } };
       paths["/v1/stores/{storeId}/maintenance/online-products"] = { post: { operationId: "listOnlineProducts", responses: { "200": { description: "Online products" } } } };
       paths["/v1/stores/{storeId}/maintenance/online-products/{spu}"] = { post: { operationId: "readOnlineProduct", responses: { "200": { description: "Online product state" } } } };
       paths["/v1/stores/{storeId}/maintenance/online-products/{spu}/cn46"] = { post: { operationId: "submitCn46Backfill", responses: { "200": { description: "CN46 maintenance result" } } } };
+      paths["/v1/stores/{storeId}/openapi/authorize-url"] = { get: { operationId: "getStoreOpenApiAuthorizeUrl", responses: { "200": { description: "SHEIN OpenAPI authorize URL" } } } };
+      paths["/v1/stores/{storeId}/openapi/exchange-token"] = { post: { operationId: "exchangeStoreOpenApiTempToken", responses: { "200": { description: "SHEIN OpenAPI credentials saved" } } } };
+      paths["/v1/stores/{storeId}/openapi/credentials"] = {
+        put: { operationId: "saveStoreOpenApiCredentials", responses: { "200": { description: "SHEIN OpenAPI credentials saved" } } },
+        delete: { operationId: "deleteStoreOpenApiCredentials", responses: { "200": { description: "SHEIN OpenAPI credentials deleted" } } },
+      };
+      paths["/v1/stores/{storeId}/openapi/store-info"] = { post: { operationId: "queryStoreOpenApiInfo", responses: { "200": { description: "SHEIN OpenAPI store info" } } } };
+      paths["/v1/stores/{storeId}/commerce/orders"] = { post: { operationId: "readStoreOrders", responses: { "200": { description: "Store order page" } } } };
+      paths["/v1/stores/{storeId}/commerce/returns"] = { post: { operationId: "readStoreReturns", responses: { "200": { description: "Store return page" } } } };
+      paths["/v1/stores/{storeId}/market-analysis/keywords"] = { post: { operationId: "fetchSheinMarketKeywords", responses: { "200": { description: "SHEIN market analysis keywords" } } } };
+      paths["/v1/stores/{storeId}/market-analysis/trending-products"] = { post: { operationId: "fetchSheinTrendingProducts", responses: { "200": { description: "SHEIN market analysis trending products" } } } };
       paths["/v1/stores/{storeId}/publication-form"] = { post: { operationId: "fillStorePublicationForm", responses: { "200": { description: "Form result" } } } };
       paths["/v1/stores/{storeId}/publication-steps/{step}"] = { post: { operationId: "runStorePublicationStep", responses: { "200": { description: "Publication step result" } } } };
       paths["/v1/stores/{storeId}/publication-submit"] = { post: { operationId: "submitStorePublication", responses: { "200": { description: "Submission result" } } } };
       paths["/v1/stores/{storeId}/publication-status"] = { post: { operationId: "syncStorePublicationStatus", responses: { "200": { description: "Publication status" } } } };
+      paths["/v1/stores/{storeId}/first-listing"] = { post: { operationId: "runStoreFirstListing", responses: { "200": { description: "First listing observation or action outcome" } } } };
+      paths["/v1/stores/{storeId}/first-listing/warehouse"] = { post: { operationId: "verifyFirstListingWarehouse", responses: { "200": { description: "Warehouse availability" } } } };
       paths["/v1/stores/{storeId}/browser-authorizations/{challengeId}/confirm"] = { post: { operationId: "confirmStoreBrowserAuthorization", responses: { "200": { description: "Browser authorization result" } } } };
     },
     handleRequest: async (request, response, database) => {
@@ -119,13 +138,16 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
       try {
         if (request.method === "GET" && url.pathname === "/v1/stores") {
           const recoveries = new Map(
-            listActiveStoreConnectionRecoveries(database).map((recovery) => [recovery.storeId, recovery]),
+            (await listDisplayableStoreConnectionRecoveries(database)).map((recovery) => [recovery.storeId, recovery]),
           );
-          const stores = (await listStores(database)) as Array<Record<string, unknown> & { storeId: string }>;
+          const stores = await listStores(database);
           sendJson(response, 200, {
             items: stores.map((store) => ({
               ...store,
-              connectionRecovery: recoveries.get(store.storeId) ?? null,
+              openApiReady: Boolean(store.openApi && store.openApi.environment === dependencies.sheinOpenApi?.env),
+              connectionRecovery: store.connectionStatus === "connected"
+                ? null
+                : (recoveries.get(store.storeId) ?? null),
             })),
           });
           return true;
@@ -156,6 +178,16 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
               database, body.activeProvider, availableProviders(), dependencies.now(),
             );
             if (previousProvider !== settings.activeProvider) {
+              const activeRecoveries = await listActiveStoreConnectionRecoveries(database);
+              for (const recovery of activeRecoveries) {
+                await stopStoreConnectionRecovery(
+                  database,
+                  recovery.storeId,
+                  dependencies.now(),
+                  "browser_provider_switched",
+                );
+              }
+              await invalidateConnectedStores(database);
               await dependencies.providerAdapters[previousProvider]?.["shein-us-marketplace"]?.closeAll?.();
             }
             sendJson(response, 200, settings);
@@ -201,7 +233,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           await setStoreConnectionStatus(database, store.storeId, status === "store_mismatch" ? "needs_login" : status);
           if (status === "store_mismatch") {
             // 身份不一致同样要留下可查询的恢复记录，界面才能说清是「打开了别的店铺」。
-            startStoreConnectionRecovery(database, store.storeId, dependencies.now());
+            await startStoreConnectionRecovery(database, store.storeId, dependencies.now());
             // 打开的是别的店铺属于身份问题，不是登录问题：不能提示用户重新登录后重试。
             sendProblem(response, problem(
               "store_identity_mismatch",
@@ -211,7 +243,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             ));
           } else if (status !== "connected") {
             // 同步等待用完了登录预算并不代表恢复结束：由店铺服务继续按周期检查。
-            startStoreConnectionRecovery(database, store.storeId, dependencies.now());
+            await startStoreConnectionRecovery(database, store.storeId, dependencies.now());
             sendProblem(response, problem("store_connection_needs_login", "Complete login in the visible browser.", 409, true));
           } else sendJson(response, 200, { storeId: store.storeId, status });
           return true;
@@ -219,9 +251,14 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         const recoveryStart = /^\/v1\/stores\/([^/]+)\/connection-recoveries$/.exec(url.pathname);
         if (request.method === "POST" && recoveryStart) {
           const storeId = decodeURIComponent(recoveryStart[1]!);
+          const store = await getStore(database, storeId);
+          const provider = await getActiveBrowserProvider(database);
+          if (provider === "ziniao") {
+            await requireBinding(database, store.storeId, provider);
+          }
           // 恢复流程由店铺服务拥有：这里只创建或复用记录并立即返回，
           // 人工登录要花多久都不影响响应，也不依赖这个请求是否还开着。
-          const { recovery, reused } = startStoreConnectionRecovery(database, storeId, dependencies.now());
+          const { recovery, reused } = await startStoreConnectionRecovery(database, storeId, dependencies.now());
           // 立刻检查一次：可见店铺窗口马上打开，而响应仍然不等人工登录。
           if (dependencies.kickRecoveryOnStart !== false) {
             void recoveries.tick().catch(() => undefined);
@@ -235,14 +272,17 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           // 不存在的店铺要明确 404，而不是给出 null 让调用方误判成“没有恢复”。
           const store = await getStore(database, storeId);
           if (request.method === "DELETE") {
-            const recovery = cancelStoreConnectionRecovery(database, storeId, dependencies.now());
+            const recovery = await cancelStoreConnectionRecovery(database, storeId, dependencies.now());
             sendJson(response, 200, { storeId, cancelled: Boolean(recovery), recovery: recovery ?? null });
             return true;
           }
           sendJson(response, 200, {
             storeId,
             connectionStatus: store.connectionStatus,
-            recovery: getStoreConnectionRecovery(database, storeId) ?? null,
+            ...(dependencies.sheinOpenApi ? {
+              openApiReady: (await getStoreOpenApiCredentials(database, storeId))?.environment === dependencies.sheinOpenApi.env,
+            } : {}),
+            recovery: (await getStoreConnectionRecovery(database, storeId)) ?? null,
           });
           return true;
         }
@@ -265,7 +305,19 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         const storeProxy = /^\/v1\/stores\/([^/]+)\/proxy$/.exec(url.pathname);
         if (request.method === "PUT" && storeProxy) {
           const storeId = decodeURIComponent(storeProxy[1]!);
-          sendJson(response, 200, await setStoreProxyUrl(database, storeId, await readJson(request)));
+          const previous = await getStore(database, storeId);
+          const saved = await setStoreProxyUrl(database, storeId, await readJson(request));
+          if (previous.proxyUrl !== saved.proxyUrl) {
+            const activeProvider = await getActiveBrowserProvider(database);
+            if (activeProvider === "cloak" && previous.connectionStatus === "connected") {
+              await setStoreConnectionStatus(database, storeId, "needs_login");
+            }
+            if (await nudgeActiveStoreConnectionRecovery(database, storeId, dependencies.now())
+              && dependencies.kickRecoveryOnStart !== false) {
+              void recoveries.tick().catch(() => undefined);
+            }
+          }
+          sendJson(response, 200, saved);
           return true;
         }
         const binding = /^\/v1\/stores\/([^/]+)\/browser-bindings\/ziniao$/.exec(url.pathname);
@@ -285,8 +337,14 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           if (!external) {
             throw new StoreRequestError("browser_store_not_found", "The Ziniao store does not exist.", 404);
           }
+          const currentStore = await getStore(database, storeId);
+          const previousBinding = await getStoreBrowserBinding(database, storeId, "ziniao");
           // 换绑之后旧窗口不再代表这家店铺，旧恢复必须停下来重新发起。
-          stopStoreConnectionRecovery(database, storeId, dependencies.now(), "browser_binding_replaced");
+          await stopStoreConnectionRecovery(database, storeId, dependencies.now(), "browser_binding_replaced");
+          if (previousBinding && previousBinding.externalStoreId !== external.externalStoreId
+            && currentStore.connectionStatus === "connected") {
+            await setStoreConnectionStatus(database, storeId, "needs_login");
+          }
           sendJson(response, 200, await setStoreBrowserBinding(
             database, storeId, "ziniao", external.externalStoreId, external.name, dependencies.now(),
           ));
@@ -322,7 +380,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         if (request.method === "POST" && rules) {
           const store = await getStore(database, decodeURIComponent(rules[1]!));
           const body = await readJson(request) as {
-            categoryId?: unknown; scope?: unknown; categoryLabel?: unknown;
+            categoryId?: unknown; scope?: unknown; categoryLabel?: unknown; apiOnly?: unknown;
           };
           if (typeof body.categoryId !== "string" || !body.categoryId) {
             throw new StoreRequestError("invalid_request", "Category ID is required.", 400);
@@ -332,6 +390,19 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           }
           if (body.categoryLabel !== undefined && typeof body.categoryLabel !== "string") {
             throw new StoreRequestError("invalid_request", "Category label must be a string.", 400);
+          }
+          const api = await storeApi(dependencies, database, store.storeId);
+          if (api) {
+            const { client, credentials } = api;
+            sendJson(response, 200, await client.readRules(credentials, {
+              categoryId: body.categoryId as string,
+              ...(body.scope ? { scope: body.scope as "publication" | "catalog" } : {}),
+              ...(body.categoryLabel ? { categoryLabel: body.categoryLabel as string } : {}),
+            }));
+            return true;
+          }
+          if (body.apiOnly === true) {
+            throw new StoreRequestError("shein_openapi_authorization_required", "请先在店铺管理中完成 SHEIN API 授权。", 409);
           }
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           requireBrowserAction(adapter, "readRules");
@@ -345,14 +416,44 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         const categoryCatalog = /^\/v1\/stores\/([^/]+)\/category-catalog$/.exec(url.pathname);
         if (request.method === "POST" && categoryCatalog) {
           const store = await getStore(database, decodeURIComponent(categoryCatalog[1]!));
+          const api = await storeApi(dependencies, database, store.storeId);
+          if (api) {
+            const { client, credentials } = api;
+            sendJson(response, 200, await client.readCategories(credentials));
+            return true;
+          }
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           requireBrowserAction(adapter, "readCategories");
           sendJson(response, 200, await lanes.run(store.storeId, () => adapter.readCategories(input)));
           return true;
         }
+        const categorySuggestions = /^\/v1\/stores\/([^/]+)\/category-suggestions$/.exec(url.pathname);
+        if (request.method === "POST" && categorySuggestions) {
+          const store = await getStore(database, decodeURIComponent(categorySuggestions[1]!));
+          const api = await storeApi(dependencies, database, store.storeId);
+          if (!api) {
+            throw new StoreRequestError("openapi_not_authorized", "This store has no SHEIN OpenAPI credentials.", 409);
+          }
+          const body = await readJson(request) as {
+            url?: unknown; imagePath?: unknown; productInfo?: unknown;
+          };
+          const items = await api.client.suggestCategories(api.credentials, {
+            ...(typeof body.url === "string" ? { url: body.url } : {}),
+            ...(typeof body.imagePath === "string" ? { imagePath: body.imagePath } : {}),
+            ...(typeof body.productInfo === "string" ? { productInfo: body.productInfo } : {}),
+          });
+          sendJson(response, 200, { items });
+          return true;
+        }
         const onlineProducts = /^\/v1\/stores\/([^/]+)\/maintenance\/online-products$/.exec(url.pathname);
         if (request.method === "POST" && onlineProducts) {
           const store = await getStore(database, decodeURIComponent(onlineProducts[1]!));
+          const api = await storeApi(dependencies, database, store.storeId);
+          if (api) {
+            const { client, credentials } = api;
+            sendJson(response, 200, await client.listOnlineProducts(credentials));
+            return true;
+          }
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, true);
           requireBrowserAction(adapter, "listOnlineProducts");
           sendJson(response, 200, await lanes.run(
@@ -361,12 +462,177 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           ));
           return true;
         }
+        const openApiAuthUrl = /^\/v1\/stores\/([^/]+)\/openapi\/authorize-url$/.exec(url.pathname);
+        if (request.method === "GET" && openApiAuthUrl) {
+          const store = await getStore(database, decodeURIComponent(openApiAuthUrl[1]!));
+          const sheinOpenApi = requireSheinOpenApiClient(dependencies);
+          const redirectUrl = validHttpUrl(url.searchParams.get("redirectUrl"), "redirectUrl");
+          const state = url.searchParams.get("state")?.trim() || `store:${store.storeId}`;
+          sendJson(response, 200, {
+            storeId: store.storeId,
+            environment: sheinOpenApi.env,
+            redirectUrl,
+            state,
+            authorizeUrl: sheinOpenApi.buildAuthorizeUrl({ redirectUrl, state }),
+          });
+          return true;
+        }
+        const openApiExchange = /^\/v1\/stores\/([^/]+)\/openapi\/exchange-token$/.exec(url.pathname);
+        if (request.method === "POST" && openApiExchange) {
+          const store = await getStore(database, decodeURIComponent(openApiExchange[1]!));
+          const sheinOpenApi = requireSheinOpenApiClient(dependencies);
+          const body = await readJson(request) as { tempToken?: unknown };
+          const tempToken = nonEmptyString(body.tempToken, "tempToken");
+          const exchanged = await sheinOpenApi.exchangeTempToken(tempToken);
+          const saved = await saveStoreOpenApiCredentials(database, store.storeId, {
+            openKeyId: exchanged.openKeyId,
+            secretKey: exchanged.secretKey,
+            environment: sheinOpenApi.env,
+          }, dependencies.now());
+          sendJson(response, 200, {
+            ...saved,
+            ...(exchanged.supplierId ? { supplierId: exchanged.supplierId } : {}),
+          });
+          return true;
+        }
+        const openApiCredentials = /^\/v1\/stores\/([^/]+)\/openapi\/credentials$/.exec(url.pathname);
+        if (openApiCredentials && (request.method === "PUT" || request.method === "DELETE")) {
+          const storeId = decodeURIComponent(openApiCredentials[1]!);
+          if (request.method === "DELETE") {
+            sendJson(response, 200, await deleteStoreOpenApiCredentials(database, storeId));
+            return true;
+          }
+          const body = await readJson(request) as {
+            openKeyId?: unknown; secretKey?: unknown; environment?: unknown;
+          };
+          const openKeyId = nonEmptyString(body.openKeyId, "openKeyId");
+          const secretKey = nonEmptyString(body.secretKey, "secretKey");
+          const environment = body.environment === undefined
+            ? (dependencies.sheinOpenApi?.env ?? "prod")
+            : body.environment === "prod" || body.environment === "test"
+              ? body.environment
+              : (() => { throw new StoreRequestError("invalid_request", "environment must be prod or test.", 400); })();
+          sendJson(response, 200, await saveStoreOpenApiCredentials(database, storeId, {
+            openKeyId,
+            secretKey,
+            environment,
+          }, dependencies.now()));
+          return true;
+        }
+        const openApiStoreInfo = /^\/v1\/stores\/([^/]+)\/openapi\/store-info$/.exec(url.pathname);
+        if (request.method === "POST" && openApiStoreInfo) {
+          const store = await getStore(database, decodeURIComponent(openApiStoreInfo[1]!));
+          const sheinOpenApi = requireSheinOpenApiClient(dependencies);
+          const credentials = await getStoreOpenApiCredentials(database, store.storeId);
+          if (!credentials) {
+            throw new StoreRequestError("openapi_not_authorized", "This store has no SHEIN OpenAPI credentials.", 409);
+          }
+          const info = await sheinOpenApi.queryStoreInfo(credentials);
+          sendJson(response, 200, {
+            storeId: store.storeId,
+            environment: credentials.environment,
+            openKeyId: credentials.openKeyId,
+            info,
+          });
+          return true;
+        }
+        const commerce = /^\/v1\/stores\/([^/]+)\/commerce\/(orders|returns)$/.exec(url.pathname);
+        if (request.method === "POST" && commerce) {
+          const store = await getStore(database, decodeURIComponent(commerce[1]!));
+          const body = await readJson(request) as { from?: unknown; to?: unknown; cursor?: unknown };
+          const from = isoDateTime(body.from, "From");
+          const to = isoDateTime(body.to, "To");
+          if (Date.parse(from) > Date.parse(to)) {
+            throw new StoreRequestError("invalid_request", "From must not be after to.", 400);
+          }
+          if (body.cursor !== undefined && typeof body.cursor !== "string") {
+            throw new StoreRequestError("invalid_request", "Cursor must be a string.", 400);
+          }
+          const api = await storeApi(dependencies, database, store.storeId);
+          if (api) {
+            const { client, credentials } = api;
+            const query = {
+              from,
+              to,
+              ...(body.cursor ? { cursor: body.cursor } : {}),
+            };
+            sendJson(
+              response,
+              200,
+              commerce[2] === "orders"
+                ? await client.readOrders(credentials, query)
+                : await client.readReturns(credentials, query),
+            );
+            return true;
+          }
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
+          const query = { ...input, from, to, ...(body.cursor ? { cursor: body.cursor } : {}) };
+          try {
+            if (commerce[2] === "orders") {
+              requireBrowserAction(adapter, "readOrders");
+              sendJson(response, 200, await lanes.run(store.storeId, () => adapter.readOrders(query)));
+            } else {
+              requireBrowserAction(adapter, "readReturns");
+              sendJson(response, 200, await lanes.run(store.storeId, () => adapter.readReturns(query)));
+            }
+          } catch (error) {
+            if (error instanceof StoreRequestError && error.code === "store_connection_required") {
+              await setStoreConnectionStatus(database, store.storeId, "needs_login");
+            }
+            throw error;
+          }
+          return true;
+        }
+        const marketKeywords = /^\/v1\/stores\/([^/]+)\/market-analysis\/keywords$/.exec(url.pathname);
+        if (request.method === "POST" && marketKeywords) {
+          const store = await getStore(database, decodeURIComponent(marketKeywords[1]!));
+          const query = parseMarketAnalysisQuery(await readJson(request));
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
+          requireBrowserAction(adapter, "fetchSheinMarketKeywords");
+          try {
+            sendJson(response, 200, await lanes.run(store.storeId, () => adapter.fetchSheinMarketKeywords({
+              ...input,
+              ...query,
+            })));
+          } catch (error) {
+            if (error instanceof StoreRequestError && error.code === "store_connection_required") {
+              await setStoreConnectionStatus(database, store.storeId, "needs_login");
+            }
+            throw error;
+          }
+          return true;
+        }
+        const marketTrending = /^\/v1\/stores\/([^/]+)\/market-analysis\/trending-products$/.exec(url.pathname);
+        if (request.method === "POST" && marketTrending) {
+          const store = await getStore(database, decodeURIComponent(marketTrending[1]!));
+          const query = parseMarketAnalysisQuery(await readJson(request));
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
+          requireBrowserAction(adapter, "fetchSheinTrendingProducts");
+          try {
+            sendJson(response, 200, await lanes.run(store.storeId, () => adapter.fetchSheinTrendingProducts({
+              ...input,
+              ...query,
+            })));
+          } catch (error) {
+            if (error instanceof StoreRequestError && error.code === "store_connection_required") {
+              await setStoreConnectionStatus(database, store.storeId, "needs_login");
+            }
+            throw error;
+          }
+          return true;
+        }
         const onlineProduct = /^\/v1\/stores\/([^/]+)\/maintenance\/online-products\/([^/]+)$/.exec(url.pathname);
         if (request.method === "POST" && onlineProduct) {
           const store = await getStore(database, decodeURIComponent(onlineProduct[1]!));
           const spu = nonEmptyRouteValue(onlineProduct[2], "SPU");
           const body = await readJson(request) as { itemCode?: unknown };
           const itemCode = nonEmptyString(body.itemCode, "Item code");
+          const api = await storeApi(dependencies, database, store.storeId);
+          if (api) {
+            const { client, credentials } = api;
+            sendJson(response, 200, await client.readOnlineProduct(credentials, { spu, itemCode }));
+            return true;
+          }
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, true);
           requireBrowserAction(adapter, "readOnlineProduct");
           sendJson(response, 200, await lanes.run(
@@ -380,6 +646,12 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           const store = await getStore(database, decodeURIComponent(cn46Backfill[1]!));
           const spu = nonEmptyRouteValue(cn46Backfill[2], "SPU");
           const plan = parseCn46BackfillPlan(await readJson(request), spu);
+          const api = await storeApi(dependencies, database, store.storeId);
+          if (api) {
+            const { client, credentials } = api;
+            sendJson(response, 200, await lanes.run(store.storeId, () => client.submitCn46Backfill(credentials, plan)));
+            return true;
+          }
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, true);
           requireBrowserAction(adapter, "submitCn46Backfill");
           sendJson(response, 200, await lanes.run(
@@ -397,7 +669,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           }
           const body = await readJson(request) as {
             attemptId?: unknown; categoryId?: unknown; content?: unknown; submissionMode?: unknown;
-            revisionId?: unknown; productCode?: unknown;
+            revisionId?: unknown; productCode?: unknown; platformProductId?: unknown; submittedAt?: unknown; openApiTarget?: unknown; reviewBatch?: { id: string; spus: string[] }; mediaReceipts?: Record<string, string>;
           };
           if (typeof body.attemptId !== "string" || typeof body.categoryId !== "string" ||
             typeof body.revisionId !== "string" || typeof body.productCode !== "string" ||
@@ -407,6 +679,53 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
               "Publication attempt, revision, product, category and mode are required.",
               400,
             );
+          }
+          const api = await storeApi(dependencies, database, store.storeId);
+          if (body.openApiTarget !== undefined && (!api || body.openApiTarget !== `openapi:${api.credentials.openKeyId}`)) {
+            throw new StoreRequestError("store_identity_mismatch", "本次发布的 SHEIN API 授权已变更，请重新核对店铺。", 409);
+          }
+          if (api) {
+            const { client, credentials } = api;
+            const openApiIdentity: BrowserExecutionIdentity = {
+              storeId: store.storeId,
+              attemptId: body.attemptId,
+              step,
+              externalStoreId: "openapi",
+              platformStoreId: store.platformStoreId,
+              targetId: `openapi:${credentials.openKeyId}`,
+              revisionId: body.revisionId,
+              productCode: body.productCode,
+            };
+            try {
+              const openApiResult = await client.runPublicationStep(credentials, {
+                ...(body.openApiTarget && typeof body.reviewBatch?.id === "string" && Array.isArray(body.reviewBatch.spus)
+                  && body.reviewBatch.spus.every(spu => typeof spu === "string") ? { reviewBatch: body.reviewBatch } : {}),
+                ...(body.mediaReceipts && body.openApiTarget ? { mediaReceipts: body.mediaReceipts } : {}),
+                storeId: store.storeId,
+                platformStoreId: store.platformStoreId,
+                attemptId: body.attemptId,
+                step,
+                categoryId: body.categoryId,
+                content: body.content,
+                submissionMode: body.submissionMode,
+                revisionId: body.revisionId,
+                productCode: body.productCode,
+                ...(typeof body.platformProductId === "string" ? { platformProductId: body.platformProductId } : {}),
+                ...(typeof body.submittedAt === "string" ? { submittedAt: body.submittedAt } : {}),
+              });
+              sendJson(response, 200, openApiResult);
+              return true;
+            } catch (error) {
+              if (!(error instanceof StoreRequestError)) throw error;
+              sendProblem(response, problem(
+                error.code,
+                error.message,
+                error.status,
+                error.status === 409 && error.code !== "store_identity_mismatch",
+                { identity: openApiIdentity, ...error.details },
+              ));
+              return true;
+            }
           }
           const { adapter, input } = await resolveBrowserAction(
             dependencies, database, store, step === "manual_review",
@@ -431,7 +750,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           } catch (error) {
             if (!(error instanceof StoreRequestError)) throw error;
             if (error.code === "store_connection_required") {
-              setStoreConnectionStatus(database, store.storeId, "needs_login");
+              await setStoreConnectionStatus(database, store.storeId, "needs_login");
             }
             const expectedTargetId = (error.details.expectedIdentity as { targetId?: unknown } | undefined)?.targetId;
             const observedTargetId = (error.details.observedIdentity as { targetId?: unknown } | undefined)?.targetId;
@@ -448,7 +767,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             return true;
           }
           if (result.state === "connection_required") {
-            setStoreConnectionStatus(database, store.storeId, "needs_login");
+            await setStoreConnectionStatus(database, store.storeId, "needs_login");
           }
           sendJson(response, 200, result);
           return true;
@@ -463,6 +782,20 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           if (typeof body.attemptId !== "string" || typeof body.categoryId !== "string" ||
             (body.submissionMode !== "manual" && body.submissionMode !== "automatic")) {
             throw new StoreRequestError("invalid_request", "Publication attempt, category and mode are required.", 400);
+          }
+          const api = await storeApi(dependencies, database, store.storeId);
+          if (api) {
+            const { client, credentials } = api;
+            sendJson(response, 200, await client.stagePublicationForm(credentials, {
+              storeId: store.storeId,
+              platformStoreId: store.platformStoreId,
+              attemptId: body.attemptId,
+              categoryId: body.categoryId,
+              content: body.content,
+              ...(typeof body.revisionId === "string" ? { revisionId: body.revisionId } : {}),
+              ...(typeof body.productCode === "string" ? { productCode: body.productCode } : {}),
+            }));
+            return true;
           }
           const { adapter, input } = await resolveBrowserAction(
             dependencies, database, store, body.submissionMode === "manual",
@@ -486,11 +819,63 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           if (typeof body.attemptId !== "string") {
             throw new StoreRequestError("invalid_request", "Publication attempt ID is required.", 400);
           }
+          const api = await storeApi(dependencies, database, store.storeId);
+          if (api) {
+            const { client, credentials } = api;
+            sendJson(response, 200, await client.submitStagedPublication(credentials, {
+              attemptId: body.attemptId,
+            }));
+            return true;
+          }
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           requireBrowserAction(adapter, "submit");
           sendJson(response, 200, await lanes.run(store.storeId, () => adapter.submit({
             ...input, attemptId: body.attemptId as string,
           })));
+          return true;
+        }
+        const firstListing = /^\/v1\/stores\/([^/]+)\/first-listing(?:\/(warehouse))?$/.exec(url.pathname);
+        if (request.method === "POST" && firstListing) {
+          const store = await getStore(database, decodeURIComponent(firstListing[1]!));
+          if (store.platform !== "shein-us-marketplace") {
+            throw new StoreRequestError("first_listing_store_invalid", "The store is not a SHEIN US store.", 409);
+          }
+          const api = await storeApi(dependencies, database, store.storeId);
+          if (firstListing[2] && api) {
+            const { client, credentials } = api;
+            const warehouses = await client.listWarehouses(credentials);
+            sendJson(response, 200, {
+              exists: warehouses.some((warehouse) => warehouse.warehouseName === "零界限-美东JFK"),
+            });
+            return true;
+          }
+          if (firstListing[2]) {
+            const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
+            requireBrowserAction(adapter, "verifyFirstListingWarehouse");
+            sendJson(response, 200, { exists: await lanes.run(store.storeId, () => adapter.verifyFirstListingWarehouse(input)) });
+            return true;
+          }
+          const { target, action, quoteCents } = parseFirstListing(await readJson(request));
+          if (target.openApiTarget !== undefined && (!api || target.openApiTarget !== `openapi:${api.credentials.openKeyId}`)) {
+            throw new StoreRequestError("store_identity_mismatch", "首次上架的店铺授权已变更，请核对后再继续。", 409);
+          }
+          if (api) {
+            const { client, credentials } = api;
+            const result = await lanes.run(store.storeId, async () => {
+              if (action) return { state: await client.applyFirstListing(credentials, target, action, quoteCents) };
+              return client.observeFirstListing(credentials, target);
+            });
+            sendJson(response, 200, result);
+            return true;
+          }
+          const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
+          if (action) {
+            requireBrowserAction(adapter, "applyFirstListing");
+            sendJson(response, 200, { state: await lanes.run(store.storeId, () => adapter.applyFirstListing(input, target, action, quoteCents)) });
+          } else {
+            requireBrowserAction(adapter, "observeFirstListing");
+            sendJson(response, 200, await lanes.run(store.storeId, () => adapter.observeFirstListing(input, target)));
+          }
           return true;
         }
         const status = /^\/v1\/stores\/([^/]+)\/publication-status$/.exec(url.pathname);
@@ -504,6 +889,17 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           }
           const storeSkus = body.storeSkus.filter((sku): sku is string => typeof sku === "string");
           const title = body.title;
+          const api = await storeApi(dependencies, database, store.storeId);
+          if (api) {
+            const { client, credentials } = api;
+            sendJson(response, 200, await client.syncPublicationStatus(credentials, {
+              ...(typeof body.platformProductId === "string" ? { platformProductId: body.platformProductId } : {}),
+              storeSkus,
+              title,
+              ...(typeof body.submittedAt === "string" ? { submittedAt: body.submittedAt } : {}),
+            }));
+            return true;
+          }
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           requireBrowserAction(adapter, "syncStatus");
           sendJson(response, 200, await lanes.run(store.storeId, () => adapter.syncStatus({
@@ -528,7 +924,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         const deletion = /^\/v1\/stores\/([^/]+)$/.exec(url.pathname);
         if (request.method === "DELETE" && deletion) {
           const storeId = decodeURIComponent(deletion[1]!);
-          stopStoreConnectionRecovery(database, storeId, dependencies.now(), "store_deleted");
+          await stopStoreConnectionRecovery(database, storeId, dependencies.now(), "store_deleted");
           await deleteStore(database, dependencies.dataDir, storeId);
           sendJson(response, 200, { deleted: true, storeId });
           return true;
@@ -592,6 +988,30 @@ async function resolveBrowserAction(
   };
 }
 
+function parseFirstListing(value: unknown) {
+  const { target, action, quoteCents } = (value ?? {}) as {
+    target?: FirstListingTarget; action?: FirstListingAction; quoteCents?: number;
+  };
+  if (!target || typeof target.productCode !== "string" || !target.productCode || !Number.isFinite(Date.parse(target.submittedAt))
+    || target.warehouse !== "零界限-美东JFK" || !Array.isArray(target.skus) || !target.skus.length
+    || target.skus.some((sku) => typeof sku?.storeSku !== "string" || !sku.storeSku || !Number.isSafeInteger(sku.priceCents)
+      || sku.priceCents <= 0 || ![0, 1, 100].includes(sku.inventory))
+    || new Set(target.skus.map((sku) => sku.storeSku)).size !== target.skus.length
+    || !Array.isArray(target.pads)
+    || target.pads.some((pad) => typeof pad?.platformImageId !== "string" || !pad.platformImageId.startsWith("/")
+      || typeof pad.color !== "string" || !pad.color || typeof pad.resourceId !== "string" || !pad.resourceId)
+    || !Array.isArray(target.galleries) || target.galleries.some((gallery) => typeof gallery?.color !== "string" || !gallery.color
+      || !Array.isArray(gallery.platformImageIds) || !gallery.platformImageIds.length
+      || gallery.platformImageIds.some((id) => typeof id !== "string" || !id.startsWith("/")))
+    || (target.pads.length > 0 && !validPadGroups(target.pads, target.galleries))
+    || (target.spu !== undefined && (typeof target.spu !== "string" || !/^[A-Za-z0-9_-]+$/.test(target.spu)))
+    || (action !== undefined && (!target.spu || !["accept_quote", "reject_quote", "recolor", "price", "hold_listing", "stock", "list"].includes(action)))
+    || ((action === "accept_quote" || action === "reject_quote") && (!Number.isSafeInteger(quoteCents) || quoteCents! < 0))) {
+    throw new StoreRequestError("invalid_request", "Provide a valid SHEIN first listing target and action.", 400);
+  }
+  return { target, action, quoteCents };
+}
+
 async function readJson(request: AsyncIterable<Buffer | string>): Promise<unknown> {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -616,6 +1036,13 @@ function problem(
     retryable,
     ...details,
   };
+}
+
+function isoDateTime(value: unknown, label: string): string {
+  if (typeof value !== "string" || !value || !Number.isFinite(Date.parse(value))) {
+    throw new StoreRequestError("invalid_request", `${label} must be an ISO date-time.`, 400);
+  }
+  return new Date(value).toISOString();
 }
 
 function nonEmptyRouteValue(value: string | undefined, label: string): string {
@@ -685,4 +1112,62 @@ function parseCn46BackfillPlan(value: unknown, routeSpu: string): Cn46BackfillPl
 
 function positiveNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+async function storeApi(dependencies: Dependencies, database: AsyncServiceDatabase, storeId: string) {
+  const credentials = await getStoreOpenApiCredentials(database, storeId);
+  if (!credentials) return;
+  const client = requireSheinOpenApiClient(dependencies);
+  if (client.env !== credentials.environment) {
+    throw new StoreRequestError("store_identity_mismatch", "SHEIN API 授权环境不一致。", 409);
+  }
+  return { client, credentials };
+}
+
+function requireSheinOpenApiClient(dependencies: Dependencies): SheinOpenApiClient {
+  if (!dependencies.sheinOpenApi) {
+    throw new StoreRequestError(
+      "shein_openapi_not_configured",
+      "SHEIN OpenAPI is not configured. Set SHEIN_OPENAPI_APP_ID and SHEIN_OPENAPI_APP_SECRET.",
+      409,
+    );
+  }
+  return dependencies.sheinOpenApi;
+}
+
+function validHttpUrl(value: unknown, label: string): string {
+  const text = nonEmptyString(value, label);
+  let parsed: URL;
+  try {
+    parsed = new URL(text);
+  } catch {
+    throw new StoreRequestError("invalid_request", `${label} must be a valid http(s) URL.`, 400);
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    throw new StoreRequestError("invalid_request", `${label} must use http or https.`, 400);
+  }
+  return text;
+}
+
+function parseMarketAnalysisQuery(rawBody: unknown): {
+  category: "women_shoes" | "women_apparel";
+  site: "US";
+  limit: number;
+} {
+  const body = (rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+    ? rawBody
+    : {}) as { category?: unknown; site?: unknown; limit?: unknown };
+  const category = body.category === undefined ? "women_shoes" : body.category;
+  if (category !== "women_shoes" && category !== "women_apparel") {
+    throw new StoreRequestError("invalid_request", "Category must be women_shoes or women_apparel.", 400);
+  }
+  const site = body.site === undefined ? "US" : body.site;
+  if (site !== "US") {
+    throw new StoreRequestError("invalid_request", "Only US site is supported for market analysis.", 400);
+  }
+  const rawLimit = body.limit === undefined ? 200 : Number(body.limit);
+  if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 200) {
+    throw new StoreRequestError("invalid_request", "Limit must be an integer between 1 and 200.", 400);
+  }
+  return { category, site, limit: rawLimit };
 }

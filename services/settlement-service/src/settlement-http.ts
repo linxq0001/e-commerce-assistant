@@ -39,10 +39,18 @@ export async function readRequestJson(request: IncomingMessage): Promise<Record<
 }
 
 export function readUploadedFileName(request: IncomingMessage, fallback: string): string {
-  const header = request.headers["x-file-name"];
+  return readEncodedHeader(request, "x-file-name") || fallback;
+}
+
+export function readEncodedHeader(request: IncomingMessage, name: string): string {
+  const header = request.headers[name];
   const value = Array.isArray(header) ? header[0] : header;
-  const decoded = value ? decodeURIComponent(value) : "";
-  return decoded.trim() || fallback;
+  if (!value) return "";
+  try {
+    return decodeURIComponent(value).trim();
+  } catch {
+    throw new SettlementRequestError("invalid_request", `The ${name} header is not valid.`, 400);
+  }
 }
 
 export function sendSettlementError(response: ServerResponse, error: unknown): void {

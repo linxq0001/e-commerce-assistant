@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import { readCollectedProduct, type CollectionServiceConnection } from "./collection-service-import.js";
 import { preparePlatformDraftFieldSchema } from "./platform-draft-publication.js";
 import type { AiFieldChoiceInput, PlatformDraftAiBoundary } from "./platform-draft-ai.js";
@@ -10,73 +10,122 @@ import {
 import type { PublishingAdapters } from "./publishing-browser.js";
 
 const MAX_FIELDS_PER_REQUEST = 12;
+const MAX_TOTAL_FIELDS = 24;
 const AUTO_FILL_CONFIDENCE = 0.6;
 
-// AI 只在平台枚举范围内选择属性值，用于补齐来源证据缺失的必填字段。
+// AI 只在平台枚举范围内选择属性值，用于补齐来源证据缺失的必填、重要和部分普通字段。
 // 没有枚举的自由文本字段保持留给人工，避免生成无法追溯的事实。
 export async function fillMissingRequiredFieldsWithAi(
-  database: DatabaseSync,
+  database: AsyncServiceDatabase,
   dataDir: string,
   adapters: PublishingAdapters,
   collectionService: CollectionServiceConnection | undefined,
   platformProductId: string,
   now: Date,
   ai: PlatformDraftAiBoundary | undefined,
-): Promise<{ filledFieldIds: string[] }> {
-  if (!ai) return { filledFieldIds: [] };
-  const draft = getPlatformProduct(database, platformProductId);
+  options: { localOnly?: boolean; apiOnly?: boolean; categoryId?: string } = {},
+): Promise<{ filledFieldIds: string[]; candidateCount: number; error?: string }> {
+  if (!ai) {
+    return {
+      filledFieldIds: [],
+      candidateCount: 0,
+      error: "未配置 AI 服务，请检查环境变量中的 VISION_API_KEY / CATEGORY_AI_API_KEY。",
+    };
+  }
+  const draft = await getPlatformProduct(database, platformProductId);
   const content = draft.content as PlatformProductContent;
-  if (!content.categoryId) return { filledFieldIds: [] };
+  const targetCategoryId = options.categoryId?.trim() || content.categoryId?.trim();
+  if (!targetCategoryId) return { filledFieldIds: [], candidateCount: 0 };
   const schema = await preparePlatformDraftFieldSchema(
-    database, dataDir, adapters, platformProductId, undefined, now, collectionService,
+    database, dataDir, adapters, platformProductId, options.categoryId, now, collectionService, options,
   );
   const existingFields = schema.dynamicFields as PlatformProductContent["dynamicFields"];
-  const fields = schema.fields.flatMap((field): AiFieldChoiceInput["fields"] => {
-    if (!field.required || isPresent(existingFields[field.id])) return [];
-    const options = (field.options ?? []).map((optionId) => ({
-      optionId,
-      label: field.optionLabels?.[optionId] ?? optionId,
-    }));
-    if (!options.length) return [];
-    return [{
-      id: field.id,
-      label: field.label ?? field.id,
-      ...(field.labelEn ? { labelEn: field.labelEn } : {}),
-      control: field.control ?? "select",
-      options,
-    }];
-  }).slice(0, MAX_FIELDS_PER_REQUEST);
-  if (!fields.length) return { filledFieldIds: [] };
+  const priority = (field: (typeof schema.fields)[number]) => field.required ? 0 : field.requirement === "recommended" ? 1 : 2;
+  const candidateFields = schema.fields
+    .filter((field) => (priority(field) < 2 || schema.optionalAiFieldIds.includes(field.id))
+      && !isPresent(existingFields[field.id]))
+    .sort((left, right) => priority(left) - priority(right))
+    .flatMap((field): AiFieldChoiceInput["fields"] => {
+      const optionsList = (field.options ?? []).map((optionId) => ({
+        optionId,
+        label: field.optionLabels?.[optionId] ?? optionId,
+      }));
+      if (!optionsList.length) return [];
+      return [{
+        id: field.id,
+        label: field.label ?? field.id,
+        ...(field.labelEn ? { labelEn: field.labelEn } : {}),
+        control: field.control ?? "select",
+        options: optionsList,
+      }];
+    })
+    .slice(0, MAX_TOTAL_FIELDS);
+  if (!candidateFields.length) return { filledFieldIds: [], candidateCount: 0 };
 
   const product = await readCollectedProduct(collectionService, draft.sourceProductId);
-  let choices: Awaited<ReturnType<PlatformDraftAiBoundary["chooseFieldValues"]>>;
-  try {
-    choices = await ai.chooseFieldValues({
-      evidence: {
-        title: product.title.text,
-        ...(product.standardCategoryId ? { standardCategoryId: product.standardCategoryId } : {}),
-        ...(product.sourceCategory?.name ? { sourceCategoryName: product.sourceCategory.name } : {}),
-        ...(product.sourceCategory?.path?.length
-          ? { sourceCategoryPath: product.sourceCategory.path }
+  const imagePaths = pickAttributeImagePaths(product);
+  const visualBrief = content.visualStyleTags
+    ? {
+        ...(content.visualStyleTags.productPositioning
+          ? { productPositioning: content.visualStyleTags.productPositioning }
           : {}),
-        ...(product.attributes?.length ? {
-          sourceAttributeNames: product.attributes.map((attribute) => attribute.name),
-          sourceAttributeValues: product.attributes.map((attribute) =>
-            `${attribute.name}=${attribute.value}`),
-        } : {}),
-      },
-      fields,
-    });
-  } catch {
-    return { filledFieldIds: [] };
-  }
+        ...(content.visualStyleTags.tags?.length ? { tags: content.visualStyleTags.tags } : {}),
+        ...(content.visualStyleTags.silhouetteAndDetails?.length
+          ? { silhouetteAndDetails: content.visualStyleTags.silhouetteAndDetails }
+          : {}),
+        ...(content.visualStyleTags.wearingOccasions?.length
+          ? { wearingOccasions: content.visualStyleTags.wearingOccasions }
+          : {}),
+        ...(content.visualStyleTags.misleadingSourceTerms?.length
+          ? { misleadingSourceTerms: content.visualStyleTags.misleadingSourceTerms }
+          : {}),
+      }
+    : undefined;
+  const titleParts = [product.title.text, content.title?.value].filter((t): t is string => Boolean(t?.trim()));
+  const evidence = {
+    title: [...new Set(titleParts)].join(" | "),
+    ...(product.standardCategoryId ? { standardCategoryId: product.standardCategoryId } : {}),
+    ...(product.sourceCategory?.name ? { sourceCategoryName: product.sourceCategory.name } : {}),
+    ...(product.sourceCategory?.path?.length
+      ? { sourceCategoryPath: product.sourceCategory.path }
+      : {}),
+    ...(product.attributes?.length ? {
+      sourceAttributeNames: product.attributes.map((attribute) => attribute.name),
+      sourceAttributeValues: product.attributes.map((attribute) =>
+        `${attribute.name}=${attribute.value}`),
+    } : {}),
+    ...(imagePaths.length ? { imagePaths } : {}),
+    ...(visualBrief ? { visualBrief } : {}),
+  };
 
-  const dynamicFields: PlatformProductContent["dynamicFields"] = { ...existingFields };
+  const batches: Array<AiFieldChoiceInput["fields"]> = [];
+  for (let offset = 0; offset < candidateFields.length; offset += MAX_FIELDS_PER_REQUEST) {
+    batches.push(candidateFields.slice(offset, offset + MAX_FIELDS_PER_REQUEST));
+  }
+  const batchErrors: string[] = [];
+  const batchResults = await Promise.all(
+    batches.map(async (batch) => {
+      try {
+        return await ai.chooseFieldValues({ evidence, fields: batch });
+      } catch (error) {
+        // 单批失败时保留已完成批次的结果，同时记录错误以便全部失败时向前端反馈。
+        const message = error instanceof Error ? error.message : String(error);
+        batchErrors.push(message);
+        return [];
+      }
+    }),
+  );
+  const choices = batchResults.flat();
+
+  const latest = await getPlatformProduct(database, platformProductId);
+  const latestFields = (latest.content as PlatformProductContent).dynamicFields ?? {};
+  const dynamicFields: PlatformProductContent["dynamicFields"] = { ...existingFields, ...latestFields };
   const filledFieldIds: string[] = [];
   for (const choice of choices) {
-    const field = fields.find((candidate) => candidate.id === choice.fieldId);
+    const field = candidateFields.find((candidate) => candidate.id === choice.fieldId);
     if (!field || (choice.confidence ?? 0) < AUTO_FILL_CONFIDENCE) continue;
     if (!field.options.some((option) => option.optionId === choice.optionId)) continue;
+    if (isPresent(dynamicFields[choice.fieldId])) continue;
     dynamicFields[choice.fieldId] = {
       value: fieldValueFor(field.control, choice.optionId),
       source: "ai_suggestion",
@@ -85,13 +134,42 @@ export async function fillMissingRequiredFieldsWithAi(
     };
     filledFieldIds.push(choice.fieldId);
   }
-  if (!filledFieldIds.length) return { filledFieldIds };
-  savePlatformProductRevision(database, platformProductId, {
-    ...content,
+  const error = batchErrors.length === batches.length ? batchErrors[0] : undefined;
+  if (!filledFieldIds.length) {
+    return {
+      filledFieldIds,
+      candidateCount: candidateFields.length,
+      ...(error ? { error } : {}),
+    };
+  }
+  // 只写回类目与合并后的属性，避免覆盖并发写入的英文文案或媒体分组。
+  await savePlatformProductRevision(database, platformProductId, {
     categoryId: schema.categoryId,
     dynamicFields,
   }, now);
-  return { filledFieldIds };
+  return { filledFieldIds, candidateCount: candidateFields.length };
+}
+
+function pickAttributeImagePaths(
+  product: Awaited<ReturnType<typeof readCollectedProduct>>,
+): string[] {
+  const rank = (role: string | null): number => {
+    if (role === "main") return 0;
+    if (role === "sku") return 1;
+    if (role === "detail") return 2;
+    return 3;
+  };
+  const seen = new Set<string>();
+  return [...product.resources]
+    .filter((resource) => resource.kind === "image" && Boolean(resource.localPath))
+    .sort((left, right) => rank(left.role) - rank(right.role))
+    .map((resource) => resource.localPath)
+    .filter((path) => {
+      if (seen.has(path)) return false;
+      seen.add(path);
+      return true;
+    })
+    .slice(0, 2);
 }
 
 function fieldValueFor(control: string, optionId: string): unknown {

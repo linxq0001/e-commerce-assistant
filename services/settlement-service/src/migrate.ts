@@ -1,11 +1,8 @@
 import { resolve } from "node:path";
-import { migrateLocalService } from "@commerce/service-runtime";
+import { migrateAsyncLocalService } from "@commerce/service-runtime";
 import { settlementServiceDefinition } from "./definition.js";
-import { createSettlementServiceExtension } from "./settlement-routes.js";
+import { migrateSettlement } from "./settlement-store.js";
 
 const dataDir = resolve(process.env.SETTLEMENT_DATA_DIR ?? "../../data/settlement-service");
-migrateLocalService(settlementServiceDefinition, { dataDir }, createSettlementServiceExtension({
-  now: () => new Date(),
-  selectionPricing: { listSelectionPricing: async () => [] },
-}));
+await migrateAsyncLocalService(settlementServiceDefinition, { dataDir }, migrateSettlement);
 console.info(JSON.stringify({ event: "migration_complete", service: settlementServiceDefinition.serviceName }));

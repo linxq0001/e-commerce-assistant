@@ -12,5 +12,6 @@ data/
 config/*.json
 .DS_Store
 *.log
+screenlog.0
 *.tsbuildinfo
 next-env.d.ts

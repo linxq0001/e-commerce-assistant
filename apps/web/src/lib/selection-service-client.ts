@@ -1,20 +1,16 @@
 import "server-only";
+import { readServiceConnection, serviceFetch } from "@/lib/service-client";
+
+const selectionService = {
+  urlEnv: "SELECTION_SERVICE_URL",
+  tokenEnv: "SELECTION_SERVICE_TOKEN",
+  defaultUrl: "http://127.0.0.1:4103",
+} as const;
 
 export function selectionServiceConnection() {
-  return {
-    baseUrl: (process.env.SELECTION_SERVICE_URL ?? "http://127.0.0.1:4103").replace(/\/$/, ""),
-    token: process.env.SELECTION_SERVICE_TOKEN ?? "",
-  };
+  return readServiceConnection(selectionService);
 }
 
 export async function selectionServiceFetch(path: string, init?: RequestInit) {
-  const connection = selectionServiceConnection();
-  return fetch(`${connection.baseUrl}${path}`, {
-    ...init,
-    headers: {
-      authorization: `Bearer ${connection.token}`,
-      ...init?.headers,
-    },
-    cache: "no-store",
-  });
+  return serviceFetch(selectionService, path, init);
 }

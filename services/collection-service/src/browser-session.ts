@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { resolvePinnedChromiumVersion } from "@commerce/service-runtime";
 import { launchPersistentContext } from "cloakbrowser";
 import type { BrowserContext } from "playwright-core";
 import type { PackageParameters } from "./package-parameters.js";
@@ -106,7 +107,7 @@ export class SourceLoginRequiredError extends Error {
 export const pinnedCloakBrowser = {
   wrapperVersion: "0.5.8",
   playwrightCoreVersion: "1.62.1",
-  chromiumVersion: "145.0.7632.109.2",
+  chromiumVersion: resolvePinnedChromiumVersion(),
 } as const;
 
 const profileFingerprintSeeds: Record<SourcePlatform, string> = {

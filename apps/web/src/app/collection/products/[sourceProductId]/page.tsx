@@ -1,4 +1,6 @@
 import Link from "next/link";
+import { buttonVariants } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { PlatformProductSpecSelector } from "@/components/platform-product-spec-selector";
 import { loadCollectionProduct, type SharedProductDetails } from "@/lib/collection-service-client";
 import {
@@ -20,12 +22,14 @@ export default async function CollectionProductPage({
   const loaded = await loadCollectionProduct(sourceProductId);
   if (!loaded) {
     return (
-      <main className="garden-page min-h-[100dvh] bg-[#f9f0ed] px-5 py-12 text-[#351b35]">
-        <div className="mx-auto max-w-3xl rounded-[1.8rem] border border-[#e2cfd0] bg-white p-8">
+      <main className="min-h-[calc(100dvh-3rem)] bg-[var(--bg-canvas)] px-5 py-10 text-[var(--text-primary)]">
+        <Card className="mx-auto max-w-3xl p-8">
           <h1 className="text-2xl font-semibold">无法读取采集商品</h1>
-          <p className="mt-3 text-sm text-[#835c71]">商品不存在，或采集服务当前不可用。</p>
-          <Link href="/collection" className="mt-6 inline-block rounded-full bg-[#c24b61] px-4 py-2 text-sm text-white">返回采集工作台</Link>
-        </div>
+          <p className="mt-3 text-sm text-[var(--text-secondary)]">商品不存在，或采集服务当前不可用。</p>
+          <Link href="/collection" prefetch={false} className={`${buttonVariants({ variant: "primary" })} mt-6`}>
+            返回采集工作台
+          </Link>
+        </Card>
       </main>
     );
   }

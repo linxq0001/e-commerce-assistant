@@ -17,6 +17,13 @@ import { POST as rejectSuggestion } from "../../src/app/api/publishing/drafts/[d
 import { POST as uploadDraftMedia } from "../../src/app/api/publishing/drafts/[draftId]/media/route.js";
 import { POST as savePlatformProduct } from "../../src/app/api/publishing/platform-products/[platformProductId]/revisions/route.js";
 import { POST as loadPlatformDraftFieldSchema } from "../../src/app/api/publishing/platform-drafts/[draftId]/field-schema/route.js";
+import { GET as getPlatformDraft } from "../../src/app/api/publishing/platform-drafts/[draftId]/route.js";
+import { POST as uploadPlatformDraftMedia } from "../../src/app/api/publishing/platform-drafts/[draftId]/media/route.js";
+import { GET as readPlatformDraftMedia } from "../../src/app/api/publishing/platform-drafts/[draftId]/media/[resourceId]/route.js";
+import { GET as readGeneratedDraftMedia } from "../../src/app/api/publishing/platform-drafts/[draftId]/generated-media/route.js";
+import { POST as syncAttempt } from "../../src/app/api/publishing/publication-attempts/[attemptId]/sync/route.js";
+import { POST as recordManual } from "../../src/app/api/publishing/publication-attempts/[attemptId]/manual-result/route.js";
+import { POST as setMode } from "../../src/app/api/publishing/stores/[storeId]/submission-mode/route.js";
 
 beforeEach(() => publishingServiceFetch.mockReset());
 
@@ -435,6 +442,15 @@ describe("publishing web route handlers", () => {
     expect(response.status).toBe(200);
   });
 
+  test("字段缓存缺失时仅允许通过 API 读取", async () => {
+    publishingServiceFetch.mockResolvedValue(new Response("{}"));
+    await loadPlatformDraftFieldSchema(new Request("http://web.local/field-schema", {
+      method: "POST", body: JSON.stringify({ categoryId: "4458", localOnly: false }),
+    }), { params: Promise.resolve({ draftId: "draft-1" }) });
+    expect(publishingServiceFetch).toHaveBeenCalledWith("/v1/platform-drafts/draft-1/field-schema",
+      expect.objectContaining({ body: JSON.stringify({ categoryId: "4458", localOnly: false, apiOnly: true }) }));
+  });
+
   test("preserves source evidence when a mapped platform-draft field is saved unchanged", async () => {
     publishingServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
     const mapped = {
@@ -506,6 +522,104 @@ describe("publishing web route handlers", () => {
     expect(body.skus[0]).toMatchObject({ sourceSkuId: "sku-white", name: "White" });
     expect(body.skus[0]).not.toHaveProperty("price");
     expect(body.skus[0]).not.toHaveProperty("inventory");
+  });
+
+  test("forwards attempt sync, manual result, submission mode, and store defaults returnTo=/stores", async () => {
+    publishingServiceFetch.mockResolvedValueOnce(Response.json({ status: "published" }));
+    const synced = await syncAttempt(
+      new Request("http://web.local/api/publishing/publication-attempts/att-1/sync", { method: "POST" }),
+      { params: Promise.resolve({ attemptId: "att-1" }) },
+    );
+    expect(synced.status).toBe(200);
+    expect(publishingServiceFetch).toHaveBeenLastCalledWith("/v1/publication-attempts/att-1/sync", { method: "POST" });
+
+    publishingServiceFetch.mockResolvedValueOnce(Response.json({ status: "platform_processing" }));
+    const manual = await recordManual(
+      new Request("http://web.local/api/publishing/publication-attempts/att-1/manual-result", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ state: "platform_processing", platformProductId: "p-1" }),
+      }),
+      { params: Promise.resolve({ attemptId: "att-1" }) },
+    );
+    expect(manual.status).toBe(200);
+    expect(publishingServiceFetch).toHaveBeenLastCalledWith(
+      "/v1/publication-attempts/att-1/manual-result",
+      expect.objectContaining({ method: "POST" }),
+    );
+
+    publishingServiceFetch.mockResolvedValueOnce(Response.json({ submissionMode: "automatic" }));
+    const modeForm = new FormData();
+    modeForm.set("mode", "automatic");
+    modeForm.set("confirmed", "on");
+    const modeResponse = await setMode(
+      new Request("http://web.local/api/publishing/stores/store-1/submission-mode", { method: "POST", body: modeForm }),
+      { params: Promise.resolve({ storeId: "store-1" }) },
+    );
+    expect(modeResponse.status).toBe(303);
+    expect(new URL(modeResponse.headers.get("location")!).pathname).toBe("/stores");
+
+    publishingServiceFetch.mockResolvedValueOnce(Response.json({ storeId: "store-1" }));
+    const defaultsResponse = await saveDefaults(
+      formRequest("http://web.local/api/publishing/stores/store-1/defaults?returnTo=/stores", {
+        warehouse: "west", currency: "USD",
+      }),
+      { params: Promise.resolve({ storeId: "store-1" }) },
+    );
+    expect(defaultsResponse.status).toBe(303);
+    expect(new URL(defaultsResponse.headers.get("location")!).pathname).toBe("/stores");
+
+    publishingServiceFetch.mockResolvedValueOnce(Response.json({ draftId: "draft-1", copyGeneration: { status: "pending_confirmation" } }));
+    const polled = await getPlatformDraft(
+      new Request("http://web.local/api/publishing/platform-drafts/draft-1"),
+      { params: Promise.resolve({ draftId: "draft-1" }) },
+    );
+    expect(polled.status).toBe(200);
+    expect(publishingServiceFetch).toHaveBeenLastCalledWith("/v1/platform-drafts/draft-1");
+
+    publishingServiceFetch.mockResolvedValueOnce(new Response(JSON.stringify({
+      draft: { draftId: "draft-1", version: 2 },
+      media: { sourceResourceId: "manual-detail:m1", sourceRole: "detail", colorValueId: "white" },
+    }), { status: 201, headers: { "content-type": "application/json" } }));
+    const mediaForm = new FormData();
+    mediaForm.set("file", new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "detail.png", { type: "image/png" }));
+    mediaForm.set("colorValueId", "white");
+    const uploaded = await uploadPlatformDraftMedia(
+      new Request("http://web.local/api/publishing/platform-drafts/draft-1/media", { method: "POST", body: mediaForm }),
+      { params: Promise.resolve({ draftId: "draft-1" }) },
+    );
+    expect(uploaded.status).toBe(201);
+    expect(publishingServiceFetch).toHaveBeenLastCalledWith(
+      "/v1/platform-drafts/draft-1/media?colorValueId=white",
+      expect.objectContaining({ method: "POST", body: expect.any(Uint8Array) }),
+    );
+    const uploadedJson = await uploaded.json() as { media: { src: string } };
+    expect(uploadedJson.media.src).toBe("/api/publishing/platform-drafts/draft-1/media/manual-detail%3Am1");
+
+    publishingServiceFetch.mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3]), {
+      status: 200,
+      headers: { "content-type": "image/png" },
+    }));
+    const fetchedMedia = await readPlatformDraftMedia(
+      new Request("http://web.local/api/publishing/platform-drafts/draft-1/media/manual-detail%3Am1"),
+      { params: Promise.resolve({ draftId: "draft-1", resourceId: "manual-detail:m1" }) },
+    );
+    expect(fetchedMedia.status).toBe(200);
+    expect(fetchedMedia.headers.get("content-type")).toBe("image/png");
+    expect(publishingServiceFetch).toHaveBeenLastCalledWith("/v1/platform-drafts/draft-1/media/manual-detail%3Am1");
+
+    publishingServiceFetch.mockResolvedValueOnce(new Response(new Uint8Array([4, 5, 6]), {
+      status: 200,
+      headers: { "content-type": "image/png" },
+    }));
+    const fetchedGenerated = await readGeneratedDraftMedia(
+      new Request("http://web.local/api/publishing/platform-drafts/draft-1/generated-media?colorValueId=white&slot=square"),
+      { params: Promise.resolve({ draftId: "draft-1" }) },
+    );
+    expect(fetchedGenerated.status).toBe(200);
+    expect(publishingServiceFetch).toHaveBeenLastCalledWith(
+      "/v1/platform-drafts/draft-1/generated-media?colorValueId=white&slot=square",
+    );
   });
 });
 

@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
 import { PublishingRequestError } from "./target-store.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
 
@@ -26,8 +26,7 @@ export const externallyResolvedStatuses = [
 ] as const;
 
 /**
- * 已经有明确终点的发布结果：它们不再占用调度台，也是唯一可以从发布历史
- * 移除的终态。调度台和发布历史共用这一份清单，避免两处判断漂移。
+ * 已经有明确终点的发布结果不再占用调度台。
  */
 export const finishedPublicationResults = [
   "published",
@@ -36,8 +35,12 @@ export const finishedPublicationResults = [
   "cancelled",
 ] as const;
 
-export function pausePublicationTask(database: DatabaseSync, attemptId: string, now: Date): void {
-  const attempt = requireControl(database, attemptId);
+export async function pausePublicationTask(
+  database: AsyncServiceDatabase,
+  attemptId: string,
+  now: Date,
+): Promise<void> {
+  const attempt = await requireControl(database, attemptId);
   if (attempt.controlState === "cancelled") {
     throw new PublishingRequestError(
       "publication_already_cancelled",
@@ -47,8 +50,8 @@ export function pausePublicationTask(database: DatabaseSync, attemptId: string, 
   }
   if (attempt.controlState === "paused" || attempt.controlState === "pause_requested") return;
   // 排队中的任务立即暂停；已经进入浏览器步骤的先生效请求，等这一步安全收尾。
-  setControlState(database, attemptId, attempt.liveClaim ? "pause_requested" : "paused");
-  recordPublishingOperation(
+  await setControlState(database, attemptId, attempt.liveClaim ? "pause_requested" : "paused");
+  await recordPublishingOperation(
     database,
     attempt.liveClaim ? "publication_pause_requested" : "publication_paused",
     "publication_attempt",
@@ -58,8 +61,12 @@ export function pausePublicationTask(database: DatabaseSync, attemptId: string, 
   );
 }
 
-export function resumePublicationTask(database: DatabaseSync, attemptId: string, now: Date): void {
-  const attempt = requireControl(database, attemptId);
+export async function resumePublicationTask(
+  database: AsyncServiceDatabase,
+  attemptId: string,
+  now: Date,
+): Promise<void> {
+  const attempt = await requireControl(database, attemptId);
   if (attempt.controlState === "cancelled") {
     throw new PublishingRequestError(
       "publication_already_cancelled",
@@ -83,14 +90,18 @@ export function resumePublicationTask(database: DatabaseSync, attemptId: string,
       409,
     );
   }
-  setControlState(database, attemptId, "active");
-  recordPublishingOperation(
+  await setControlState(database, attemptId, "active");
+  await recordPublishingOperation(
     database, "publication_resumed", "publication_attempt", attemptId, { step: attempt.currentStep }, now,
   );
 }
 
-export function cancelPublicationTask(database: DatabaseSync, attemptId: string, now: Date): void {
-  const attempt = requireControl(database, attemptId);
+export async function cancelPublicationTask(
+  database: AsyncServiceDatabase,
+  attemptId: string,
+  now: Date,
+): Promise<void> {
+  const attempt = await requireControl(database, attemptId);
   if (attempt.controlState === "cancelled") return;
   if (hasExternalResult(attempt.status)) {
     throw new PublishingRequestError(
@@ -100,26 +111,30 @@ export function cancelPublicationTask(database: DatabaseSync, attemptId: string,
     );
   }
   if (attempt.liveClaim) {
-    setControlState(database, attemptId, "cancel_requested");
-    recordPublishingOperation(
+    await setControlState(database, attemptId, "cancel_requested");
+    await recordPublishingOperation(
       database, "publication_cancel_requested", "publication_attempt", attemptId,
       { step: attempt.currentStep }, now,
     );
     return;
   }
-  applyCancellation(database, attemptId, attempt.currentStep, now);
+  await applyCancellation(database, attemptId, attempt.currentStep, now);
 }
 
 /**
  * worker 在每个 claim 释放点调用：把挂在任务上的暂停/结束请求落成稳定状态。
  * 结束是协作式的——当前浏览器原子步骤照常留证，只是不再领取下一步。
  */
-export function settlePublicationControl(database: DatabaseSync, attemptId: string, now: Date): void {
-  const attempt = findControl(database, attemptId);
+export async function settlePublicationControl(
+  database: AsyncDatabaseQueryable,
+  attemptId: string,
+  now: Date,
+): Promise<void> {
+  const attempt = await findControl(database, attemptId);
   if (!attempt || attempt.liveClaim) return;
   if (attempt.controlState === "pause_requested") {
-    setControlState(database, attemptId, "paused");
-    recordPublishingOperation(
+    await setControlState(database, attemptId, "paused");
+    await recordPublishingOperation(
       database, "publication_paused", "publication_attempt", attemptId, { step: attempt.currentStep }, now,
     );
     return;
@@ -127,49 +142,58 @@ export function settlePublicationControl(database: DatabaseSync, attemptId: stri
   if (attempt.controlState !== "cancel_requested") return;
   if (hasExternalResult(attempt.status)) {
     // 这一步最终把商品提交到了平台：结束请求必须让位给真实结果。
-    setControlState(database, attemptId, "active");
-    recordPublishingOperation(
+    await setControlState(database, attemptId, "active");
+    await recordPublishingOperation(
       database, "publication_cancel_rejected", "publication_attempt", attemptId,
       { status: attempt.status, step: attempt.currentStep }, now, "failed",
     );
     return;
   }
-  applyCancellation(database, attemptId, attempt.currentStep, now);
+  await applyCancellation(database, attemptId, attempt.currentStep, now);
 }
 
 /** 进程崩溃留下的挂起请求也要收敛，否则任务会停在“正在安全暂停”。 */
-export function settlePendingPublicationControls(database: DatabaseSync, now: Date): void {
-  const pending = database.prepare(`
-    SELECT attempt_id AS attemptId FROM publication_attempts
+export async function settlePendingPublicationControls(
+  database: AsyncDatabaseQueryable,
+  now: Date,
+): Promise<void> {
+  const pending = await database.query<{ attemptId: string }>(`
+    SELECT attempt_id AS "attemptId" FROM publication_attempts
     WHERE COALESCE(control_state, 'active') IN ('pause_requested', 'cancel_requested')
-  `).all() as unknown as Array<{ attemptId: string }>;
-  for (const { attemptId } of pending) settlePublicationControl(database, attemptId, now);
+  `);
+  for (const { attemptId } of pending) await settlePublicationControl(database, attemptId, now);
 }
 
 function hasExternalResult(status: string): boolean {
   return externallyResolvedStatuses.includes(status as typeof externallyResolvedStatuses[number]);
 }
 
-function applyCancellation(
-  database: DatabaseSync,
+async function applyCancellation(
+  database: AsyncDatabaseQueryable,
   attemptId: string,
   currentStep: string | null,
   now: Date,
-): void {
-  database.prepare(`
+): Promise<void> {
+  await database.execute(`
     UPDATE publication_attempts
     SET control_state = 'cancelled', status = 'cancelled', execution_state = NULL,
       next_attempt_at = NULL, platform_reason = NULL
-    WHERE attempt_id = ?
-  `).run(attemptId);
-  recordPublishingOperation(
+    WHERE attempt_id = $1
+  `, [attemptId]);
+  await recordPublishingOperation(
     database, "publication_cancelled", "publication_attempt", attemptId, { step: currentStep }, now,
   );
 }
 
-function setControlState(database: DatabaseSync, attemptId: string, state: PublicationControlState): void {
-  database.prepare("UPDATE publication_attempts SET control_state = ? WHERE attempt_id = ?")
-    .run(state, attemptId);
+async function setControlState(
+  database: AsyncDatabaseQueryable,
+  attemptId: string,
+  state: PublicationControlState,
+): Promise<void> {
+  await database.execute(
+    "UPDATE publication_attempts SET control_state = $1 WHERE attempt_id = $2 AND history_removed_at IS NULL",
+    [state, attemptId],
+  );
 }
 
 interface AttemptControl {
@@ -180,19 +204,25 @@ interface AttemptControl {
   liveClaim: boolean;
 }
 
-function findControl(database: DatabaseSync, attemptId: string): AttemptControl | undefined {
-  const row = database.prepare(`
-    SELECT attempt_id AS attemptId, status,
-      COALESCE(control_state, 'active') AS controlState,
-      current_step AS currentStep,
-      CASE WHEN locked_by IS NULL THEN 0 ELSE 1 END AS liveClaim
-    FROM publication_attempts WHERE attempt_id = ?
-  `).get(attemptId) as (Omit<AttemptControl, "liveClaim"> & { liveClaim: number }) | undefined;
+async function findControl(
+  database: AsyncDatabaseQueryable,
+  attemptId: string,
+): Promise<AttemptControl | undefined> {
+  const row = await database.queryOne<Omit<AttemptControl, "liveClaim"> & { liveClaim: number }>(`
+    SELECT attempt_id AS "attemptId", status,
+      COALESCE(control_state, 'active') AS "controlState",
+      current_step AS "currentStep",
+      CASE WHEN locked_by IS NULL THEN 0 ELSE 1 END AS "liveClaim"
+    FROM publication_attempts WHERE attempt_id = $1 AND history_removed_at IS NULL
+  `, [attemptId]);
   return row ? { ...row, liveClaim: Number(row.liveClaim) === 1 } : undefined;
 }
 
-function requireControl(database: DatabaseSync, attemptId: string): AttemptControl {
-  const attempt = findControl(database, attemptId);
+async function requireControl(
+  database: AsyncDatabaseQueryable,
+  attemptId: string,
+): Promise<AttemptControl> {
+  const attempt = await findControl(database, attemptId);
   if (!attempt) throw new PublishingRequestError("not_found", "The publication task does not exist.", 404);
   return attempt;
 }

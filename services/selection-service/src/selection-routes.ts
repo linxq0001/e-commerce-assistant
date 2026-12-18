@@ -1,54 +1,83 @@
-import { sendJson, sendProblem, type LocalServiceExtension } from "@commerce/service-runtime";
+import { sendJson, sendProblem, type AsyncLocalServiceExtension } from "@commerce/service-runtime";
 import type { CollectionServiceClient, PublishingServiceClient } from "./collection-service-client.js";
+import type { StoreServiceClient } from "./store-service-client.js";
+import {
+  cancelAutoSelectionRun,
+  createAutoSelectionRun,
+  createSeededAutoSelectionRun,
+  createTrendingProductsAutoSelectionRun,
+  getAutoSelectionRun,
+  getKeywordsOverview,
+  listAutoSelectionCandidates,
+  listAutoSelectionRuns,
+  parseCompetitorImportCsv,
+  promoteAutoSelectionCandidate,
+  refreshMarketKeywordsFromStore,
+  rejectAutoSelectionCandidate,
+  resumeAutoSelectionRun,
+  updateAutoSelectionCandidate,
+} from "./auto-selection-store.js";
 import { extendSelectionOpenApi } from "./selection-openapi.js";
 import { matchSelectionRoute } from "./selection-route-directory.js";
-import { createForwarder, readForwarderDirectory, setPrimaryForwarder, updateForwarder } from "./forwarders.js";
-import { deleteProductSelections, evaluateWithForwarder, getProductSelection, listProductSelections, listSelectedSupplierProductIds, migrateProductSelections, recalculateStoredSelections, requestForwarder, saveSelectedProduct, startProductSelectionCollection, startProductSelectionPublishing, updateProductSelectionBackupLinks, updateSelectedProduct, withForwarderComparison } from "./product-selection.js";
+import { createForwarder, readForwarderDirectory } from "./forwarders.js";
+import { setPrimaryForwarderAndSelections, updateForwarderAndSelections } from "./forwarder-changes.js";
+import { changeProductSelectionPricingPlans, listProductSelectionPricingPlans, deleteProductSelections, evaluateWithForwarder, getProductSelection, listProductSelections, listSelectedSupplierProductIds, migrateProductSelections, requestForwarder, saveSelectedProduct, startProductSelectionCollection, startProductSelectionPublishing, updateProductSelectionBackupLinks, updateSelectedProduct, withForwarderComparison } from "./product-selection.js";
 import { parseBoundedInteger, readRequestJson, sendSelectionError } from "./selection-http.js";
 import { SelectionRequestError } from "./selection-errors.js";
+import type { SettlementFeedbackClient } from "./radar/feedback/settlement-feedback-client.js";
+import { handleRadarRequest } from "./radar/radar-routes.js";
 
 export interface SelectionServiceExtensionDependencies {
   dataDir: string;
   now: () => Date;
   collectionService: CollectionServiceClient;
   publishingService?: PublishingServiceClient;
+  storeService?: StoreServiceClient;
+  settlementService?: SettlementFeedbackClient;
 }
 
-export function createSelectionServiceExtension(dependencies: SelectionServiceExtensionDependencies): LocalServiceExtension {
+export function createSelectionServiceExtension(dependencies: SelectionServiceExtensionDependencies): AsyncLocalServiceExtension {
   return {
-    migrateDatabase: migrateProductSelections,
+    migrateDatabase: (database) => migrateProductSelections(database, dependencies.now()),
     extendOpenApi: extendSelectionOpenApi,
     handleRequest: async (request, response, database) => {
       const url = new URL(request.url ?? "/", "http://selection-service.local");
+      if (url.pathname.startsWith("/v2/radar/")) {
+        return await handleRadarRequest(request, response, database, url, {
+          now: dependencies.now,
+          collectionService: dependencies.collectionService,
+          ...(dependencies.storeService ? { storeService: dependencies.storeService } : {}),
+          ...(dependencies.settlementService ? { settlementService: dependencies.settlementService } : {}),
+        });
+      }
       const route = matchSelectionRoute(request.method, url.pathname);
       if (!route) return false;
       if (route.id === "previewProductSelection") {
         try {
           const body = await readRequestJson(request);
-          const evaluation = evaluateWithForwarder(body, requestForwarder(database, body));
-          sendJson(response, 200, withForwarderComparison(database, evaluation));
+          const evaluation = evaluateWithForwarder(body, await requestForwarder(database, body));
+          sendJson(response, 200, await withForwarderComparison(database, evaluation));
         } catch (error) { sendSelectionError(response, error); }
         return true;
       }
       if (route.id === "listForwarders") {
-        try { sendJson(response, 200, readForwarderDirectory(database)); }
+        try { sendJson(response, 200, await readForwarderDirectory(database)); }
         catch (error) { sendSelectionError(response, error); }
         return true;
       }
       if (route.id === "createForwarder") {
-        try { sendJson(response, 201, createForwarder(database, await readRequestJson(request), dependencies.now())); }
+        try { sendJson(response, 201, await createForwarder(database, await readRequestJson(request), dependencies.now())); }
         catch (error) { sendSelectionError(response, error); }
         return true;
       }
       if (route.id === "updateForwarder") {
         try {
-          const updated = updateForwarder(
+          const updated = await updateForwarderAndSelections(
             database,
             decodeURIComponent(route.parameters.forwarderId!),
             await readRequestJson(request),
             dependencies.now(),
           );
-          recalculateStoredSelections(database);
           sendJson(response, 200, updated);
         } catch (error) { sendSelectionError(response, error); }
         return true;
@@ -60,8 +89,7 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
             ? String((body as { forwarderId?: unknown }).forwarderId ?? "").trim()
             : "";
           if (!forwarderId) throw new SelectionRequestError("invalid_request", "Choose a forwarder to make primary.", 400);
-          const result = setPrimaryForwarder(database, forwarderId, dependencies.now());
-          recalculateStoredSelections(database);
+          const result = await setPrimaryForwarderAndSelections(database, forwarderId, dependencies.now());
           sendJson(response, 200, result);
         } catch (error) { sendSelectionError(response, error); }
         return true;
@@ -112,6 +140,9 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
             limit: parseBoundedInteger(url.searchParams.get("limit"), 20, 200),
             offset: parseBoundedInteger(url.searchParams.get("offset"), 0, 1_000_000),
             productCode: url.searchParams.get("productCode") ?? "",
+            exactProductCode: url.searchParams.get("exactProductCode") ?? "",
+            decision: url.searchParams.get("decision") ?? "",
+            publishingDraftId: url.searchParams.get("publishingDraftId") ?? "",
           };
           const category = url.searchParams.get("category");
           if (category === "women_apparel" || category === "women_shoes") filters.category = category;
@@ -124,7 +155,7 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
         return true;
       }
       if (route.id === "listSelectedSupplierProductIds") {
-        try { sendJson(response, 200, { productIds: listSelectedSupplierProductIds(database) }); }
+        try { sendJson(response, 200, { productIds: await listSelectedSupplierProductIds(database) }); }
         catch (error) { sendSelectionError(response, error); }
         return true;
       }
@@ -144,6 +175,17 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
             await readRequestJson(request),
             dependencies.now(),
           );
+          sendJson(response, 200, result);
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "listProductSelectionPricingPlans" || route.id === "changeProductSelectionPricingPlans") {
+        try {
+          const selectionId = decodeURIComponent(route.parameters.selectionId!);
+          const forwarderId = decodeURIComponent(route.parameters.forwarderId!);
+          const result = route.id === "listProductSelectionPricingPlans"
+            ? await listProductSelectionPricingPlans(database, selectionId, forwarderId)
+            : await changeProductSelectionPricingPlans(database, selectionId, forwarderId, await readRequestJson(request), dependencies.now());
           sendJson(response, 200, result);
         } catch (error) { sendSelectionError(response, error); }
         return true;
@@ -192,6 +234,213 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
             dependencies.collectionService,
           );
           sendJson(response, 202, result);
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "getAutoSelectionKeywords") {
+        try {
+          const cat = url.searchParams.get("category") === "women_apparel" ? "women_apparel" : "women_shoes";
+          sendJson(response, 200, await getKeywordsOverview(database, cat));
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "refreshAutoSelectionKeywords") {
+        if (!dependencies.storeService) {
+          sendSelectionError(response, new SelectionRequestError(
+            "store_service_unavailable",
+            "The store service connection is not configured.",
+            409,
+          ));
+          return true;
+        }
+        try {
+          const snapshot = await refreshMarketKeywordsFromStore(
+            database,
+            dependencies.storeService,
+            await readRequestJson(request),
+            dependencies.now(),
+          );
+          sendJson(response, 200, snapshot);
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "createAutoSelectionRun") {
+        try {
+          const run = await createAutoSelectionRun(
+            database,
+            await readRequestJson(request),
+            dependencies.now(),
+            dependencies.storeService,
+          );
+          sendJson(response, 201, { item: run });
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "createTrendingProductsRun") {
+        if (!dependencies.storeService) {
+          sendSelectionError(response, new SelectionRequestError(
+            "store_service_unavailable",
+            "The store service connection is not configured.",
+            409,
+          ));
+          return true;
+        }
+        try {
+          const run = await createTrendingProductsAutoSelectionRun(
+            database,
+            dependencies.storeService,
+            await readRequestJson(request),
+            dependencies.now(),
+          );
+          sendJson(response, 201, { item: run });
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "importCompetitorsRun") {
+        try {
+          const body = await readRequestJson(request) as {
+            csvText?: unknown;
+            competitors?: unknown;
+          };
+          const seeds = typeof body?.csvText === "string"
+            ? parseCompetitorImportCsv(body.csvText)
+            : Array.isArray(body?.competitors)
+              ? body.competitors.filter((c): c is Parameters<typeof createSeededAutoSelectionRun>[1]["seeds"][number] =>
+                  Boolean(c && typeof c === "object" && typeof (c as { canonicalUrl?: unknown }).canonicalUrl === "string"),
+                )
+              : [];
+          const run = await createSeededAutoSelectionRun(
+            database,
+            {
+              sourceKeywordDefault: "csv-import",
+              rankingTypeDefault: "manual",
+              seeds,
+              configBody: body,
+            },
+            dependencies.now(),
+          );
+          sendJson(response, 201, { item: run });
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "listAutoSelectionRuns") {
+        try {
+          const limit = parseBoundedInteger(url.searchParams.get("limit"), 20, 100);
+          sendJson(response, 200, await listAutoSelectionRuns(database, limit));
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "getAutoSelectionRun") {
+        try {
+          const run = await getAutoSelectionRun(database, decodeURIComponent(route.parameters.runId!));
+          if (!run) throw new SelectionRequestError("not_found", "The auto selection run does not exist.", 404);
+          sendJson(response, 200, { item: run });
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "resumeAutoSelectionRun") {
+        try {
+          const run = await resumeAutoSelectionRun(
+            database,
+            decodeURIComponent(route.parameters.runId!),
+            dependencies.now(),
+          );
+          sendJson(response, 200, { item: run });
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "cancelAutoSelectionRun") {
+        try {
+          const run = await cancelAutoSelectionRun(
+            database,
+            decodeURIComponent(route.parameters.runId!),
+            dependencies.now(),
+          );
+          sendJson(response, 200, { item: run });
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "listAutoSelectionCandidates") {
+        try {
+          const recommendedParam = url.searchParams.get("recommended");
+          const weightEstimatedParam = url.searchParams.get("weightEstimated");
+          const reviewStatusParam = url.searchParams.get("reviewStatus");
+          const filterStatusParam = url.searchParams.get("filterStatus");
+          const runIdParam = url.searchParams.get("runId");
+          const result = await listAutoSelectionCandidates(database, {
+            ...(runIdParam ? { runId: runIdParam } : {}),
+            ...(recommendedParam === "true" || recommendedParam === "false"
+              ? { recommended: recommendedParam === "true" }
+              : {}),
+            ...(weightEstimatedParam === "true" || weightEstimatedParam === "false"
+              ? { weightEstimated: weightEstimatedParam === "true" }
+              : {}),
+            ...(reviewStatusParam === "pending" || reviewStatusParam === "promoted" || reviewStatusParam === "rejected"
+              ? { reviewStatus: reviewStatusParam }
+              : {}),
+            ...(filterStatusParam === "passed" || filterStatusParam === "filtered_out"
+              ? { filterStatus: filterStatusParam }
+              : {}),
+            limit: parseBoundedInteger(url.searchParams.get("limit"), 50, 200),
+            offset: parseBoundedInteger(url.searchParams.get("offset"), 0, 1_000_000),
+          });
+          sendJson(response, 200, result);
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "updateAutoSelectionCandidate") {
+        try {
+          const item = await updateAutoSelectionCandidate(
+            database,
+            decodeURIComponent(route.parameters.candidateId!),
+            await readRequestJson(request),
+            dependencies.now(),
+          );
+          sendJson(response, 200, { item });
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "promoteAutoSelectionCandidate") {
+        try {
+          const body = await readRequestJson(request).catch(() => ({}));
+          const result = await promoteAutoSelectionCandidate(
+            database,
+            decodeURIComponent(route.parameters.candidateId!),
+            body,
+            dependencies.now(),
+            dependencies.collectionService,
+          );
+          sendJson(response, 201, result);
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "rejectAutoSelectionCandidate") {
+        try {
+          const rawBody = await readRequestJson(request).catch(() => ({})) as {
+            reason?: unknown;
+            cooldownDays?: unknown;
+          };
+          const reason =
+            rawBody?.reason === "infringement" ||
+            rawBody?.reason === "craft_unsupported" ||
+            rawBody?.reason === "wrong_category" ||
+            rawBody?.reason === "temporary"
+              ? rawBody.reason
+              : undefined;
+          const cooldownDays =
+            typeof rawBody?.cooldownDays === "number" && Number.isInteger(rawBody.cooldownDays) && rawBody.cooldownDays >= 1
+              ? Math.min(3650, rawBody.cooldownDays)
+              : undefined;
+          const item = await rejectAutoSelectionCandidate(
+            database,
+            decodeURIComponent(route.parameters.candidateId!),
+            dependencies.now(),
+            {
+              ...(reason ? { reason } : {}),
+              ...(cooldownDays !== undefined ? { cooldownDays } : {}),
+            },
+          );
+          sendJson(response, 200, { item });
         } catch (error) { sendSelectionError(response, error); }
         return true;
       }

@@ -29,6 +29,7 @@ export function sharedPoolRedirect(
     "platform",
     "standardCategoryId",
     "selectionStatus",
+    "q", "stage",
     "page",
     "limit",
   ] as const) {

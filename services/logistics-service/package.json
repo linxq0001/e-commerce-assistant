@@ -1,0 +1,19 @@
+{
+  "name": "@commerce/logistics-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "node dist/main.js",
+    "build": "tsup --config tsup.config.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "migrate": "tsx src/migrate.ts"
+  },
+  "dependencies": {
+    "@commerce/service-runtime": "*",
+    "cloakbrowser": "0.5.8",
+    "fflate": "0.8.3",
+    "playwright-core": "1.62.1"
+  }
+}

@@ -6,6 +6,7 @@ export default defineConfig({
   platform: "node",
   target: "node24",
   bundle: true,
+  external: ["pg"],
   noExternal: ["@commerce/service-runtime"],
   removeNodeProtocol: false,
   clean: true,

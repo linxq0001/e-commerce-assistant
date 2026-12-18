@@ -13,35 +13,65 @@ export async function startCollectionFixture(
     const sourceProductId = decodeURIComponent(match[1]!);
     const isClassificationProduct = sourceProductId === "classification-product";
     const isSourceMappingProduct = sourceProductId === "1688-shoe-product";
+    const isSlipperCopyProduct = sourceProductId === "1688-slipper-copy-product";
     const isMediaSelectionProduct = sourceProductId === "media-selection-product";
     const isSkuPackageProduct = sourceProductId === "sku-package-product";
-    const productId = isSourceMappingProduct
+    const isFirstListingProduct = sourceProductId === "first-listing-product";
+    const firstListingSizes = [32, 35, 36, 48];
+    const productId = isSourceMappingProduct || isSlipperCopyProduct
       ? "1067223815879"
       : sourceProductId.replace(/^collected-product-/, "source-");
     const product = {
       sourceProductId,
       archived: false,
       source: {
-        platform: isSourceMappingProduct ? "1688" : sourceProductId.includes("shein") ? "shein" : "aliexpress",
+        platform: isSourceMappingProduct || isSlipperCopyProduct ? "1688" : sourceProductId.includes("shein") ? "shein" : "aliexpress",
         productId,
         canonicalUrl: `https://example.test/products/${encodeURIComponent(productId)}`,
       },
-      title: { language: "en", text: isSourceMappingProduct ? "Women loafers casual shoes" : "Classic necklace" },
+      title: {
+        language: isSlipperCopyProduct ? "zh" : "en",
+        text: isSlipperCopyProduct
+          ? "居家鞋毛毛拖鞋大码柔软舒适外穿凉拖夏季沙滩凉鞋防滑2026新款"
+          : isSourceMappingProduct
+            ? "Women loafers casual shoes"
+            : "Classic necklace",
+      },
       ...(isSourceMappingProduct
         ? { sourceCategory: { name: "乐福鞋", path: ["女鞋", "乐福鞋"] } }
         : {}),
       attributes: sourceProductId === "package-product"
         ? [{ name: "包装体积", value: "30+20+10" }]
+        : isSlipperCopyProduct
+          ? [
+              { attributeId: "attr-1", name: "鞋面材质", value: "毛绒" },
+              { attributeId: "attr-2", name: "拖鞋种类", value: "套趾拖鞋" },
+              { attributeId: "attr-3", name: "最晚发货时间", value: "4-7天" },
+              { attributeId: "attr-4", name: "产地", value: "浙江台州" },
+              { attributeId: "attr-5", name: "货号", value: "2618" },
+              { attributeId: "attr-6", name: "风格", value: "其他" },
+            ]
         : isSourceMappingProduct
           ? [
               { attributeId: "offer-11", name: "鞋面材质", value: "PU" },
               { attributeId: "offer-code", name: "货号", value: "M59-82" },
             ]
           : [],
-      standardCategoryId: isSourceMappingProduct
-        ? "women-shoes.loafers"
-        : "adult-fashion-jewelry.necklace",
-      variants: isClassificationProduct ? {
+      standardCategoryId: isSlipperCopyProduct
+        ? "women-shoes.slippers"
+        : isSourceMappingProduct
+          ? "women-shoes.loafers"
+          : "adult-fashion-jewelry.necklace",
+      variants: isFirstListingProduct ? {
+        axes: [
+          { code: "color", name: "颜色", values: [{ valueId: "red", label: "红色" }] },
+          { code: "size", name: "尺码", values: firstListingSizes.map((size) => ({ valueId: `size-${size}`, label: String(size) })) },
+        ],
+        skus: firstListingSizes.map((size) => ({
+          sourceSkuId: `first-listing-${size}`, enabled: true,
+          selections: [{ axisCode: "color", valueId: "red" }, { axisCode: "size", valueId: `size-${size}` }],
+        })),
+      } : isClassificationProduct ? {
         axes: [{
           code: "color",
           name: "Color",
@@ -78,11 +108,12 @@ export async function startCollectionFixture(
         skus: [{ sourceSkuId: `${sourceProductId}-sku`, enabled: true, selections: [] }],
       },
       purchasePrice: null,
-      resources: isMediaSelectionProduct ? ["first", "second", "third"].map((name, index) => ({
+      resources: isMediaSelectionProduct || isFirstListingProduct
+        ? (isFirstListingProduct ? ["first"] : ["first", "second", "third"]).map((name, index) => ({
         resourceId: `image-${index + 1}`,
         kind: "image",
         role: index === 0 ? "sku" : "detail",
-        skcId: "black",
+        skcId: isFirstListingProduct ? "red" : "black",
         sourceUrl: `https://images.example/${name}.jpg`,
         resourceRef: `skc/black/images/${name}.jpg`,
         localPath: `/tmp/collection-resources/${sourceProductId}/${name}.jpg`,

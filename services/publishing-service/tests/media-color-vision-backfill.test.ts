@@ -2,7 +2,7 @@ import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openServiceDatabase } from "@commerce/service-runtime";
+import { openAsyncServiceDatabase } from "@commerce/service-runtime";
 import { afterEach, describe, expect, test } from "vitest";
 import sharp from "sharp";
 import type { CollectedProduct } from "../src/collection-service-import.js";
@@ -39,14 +39,14 @@ describe("vision media color backfill", () => {
   test("claims as pending and refines through the vision job", async () => {
     const directory = await mkdtemp(join(tmpdir(), "vision-refine-"));
     const fixture = await startProductServer(collectedProduct(directory));
-    const database = openServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
     cleanups.push(async () => {
-      database.close();
+      await database.close();
       await fixture.close();
       await rm(directory, { recursive: true, force: true });
     });
-    migrateTargetStores(database);
-    migratePublishingWorkflow(database);
+    await migrateTargetStores(database);
+    await migratePublishingWorkflow(database);
     process.env.ZHIPU_API_KEY = "test-key";
     const config = readVisionClassifierConfig()!;
 
@@ -58,10 +58,11 @@ describe("vision media color backfill", () => {
     };
     expect(claimed.items[0]?.existing).toBe(false);
     expect(claimed.items[0]?.content.mediaClassification).toMatchObject({ status: "pending", version: 0 });
-    const queued = database.prepare(
-      "SELECT COUNT(*) AS count FROM persisted_jobs WHERE kind = ? AND status = 'queued'",
-    ).get(VISION_CLASSIFIER_JOB_KIND) as { count: number };
-    expect(queued.count).toBe(1);
+    const queued = await database.queryOne<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM persisted_jobs WHERE kind = $1 AND status = 'queued'",
+      [VISION_CLASSIFIER_JOB_KIND],
+    );
+    expect(Number(queued?.count)).toBe(1);
 
     const classify = async (): Promise<MediaColorClassificationResult> => ({
       assignments: new Map([["red-main", "red"]]),
@@ -80,7 +81,7 @@ describe("vision media color backfill", () => {
       database, fixture.connection, directory, new Date("2026-09-09T00:00:02.000Z"), config, classify,
     )).toBe(true);
 
-    const refined = getPlatformProduct(database, claimed.items[0]!.platformProductId) as unknown as {
+    const refined = (await getPlatformProduct(database, claimed.items[0]!.platformProductId)) as unknown as {
       content: { media: Array<{ sourceResourceId: string; colorValueId?: string }>; mediaClassification: { status: string; version: number; method?: string } };
     };
     expect(refined.content.mediaClassification).toMatchObject({
@@ -101,14 +102,14 @@ describe("vision media color backfill", () => {
     await sharp({ create: { width: 72, height: 96, channels: 3, background: "#c82020" } })
       .png().toFile(join(directory, "red-main.png"));
     const fixture = await startProductServer(collectedProduct(directory));
-    const database = openServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
     cleanups.push(async () => {
-      database.close();
+      await database.close();
       await fixture.close();
       await rm(directory, { recursive: true, force: true });
     });
-    migrateTargetStores(database);
-    migratePublishingWorkflow(database);
+    await migrateTargetStores(database);
+    await migratePublishingWorkflow(database);
     process.env.ZHIPU_API_KEY = "test-key";
     const config = readVisionClassifierConfig()!;
     const claimed = await claimPlatformProducts(database, {
@@ -134,7 +135,7 @@ describe("vision media color backfill", () => {
     });
     await processMediaColorVisionBackfill(database, fixture.connection, directory, NOW, config, classify);
 
-    const refined = getPlatformProduct(database, claimed.items[0]!.platformProductId) as unknown as {
+    const refined = (await getPlatformProduct(database, claimed.items[0]!.platformProductId)) as unknown as {
       content: { generatedSkcMedia?: { colors: Array<Record<string, unknown>> } };
     };
     expect(refined.content.generatedSkcMedia?.colors).toEqual([
@@ -150,14 +151,14 @@ describe("vision media color backfill", () => {
   test("queues a new durable job after switching provider configuration", async () => {
     const directory = await mkdtemp(join(tmpdir(), "vision-switch-"));
     const fixture = await startProductServer(collectedProduct(directory));
-    const database = openServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
     cleanups.push(async () => {
-      database.close();
+      await database.close();
       await fixture.close();
       await rm(directory, { recursive: true, force: true });
     });
-    migrateTargetStores(database);
-    migratePublishingWorkflow(database);
+    await migrateTargetStores(database);
+    await migratePublishingWorkflow(database);
     process.env.ZHIPU_API_KEY = "test-key";
     const oldConfig = readVisionClassifierConfig()!;
     const claimed = await claimPlatformProducts(database, {
@@ -185,15 +186,17 @@ describe("vision media color backfill", () => {
       model: "Qwen/Qwen3-VL-8B-Instruct",
       fallbackModels: [],
     };
-    enqueueMissingMediaColorVisionJobs(database, new Date("2026-09-09T00:01:00.000Z"), newConfig);
+    await enqueueMissingMediaColorVisionJobs(database, new Date("2026-09-09T00:01:00.000Z"), newConfig);
 
-    const queued = database.prepare(
-      "SELECT COUNT(*) AS count FROM persisted_jobs WHERE kind = ? AND status = 'queued'",
-    ).get(VISION_CLASSIFIER_JOB_KIND) as { count: number };
-    expect(queued.count).toBe(1);
-    expect(database.prepare(
-      "SELECT job_id AS jobId FROM persisted_jobs WHERE kind = ? AND status = 'queued'",
-    ).get(VISION_CLASSIFIER_JOB_KIND)).toMatchObject({
+    const queued = await database.queryOne<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM persisted_jobs WHERE kind = $1 AND status = 'queued'",
+      [VISION_CLASSIFIER_JOB_KIND],
+    );
+    expect(Number(queued?.count)).toBe(1);
+    expect(await database.queryOne(
+      "SELECT job_id AS \"jobId\" FROM persisted_jobs WHERE kind = $1 AND status = 'queued'",
+      [VISION_CLASSIFIER_JOB_KIND],
+    )).toMatchObject({
       jobId: expect.stringContaining(visionClassifierConfigurationId(newConfig)),
     });
     expect(claimed.items[0]!.platformProductId).toBeTruthy();
@@ -202,37 +205,37 @@ describe("vision media color backfill", () => {
   test("keeps pending claims out of the local heuristic backfill", async () => {
     const directory = await mkdtemp(join(tmpdir(), "vision-guard-"));
     const fixture = await startProductServer(collectedProduct(directory));
-    const database = openServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
     cleanups.push(async () => {
-      database.close();
+      await database.close();
       await fixture.close();
       await rm(directory, { recursive: true, force: true });
     });
-    migrateTargetStores(database);
-    migratePublishingWorkflow(database);
+    await migrateTargetStores(database);
+    await migratePublishingWorkflow(database);
     process.env.ZHIPU_API_KEY = "test-key";
     await claimPlatformProducts(database, {
       sourceProductIds: ["source-1"],
       platform: "shein-us-marketplace",
     }, "claim-vision-2", NOW, directory, fixture.connection);
-    enqueueMissingMediaColorJobs(database, NOW);
-    const heuristic = database.prepare(
+    await enqueueMissingMediaColorJobs(database, NOW);
+    const heuristic = await database.queryOne<{ count: number }>(
       "SELECT COUNT(*) AS count FROM persisted_jobs WHERE kind = 'platform_product_media_color'",
-    ).get() as { count: number };
-    expect(heuristic.count).toBe(0);
+    );
+    expect(Number(heuristic?.count)).toBe(0);
   });
 
   test("retries a rate limited vision failure and gives up on an invalid key", async () => {
     const directory = await mkdtemp(join(tmpdir(), "vision-retry-"));
     const fixture = await startProductServer(collectedProduct(directory));
-    const database = openServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
     cleanups.push(async () => {
-      database.close();
+      await database.close();
       await fixture.close();
       await rm(directory, { recursive: true, force: true });
     });
-    migrateTargetStores(database);
-    migratePublishingWorkflow(database);
+    await migrateTargetStores(database);
+    await migratePublishingWorkflow(database);
     process.env.ZHIPU_API_KEY = "test-key";
     const config = readVisionClassifierConfig()!;
     const claimed = await claimPlatformProducts(database, {
@@ -247,10 +250,11 @@ describe("vision media color backfill", () => {
     expect(await processMediaColorVisionBackfill(
       database, fixture.connection, directory, new Date("2026-09-09T00:00:02.000Z"), config, failing,
     )).toBe(true);
-    const queued = database.prepare(
-      "SELECT payload_json AS payloadJson FROM persisted_jobs WHERE kind = ? AND status = 'queued'",
-    ).get(VISION_CLASSIFIER_JOB_KIND) as { payloadJson: string };
-    expect(JSON.parse(queued.payloadJson)).toMatchObject({ attempts: 1 });
+    const queued = await database.queryOne<{ payloadJson: string }>(
+      "SELECT payload_json AS \"payloadJson\" FROM persisted_jobs WHERE kind = $1 AND status = 'queued'",
+      [VISION_CLASSIFIER_JOB_KIND],
+    );
+    expect(JSON.parse(queued!.payloadJson)).toMatchObject({ attempts: 1 });
 
     const invalid = async (): Promise<MediaColorClassificationResult> => {
       throw new VisionClassifierError("vision_invalid_key", "bad key", false);
@@ -259,11 +263,12 @@ describe("vision media color backfill", () => {
     expect(await processMediaColorVisionBackfill(
       database, fixture.connection, directory, new Date("2026-09-09T00:01:00.000Z"), config, invalid,
     )).toBe(true);
-    const completed = database.prepare(
-      "SELECT COUNT(*) AS count FROM persisted_jobs WHERE kind = ? AND status = 'completed'",
-    ).get(VISION_CLASSIFIER_JOB_KIND) as { count: number };
-    expect(completed.count).toBe(1);
-    const product = getPlatformProduct(database, platformProductId) as unknown as {
+    const completed = await database.queryOne<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM persisted_jobs WHERE kind = $1 AND status = 'completed'",
+      [VISION_CLASSIFIER_JOB_KIND],
+    );
+    expect(Number(completed?.count)).toBe(1);
+    const product = (await getPlatformProduct(database, platformProductId)) as unknown as {
       content: { mediaClassification: { status: string } };
     };
     expect(product.content.mediaClassification.status).toBe("pending");
@@ -272,21 +277,21 @@ describe("vision media color backfill", () => {
   test("blocks dispatch while vision refinement is pending", async () => {
     const directory = await mkdtemp(join(tmpdir(), "vision-dispatch-"));
     const fixture = await startProductServer(collectedProduct(directory));
-    const database = openServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
     cleanups.push(async () => {
-      database.close();
+      await database.close();
       await fixture.close();
       await rm(directory, { recursive: true, force: true });
     });
-    migrateTargetStores(database);
-    migratePublishingWorkflow(database);
+    await migrateTargetStores(database);
+    await migratePublishingWorkflow(database);
     process.env.ZHIPU_API_KEY = "test-key";
     const claimed = await claimPlatformProducts(database, {
       sourceProductIds: ["source-1"],
       platform: "shein-us-marketplace",
     }, "claim-vision-5", NOW, directory, fixture.connection) as { items: Array<{ platformProductId: string }> };
-    database.prepare(`INSERT INTO target_stores (store_id, name, platform, created_at)
-      VALUES ('store-1', 'SHEIN 店 1', 'shein-us-marketplace', ?)`).run(NOW.toISOString());
+    await database.execute(`INSERT INTO target_stores (store_id, name, platform, created_at)
+      VALUES ('store-1', 'SHEIN 店 1', 'shein-us-marketplace', $1)`, [NOW.toISOString()]);
 
     let error: unknown;
     try {

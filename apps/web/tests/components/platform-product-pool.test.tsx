@@ -6,7 +6,9 @@ import { vi } from "vitest";
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => undefined }) }));
 import {
   PlatformProductClaimForm,
+  PlatformProductClaimTrigger,
   PlatformProductPublishDialog,
+  PublicationResultBanner,
   PlatformProductPool,
 } from "../../src/components/platform-product-pool.js";
 import {
@@ -20,6 +22,14 @@ import {
 } from "../../src/components/platform-product-spec-selector.js";
 
 describe("platform product pool", () => {
+  test("没有任务启动时只显示警告，成功后才显示查看进度", () => {
+    const failed = renderToStaticMarkup(<PublicationResultBanner succeeded={0} />);
+    expect(failed).toContain("未创建发布任务");
+    expect(failed).not.toContain("查看进度");
+    expect(failed).not.toContain("已启动 0");
+    expect(renderToStaticMarkup(<PublicationResultBanner succeeded={1} />)).toContain("查看进度");
+  });
+
   const product = {
     platformProductId: "platform-product-1",
     sourceProductId: "source-product-1",
@@ -93,6 +103,29 @@ describe("platform product pool", () => {
     expect(removeSkcImage(oneLeft, "black", "black-side")).toBe(oneLeft);
   });
 
+  test("preserves sparse SKU combinations when editing only the title", () => {
+    const variants = {
+      axes: [
+        { code: "color", name: "颜色", values: [{ valueId: "black", label: "黑" }, { valueId: "white", label: "白" }] },
+        { code: "size", name: "尺码", values: [{ valueId: "36", label: "36" }, { valueId: "37", label: "37" }] },
+      ],
+      skus: ["black", "white"].flatMap((color) => ["36", "37"].map((size) => ({
+        sourceSkuId: color + size,
+        selections: [{ axisCode: "color", valueId: color }, { axisCode: "size", valueId: size }],
+      }))),
+    };
+    const skus = variants.skus.map(({ sourceSkuId }) => ({
+      sourceSkuId, name: sourceSkuId, enabled: ["black36", "white37"].includes(sourceSkuId),
+    }));
+    const html = renderToStaticMarkup(<PlatformProductSpecSelector
+      platformProduct={{ ...product, content: { ...product.content, title: { value: "New title" }, skus } }}
+      variants={variants}
+      returnPath="/publishing/drafts"
+    />);
+    expect([...html.matchAll(/name="enabledSkuId" value="([^"]+)"/g)].map((match) => match[1]))
+      .toEqual(["black36", "white37"]);
+  });
+
   test("inverts one specification axis without clearing another axis", () => {
     const variants = {
       axes: [
@@ -137,7 +170,8 @@ describe("platform product pool", () => {
     expect(html).not.toContain("珍珠蝴蝶结项链");
     expect(html).not.toContain(">编辑</a>");
     expect(html).toContain('href="https://detail.1688.com/offer/1688-1.html"');
-    expect(html).toContain("来源货号</span> <span class=\"tabular-nums\">1688-1");
+    expect(html).toContain('title="来源货号 1688-1"');
+    expect(html).toContain(">1688-1</span>");
     expect(html).toContain('aria-label="删除发布草稿 Pearl Bow Necklace"');
     expect(html).not.toContain('/platform-product-1/delete" method="post"');
     expect(html).toContain('href="/publishing/drafts/platform-product-1"');
@@ -150,7 +184,7 @@ describe("platform product pool", () => {
     expect(html).toContain('<option value="20" selected="">20 条 / 页</option>');
   });
 
-  test("shows the automatic category resolution with confidence and alternatives", () => {
+  test("shows the final automatic category resolution with confidence and editable ID without cluttering with alternatives", () => {
     const html = renderToStaticMarkup(<PlatformProductSpecSelector
       platformProduct={{
         ...product,
@@ -178,12 +212,13 @@ describe("platform product pool", () => {
       returnPath="/collection/products/source-product-1?platformProductId=platform-product-1"
     />);
 
-    expect(html).toContain("类目自动识别");
+    expect(html).toContain("SHEIN 末级类目");
     expect(html).toContain("高置信度");
     expect(html).toContain("鞋子 &gt; 女士鞋子 &gt; 女士乐福鞋");
-    expect(html).toContain("依据：standard-category:women-shoes.loafers；source-category:乐福鞋");
-    expect(html).toContain("女士平底单鞋");
-    expect(html).toContain("重新识别");
+    expect(html).toContain('name="categoryId"');
+    expect(html).toContain("换候选 / 重识别");
+    expect(html).not.toContain("依据：");
+    expect(html).not.toContain("女士平底单鞋");
   });
 
   test("uses grouped source specification options for claimed products", () => {
@@ -238,17 +273,29 @@ describe("platform product pool", () => {
     expect(html).toContain("保存发布草稿");
   });
 
-  test("uses the garden panel, display headings and metadata typography", () => {
-    const html = renderToStaticMarkup(<PlatformProductPool products={[product]} stores={stores} selectedPlatform="shein-us-marketplace" />);
+  test("uses commercial console cards, status badges, toolbar actions, and clean row hierarchy", () => {
+    const html = renderToStaticMarkup(<PlatformProductPool
+      products={[{
+        ...product,
+        copyGeneration: { status: "pending_confirmation" },
+        content: {
+          ...product.content,
+          title: { value: "Pearl Bow Necklace", source: "ai_suggestion" },
+        },
+      }]}
+      stores={stores}
+      selectedPlatform="shein-us-marketplace"
+    />);
     expect(html).toContain('data-slot="card"');
-    expect(html).toContain('<h3 class="garden-heading');
-    expect(html).toContain('<h3 class="garden-heading text-sm font-medium leading-5">');
+    expect(html).toContain('data-slot="status-badge"');
     expect(html).toMatch(/<img[^>]*class="size-14 /);
-    expect(html).not.toContain("py-6 text-sm");
-    expect(html).toContain('<thead class="garden-caption');
-    expect(html).toContain('<span class="text-[var(--garden-border-strong)]">来源货号</span>');
-    expect(html).toContain("var(--garden-panel-shadow)");
-    expect(html).toContain("bg-[var(--garden-rose)]");
+    expect(html).toContain("批量发布");
+    expect(html).toContain("批量删除");
+    // 列表行只做清晰状态分流，不塞入长段 AI 说明与重生成大按钮。
+    expect(html).not.toContain("重新生成标题和描述");
+    expect(html).not.toContain("确认或自己改写后才能发布");
+    expect(html).toContain("var(--shadow-card)");
+    expect(html).toContain("bg-[var(--accent-brand)]");
     expect(html).not.toMatch(/#[0-9a-f]{6}/i);
   });
 
@@ -299,10 +346,12 @@ describe("platform product pool", () => {
     />);
 
     expect(html).toContain("选择发布店铺");
+    expect(html).toContain('aria-label="全选可选店铺"');
+    expect(html).toContain(">全选<");
     expect(html).toContain("SHEIN 美国店");
     expect(html).toContain('type="checkbox"');
     expect(html).toContain('value="store-1"');
-    expect(html).toContain("进入发布页面");
+    expect(html).toContain("确认创建发布任务");
     expect(html).not.toContain("检查并继续");
     expect(html).not.toContain("预检");
     expect(html).not.toContain("尚未生成店铺草稿");
@@ -323,7 +372,7 @@ describe("platform product pool", () => {
     expect(html).not.toContain("尚未生成店铺草稿");
   });
 
-  test("shows connected stores as available publication targets", () => {
+  test("checks store history before enabling connected publication targets", () => {
     const html = renderToStaticMarkup(<PlatformProductPublishDialog
       platformDraftId="platform-product-1"
       revisionId="revision-1"
@@ -332,7 +381,8 @@ describe("platform product pool", () => {
       onClose={() => undefined}
     />);
 
-    expect(html).toContain("可选择");
+    expect(html).toContain("正在查询…");
+    expect(html).toMatch(/<input[^>]+disabled=""[^>]*>/);
     expect(html).not.toContain("尚未生成店铺草稿");
     expect(html).not.toContain("店铺未连接");
   });
@@ -373,11 +423,21 @@ describe("platform product pool", () => {
     expect(html).toContain(">0 件</p>");
   });
 
-  test("keeps the garden empty state actionable without inventing rows", () => {
-    const html = renderToStaticMarkup(<PlatformProductPool products={[]} stores={stores} selectedPlatform="shein-us-marketplace" />);
-    expect(html).toContain("bg-[var(--garden-plum)]");
+  test("keeps the empty state clean and actionable without inventing rows", () => {
+    const html = renderToStaticMarkup(<PlatformProductPool
+      products={[]}
+      stores={stores}
+      selectedPlatform="shein-us-marketplace"
+      claimableProducts={[{
+        sourceProductId: "source-product-2",
+        sourcePlatform: "1688",
+        sourceProductCode: "1688-2",
+        title: "金色耳环",
+      }]}
+    />);
+    expect(html).not.toContain("bg-[var(--garden-plum)]");
     expect(html).toContain("还没有发布草稿");
-    expect(html).toContain("在下方领取采集商品");
+    expect(html).toContain("领取采集商品（1）");
     expect(html).not.toContain("<table");
   });
 
@@ -396,7 +456,28 @@ describe("platform product pool", () => {
     expect(html).toContain("领取新商品");
     expect(html).toContain("金色耳环");
     expect(html).toContain('name="sourceProductId" value="source-product-2"');
-    expect(html).toContain("已选择 <span class=\"tabular-nums text-[var(--garden-plum)]\">0</span> 件");
+    expect(html).toContain('已选择 <span class="font-semibold tabular-nums text-[var(--text-primary)]">0</span> 件');
     expect(html).toContain("确认领取");
+  });
+
+  test("renders header claim drawer trigger with unclaimed count and collapses uninitialized spec mapping", () => {
+    const triggerHtml = renderToStaticMarkup(<PlatformProductClaimTrigger
+      products={[
+        { sourceProductId: "s-1", sourcePlatform: "1688", sourceProductCode: "c-1", title: "商品一" },
+        { sourceProductId: "s-2", sourcePlatform: "1688", sourceProductCode: "c-2", title: "商品二" },
+      ]}
+      selectedPlatform="shein-us-marketplace"
+    />);
+    expect(triggerHtml).toContain("领取新商品");
+    expect(triggerHtml).toContain(">2<");
+    expect(triggerHtml).toContain('aria-haspopup="dialog"');
+
+    const selectorHtml = renderToStaticMarkup(<PlatformProductSpecSelector
+      platformProduct={product}
+      variants={product.sourceProduct.variants}
+      returnPath="/publishing/drafts/platform-product-1"
+    />);
+    expect(selectorHtml).toContain("平台规格映射（读取类目字段后可调整）");
+    expect(selectorHtml).not.toContain("平台值 ID");
   });
 });
