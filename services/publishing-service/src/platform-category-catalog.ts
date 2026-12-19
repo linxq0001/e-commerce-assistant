@@ -7,10 +7,12 @@ import type {
   TargetPlatform,
 } from "./publishing-browser.js";
 import {
+  isStoreOpenApiReady,
   PublishingRequestError,
   targetStoreProfileDirectory,
   withTargetStoreProfile,
 } from "./target-store.js";
+import type { StoreServiceClient } from "./store-service-client.js";
 
 /** 类目目录在本地保留多久后需要在下次匹配前刷新一次。 */
 export const CATEGORY_CATALOG_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -98,7 +100,7 @@ export async function ensurePlatformCategoryCatalog(
   adapters: PublishingAdapters,
   platform: TargetPlatform,
   now: Date,
-  options: { refresh?: boolean; storeId?: string; maximumAgeMs?: number } = {},
+  options: { refresh?: boolean; storeId?: string; maximumAgeMs?: number; storeService?: StoreServiceClient } = {},
 ): Promise<LocalPlatformCategoryCatalog> {
   const local = await localPlatformCategoryCatalog(database, platform);
   if (!options.refresh
@@ -115,7 +117,7 @@ export async function syncPlatformCategoryCatalog(
   adapters: PublishingAdapters,
   platform: TargetPlatform,
   now: Date,
-  options: { storeId?: string } = {},
+  options: { storeId?: string; storeService?: StoreServiceClient } = {},
 ): Promise<LocalPlatformCategoryCatalog> {
   const store = options.storeId
     ? await database.queryOne<{ storeId: string; platform: TargetPlatform; platformStoreId: string }>(`
@@ -143,7 +145,8 @@ export async function syncPlatformCategoryCatalog(
       409,
     );
   }
-  const readOnce = () => withTargetStoreProfile(database, store.storeId, now, () =>
+  const skipLease = await isStoreOpenApiReady(options.storeService, store.storeId);
+  const runCatalogRead = () =>
     readCategoryCatalog({
       storeId: store.storeId,
       platformStoreId: store.platformStoreId,
@@ -151,7 +154,10 @@ export async function syncPlatformCategoryCatalog(
         dataDir, store.platform, store.platformStoreId, store.storeId,
       ),
       maxPages: 2,
-    }));
+    });
+  const readOnce = () => skipLease
+    ? runCatalogRead()
+    : withTargetStoreProfile(database, store.storeId, now, runCatalogRead);
   // 一次调用内最多读 3 轮：类目树没读全时再读一次并合并，尽量一次同步就拿到完整目录。
   let read = await readOnce();
   if (!Array.isArray(read.categories) || !read.categories.length) {

@@ -14,7 +14,13 @@ import {
 } from "./collection-service-import.js";
 import { hashJson } from "./json-hash.js";
 import { mapSourceParameters } from "./source-parameter-mapping.js";
-import { PublishingRequestError, readTargetStoreRules } from "./target-store.js";
+import {
+  isStoreOpenApiReady,
+  PublishingRequestError,
+  readTargetStoreRules,
+  saveTargetStoreRuleVersion,
+  type StoreOpenApiLookup,
+} from "./target-store.js";
 import { deriveVariantAxes } from "./publishing-claims.js";
 import { countDraftSkcs, evaluateComplianceIssues, evaluateDraftIssues, exceedsColorLimit, isGalleryMediaRole } from "./publishing-draft-readiness.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
@@ -40,6 +46,7 @@ export interface PlatformDraftPreflightOptions {
   firstListingWarehouses?: Map<string, Promise<void>>;
   publishQuotas?: Map<string, Promise<StorePublishQuotaView | undefined>>;
   remainingQuotaByStore?: Map<string, number>;
+  openApiReadyByStore?: Map<string, Promise<boolean>>;
 }
 
 export async function prefetchStorePublishQuotas(
@@ -98,6 +105,7 @@ export async function preflightPlatformDraft(
   const effectiveOptions: PlatformDraftPreflightOptions = {
     ...options,
     preferCached: options.preferCached ?? !refreshRules,
+    openApiReadyByStore: options.openApiReadyByStore ?? new Map<string, Promise<boolean>>(),
   };
   const draft = await getPlatformProduct(database, draftId);
   const requiredSkcCount = countDraftSkcs(draft.content as DraftContent);
@@ -184,6 +192,9 @@ async function readRulesOnce(
   options: PlatformDraftPreflightOptions,
 ): Promise<StoreRules> {
   const load = async (): Promise<StoreRules> => {
+    const openApiReady = await isStoreOpenApiReady(
+      options.storeService, storeId, options.openApiReadyByStore,
+    );
     if (options.preferCached) {
       const orderColumn = "ctid";
       const cached = await database.queryOne<{
@@ -206,7 +217,7 @@ async function readRulesOnce(
         && ["shein-women-shoes-ziniao-3", "shein-women-shoes-ziniao-4"].includes(cached.parserVersion);
       const replacedByApi = cached?.platform === "shein-us-marketplace"
         && !cached.parserVersion.startsWith("shein-openapi")
-        && (await options.storeService?.readConnectionRecovery(storeId))?.openApiReady;
+        && openApiReady;
       if (cached && !broken && !replacedByApi) {
         return {
           ruleVersionId: cached.ruleVersionId,
@@ -216,8 +227,36 @@ async function readRulesOnce(
           ...JSON.parse(cached.rulesJson) as PlatformRuleSet,
         };
       }
+      if (openApiReady) {
+        const shared = await database.queryOne<{ rulesJson: string }>(`
+          SELECT rule.rules_json AS "rulesJson"
+          FROM platform_rule_versions rule
+          JOIN target_stores store ON store.store_id = rule.store_id
+          WHERE store.platform = 'shein-us-marketplace'
+            AND rule.category_id = $1
+            AND rule.parser_version LIKE 'shein-openapi%'
+          ORDER BY rule.fetched_at DESC, rule.${orderColumn} DESC
+          LIMIT 1
+        `, [categoryId]);
+        if (shared) {
+          const parsed = JSON.parse(shared.rulesJson) as PlatformRuleSet;
+          const saved = await saveTargetStoreRuleVersion(database, storeId, categoryId, parsed, now);
+          return {
+            ruleVersionId: saved.ruleVersionId,
+            storeId,
+            categoryId,
+            contentHash: saved.contentHash,
+            ...parsed,
+          };
+        }
+      }
     }
-    return await readTargetStoreRules(database, dataDir, adapters, storeId, categoryId, now);
+    return await readTargetStoreRules(database, dataDir, adapters, storeId, categoryId, now, {
+      skipProfileLease: openApiReady,
+      ...(options.storeService ? { storeService: options.storeService } : {}),
+      ...(options.openApiReadyByStore ? { openApiReadyByStore: options.openApiReadyByStore } : {}),
+      ...(!openApiReady ? { waitForLeaseMs: 8_000 } : {}),
+    });
   };
   const cache = options.storeRules;
   if (!cache) return await load();
@@ -243,7 +282,7 @@ export async function preparePlatformDraftFieldSchema(
   categoryId: string | undefined,
   now: Date,
   collectionService?: CollectionServiceConnection,
-  options: { localOnly?: boolean; apiOnly?: boolean } = {},
+  options: { localOnly?: boolean; apiOnly?: boolean; storeService?: StoreOpenApiLookup } = {},
 ) {
   const draft = await getPlatformProduct(database, draftId);
   const selectedCategoryId = categoryId?.trim() || draft.content.categoryId;
@@ -305,7 +344,10 @@ export async function preparePlatformDraftFieldSchema(
       try {
         rules = await readTargetStoreRules(
           database, dataDir, adapters, store.storeId, selectedCategoryId, now,
-          options.apiOnly ? { apiOnly: true } : {},
+          {
+            ...(options.apiOnly ? { apiOnly: true } : {}),
+            ...(options.storeService ? { storeService: options.storeService } : {}),
+          },
         );
         if (rules.parserVersion.startsWith("shein-openapi")) rulesSource = "shein-api";
         break;

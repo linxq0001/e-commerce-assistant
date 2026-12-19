@@ -74,6 +74,7 @@ export async function batchPreflightPlatformDrafts(
   const request = await validateBatchRequest(database, body);
   const storeRules = new Map<string, Promise<StoreRules>>();
   const firstListingWarehouses = new Map<string, Promise<void>>();
+  const openApiReadyByStore = new Map<string, Promise<boolean>>();
   const publishQuotas = await prefetchStorePublishQuotas(request.storeIds, storeService);
   const remainingQuotaByStore = await initRemainingQuotaMap(request.storeIds, publishQuotas);
   const items: BatchCombinationResult[] = [];
@@ -101,6 +102,7 @@ export async function batchPreflightPlatformDrafts(
         firstListingWarehouses,
         publishQuotas,
         remainingQuotaByStore,
+        openApiReadyByStore,
       },
     );
     for (const item of preflight.items) {
@@ -176,6 +178,7 @@ export async function batchPublishPlatformDrafts(
   }
 
   const storeRules = new Map<string, Promise<StoreRules>>();
+  const openApiReadyByStore = new Map<string, Promise<boolean>>();
   const publishQuotas = await prefetchStorePublishQuotas(request.storeIds, storeService);
   const remainingQuotaByStore = await initRemainingQuotaMap(request.storeIds, publishQuotas);
   for (const draft of request.drafts) {
@@ -183,7 +186,7 @@ export async function batchPublishPlatformDrafts(
       if (partial.items.some((item) => item.draftId === draft.draftId && item.storeId === storeId)) continue;
       partial.items.push(await publishCombination({
         database, dataDir, adapters, collectionService, selectionService, storeService, draft, storeId, storeRules,
-        publishQuotas, remainingQuotaByStore,
+        openApiReadyByStore, publishQuotas, remainingQuotaByStore,
         idempotencyKey, now,
       }));
       await persistBatchProgress(database, idempotencyKey, partial, false, now);
@@ -213,6 +216,7 @@ async function publishCombination(input: {
   draft: BatchDraftRef;
   storeId: string;
   storeRules: Map<string, Promise<StoreRules>>;
+  openApiReadyByStore: Map<string, Promise<boolean>>;
   publishQuotas: Map<string, Promise<StorePublishQuotaView | undefined>>;
   remainingQuotaByStore: Map<string, number>;
   idempotencyKey: string;
@@ -237,6 +241,7 @@ async function publishCombination(input: {
       preferCached: true,
       selectionService: input.selectionService,
       storeService: input.storeService,
+      openApiReadyByStore: input.openApiReadyByStore,
       publishQuotas: input.publishQuotas,
       remainingQuotaByStore: input.remainingQuotaByStore,
     },

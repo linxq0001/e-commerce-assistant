@@ -2,7 +2,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { openAsyncServiceDatabase } from "@commerce/service-runtime";
 import { close, listen } from "../../../tests/support/http-service.js";
+import { publishingServiceDefinition } from "../src/definition.js";
 import type { PublishingPlatformAdapter } from "../src/publishing-browser.js";
 import { createPublishingService } from "../src/service.js";
 import type {
@@ -258,6 +260,83 @@ describe("target store rules", () => {
     expect(await overlapping.json()).toMatchObject({ code: "store_profile_busy", retryable: true });
     releaseConnect();
     expect((await first).status).toBe(200);
+  });
+
+  test("bypasses browser profile lease when reading rules for OpenAPI-ready stores", async () => {
+    const adapter: PublishingPlatformAdapter = {
+      platform: "shein-us-marketplace",
+      connect: vi.fn(async () => "connected" as const),
+      readRules: vi.fn(async () => ({
+        parserVersion: "shein-openapi-rules-1",
+        categories: [{ id: "2853", label: "Boots" }],
+        fields: [],
+      })),
+      fillAndVerify: vi.fn(async () => ({ verified: true })),
+      submit: vi.fn(async () => ({ state: "platform_processing" as const })),
+      syncStatus: vi.fn(async () => ({ state: "not_found" as const })),
+    };
+    const dataDir = await mkdtemp(join(tmpdir(), "publishing-store-rules-openapi-"));
+    const service = await createPublishingService({
+      dataDir,
+      token: "publishing-secret",
+      adapters: {
+        "aliexpress-global": { ...adapter, platform: "aliexpress-global" },
+        "shein-us-marketplace": adapter,
+      },
+      storeService: {
+        createStore: vi.fn(async (_body, _key, storeId) => ({ storeId, idempotent: false })),
+        deleteStore: vi.fn(async () => undefined),
+        setConnectionStatus: vi.fn(async () => undefined),
+        startConnectionRecovery: vi.fn(async (storeId) => ({
+          recoveryId: "r-1", storeId, status: "connected" as const, detailCode: null,
+          attempts: 0, lastCheckedAt: null, nextCheckAt: null,
+          createdAt: "2026-09-17T00:00:00.000Z", updatedAt: "2026-09-17T00:00:00.000Z", endedAt: null,
+        })),
+        readConnectionRecovery: vi.fn(async () => ({
+          connectionStatus: "connected",
+          openApiReady: true,
+          recovery: null,
+        })),
+      },
+    });
+    const baseUrl = await listen(service.server);
+    resources.push({
+      close: async () => {
+        await close(service.server);
+        await service.close();
+        await rm(dataDir, { recursive: true, force: true });
+      },
+    });
+
+    const created = await request(baseUrl, "/v1/target-stores", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "openapi-store-lease" },
+      body: JSON.stringify({ name: "女鞋-004", platform: "shein-us-marketplace", platformStoreId: "GS5225090" }),
+    });
+    expect(created.status).toBe(201);
+    const { storeId } = await created.json() as { storeId: string };
+
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir });
+    try {
+      await database.execute(
+        "UPDATE target_stores SET connection_status = 'connected', lease_owner = 'bg-worker', lease_expires_at = $1 WHERE store_id = $2",
+        [new Date(Date.now() + 5 * 60_000).toISOString(), storeId],
+      );
+    } finally {
+      await database.close();
+    }
+
+    const rulesResponse = await request(baseUrl, `/v1/target-stores/${storeId}/rules`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ categoryId: "2853" }),
+    });
+    expect(rulesResponse.status).toBe(201);
+    expect(await rulesResponse.json()).toMatchObject({
+      storeId,
+      categoryId: "2853",
+      parserVersion: "shein-openapi-rules-1",
+    });
   });
 });
 

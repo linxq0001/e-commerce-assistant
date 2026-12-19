@@ -333,7 +333,11 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
     try {
       const draftId = decodeURIComponent(platformDraftFieldSchema[1]!);
       const requestedCategoryId = typeof body.categoryId === "string" ? body.categoryId : undefined;
-      const schemaOptions = { localOnly: body.localOnly === true, apiOnly: body.apiOnly === true };
+      const schemaOptions = {
+        localOnly: body.localOnly === true,
+        apiOnly: body.apiOnly === true,
+        ...(dependencies.storeService ? { storeService: dependencies.storeService } : {}),
+      };
       let aiFill: { filledFieldIds: string[]; candidateCount: number; error?: string } | undefined;
       if (body.fillWithAi === true) {
         aiFill = await fillMissingRequiredFieldsWithAi(

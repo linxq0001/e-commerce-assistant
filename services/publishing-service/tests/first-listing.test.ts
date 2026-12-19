@@ -1035,4 +1035,132 @@ describe("SHEIN 首次上架", () => {
       await database.close();
     }
   });
+
+  it("OpenAPI 店铺首次预检与并发首架扫描/状态同步同时进行时不阻塞且复用类目规则", async () => {
+    let selectedDraftId = "";
+    const selection = createServer((req, response) => {
+      const url = new URL(req.url!, "http://selection.test");
+      const selected = selectedDraftId && url.searchParams.get("publishingDraftId") === selectedDraftId;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({
+        items: selected ? [{
+          selectionId: "selection-concurrent-openapi", decision: "selected",
+          input: { category: "women_shoes", productCode: "SHOE-CONCURRENT" },
+          forwarder: { forwarderId: "forwarder" },
+          publishing: { draftId: selectedDraftId, sourceProductId: "first-listing-product", platform: "shein-us-marketplace" },
+          pricingPlans: [{ planId: "plan", forwarderId: "forwarder", quoteUsd: 26, isCurrent: true }],
+        }] : [],
+        page: { total: selected ? 1 : 0 },
+      }));
+    });
+    resources.push({ close: () => close(selection) });
+    const selectionUrl = await listen(selection);
+    const adapter = recordingAdapter();
+    const readRulesSpy = vi.fn(async () => ({
+      ...rules(),
+      parserVersion: "shein-openapi-rules-1",
+      variantAxes: [
+        { id: "27", label: "颜色", role: "main" as const, options: [{ id: "red", label: "红色" }] },
+        {
+          id: "size",
+          label: "尺寸",
+          role: "other" as const,
+          options: [32, 35, 36, 48].map((size) => ({ id: `cn-${size}`, label: `CN${size}`, groupLabel: "中国码单码" })),
+        },
+      ],
+    }));
+    adapter.readRules = readRulesSpy;
+
+    let releaseScanObserve!: () => void;
+    const scanBlocked = new Promise<void>((resolve) => { releaseScanObserve = resolve; });
+    const observeFirstListing = vi.fn(async () => {
+      await scanBlocked;
+      return observation;
+    });
+    const harness = await startHarness(adapter, {
+      selectionService: { baseUrl: selectionUrl, token: "test" },
+      httpStoreService: {
+        observeFirstListing,
+        applyFirstListing: vi.fn(),
+        createStore: vi.fn(async (_body, _key, storeId) => ({ storeId, idempotent: false })),
+        deleteStore: vi.fn(),
+        setConnectionStatus: vi.fn(),
+        startConnectionRecovery: vi.fn<StoreServiceClient["startConnectionRecovery"]>(async (storeId) => ({
+          recoveryId: "connected", storeId, status: "connected", detailCode: null,
+          attempts: 1, lastCheckedAt: now.toISOString(), nextCheckAt: null,
+          createdAt: now.toISOString(), updatedAt: now.toISOString(), endedAt: now.toISOString(),
+        })),
+        readConnectionRecovery: vi.fn(async () => ({
+          connectionStatus: "connected", openApiReady: true, recovery: null,
+        })),
+        verifyFirstListingWarehouse: vi.fn(async () => true),
+      },
+    });
+    const post = (path: string, body: unknown, key?: string, method = "POST") => request(harness.baseUrl, path, {
+      method, body: JSON.stringify(body), headers: { "content-type": "application/json", ...(key ? { "idempotency-key": key } : {}) },
+    });
+    const shopA = await addPlatformStore(harness.baseUrl, "openapi-shop-a", "shein-us-marketplace");
+    const shopB = await addPlatformStore(harness.baseUrl, "openapi-shop-b", "shein-us-marketplace");
+    expect((await post(`/v1/stores/${shopA}/first-listing`, { enabled: true }, undefined, "PUT")).status).toBe(200);
+    expect((await post(`/v1/stores/${shopB}/first-listing`, { enabled: true }, undefined, "PUT")).status).toBe(200);
+    const folder = join(harness.dataDir, "图库");
+    await mkdir(join(folder, "通用"), { recursive: true });
+    await writeFile(join(folder, "通用", "pad.png"), createPng(1200, 1200));
+    expect((await post("/v1/pad-library", { path: folder })).status).toBe(200);
+
+    const [draft] = await readyPlatformDrafts(harness.baseUrl, "shein-us-marketplace", ["first-listing-product"], "concurrent-test");
+    selectedDraftId = draft!.platformProductId;
+    const rev = await post(`/v1/platform-drafts/${selectedDraftId}/revisions`, {
+      productCode: { value: "SHOE-CONCURRENT", source: "manual" },
+      skus: [32, 35, 36, 48].map((size) => ({ sourceSkuId: `first-listing-${size}`, inventory: 17 })),
+    });
+    const revisionId = (await rev.json() as { revisionId: string }).revisionId;
+
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: harness.dataDir });
+    try {
+      // 模拟 shopA 正处于首架扫描（持有 scan_lease_owner），shopB 残留或正被占用浏览器 lease_owner，
+      // 且此时两家店均未缓存过该类目的规则。
+      await database.execute(
+        `UPDATE target_stores SET lease_owner = 'worker-sync', lease_expires_at = $1 WHERE store_id = $2`,
+        [new Date(Date.now() + 5 * 60_000).toISOString(), shopB],
+      );
+      await database.execute(
+        `INSERT INTO first_listing_stores (store_id, enabled, next_scan_at, scan_lease_owner, scan_lease_expires_at)
+         VALUES ($1, 1, $2, 'bg-worker-scan', $3)
+         ON CONFLICT (store_id) DO UPDATE SET scan_lease_owner = excluded.scan_lease_owner, scan_lease_expires_at = excluded.scan_lease_expires_at`,
+        [shopA, now.toISOString(), new Date(Date.now() + 5 * 60_000).toISOString()],
+      );
+      // 同一店铺的并发首架扫描仍受 scan_lease_owner 互斥保护。
+      await expect(scanFirstListingStore(database, {
+        observeFirstListing,
+        applyFirstListing: vi.fn(),
+      }, shopA, now)).rejects.toMatchObject({ code: "store_profile_busy" });
+    } finally {
+      await database.close();
+    }
+    releaseScanObserve();
+
+    // 首次 preflight（尚无任何规则缓存）：两家店同时预检应全部成功，不会报 store_profile_busy；
+    // 且 shopA 读取到的 shein-openapi 规则会直接复用到 shopB，只需拉取 1 次平台规则。
+    const preflightRes = await post(`/v1/platform-drafts/${selectedDraftId}/preflight`, { storeIds: [shopA, shopB] });
+    expect(preflightRes.status).toBe(200);
+    expect(await preflightRes.json()).toMatchObject({
+      items: [
+        { storeId: shopA, ok: true },
+        { storeId: shopB, ok: true },
+      ],
+    });
+    expect(readRulesSpy).toHaveBeenCalledTimes(1);
+
+    const publishRes = await post(`/v1/platform-drafts/${selectedDraftId}/publish`, {
+      storeIds: [shopA, shopB], revisionId, confirmed: true,
+    }, "concurrent-openapi-publish");
+    expect(publishRes.status).toBe(202);
+    expect(await publishRes.json()).toMatchObject({
+      items: [
+        { storeId: shopA, ok: true, attemptId: expect.any(String) },
+        { storeId: shopB, ok: true, attemptId: expect.any(String) },
+      ],
+    });
+  });
 });

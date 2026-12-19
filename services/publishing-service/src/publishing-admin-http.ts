@@ -202,6 +202,7 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
         decodeURIComponent(rulesMatch[1]!),
         body.categoryId,
         dependencies.now(),
+        dependencies.storeService ? { storeService: dependencies.storeService } : {},
       );
       await recordPublishingOperation(database, "platform_rules_read", "target_store", rulesMatch[1]!, {
         categoryId: result.categoryId, ruleVersionId: result.ruleVersionId,
@@ -221,7 +222,10 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
         dependencies.adapters,
         platform,
         dependencies.now(),
-        typeof body.storeId === "string" ? { storeId: body.storeId } : {},
+        {
+          ...(typeof body.storeId === "string" ? { storeId: body.storeId } : {}),
+          ...(dependencies.storeService ? { storeService: dependencies.storeService } : {}),
+        },
       );
       await recordPublishingOperation(database, "platform_category_catalog_synced", "platform", platform, {
         categoryCount: catalog.categories.length,
@@ -266,7 +270,10 @@ export const handlePublishingAdmin: PublishingHttpHandler = async ({
       try {
         catalog = await syncPlatformCategoryCatalog(
           database, dependencies.dataDir, dependencies.adapters, store.platform, dependencies.now(),
-          { storeId: store.storeId },
+          {
+            storeId: store.storeId,
+            ...(dependencies.storeService ? { storeService: dependencies.storeService } : {}),
+          },
         );
       } catch (error) {
         if (!local.categories.length || !(error instanceof PublishingRequestError)) throw error;
