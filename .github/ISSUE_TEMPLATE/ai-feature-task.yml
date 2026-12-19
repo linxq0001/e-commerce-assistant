@@ -1,0 +1,51 @@
+name: AI 开发任务 (Antigravity Ready)
+description: 专为 Antigravity IDE 自动化读取与提 PR 设计的结构化任务模板
+title: "[Task]: "
+labels: ["ai-ready", "enhancement"]
+body:
+  - type: textarea
+    id: context
+    attributes:
+      label: 1. 背景与目标 (Context & Goal)
+      description: 简述要解决的问题或新增功能的业务目标
+      placeholder: 例如：选品工作台需要支持将当前筛选结果导出为 CSV 报表，方便运营离线复盘。
+    validations:
+      required: true
+
+  - type: textarea
+    id: files
+    attributes:
+      label: 2. 涉及文件与目录 (Target Files)
+      description: 明确指出需要修改或新建的文件路径（npm workspaces monorepo），减少 AI 检索范围
+      placeholder: |
+        - apps/web/src/components/...
+        - services/selection-service/src/...
+        - services/selection-service/tests/...
+    validations:
+      required: true
+
+  - type: textarea
+    id: spec
+    attributes:
+      label: 3. 技术实现方案 (Technical Specification)
+      description: 具体的逻辑步骤、接口参数、数据库变更或架构约定
+      placeholder: |
+        1. 在 services/selection-service/src/... 中新增导出逻辑与路由
+        2. 在 apps/web/src/... 中增加导出按钮并调用后端接口
+        3. 若涉及表结构变更，需遵循 PostgreSQL 18 约束并补充对应 migrate 脚本
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 4. 验收标准与测试要求 (Acceptance Criteria)
+      description: 提 PR 前必须满足的条件和需要补充的测试用例
+      placeholder: |
+        - [ ] 在对应部署单元 tests/（镜像 src/）补充单元测试且全部通过
+        - [ ] 根目录执行 npm run lint 无报错
+        - [ ] 根目录执行 npm run typecheck 无类型报错
+        - [ ] 根目录执行 npm test 全部通过（直连 PostgreSQL 18）
+        - [ ] 若涉及表结构变更，已运行对应 npm run migrate:<service>
+    validations:
+      required: true
