@@ -1,5 +1,5 @@
 export type RadarPlatform = "shein" | "amazon" | "temu" | "tiktok_shop" | "noon";
-export type RadarCategoryCode = "women_shoes" | "women_apparel";
+export type RadarCategoryCode = string;
 
 export interface DimensionWeights {
   demand: number;
@@ -33,6 +33,30 @@ export interface SeasonPeakWindow {
   keywords: readonly string[];
 }
 
+export interface CategoryScopeConfig {
+  platformCategoryUrl?: string;
+  platformPromoSlug?: string;
+  platformCategoryIds?: readonly string[];
+  searchAnchorTerm?: string;
+  includeTerms?: readonly string[];
+  excludeTerms?: readonly string[];
+}
+
+export interface RadarAutomationConfig {
+  autoRefreshEnabled?: boolean;
+  refreshMode?: "local_csv" | "live_store" | "external_google_trends";
+  refreshStoreId?: string;
+  refreshIntervalHours?: number;
+  lastAutoRefreshAt?: string | null;
+  autoDispatchEnabled?: boolean;
+  autoDispatchMinScore?: number;
+  autoDispatchCooldownDays?: number;
+  autoDispatchMaxNichesPerCycle?: number;
+  watchlistAutoCheckEnabled?: boolean;
+  watchlistCheckIntervalHours?: number;
+  lastWatchlistCheckAt?: string | null;
+}
+
 export interface CategoryStrategyPack {
   id: string;
   displayName: string;
@@ -50,6 +74,8 @@ export interface CategoryStrategyPack {
   seasonLeadDays: number;
   seasonalCalendar: readonly SeasonPeakWindow[];
   defaultIpBlocklist: readonly string[];
+  categoryScope?: CategoryScopeConfig;
+  automation?: RadarAutomationConfig;
   complianceSchema?: {
     requireHsCode?: boolean;
     requiredCerts?: readonly string[];
@@ -135,6 +161,136 @@ export const SHEIN_US_WOMEN_SHOES_PACK: CategoryStrategyPack = {
     "vans",
     "skechers",
   ],
+  categoryScope: {
+    platformCategoryUrl: "https://us.shein.com/Shoes-c-1745.html",
+    platformPromoSlug: "women-shoes-sale",
+    platformCategoryIds: ["1745"],
+    searchAnchorTerm: "women shoes",
+    includeTerms: [
+      "shoe",
+      "shoes",
+      "heel",
+      "heels",
+      "boot",
+      "boots",
+      "bootie",
+      "booties",
+      "sandal",
+      "sandals",
+      "flat",
+      "flats",
+      "ballet",
+      "ballerina",
+      "loafer",
+      "loafers",
+      "mary jane",
+      "pump",
+      "pumps",
+      "stiletto",
+      "wedge",
+      "wedges",
+      "mule",
+      "mules",
+      "clog",
+      "clogs",
+      "slipper",
+      "slippers",
+      "slide",
+      "slides",
+      "flip flop",
+      "flip-flop",
+      "sneaker",
+      "sneakers",
+      "trainer",
+      "trainers",
+      "espadrille",
+      "slingback",
+      "oxford",
+      "moccasin",
+      "footwear",
+      "鞋",
+      "靴",
+      "凉鞋",
+      "拖鞋",
+      "单鞋",
+      "高跟",
+    ],
+    excludeTerms: [
+      "insole",
+      "insoles",
+      "shoelace",
+      "shoelaces",
+      "shoe lace",
+      "shoe charm",
+      "shoe charms",
+      "shoe clip",
+      "shoe horn",
+      "shoe rack",
+      "shoe bag",
+      "shoe box",
+      "shoe tree",
+      "heel pad",
+      "heel grip",
+      "foot pad",
+      "socks",
+      "sock",
+      "stockings",
+      "tights",
+      "dress",
+      "dresses",
+      "blouse",
+      "shirt",
+      "t-shirt",
+      "tee",
+      "pants",
+      "jeans",
+      "trousers",
+      "skirt",
+      "skirts",
+      "shorts",
+      "jacket",
+      "coat",
+      "hoodie",
+      "sweater",
+      "cardigan",
+      "jumpsuit",
+      "romper",
+      "bikini",
+      "swimsuit",
+      "lingerie",
+      "bra",
+      "pajama",
+      "handbag",
+      "tote bag",
+      "crossbody bag",
+      "backpack",
+      "wallet",
+      "necklace",
+      "earring",
+      "earrings",
+      "bracelet",
+      "sunglasses",
+      "hat",
+      "cap",
+      "wig",
+      "phone case",
+      "men's",
+      "mens",
+      "boys",
+      "toddler",
+      "kids",
+      "baby",
+      "鞋垫",
+      "鞋带",
+      "鞋花",
+      "鞋扣",
+      "鞋盒",
+      "鞋架",
+      "袜子",
+      "男鞋",
+      "童鞋",
+    ],
+  },
 };
 
 export const SHEIN_US_WOMEN_APPAREL_PACK: CategoryStrategyPack = {
@@ -212,6 +368,78 @@ export const SHEIN_US_WOMEN_APPAREL_PACK: CategoryStrategyPack = {
     "sanrio",
     "barbie",
   ],
+  categoryScope: {
+    platformCategoryUrl: "https://us.shein.com/Women-Clothing-c-2030.html",
+    platformPromoSlug: "women-clothing-sale",
+    platformCategoryIds: ["2030"],
+    searchAnchorTerm: "women clothing",
+    includeTerms: [
+      "dress",
+      "dresses",
+      "top",
+      "tops",
+      "blouse",
+      "shirt",
+      "tee",
+      "t-shirt",
+      "sweater",
+      "cardigan",
+      "hoodie",
+      "sweatshirt",
+      "jacket",
+      "coat",
+      "blazer",
+      "trench",
+      "pants",
+      "jeans",
+      "trousers",
+      "leggings",
+      "skirt",
+      "skirts",
+      "shorts",
+      "jumpsuit",
+      "romper",
+      "bodysuit",
+      "bikini",
+      "swimsuit",
+      "vest",
+      "tank",
+      "camisole",
+      "set",
+      "outfit",
+      "连衣裙",
+      "上衣",
+      "外套",
+      "裤",
+      "半身裙",
+      "卫衣",
+      "毛衣",
+    ],
+    excludeTerms: [
+      "men's",
+      "mens",
+      "boys",
+      "toddler",
+      "kids",
+      "baby",
+      "phone case",
+      "earrings",
+      "necklace",
+      "bracelet",
+      "sunglasses",
+      "shoes",
+      "boots",
+      "sandals",
+      "heels",
+      "sneakers",
+      "slippers",
+      "handbag",
+      "backpack",
+      "wig",
+      "男装",
+      "童装",
+    ],
+  },
 };
 
 export const BUILTIN_STRATEGY_PACKS: readonly CategoryStrategyPack[] = [
@@ -221,6 +449,65 @@ export const BUILTIN_STRATEGY_PACKS: readonly CategoryStrategyPack[] = [
 
 export function getBuiltinStrategyPack(id: string): CategoryStrategyPack | undefined {
   return BUILTIN_STRATEGY_PACKS.find((pack) => pack.id === id);
+}
+
+export function buildCustomStrategyPack(input: {
+  id: string;
+  displayName: string;
+  categoryCode: string;
+  platform?: RadarPlatform;
+  market?: string;
+  minNetMarginPct?: number;
+  returnBufferRate?: number;
+  categoryScope?: CategoryScopeConfig;
+  automation?: RadarAutomationConfig;
+}): CategoryStrategyPack {
+  const minNetMarginPct = typeof input.minNetMarginPct === "number" && Number.isFinite(input.minNetMarginPct)
+    ? Math.max(5, Math.min(80, input.minNetMarginPct))
+    : 22;
+  const returnBufferRate = typeof input.returnBufferRate === "number" && Number.isFinite(input.returnBufferRate)
+    ? Math.max(0, Math.min(0.6, input.returnBufferRate))
+    : 0.12;
+  return {
+    id: input.id,
+    displayName: input.displayName,
+    platform: input.platform ?? "shein",
+    market: input.market ?? "US",
+    categoryCode: input.categoryCode,
+    visualDnaAxes: ["silhouette", "material", "colorFamily", "decorElements", "seasonality"],
+    requiredUsSizes: [],
+    dimensionWeights: {
+      demand: 0.2,
+      momentum: 0.2,
+      competition: 0.2,
+      economics: 0.2,
+      supply: 0.1,
+      fitRisk: 0.1,
+    },
+    verdictThresholds: {
+      goMinOpportunityScore: 72,
+      watchMinOpportunityScore: 48,
+      minCompletenessForGo: 0.7,
+    },
+    hardGates: {
+      minNetMarginPct,
+      maxVolumetricRatio: 2.2,
+      maxCompetitorSaturation: 45,
+      maxBrandConcentrationCr5: 65,
+      minCompetitorRating: 4.1,
+      minRatingSampleSize: 20,
+      maxSupplierMoq: 20,
+      minUsSizeCoverageRatio: 0,
+    },
+    returnBufferRate,
+    platformCommissionRate: 0.1,
+    defaultMarketingDiscountRate: 0.15,
+    seasonLeadDays: 30,
+    seasonalCalendar: [],
+    defaultIpBlocklist: ["nike", "adidas", "disney", "chanel", "dior", "gucci", "prada", "louis vuitton"],
+    ...(input.categoryScope ? { categoryScope: input.categoryScope } : {}),
+    ...(input.automation ? { automation: input.automation } : {}),
+  };
 }
 
 export function normalizeDimensionWeights(weights: DimensionWeights): DimensionWeights {

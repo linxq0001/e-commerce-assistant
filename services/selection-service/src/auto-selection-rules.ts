@@ -5,6 +5,8 @@ import type {
   SheinSearchCompetitorItem,
 } from "./collection-service-client.js";
 import type { ProductSelectionCategory, ProductSelectionEvaluation } from "./product-selection.js";
+import { matchRiskRules, type RiskRuleRecord } from "./radar/risk-rules.js";
+import type { CategoryScopeConfig } from "./radar/strategy-packs.js";
 
 export type { SheinDiscoveryChannel };
 
@@ -16,6 +18,14 @@ export type WomenShoeType =
   | "boot"
   | "other";
 
+export interface NicheMetaSummary {
+  nicheId: string;
+  displayName: string;
+  lifecycleStage?: string;
+  nicheOpportunityScore?: number;
+  blueOceanGapScore?: number;
+}
+
 export interface AutoSelectionConfig {
   category: ProductSelectionCategory;
   keywords: Array<{
@@ -24,6 +34,8 @@ export interface AutoSelectionConfig {
     translation?: string;
     channel?: SheinDiscoveryChannel;
     page?: number;
+    nicheId?: string;
+    nicheMeta?: NicheMetaSummary;
   }>;
   channels?: Array<"new_arrivals" | "promotions" | "bestsellers">;
   includeMarketRanking?: boolean;
@@ -31,7 +43,11 @@ export interface AutoSelectionConfig {
   enableVlmReview?: boolean;
   enableSeasonGate?: boolean;
   sort: "newest" | "recommend";
+  minReviewCount?: number;
   maxReviewCount: number;
+  minSalesCount?: number;
+  maxSalesCount?: number;
+  maxListingAgeDays?: number;
   minPriceUsd: number;
   maxPriceUsd: number;
   maxCompetitors: number;
@@ -92,7 +108,11 @@ export const defaultBrandBlocklist = [
 export const defaultAutoSelectionConfig: Omit<AutoSelectionConfig, "keywords"> = {
   category: "women_shoes",
   sort: "newest",
+  minReviewCount: 5,
   maxReviewCount: 50,
+  minSalesCount: 50,
+  maxSalesCount: 1000,
+  maxListingAgeDays: 90,
   minPriceUsd: 10,
   maxPriceUsd: 45,
   maxCompetitors: 30,
@@ -275,19 +295,87 @@ export function analyzeMarketRankingSignals(
   };
 }
 
+function matchesCategoryTerm(text: string, term: string): boolean {
+  const clean = term.trim().toLowerCase();
+  if (!clean) return false;
+  const normalized = text.toLowerCase();
+  if (/[\u4e00-\u9fff]/.test(clean)) {
+    return normalized.includes(clean);
+  }
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const regex = new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, "i");
+  return regex.test(normalized);
+}
+
+/**
+ * 全品类通用搜索锚点补齐：完全由策略包 categoryScope 驱动，不在代码中写死具体类目。
+ * 若搜索词本身像 SKC/商品编号，或已命中 includeTerms / 锚点词，则保持原词不变。
+ */
+export function applyCategorySearchAnchor(
+  keyword: string,
+  scope?: CategoryScopeConfig | null,
+): string {
+  const trimmed = keyword.trim();
+  if (!trimmed) return trimmed;
+  const anchor = scope?.searchAnchorTerm?.trim();
+  if (!anchor) return trimmed;
+  if (/^(?:s[a-z]\d{8,}|\d{6,})$/i.test(trimmed)) return trimmed;
+  if (matchesCategoryTerm(trimmed, anchor)) return trimmed;
+  if (scope?.includeTerms?.some((term) => matchesCategoryTerm(trimmed, term))) {
+    return trimmed;
+  }
+  return `${trimmed} ${anchor}`;
+}
+
+/**
+ * 全品类通用类目边界校验：完全由策略包 categoryScope 配置驱动。
+ * 优先级：1. excludeTerms 排除词 -> 2. 平台原生 platformCategoryIds 命中 -> 3. includeTerms 白名单词。
+ */
+export function checkCompetitorCategoryScope(
+  competitor: Pick<SheinSearchCompetitorItem, "title" | "platformCategoryId" | "platformCategoryName">,
+  scope?: CategoryScopeConfig | null,
+): { passed: true } | { passed: false; reason: string } {
+  if (!scope) return { passed: true };
+  const haystack = [competitor.title, competitor.platformCategoryName ?? ""].filter(Boolean).join(" ");
+  if (scope.excludeTerms && scope.excludeTerms.length > 0) {
+    for (const term of scope.excludeTerms) {
+      if (matchesCategoryTerm(haystack, term)) {
+        return { passed: false, reason: `wrong_category:excluded:${term}` };
+      }
+    }
+  }
+  if (
+    scope.platformCategoryIds &&
+    scope.platformCategoryIds.length > 0 &&
+    competitor.platformCategoryId &&
+    scope.platformCategoryIds.includes(competitor.platformCategoryId.trim())
+  ) {
+    return { passed: true };
+  }
+  if (scope.includeTerms && scope.includeTerms.length > 0) {
+    const matched = scope.includeTerms.some((term) => matchesCategoryTerm(haystack, term));
+    if (!matched) {
+      return { passed: false, reason: "wrong_category:unmatched" };
+    }
+  }
+  return { passed: true };
+}
+
 export interface CompetitorFilterContext {
   config: AutoSelectionConfig;
   existingCompetitorUrls: Set<string>;
   existingCompetitorIds: Set<string>;
   existingRelationIds?: Set<string>;
   recentImageDhashes: string[];
+  riskRules?: readonly RiskRuleRecord[];
+  categoryScope?: CategoryScopeConfig | null;
 }
 
 export function filterCompetitorCandidate(
   competitor: SheinSearchCompetitorItem,
   sourceKeyword: string,
   context: CompetitorFilterContext,
-  options?: { channel?: SheinDiscoveryChannel },
+  options?: { channel?: SheinDiscoveryChannel; now?: Date },
 ): { passed: true } | { passed: false; reason: string } {
   const { config } = context;
   const channel = options?.channel ?? competitor.channel ?? "keyword";
@@ -304,6 +392,10 @@ export function filterCompetitorCandidate(
       reason: `price_out_of_range:${competitor.priceUsd}`,
     };
   }
+  const categoryCheck = checkCompetitorCategoryScope(competitor, context.categoryScope);
+  if (!categoryCheck.passed) {
+    return categoryCheck;
+  }
   const matchedBrand =
     matchesBlockedBrand(competitor.title, config.brandBlocklist) ??
     matchesBlockedBrand(sourceKeyword, config.brandBlocklist);
@@ -312,6 +404,17 @@ export function filterCompetitorCandidate(
       passed: false,
       reason: `blocked_brand:${matchedBrand}`,
     };
+  }
+  if (context.riskRules && context.riskRules.length > 0) {
+    const titleMatches = matchRiskRules(competitor.title, context.riskRules);
+    const keywordMatches = matchRiskRules(sourceKeyword, context.riskRules);
+    const blockingRule = [...titleMatches, ...keywordMatches].find((m) => m.severity === "block");
+    if (blockingRule) {
+      return {
+        passed: false,
+        reason: `risk_rule:${blockingRule.ruleType}:${blockingRule.pattern}`,
+      };
+    }
   }
   const normalizedUrl = normalizeSourceUrl(competitor.canonicalUrl, "detail")?.canonicalUrl;
   if (
@@ -338,6 +441,52 @@ export function filterCompetitorCandidate(
         passed: false,
         reason: "duplicate_or_cooldown_image_dhash",
       };
+    }
+  }
+  const hasSales = typeof competitor.salesCount === "number" && Number.isFinite(competitor.salesCount);
+  if (hasSales) {
+    const salesCount = competitor.salesCount!;
+    const hasPlusSuffix = typeof competitor.salesText === "string" && /\+/.test(competitor.salesText);
+    if (typeof config.minSalesCount === "number" && config.minSalesCount > 0) {
+      if (salesCount < config.minSalesCount || (salesCount === config.minSalesCount && !hasPlusSuffix)) {
+        return {
+          passed: false,
+          reason: `sales_out_of_range:${salesCount}<=${config.minSalesCount}`,
+        };
+      }
+    }
+    if (typeof config.maxSalesCount === "number" && config.maxSalesCount > 0) {
+      if (salesCount >= config.maxSalesCount) {
+        return {
+          passed: false,
+          reason: `sales_out_of_range:${salesCount}>=${config.maxSalesCount}`,
+        };
+      }
+    }
+  } else {
+    const isMarketRankingSource = sourceKeyword === "channel:market_ranking" || sourceKeyword === "trending-products";
+    if (
+      !isMarketRankingSource &&
+      typeof config.minReviewCount === "number" &&
+      config.minReviewCount > 0 &&
+      competitor.reviewCount < config.minReviewCount
+    ) {
+      return {
+        passed: false,
+        reason: `no_traction_zero_sales_and_low_reviews:${competitor.reviewCount}<${config.minReviewCount}`,
+      };
+    }
+  }
+  if (competitor.listedAt && typeof config.maxListingAgeDays === "number" && config.maxListingAgeDays > 0) {
+    const listedMs = Date.parse(competitor.listedAt);
+    if (Number.isFinite(listedMs)) {
+      const ageDays = ((options?.now ?? new Date()).getTime() - listedMs) / (24 * 60 * 60 * 1000);
+      if (ageDays > config.maxListingAgeDays) {
+        return {
+          passed: false,
+          reason: `listing_too_old:${Math.floor(ageDays)}d>${config.maxListingAgeDays}d`,
+        };
+      }
     }
   }
   return { passed: true };
@@ -367,19 +516,22 @@ export function resolveSupplierEffectiveCostInputs(
   };
 }
 
-export function selectBestSupplierIndex(
+export function rankSupplierMatches(
   matches: readonly AlibabaSupplierMatch[],
   maxMoq: number,
   minCoreSizesCovered: number,
-): number {
-  if (matches.length === 0) return -1;
+  blockedSupplierIds?: ReadonlySet<string>,
+): number[] {
+  if (matches.length === 0) return [];
   const scored = matches.map((match, index) => {
+    const blocked = blockedSupplierIds?.has(match.productId) ?? false;
     const moqOk = match.moq === null || match.moq <= maxMoq;
     const sizeOk = match.coreSizeCoverage.covered >= minCoreSizesCovered;
     const shipping = match.shippingCostCny ?? DEFAULT_ESTIMATED_DOMESTIC_SHIPPING_CNY;
     const baseCost = match.supplierPriceCny + shipping;
     return {
       index,
+      blocked,
       moqOk,
       sizeOk,
       hasExactWeight: match.weightKg !== null && match.weightKg > 0,
@@ -387,12 +539,23 @@ export function selectBestSupplierIndex(
     };
   });
   scored.sort((a, b) => {
+    if (a.blocked !== b.blocked) return a.blocked ? 1 : -1;
     if (a.moqOk !== b.moqOk) return a.moqOk ? -1 : 1;
     if (a.sizeOk !== b.sizeOk) return a.sizeOk ? -1 : 1;
     if (a.hasExactWeight !== b.hasExactWeight) return a.hasExactWeight ? -1 : 1;
     return a.baseCost - b.baseCost;
   });
-  return scored[0]!.index;
+  return scored.map((item) => item.index);
+}
+
+export function selectBestSupplierIndex(
+  matches: readonly AlibabaSupplierMatch[],
+  maxMoq: number,
+  minCoreSizesCovered: number,
+  blockedSupplierIds?: ReadonlySet<string>,
+): number {
+  const ranked = rankSupplierMatches(matches, maxMoq, minCoreSizesCovered, blockedSupplierIds);
+  return ranked.length > 0 ? ranked[0]! : -1;
 }
 
 export function computeCandidateRankScore(input: {
@@ -423,7 +586,8 @@ export type HardGateCode =
   | "GATE_SIZE_GAP"
   | "GATE_OFF_SEASON"
   | "GATE_IP_RISK"
-  | "GATE_VISUAL_QUALITY";
+  | "GATE_VISUAL_QUALITY"
+  | "GATE_VISUAL_MISMATCH";
 
 export type TrafficLightDecision = "green" | "yellow" | "red";
 
@@ -435,6 +599,8 @@ export interface VlmComparisonResult {
     | "skipped_hard_gate"
     | "error";
   model?: string;
+  matchLevel?: "exact" | "close_variant" | "mismatch";
+  matchNote?: string;
   ipRisk?: "none" | "medium" | "high";
   ipRiskNote?: string;
   visualQuality?: "good" | "acceptable" | "poor";
@@ -448,6 +614,17 @@ export interface ShoeTypePriceBand {
   p25: number;
   p50: number;
   sampleSize: number;
+}
+
+export interface CandidateProfitSandbox {
+  bestForwarderId: string;
+  bestForwarderName: string;
+  returnBufferRate: number;
+  returnAdjustedNetProfitUsd: number;
+  returnAdjustedNetMarginPct: number;
+  profitableCells3x3: number;
+  totalCells3x3: number;
+  forwarderCount: number;
 }
 
 export interface CandidateScoreBreakdown {
@@ -465,6 +642,7 @@ export interface CandidateScoreBreakdown {
   };
   deductions: string[];
   vlm: VlmComparisonResult;
+  profitSandbox?: CandidateProfitSandbox | null;
 }
 
 export function extractLargeShoeSizes(availableSizes: readonly string[]): string[] {
@@ -551,6 +729,7 @@ export function computeWeightedSelectionScore(input: {
   rankSignal?: string | null;
   shoeTypePriceBand?: ShoeTypePriceBand | null;
   vlm: VlmComparisonResult;
+  profitSandbox?: CandidateProfitSandbox | null;
   enableSeasonGate?: boolean;
   now?: Date;
 }): CandidateScoreBreakdown {
@@ -569,6 +748,10 @@ export function computeWeightedSelectionScore(input: {
   const deductions: string[] = [...localGate.reasons];
 
   if (input.vlm.status === "completed") {
+    if (input.vlm.matchLevel === "mismatch") {
+      gateFailures.push("GATE_VISUAL_MISMATCH");
+      deductions.push(input.vlm.matchNote || "VLM 判定 1688 货源与对标款视觉差异过大（非同款）");
+    }
     if (input.vlm.ipRisk === "high") {
       gateFailures.push("GATE_IP_RISK");
       deductions.push(input.vlm.ipRiskNote || "VLM 识别高侵权/仿款风险");
@@ -662,6 +845,8 @@ export function computeWeightedSelectionScore(input: {
       : input.vlm.diffDirection === "downgrade"
         ? 6
         : 17;
+    if (input.vlm.matchLevel === "exact") vlmScore += 2;
+    else if (input.vlm.matchLevel === "mismatch") vlmScore -= 12;
     if (input.vlm.visualQuality === "good") vlmScore += 1;
     else if (input.vlm.visualQuality === "poor") vlmScore -= 10;
     if (input.vlm.ipRisk === "medium") vlmScore -= 6;
@@ -693,5 +878,6 @@ export function computeWeightedSelectionScore(input: {
     },
     deductions: [...new Set(deductions)],
     vlm: input.vlm,
+    ...(input.profitSandbox !== undefined ? { profitSandbox: input.profitSandbox } : {}),
   };
 }

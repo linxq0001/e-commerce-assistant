@@ -16,6 +16,7 @@ import { segmentedGroupClass, segmentedOptionClass } from "@/components/ui/segme
 import { SlideOverDrawer } from "@/components/ui/slide-over-drawer";
 import { draftIssueLabel, publicationFailureDetail } from "@/components/publishing-ui-labels";
 import { usePublicationBlocks } from "./publication-blocks";
+import { useStorePublishQuotas } from "./store-publish-quotas";
 import { StoreProgressSummary } from "./store-progress-summary";
 import { PublicationProgress, usePublicationProgress } from "./publication-progress";
 import { PlatformDraftBatchDialog } from "./platform-draft-batch-dialog";
@@ -1018,6 +1019,13 @@ export function PlatformProductPublishDialog({
   const [error, setError] = useState("");
   const progress = usePublicationProgress(stage === "done");
   const blocks = usePublicationBlocks([platformDraftId]);
+  const connectedStoreIds = useMemo(
+    () => stores
+      .filter((store) => !store.connectionStatus || store.connectionStatus === "connected")
+      .map((store) => store.storeId),
+    [stores],
+  );
+  const quotas = useStorePublishQuotas(stage === "select" ? connectedStoreIds : []);
   const succeeded = results.filter((item) => item.ok).length;
   const selectableStoreIds = stores
     .filter((store) => {
@@ -1171,6 +1179,7 @@ export function PlatformProductPublishDialog({
               const result = results.find((item) => item.storeId === store.storeId);
               if (stage === "done" && !result) return null;
               const task = result?.attemptId ? progress.find((entry) => entry.attemptId === result.attemptId) : undefined;
+              const quota = stage === "select" && !storeDisconnected ? quotas.label(store.storeId) : null;
               const Row = stage === "done" ? "div" : "label";
               return (
                 <Row
@@ -1189,7 +1198,20 @@ export function PlatformProductPublishDialog({
                     className={`${checkboxControlClass} mt-0.5`}
                   /> : null}
                   <span className={stage === "select" ? "flex min-w-0 flex-1 items-center justify-between gap-2" : "min-w-0 flex-1"}>
-                    <span className="block text-sm font-medium">{store.name}</span>
+                    <span className="min-w-0">
+                      <span className="block text-sm font-medium">{store.name}</span>
+                      {quota ? (
+                        <span className={`mt-0.5 block text-xs tabular-nums ${
+                          quota.tone === "danger"
+                            ? "font-medium text-[var(--status-danger-text)]"
+                            : quota.tone === "normal"
+                              ? "text-[var(--text-secondary)]"
+                              : "text-[var(--text-muted)]"
+                        }`}>
+                          {quota.text}
+                        </span>
+                      ) : null}
+                    </span>
                     {task ? (
                       <Link href={`/publishing?attemptId=${encodeURIComponent(task.attemptId)}`} className="block">
                         <PublicationProgress task={task} detail />

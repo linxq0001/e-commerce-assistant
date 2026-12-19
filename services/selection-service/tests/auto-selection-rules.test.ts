@@ -1,6 +1,8 @@
 import { describe, expect, test } from "vitest";
 import {
   analyzeMarketRankingSignals,
+  applyCategorySearchAnchor,
+  checkCompetitorCategoryScope,
   computeWeightedSelectionScore,
   defaultAutoSelectionConfig,
   estimateWomenShoeWeight,
@@ -8,6 +10,7 @@ import {
   extractLargeShoeSizes,
   filterCompetitorCandidate,
   isOffSeasonShoe,
+  rankSupplierMatches,
   resolveRejectionCooldownDays,
   resolveSupplierEffectiveCostInputs,
   selectBestSupplierIndex,
@@ -163,6 +166,99 @@ describe("auto selection rules", () => {
     expect(filterCompetitorCandidate(highReviewItem, "channel:promotions", context, { channel: "promotions" }))
       .toEqual({ passed: true });
     expect(filterCompetitorCandidate(highReviewItem, "channel:bestsellers", context, { channel: "bestsellers" }))
+      .toEqual({ passed: true });
+  });
+
+  test("applies loose SHEIN sales range (>100 and <1000) while passing items without sales", () => {
+    const context = {
+      config: { ...baseConfig, minSalesCount: 100, maxSalesCount: 1000 },
+      existingCompetitorUrls: new Set<string>(),
+      existingCompetitorIds: new Set<string>(),
+      recentImageDhashes: [],
+    };
+    const makeItem = (salesCount?: number | null, salesText?: string | null) => ({
+      productId: "310",
+      canonicalUrl: "https://us.shein.com/Loafer-p-310.html",
+      title: "Women Loafers",
+      priceUsd: 24,
+      reviewCount: 10,
+      ...(salesCount !== undefined ? { salesCount } : {}),
+      ...(salesText !== undefined ? { salesText } : {}),
+      mainImageUrl: "https://img.example.com/310.jpg",
+      isNewArrival: true,
+    });
+
+    // 缺失销量时宽松放行
+    expect(filterCompetitorCandidate(makeItem(undefined), "channel:new_arrivals", context)).toEqual({ passed: true });
+    expect(filterCompetitorCandidate(makeItem(null), "channel:new_arrivals", context)).toEqual({ passed: true });
+
+    // <= 100 拦截（"100+ sold" 表示 >100，放行）
+    expect(filterCompetitorCandidate(makeItem(80, "80 sold"), "channel:new_arrivals", context))
+      .toMatchObject({ passed: false, reason: "sales_out_of_range:80<=100" });
+    expect(filterCompetitorCandidate(makeItem(100, "100 sold"), "channel:new_arrivals", context))
+      .toMatchObject({ passed: false, reason: "sales_out_of_range:100<=100" });
+    expect(filterCompetitorCandidate(makeItem(100, "100+ sold"), "channel:new_arrivals", context))
+      .toEqual({ passed: true });
+
+    // 100 < sales < 1000 放行
+    expect(filterCompetitorCandidate(makeItem(250, "250+ sold"), "channel:new_arrivals", context))
+      .toEqual({ passed: true });
+
+    // >= 1000 拦截
+    expect(filterCompetitorCandidate(makeItem(1000, "1k+ sold"), "channel:new_arrivals", context))
+      .toMatchObject({ passed: false, reason: "sales_out_of_range:1000>=1000" });
+  });
+
+  test("enforces minSalesCount=50, fallback minReviewCount=5 when sales missing, and maxListingAgeDays=90", () => {
+    const now = new Date("2026-12-18T00:00:00.000Z");
+    const context = {
+      config: baseConfig,
+      existingCompetitorUrls: new Set<string>(),
+      existingCompetitorIds: new Set<string>(),
+      recentImageDhashes: [],
+    };
+    const makeItem = (overrides: {
+      salesCount?: number | null;
+      salesText?: string | null;
+      reviewCount?: number;
+      listedAt?: string | null;
+    } = {}) => ({
+      productId: "311",
+      canonicalUrl: "https://us.shein.com/Loafer-p-311.html",
+      title: "Women Loafers",
+      priceUsd: 24,
+      reviewCount: overrides.reviewCount ?? 10,
+      ...(overrides.salesCount !== undefined ? { salesCount: overrides.salesCount } : {}),
+      ...(overrides.salesText !== undefined ? { salesText: overrides.salesText } : {}),
+      ...(overrides.listedAt !== undefined ? { listedAt: overrides.listedAt } : {}),
+      mainImageUrl: "https://img.example.com/311.jpg",
+      isNewArrival: true,
+    });
+
+    // 默认销量下限 > 50（50+ sold 放行，50 无 + 拦截，40 拦截）
+    expect(filterCompetitorCandidate(makeItem({ salesCount: 40, salesText: "40 sold", reviewCount: 0 }), "channel:new_arrivals", context, { now }))
+      .toMatchObject({ passed: false, reason: "sales_out_of_range:40<=50" });
+    expect(filterCompetitorCandidate(makeItem({ salesCount: 50, salesText: "50 sold", reviewCount: 0 }), "channel:new_arrivals", context, { now }))
+      .toMatchObject({ passed: false, reason: "sales_out_of_range:50<=50" });
+    expect(filterCompetitorCandidate(makeItem({ salesCount: 50, salesText: "50+ sold", reviewCount: 0 }), "channel:new_arrivals", context, { now }))
+      .toEqual({ passed: true });
+    expect(filterCompetitorCandidate(makeItem({ salesCount: 80, salesText: "80 sold", reviewCount: 0 }), "channel:new_arrivals", context, { now }))
+      .toEqual({ passed: true });
+
+    // 无销量时，评价 < 5 拦截（拒绝 0 评 0 销款）；评价 >= 5 放行；商家后台热销榜豁免
+    expect(filterCompetitorCandidate(makeItem({ reviewCount: 0 }), "channel:new_arrivals", context, { now }))
+      .toMatchObject({ passed: false, reason: "no_traction_zero_sales_and_low_reviews:0<5" });
+    expect(filterCompetitorCandidate(makeItem({ reviewCount: 4 }), "channel:new_arrivals", context, { now }))
+      .toMatchObject({ passed: false, reason: "no_traction_zero_sales_and_low_reviews:4<5" });
+    expect(filterCompetitorCandidate(makeItem({ reviewCount: 5 }), "channel:new_arrivals", context, { now }))
+      .toEqual({ passed: true });
+    expect(filterCompetitorCandidate(makeItem({ reviewCount: 0 }), "channel:market_ranking", context, { now }))
+      .toEqual({ passed: true });
+
+    // 上架时间 > 90 天拦截；<= 90 天或缺失放行
+    expect(filterCompetitorCandidate(makeItem({ reviewCount: 10, listedAt: "2026-09-01T00:00:00.000Z" }), "channel:new_arrivals", context, { now }))
+      .toMatchObject({ passed: false, reason: "listing_too_old:108d>90d" });
+    expect(filterCompetitorCandidate(makeItem({ reviewCount: 10, listedAt: "2026-11-20T00:00:00.000Z" }), "channel:new_arrivals", context, { now }))
       .toEqual({ passed: true });
   });
 
@@ -328,5 +424,168 @@ describe("auto selection rules", () => {
     expect(gateCheck.failures).toEqual(
       expect.arrayContaining(["GATE_PRICE_RESILIENCE", "GATE_MOQ", "GATE_SIZE_GAP"]),
     );
+
+    // Visual mismatch triggers GATE_VISUAL_MISMATCH red light
+    const mismatchRed = computeWeightedSelectionScore({
+      evaluation,
+      stressedMargin10Pct: 0.45,
+      competitor,
+      supplier,
+      maxMoq: 2,
+      minCoreSizesCovered: 4,
+      vlm: {
+        status: "completed",
+        model: "test-vl",
+        ipRisk: "none",
+        visualQuality: "good",
+        diffDirection: "neutral",
+        matchLevel: "mismatch",
+        matchNote: "竞品为尖头，1688为方头",
+      },
+      now: new Date("2026-04-01T00:00:00Z"),
+    });
+    expect(mismatchRed.decision).toBe("red");
+    expect(mismatchRed.gateFailures).toContain("GATE_VISUAL_MISMATCH");
+  });
+
+  test("blocks competitors matching radar riskRules and demotes historically blocked suppliers in rankSupplierMatches", () => {
+    const context = {
+      config: baseConfig,
+      existingCompetitorUrls: new Set<string>(),
+      existingCompetitorIds: new Set<string>(),
+      recentImageDhashes: [],
+      riskRules: [
+        {
+          id: "rule-1",
+          strategyPackId: "shein-us-women-shoes",
+          ruleType: "trademark_term" as const,
+          pattern: "red bottom",
+          matchMode: "token" as const,
+          severity: "block" as const,
+          source: "seed" as const,
+          note: null,
+          enabled: true,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+    };
+
+    expect(
+      filterCompetitorCandidate(
+        {
+          productId: "601",
+          canonicalUrl: "https://us.shein.com/Good-Flats-p-100.html",
+          title: "Women Red Bottom Stiletto Pumps",
+          priceUsd: 28,
+          reviewCount: 5,
+          mainImageUrl: "https://img.example.com/100.jpg",
+          isNewArrival: true,
+        },
+        "pumps",
+        context,
+      ),
+    ).toMatchObject({ passed: false, reason: "risk_rule:trademark_term:red bottom" });
+
+    const matches = [
+      {
+        productId: "111",
+        canonicalUrl: "https://detail.1688.com/offer/111.html",
+        title: "低价但被拉黑工厂",
+        mainImageUrl: "https://cbu01.alicdn.com/111.jpg",
+        supplierPriceCny: 20,
+        shippingCostCny: 0,
+        weightKg: 0.45,
+        moq: 1,
+        salesHint: null,
+        availableSizes: ["36", "37", "38", "39", "40"],
+        coreSizeCoverage: { covered: 5, total: 5, missingSizes: [] },
+      },
+      {
+        productId: "222",
+        canonicalUrl: "https://detail.1688.com/offer/222.html",
+        title: "合规优质工厂",
+        mainImageUrl: "https://cbu01.alicdn.com/222.jpg",
+        supplierPriceCny: 26,
+        shippingCostCny: 0,
+        weightKg: 0.45,
+        moq: 1,
+        salesHint: null,
+        availableSizes: ["36", "37", "38", "39", "40"],
+        coreSizeCoverage: { covered: 5, total: 5, missingSizes: [] },
+      },
+    ];
+    const ranked = rankSupplierMatches(matches, 2, 4, new Set(["111"]));
+    expect(ranked).toEqual([1, 0]);
+  });
+
+  test("applies data-driven categoryScope anchor & filtering for both shoes and arbitrary custom categories", () => {
+    const shoesScope = {
+      searchAnchorTerm: "women shoes",
+      platformCategoryIds: ["1745"],
+      includeTerms: ["shoe", "shoes", "heel", "heels", "boot", "boots", "sandal", "sandals", "flat", "flats"],
+      excludeTerms: ["sock", "socks", "insole", "shoe rack", "handbag", "men's"],
+    };
+
+    // Broad keyword gets anchor appended; specific keyword & SKC stay unchanged
+    expect(applyCategorySearchAnchor("burgundy bow", shoesScope)).toBe("burgundy bow women shoes");
+    expect(applyCategorySearchAnchor("mesh ballet flats", shoesScope)).toBe("mesh ballet flats");
+    expect(applyCategorySearchAnchor("sx26010112345", shoesScope)).toBe("sx26010112345");
+
+    // Exclude terms block accessories/wrong gender even if title contains shoe
+    expect(checkCompetitorCategoryScope({ title: "5 Pairs Invisible No Show Socks for Women Shoes" }, shoesScope))
+      .toMatchObject({ passed: false, reason: "wrong_category:excluded:socks" });
+    // Native platformCategoryId passes when not excluded
+    expect(checkCompetitorCategoryScope({ title: "Minimalist Summer Chic Style", platformCategoryId: "1745" }, shoesScope))
+      .toEqual({ passed: true });
+    // Non-shoe product without matching categoryId is blocked
+    expect(checkCompetitorCategoryScope({ title: "Women Burgundy Satin Shoulder Bag" }, shoesScope))
+      .toMatchObject({ passed: false, reason: "wrong_category:unmatched" });
+
+    // Arbitrary custom category (pet supplies) works purely from config with zero hardcoded logic
+    const petScope = {
+      searchAnchorTerm: "dog harness",
+      includeTerms: ["harness", "leash", "collar", "dog"],
+      excludeTerms: ["cat litter", "aquarium"],
+    };
+    expect(applyCategorySearchAnchor("breathable mesh", petScope)).toBe("breathable mesh dog harness");
+    expect(applyCategorySearchAnchor("reflective dog leash", petScope)).toBe("reflective dog leash");
+
+    const context = {
+      config: baseConfig,
+      existingCompetitorUrls: new Set<string>(),
+      existingCompetitorIds: new Set<string>(),
+      recentImageDhashes: [],
+      categoryScope: petScope,
+    };
+    expect(
+      filterCompetitorCandidate(
+        {
+          productId: "701",
+          canonicalUrl: "https://us.shein.com/Good-Flats-p-100.html",
+          title: "Breathable Mesh Adjustable Dog Harness",
+          priceUsd: 18,
+          reviewCount: 6,
+          mainImageUrl: "https://img.example.com/100.jpg",
+          isNewArrival: true,
+        },
+        "breathable mesh",
+        context,
+      ),
+    ).toEqual({ passed: true });
+    expect(
+      filterCompetitorCandidate(
+        {
+          productId: "702",
+          canonicalUrl: "https://us.shein.com/Good-Flats-p-100.html",
+          title: "Women Mesh Ballet Flats",
+          priceUsd: 24,
+          reviewCount: 4,
+          mainImageUrl: "https://img.example.com/100.jpg",
+          isNewArrival: true,
+        },
+        "breathable mesh",
+        context,
+      ),
+    ).toMatchObject({ passed: false, reason: "wrong_category:unmatched" });
   });
 });

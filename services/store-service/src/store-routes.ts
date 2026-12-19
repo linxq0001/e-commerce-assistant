@@ -94,6 +94,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
     extendOpenApi: (document) => {
       const paths = document.paths as Record<string, unknown>;
       paths["/v1/stores"] = { get: { operationId: "listStores", responses: { "200": { description: "Stores" } } }, post: { operationId: "createStore", responses: { "201": { description: "Created" } } } };
+      paths["/v1/stores/publish-quotas"] = { get: { operationId: "listStorePublishQuotas", responses: { "200": { description: "Store publish quotas" } } } };
       paths["/v1/stores/{storeId}/connect"] = { post: { operationId: "connectStore", responses: { "200": { description: "Connected" } } } };
       paths["/v1/stores/{storeId}/connection-recoveries"] = { post: { operationId: "startStoreConnectionRecovery", responses: { "202": { description: "Connection recovery started or reused" } } } };
       paths["/v1/stores/{storeId}/connection-recovery"] = {
@@ -150,6 +151,30 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
                 : (recoveries.get(store.storeId) ?? null),
             })),
           });
+          return true;
+        }
+        if (request.method === "GET" && url.pathname === "/v1/stores/publish-quotas") {
+          const requestedIds = [...new Set(url.searchParams.getAll("storeId").map((id) => id.trim()).filter(Boolean))];
+          const allStores = await listStores(database);
+          const storesById = new Map(allStores.map((store) => [store.storeId, store]));
+          const targetStores = requestedIds.length > 0
+            ? requestedIds.map((id) => storesById.get(id)).filter((store): store is NonNullable<typeof store> => Boolean(store))
+            : allStores;
+          const items = await Promise.all(targetStores.map(async (store) => {
+            try {
+              const api = await storeApi(dependencies, database, store.storeId);
+              if (!api) return { storeId: store.storeId, status: "unsupported" as const };
+              const quota = await api.client.queryPublishQuota(api.credentials);
+              return { storeId: store.storeId, status: "ok" as const, ...quota };
+            } catch (error) {
+              return {
+                storeId: store.storeId,
+                status: "error" as const,
+                detail: error instanceof Error ? error.message : String(error),
+              };
+            }
+          }));
+          sendJson(response, 200, { items });
           return true;
         }
         if (request.method === "GET" && url.pathname === "/v1/browser-settings") {

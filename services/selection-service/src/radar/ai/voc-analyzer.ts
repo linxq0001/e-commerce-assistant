@@ -43,7 +43,7 @@ export interface VocDualTableInsight {
 
 export interface VocAnalyzer {
   analyze(input: {
-    categoryCode: "women_shoes" | "women_apparel";
+    categoryCode: string;
     reviews: readonly CompetitorReviewSample[];
   }): Promise<VocDualTableInsight>;
 }

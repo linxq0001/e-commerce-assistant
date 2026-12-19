@@ -1,6 +1,7 @@
 "use client";
 /* eslint-disable @next/next/no-img-element */
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
 import {
   DUPLICATE_STATUS_LABELS,
@@ -30,7 +31,7 @@ import type {
   VisualComboItem,
 } from "./radar-types";
 
-type TabId = "niches" | "candidates" | "push_timeline" | "guardrails";
+type TabId = "niches" | "watchlist" | "guardrails" | "candidates" | "push_timeline";
 
 const REJECT_REASONS = [
   { code: "ip_risk", label: "商标/外观侵权风险" },
@@ -92,6 +93,9 @@ export function SelectionRadarWorkbench() {
   const [nicheLifecycleFilter, setNicheLifecycleFilter] = useState<string>("");
   const [hideBlocked, setHideBlocked] = useState<boolean>(true);
   const [showImportPanel, setShowImportPanel] = useState<boolean>(false);
+  const [showExperimentalTabs, setShowExperimentalTabs] = useState<boolean>(false);
+  const [selectedNicheIds, setSelectedNicheIds] = useState<Record<string, boolean>>({});
+  const [lastDispatchedRunId, setLastDispatchedRunId] = useState<string | null>(null);
   const [expandedCandidateIds, setExpandedCandidateIds] = useState<Record<string, boolean>>({});
 
   const [busy, setBusy] = useState(false);
@@ -112,6 +116,34 @@ export function SelectionRadarWorkbench() {
 
   const [newSupplierName, setNewSupplierName] = useState("");
   const [newSupplierUrl, setNewSupplierUrl] = useState("");
+
+  const [scopeAnchor, setScopeAnchor] = useState("");
+  const [scopeIncludeText, setScopeIncludeText] = useState("");
+  const [scopeExcludeText, setScopeExcludeText] = useState("");
+  const [scopeCategoryUrl, setScopeCategoryUrl] = useState("");
+
+  const [onlyDelta, setOnlyDelta] = useState<boolean>(false);
+  const [refreshSource, setRefreshSource] = useState<"local_csv" | "live_store" | "external_google_trends">("local_csv");
+  const [refreshStoreId, setRefreshStoreId] = useState<string>("");
+
+  const [showCreatePack, setShowCreatePack] = useState<boolean>(false);
+  const [newPackDisplayName, setNewPackDisplayName] = useState("");
+  const [newPackCategoryCode, setNewPackCategoryCode] = useState("");
+  const [newPackAnchor, setNewPackAnchor] = useState("");
+  const [newPackInclude, setNewPackInclude] = useState("");
+  const [newPackExclude, setNewPackExclude] = useState("");
+  const [newPackMinMargin, setNewPackMinMargin] = useState("22");
+
+  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(false);
+  const [autoRefreshMode, setAutoRefreshMode] = useState<"local_csv" | "live_store" | "external_google_trends">("local_csv");
+  const [autoRefreshStoreId, setAutoRefreshStoreId] = useState("");
+  const [autoRefreshIntervalHours, setAutoRefreshIntervalHours] = useState("24");
+  const [autoDispatchEnabled, setAutoDispatchEnabled] = useState(false);
+  const [autoDispatchMinScore, setAutoDispatchMinScore] = useState("75");
+  const [autoDispatchCooldownDays, setAutoDispatchCooldownDays] = useState("14");
+  const [autoDispatchMaxNiches, setAutoDispatchMaxNiches] = useState("3");
+  const [watchlistAutoCheckEnabled, setWatchlistAutoCheckEnabled] = useState(false);
+  const [watchlistCheckIntervalHours, setWatchlistCheckIntervalHours] = useState("168");
 
   const fetchRadarData = useCallback(async (selectedPackId: string) => {
     const [packsRes, nichesRes, combosRes, candsRes, timelineRes, rulesRes, watchRes, propRes] = await Promise.all([
@@ -190,6 +222,25 @@ export function SelectionRadarWorkbench() {
 
   const activePack = packs.find((p) => p.id === packId);
 
+  useEffect(() => {
+    const scope = activePack?.config.categoryScope;
+    setScopeAnchor(scope?.searchAnchorTerm ?? "");
+    setScopeIncludeText((scope?.includeTerms ?? []).join(", "));
+    setScopeExcludeText((scope?.excludeTerms ?? []).join(", "));
+    setScopeCategoryUrl(scope?.platformCategoryUrl ?? "");
+    const auto = activePack?.config.automation;
+    setAutoRefreshEnabled(Boolean(auto?.autoRefreshEnabled));
+    setAutoRefreshMode(auto?.refreshMode ?? "local_csv");
+    setAutoRefreshStoreId(auto?.refreshStoreId ?? "");
+    setAutoRefreshIntervalHours(String(auto?.refreshIntervalHours ?? 24));
+    setAutoDispatchEnabled(Boolean(auto?.autoDispatchEnabled));
+    setAutoDispatchMinScore(String(auto?.autoDispatchMinScore ?? 75));
+    setAutoDispatchCooldownDays(String(auto?.autoDispatchCooldownDays ?? 14));
+    setAutoDispatchMaxNiches(String(auto?.autoDispatchMaxNichesPerCycle ?? 3));
+    setWatchlistAutoCheckEnabled(Boolean(auto?.watchlistAutoCheckEnabled));
+    setWatchlistCheckIntervalHours(String(auto?.watchlistCheckIntervalHours ?? 168));
+  }, [activePack]);
+
   const clearNiches = useMemo(
     () => niches.filter((n) => !n.riskStatus.startsWith("blocked")),
     [niches],
@@ -202,6 +253,7 @@ export function SelectionRadarWorkbench() {
     const kw = nicheKeyword.trim().toLowerCase();
     return niches.filter((n) => {
       if (hideBlocked && n.riskStatus.startsWith("blocked")) return false;
+      if (onlyDelta && n.deltaStatus !== "new_entry" && n.deltaStatus !== "surging") return false;
       if (nicheLifecycleFilter && n.lifecycleStage !== nicheLifecycleFilter) return false;
       if (kw) {
         const hay = [n.displayName, ...n.canonicalKeywords].join(" ").toLowerCase();
@@ -209,7 +261,45 @@ export function SelectionRadarWorkbench() {
       }
       return true;
     });
-  }, [niches, hideBlocked, nicheLifecycleFilter, nicheKeyword]);
+  }, [niches, hideBlocked, onlyDelta, nicheLifecycleFilter, nicheKeyword]);
+
+  const selectableFilteredNiches = useMemo(
+    () => filteredNiches.filter((n) => !n.riskStatus.startsWith("blocked")),
+    [filteredNiches],
+  );
+  const selectedNicheIdList = useMemo(
+    () => Object.entries(selectedNicheIds).filter(([, checked]) => checked).map(([id]) => id),
+    [selectedNicheIds],
+  );
+  const allFilteredSelected =
+    selectableFilteredNiches.length > 0 &&
+    selectableFilteredNiches.every((n) => Boolean(selectedNicheIds[n.id]));
+
+  const dispatchNichesToAutoSelection = async (nicheIds: string[], labelPrefix?: string) => {
+    if (nicheIds.length === 0) return;
+    await runAction("已下发至自动选品执行队列。", async () => {
+      const res = await radarApi<{
+        run?: { runId: string };
+        dispatchedNiches?: Array<{ id: string; displayName: string }>;
+        keywordCount?: number;
+      }>("niches/dispatch", {
+        method: "POST",
+        body: JSON.stringify({
+          strategyPackId: packId,
+          nicheIds,
+          keywordsPerNiche: 1,
+          perKeywordLimit: 30,
+          maxCompetitors: Math.min(60, Math.max(20, nicheIds.length * 10)),
+          enableVlmReview: true,
+        }),
+      });
+      setLastDispatchedRunId(res.run?.runId ?? null);
+      setSelectedNicheIds({});
+      const nicheCount = res.dispatchedNiches?.length ?? nicheIds.length;
+      const kwCount = res.keywordCount ?? nicheCount;
+      return `${labelPrefix ?? `已下发 ${nicheCount} 个选品方向`}（共 ${kwCount} 个核心搜索词）至自动选品后台任务，完成后可在自动选品审核池极速审图。`;
+    });
+  };
 
   const goCount = useMemo(() => candidates.filter((c) => c.verdict === "go").length, [candidates]);
   const watchCount = useMemo(() => candidates.filter((c) => c.verdict === "watch").length, [candidates]);
@@ -242,11 +332,22 @@ export function SelectionRadarWorkbench() {
             </span>
           </div>
           <p className="mt-1 text-xs" style={{ color: "var(--text-muted)" }}>
-            3 步选好款：① 看近期好卖的方向 → ② 找 1688 同款算利润 → ③ 确认上架或持续盯盘
+            日常 3 步选好款：① 选品雷达挑方向 → ② 一键下发自动选品 → ③ 去自动选品审核池极速审图入选
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <Link
+            href="/selection/auto"
+            className="rounded-lg border px-3 py-2 text-sm font-semibold transition"
+            style={{
+              background: "var(--accent-brand-soft)",
+              borderColor: "var(--accent-primary)",
+              color: "var(--accent-primary)",
+            }}
+          >
+            前往自动选品审核池 →
+          </Link>
           <select
             aria-label="选择目标类目"
             value={packId}
@@ -267,9 +368,55 @@ export function SelectionRadarWorkbench() {
 
           <button
             type="button"
+            onClick={() => setShowCreatePack((prev) => !prev)}
+            className="rounded-lg border px-3 py-2 text-sm font-medium transition"
+            style={{
+              background: showCreatePack ? "var(--accent-brand-soft)" : "var(--bg-surface)",
+              borderColor: showCreatePack ? "var(--accent-primary)" : "var(--border-strong)",
+              color: showCreatePack ? "var(--accent-primary)" : "var(--text-primary)",
+            }}
+          >
+            {showCreatePack ? "收起新建品类" : "+ 新建品类"}
+          </button>
+
+          <select
+            aria-label="选择数据源"
+            value={refreshSource}
+            onChange={(e) => setRefreshSource(e.target.value as "local_csv" | "live_store" | "external_google_trends")}
+            className="rounded-lg border px-2.5 py-2 text-xs font-medium"
+            style={{ background: "var(--bg-subtle)", borderColor: "var(--border-default)", color: "var(--text-primary)" }}
+          >
+            <option value="local_csv">数据源：本地热词 CSV</option>
+            <option value="live_store">数据源：紫鸟店铺实时市场分析</option>
+            <option value="external_google_trends">数据源：Google Trends 站外趋势</option>
+          </select>
+
+          {refreshSource === "live_store" && (
+            <input
+              value={refreshStoreId}
+              onChange={(e) => setRefreshStoreId(e.target.value)}
+              placeholder="店铺 ID（可选）"
+              className="w-36 rounded-lg border px-2.5 py-2 text-xs"
+              style={{ background: "var(--bg-subtle)", borderColor: "var(--border-default)" }}
+            />
+          )}
+
+          <button
+            type="button"
             disabled={busy}
             onClick={() =>
               void runAction("已刷新市场热搜数据，并整理好可做方向。", async () => {
+                const payload =
+                  refreshSource === "external_google_trends"
+                    ? { strategyPackId: packId, sourceType: "external_google_trends" }
+                    : {
+                        strategyPackId: packId,
+                        sourceType: "shein_market_analysis",
+                        mode: refreshSource,
+                        ...(refreshSource === "live_store" && refreshStoreId.trim()
+                          ? { storeId: refreshStoreId.trim() }
+                          : {}),
+                      };
                 const res = await radarApi<{
                   snapshot?: { status?: string; itemCount?: number };
                   errorMessage?: string | null;
@@ -277,7 +424,7 @@ export function SelectionRadarWorkbench() {
                   blockedNicheCount?: number;
                 }>("signals/refresh", {
                   method: "POST",
-                  body: JSON.stringify({ strategyPackId: packId, sourceType: "shein_market_analysis", mode: "local_csv" }),
+                  body: JSON.stringify(payload),
                 });
                 if (res.snapshot?.status === "failed" || res.errorMessage) {
                   throw new Error(res.errorMessage || "刷新市场数据失败");
@@ -285,7 +432,7 @@ export function SelectionRadarWorkbench() {
                 const total = res.nicheCount ?? 0;
                 const blocked = res.blockedNicheCount ?? 0;
                 const usable = Math.max(0, total - blocked);
-                return `已更新市场热搜：读入 ${res.snapshot?.itemCount ?? 0} 条词条，整理出 ${usable} 个可做选品方向（已自动屏蔽 ${blocked} 个侵权/品牌词）。`;
+                return `已更新市场信号：读入 ${res.snapshot?.itemCount ?? 0} 条词条，整理出 ${usable} 个可做选品方向（已自动屏蔽 ${blocked} 个侵权/品牌词）。`;
               })
             }
             className="rounded-lg px-4 py-2 text-sm font-semibold text-white transition disabled:opacity-50"
@@ -321,6 +468,134 @@ export function SelectionRadarWorkbench() {
           </button>
         </div>
       </header>
+
+      {showCreatePack && (
+        <section
+          className="space-y-3 rounded-xl border p-4"
+          style={{ background: "var(--bg-surface)", borderColor: "var(--accent-primary)" }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>
+                新建全品类策略包（免改代码扩展新品类）
+              </h2>
+              <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                为任意品类配置专属搜索锚点、类目必含词与排除词；保存后立即可在雷达和自动选品中生效。
+              </p>
+            </div>
+          </div>
+          <div className="grid gap-3 text-xs md:grid-cols-3">
+            <label className="grid gap-1">
+              <span className="font-medium" style={{ color: "var(--text-secondary)" }}>品类显示名称 *</span>
+              <input
+                value={newPackDisplayName}
+                onChange={(e) => setNewPackDisplayName(e.target.value)}
+                placeholder="例如：SHEIN US 宠物用品"
+                className="rounded border px-2.5 py-1.5"
+                style={{ borderColor: "var(--border-default)", background: "var(--bg-subtle)" }}
+              />
+            </label>
+            <label className="grid gap-1">
+              <span className="font-medium" style={{ color: "var(--text-secondary)" }}>英文品类编码 *</span>
+              <input
+                value={newPackCategoryCode}
+                onChange={(e) => setNewPackCategoryCode(e.target.value)}
+                placeholder="例如：pet_supplies / home_decor"
+                className="rounded border px-2.5 py-1.5 font-mono"
+                style={{ borderColor: "var(--border-default)", background: "var(--bg-subtle)" }}
+              />
+            </label>
+            <label className="grid gap-1">
+              <span className="font-medium" style={{ color: "var(--text-secondary)" }}>最低净毛利门槛 (%)</span>
+              <input
+                type="number"
+                value={newPackMinMargin}
+                onChange={(e) => setNewPackMinMargin(e.target.value)}
+                className="rounded border px-2.5 py-1.5 font-mono"
+                style={{ borderColor: "var(--border-default)", background: "var(--bg-subtle)" }}
+              />
+            </label>
+            <label className="grid gap-1">
+              <span className="font-medium" style={{ color: "var(--text-secondary)" }}>搜索锚点词</span>
+              <input
+                value={newPackAnchor}
+                onChange={(e) => setNewPackAnchor(e.target.value)}
+                placeholder="例如：pet supplies / kitchen storage"
+                className="rounded border px-2.5 py-1.5"
+                style={{ borderColor: "var(--border-default)", background: "var(--bg-subtle)" }}
+              />
+            </label>
+            <label className="grid gap-1">
+              <span className="font-medium" style={{ color: "var(--text-secondary)" }}>类目必含词（逗号分隔）</span>
+              <input
+                value={newPackInclude}
+                onChange={(e) => setNewPackInclude(e.target.value)}
+                placeholder="例如：dog, cat, pet, collar, leash"
+                className="rounded border px-2.5 py-1.5 font-mono"
+                style={{ borderColor: "var(--border-default)", background: "var(--bg-subtle)" }}
+              />
+            </label>
+            <label className="grid gap-1">
+              <span className="font-medium" style={{ color: "var(--text-secondary)" }}>类目排除词（逗号分隔）</span>
+              <input
+                value={newPackExclude}
+                onChange={(e) => setNewPackExclude(e.target.value)}
+                placeholder="例如：shoes, dress, phone case"
+                className="rounded border px-2.5 py-1.5 font-mono"
+                style={{ borderColor: "var(--border-default)", background: "var(--bg-subtle)" }}
+              />
+            </label>
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowCreatePack(false)}
+              className="rounded-lg border px-3 py-1.5 text-xs font-medium"
+              style={{ borderColor: "var(--border-default)", color: "var(--text-secondary)" }}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={busy || !newPackDisplayName.trim() || !newPackCategoryCode.trim()}
+              onClick={() =>
+                void runAction("已创建新品类策略包并切换至该品类。", async () => {
+                  const parseTerms = (raw: string) =>
+                    raw
+                      .split(/[,，\n]+/)
+                      .map((item) => item.trim())
+                      .filter(Boolean);
+                  const created = await radarApi<{ id: string }>("strategy-packs", {
+                    method: "POST",
+                    body: JSON.stringify({
+                      displayName: newPackDisplayName.trim(),
+                      categoryCode: newPackCategoryCode.trim(),
+                      minNetMarginPct: Number(newPackMinMargin) || 22,
+                      categoryScope: {
+                        ...(newPackAnchor.trim() ? { searchAnchorTerm: newPackAnchor.trim() } : {}),
+                        includeTerms: parseTerms(newPackInclude),
+                        excludeTerms: parseTerms(newPackExclude),
+                      },
+                    }),
+                  });
+                  setNewPackDisplayName("");
+                  setNewPackCategoryCode("");
+                  setNewPackAnchor("");
+                  setNewPackInclude("");
+                  setNewPackExclude("");
+                  setShowCreatePack(false);
+                  setPackId(created.id);
+                  return `已创建新品类策略包「${created.id}」，可直接导入数据或配置定时监控。`;
+                })
+              }
+              className="rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
+              style={{ background: "var(--accent-primary)" }}
+            >
+              创建并切换品类
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* 顶部 4 张 KPI 概览卡 */}
       <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -401,7 +676,7 @@ export function SelectionRadarWorkbench() {
 
         <button
           type="button"
-          onClick={() => setActiveTab("push_timeline")}
+          onClick={() => setActiveTab("watchlist")}
           className="rounded-xl border p-4 text-left transition hover:opacity-95"
           style={{ background: "var(--bg-surface)", borderColor: "var(--border-default)", boxShadow: "var(--shadow-card)" }}
         >
@@ -424,14 +699,23 @@ export function SelectionRadarWorkbench() {
 
       {notice && (
         <div
-          className="rounded-lg border px-4 py-2.5 text-sm font-medium"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-sm font-medium"
           style={{
             background: "var(--status-success-bg)",
             borderColor: "var(--status-success-border)",
             color: "var(--status-success-text)",
           }}
         >
-          {notice}
+          <span>{notice}</span>
+          {lastDispatchedRunId && (
+            <Link
+              href="/selection/auto"
+              className="rounded-md border px-2.5 py-1 text-xs font-semibold underline"
+              style={{ borderColor: "var(--status-success-border)" }}
+            >
+              立即查看自动选品进度与审核池 →
+            </Link>
+          )}
         </div>
       )}
       {error && (
@@ -447,30 +731,53 @@ export function SelectionRadarWorkbench() {
         </div>
       )}
 
-      {/* 4 个业务导向 Tab */}
-      <nav className="flex flex-wrap gap-2 border-b pb-2" style={{ borderColor: "var(--border-default)" }}>
-        {(
-          [
-            ["niches", `① 找方向（热搜商机 ${clearNiches.length}）`],
-            ["candidates", `② 看选品单（利润与决策 ${candidates.length}）`],
-            ["push_timeline", `③ 测 1688 货源 & 盯盘 (${timeline.length})`],
-            ["guardrails", `④ 禁卖词与规则设置`],
-          ] as Array<[TabId, string]>
-        ).map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => setActiveTab(id)}
-            className="rounded-lg px-4 py-2 text-sm font-semibold transition"
-            style={
-              activeTab === id
-                ? { background: "var(--accent-ink)", color: "#ffffff" }
-                : { background: "var(--bg-surface)", color: "var(--text-secondary)", border: "1px solid var(--border-default)" }
-            }
-          >
-            {label}
-          </button>
-        ))}
+      {/* 日常主流程 Tab + 高级实验区折叠开关 */}
+      <nav className="flex flex-wrap items-center justify-between gap-2 border-b pb-2" style={{ borderColor: "var(--border-default)" }}>
+        <div className="flex flex-wrap gap-2">
+          {(
+            [
+              ["niches", `① 商机异动与下发 (${clearNiches.length})`],
+              ["watchlist", `② 盯盘预警 (${timeline.length})`],
+              ["guardrails", `③ 规则、防跑偏与自动化 (${riskRules.length})`],
+              ...(showExperimentalTabs
+                ? ([
+                    ["candidates", `实验区：雷达选品单 (${candidates.length})`],
+                    ["push_timeline", `实验区：1688 测款 (${supplierWatchlist.length})`],
+                  ] as Array<[TabId, string]>)
+                : []),
+            ] as Array<[TabId, string]>
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setActiveTab(id)}
+              className="rounded-lg px-4 py-2 text-sm font-semibold transition"
+              style={
+                activeTab === id
+                  ? { background: "var(--accent-ink)", color: "#ffffff" }
+                  : { background: "var(--bg-surface)", color: "var(--text-secondary)", border: "1px solid var(--border-default)" }
+              }
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            setShowExperimentalTabs((prev) => {
+              const next = !prev;
+              if (!next && (activeTab === "candidates" || activeTab === "push_timeline")) {
+                setActiveTab("niches");
+              }
+              return next;
+            });
+          }}
+          className="rounded-lg border px-3 py-1.5 text-xs font-medium"
+          style={{ background: "var(--bg-subtle)", borderColor: "var(--border-default)", color: "var(--text-muted)" }}
+        >
+          {showExperimentalTabs ? "收起实验区工具" : "展开实验区（1688 测款 / 雷达单）"}
+        </button>
       </nav>
 
       {/* Tab 1: 找方向 */}
@@ -546,7 +853,7 @@ export function SelectionRadarWorkbench() {
             </div>
           )}
 
-          {combos.length > 0 && (
+          {showExperimentalTabs && combos.length > 0 && (
             <div
               className="rounded-xl border p-4"
               style={{ background: "var(--bg-surface)", borderColor: "var(--border-default)" }}
@@ -627,18 +934,38 @@ export function SelectionRadarWorkbench() {
               </select>
             </div>
 
-            <label className="flex cursor-pointer items-center gap-2 text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-              <input
-                type="checkbox"
-                checked={hideBlocked}
-                onChange={(e) => setHideBlocked(e.target.checked)}
-                className="size-4 rounded"
-              />
-              <span>
-                隐藏已拦截的品牌/侵权词
-                {blockedNiches.length > 0 ? `（已隐藏 ${blockedNiches.length} 条）` : ""}
-              </span>
-            </label>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex cursor-pointer items-center gap-2 text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                <input
+                  type="checkbox"
+                  checked={onlyDelta}
+                  onChange={(e) => setOnlyDelta(e.target.checked)}
+                  className="size-4 rounded"
+                />
+                <span>仅看异动（新上榜/飙升）</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                <input
+                  type="checkbox"
+                  checked={hideBlocked}
+                  onChange={(e) => setHideBlocked(e.target.checked)}
+                  className="size-4 rounded"
+                />
+                <span>
+                  隐藏已拦截的品牌/侵权词
+                  {blockedNiches.length > 0 ? `（已隐藏 ${blockedNiches.length} 条）` : ""}
+                </span>
+              </label>
+              <button
+                type="button"
+                disabled={busy || selectedNicheIdList.length === 0}
+                onClick={() => void dispatchNichesToAutoSelection(selectedNicheIdList)}
+                className="rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white transition disabled:opacity-40"
+                style={{ background: "var(--accent-primary)" }}
+              >
+                一键下发自动选品{selectedNicheIdList.length > 0 ? ` (已选 ${selectedNicheIdList.length} 个方向)` : ""}
+              </button>
+            </div>
           </div>
 
           <div
@@ -648,6 +975,25 @@ export function SelectionRadarWorkbench() {
             <table className="w-full text-left text-xs">
               <thead style={{ background: "var(--bg-table-head)", color: "var(--text-secondary)" }}>
                 <tr>
+                  <th className="w-10 px-3 py-2.5">
+                    <input
+                      type="checkbox"
+                      aria-label="全选当前可做方向"
+                      checked={allFilteredSelected}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setSelectedNicheIds((prev) => {
+                          const next = { ...prev };
+                          for (const n of selectableFilteredNiches) {
+                            if (checked) next[n.id] = true;
+                            else delete next[n.id];
+                          }
+                          return next;
+                        });
+                      }}
+                      className="size-4 rounded"
+                    />
+                  </th>
                   <th className="px-3 py-2.5">选品方向与搜索词</th>
                   <th className="px-3 py-2.5">趋势阶段</th>
                   <th className="px-3 py-2.5">月搜索量</th>
@@ -659,7 +1005,7 @@ export function SelectionRadarWorkbench() {
               <tbody>
                 {filteredNiches.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-4 py-8 text-center" style={{ color: "var(--text-subtle)" }}>
+                    <td colSpan={7} className="px-4 py-8 text-center" style={{ color: "var(--text-subtle)" }}>
                       {niches.length === 0
                         ? "当前还没有市场数据。请点击右上角「刷新市场数据」，或点「导入外部数据」粘贴选品表格。"
                         : "没有符合当前筛选条件的方向；你可以清空搜索词或取消勾选「隐藏已拦截词」查看全部。"}
@@ -671,12 +1017,51 @@ export function SelectionRadarWorkbench() {
                     const tier = formatScoreTier(Number(niche.nicheOpportunityScore));
                     const risk = formatRiskStatusMeta(niche.riskStatus);
                     const isBlocked = niche.riskStatus.startsWith("blocked");
+                    const isSelected = Boolean(selectedNicheIds[niche.id]);
 
                     return (
                       <tr key={niche.id} className="border-t" style={{ borderColor: "var(--border-cell)" }}>
                         <td className="px-3 py-3">
-                          <div className="font-semibold text-sm" style={{ color: "var(--text-primary)" }}>
-                            {niche.displayName}
+                          <input
+                            type="checkbox"
+                            aria-label={`选择方向 ${niche.displayName}`}
+                            disabled={isBlocked}
+                            checked={isSelected}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setSelectedNicheIds((prev) => {
+                                const next = { ...prev };
+                                if (checked) next[niche.id] = true;
+                                else delete next[niche.id];
+                                return next;
+                              });
+                            }}
+                            className="size-4 rounded disabled:opacity-30"
+                          />
+                        </td>
+                        <td className="px-3 py-3">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-sm" style={{ color: "var(--text-primary)" }}>
+                              {niche.displayName}
+                            </span>
+                            {niche.deltaStatus === "new_entry" && (
+                              <span className="rounded px-1.5 py-0.5 text-[10px] font-semibold" style={toneStyle("success")}>
+                                新上榜
+                              </span>
+                            )}
+                            {niche.deltaStatus === "surging" && (
+                              <span className="rounded px-1.5 py-0.5 text-[10px] font-semibold" style={toneStyle("warning")}>
+                                热度飙升
+                                {typeof niche.prevOpportunityScore === "number"
+                                  ? ` +${(Number(niche.nicheOpportunityScore) - Number(niche.prevOpportunityScore)).toFixed(1)}`
+                                  : ""}
+                              </span>
+                            )}
+                            {niche.lastDispatchedAt && (
+                              <span className="rounded px-1.5 py-0.5 text-[10px] font-medium" style={toneStyle("muted")}>
+                                已下发
+                              </span>
+                            )}
                           </div>
                           <div className="mt-1 flex flex-wrap items-center gap-1">
                             {niche.intentClusters.map((intent) => (
@@ -743,13 +1128,7 @@ export function SelectionRadarWorkbench() {
                             type="button"
                             disabled={busy || isBlocked}
                             onClick={() =>
-                              void runAction(`已为方向「${niche.displayName}」找到 1688 同款并完成利润测算。`, async () => {
-                                await radarApi("runs/pull", {
-                                  method: "POST",
-                                  body: JSON.stringify({ strategyPackId: packId, nicheId: niche.id, limit: 8 }),
-                                });
-                                setActiveTab("candidates");
-                              })
+                              void dispatchNichesToAutoSelection([niche.id], `已下发方向「${niche.displayName}」`)
                             }
                             className="rounded-lg border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-40"
                             style={{
@@ -758,7 +1137,7 @@ export function SelectionRadarWorkbench() {
                               color: isBlocked ? "var(--text-subtle)" : "var(--accent-primary)",
                             }}
                           >
-                            {isBlocked ? "高风险不可选" : "找 1688 同款并算利润"}
+                            {isBlocked ? "高风险不可选" : "下发自动选品"}
                           </button>
                         </td>
                       </tr>
@@ -1390,9 +1769,355 @@ export function SelectionRadarWorkbench() {
         </section>
       )}
 
-      {/* Tab 4: 禁卖词与规则设置 */}
+      {/* Tab 2 (主流程): 盯盘预警 */}
+      {activeTab === "watchlist" && (
+        <section className="space-y-4">
+          <div
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4"
+            style={{ background: "var(--bg-surface)", borderColor: "var(--border-default)" }}
+          >
+            <div>
+              <h2 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>
+                竞品盯盘预警（价格与评论变化监控）
+              </h2>
+              <p className="mt-0.5 text-xs" style={{ color: "var(--text-muted)" }}>
+                在自动选品审核池点击「加入雷达盯盘」的竞品会集中在这里；支持随时手动巡检或在规则页开启后台定时巡检。
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={busy || timeline.length === 0}
+              onClick={() =>
+                void runAction("已完成盯盘竞品巡检。", async () => {
+                  const res = await radarApi<{
+                    checkedCount: number;
+                    openingAlerts: number;
+                    closingWarnings: number;
+                    errors: number;
+                  }>("watchlist/inspect", {
+                    method: "POST",
+                    body: JSON.stringify({ strategyPackId: packId }),
+                  });
+                  return `已完成巡检：核对 ${res.checkedCount} 款竞品（窗口打开预警 ${res.openingAlerts}、窗口收紧提醒 ${res.closingWarnings}${res.errors > 0 ? `、失败 ${res.errors}` : ""}）。`;
+                })
+              }
+              className="rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
+              style={{ background: "var(--accent-primary)" }}
+            >
+              立即巡检最新价格与评论
+            </button>
+          </div>
+
+          {timeline.length === 0 ? (
+            <div
+              className="rounded-xl border p-8 text-center text-sm"
+              style={{ background: "var(--bg-surface)", borderColor: "var(--border-default)", color: "var(--text-subtle)" }}
+            >
+              目前还没有盯盘竞品。你可以前往「自动选品审核池」，对想持续观察价格和评论走势的款式点击「加入雷达盯盘」。
+            </div>
+          ) : (
+            <div className="grid gap-3 md:grid-cols-2">
+              {timeline.map((item) => {
+                const sigMeta = TIMELINE_SIGNAL_META[item.latestSignal] ?? { label: "暂无明显变化", tone: "muted" as BadgeTone };
+                return (
+                  <div
+                    key={item.candidateId}
+                    className="rounded-xl border p-4 text-xs"
+                    style={{ background: "var(--bg-surface)", borderColor: "var(--border-default)" }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-sm" style={{ color: "var(--text-primary)" }}>
+                        {item.title}
+                      </span>
+                      <span className="shrink-0 rounded px-2 py-0.5 font-semibold" style={toneStyle(sigMeta.tone)}>
+                        {sigMeta.label}
+                      </span>
+                    </div>
+                    {item.latestReason && (
+                      <p className="mt-1 text-xs" style={{ color: "var(--text-muted)" }}>
+                        {item.latestReason}
+                      </p>
+                    )}
+                    <div className="mt-3 space-y-1 border-t pt-2" style={{ borderColor: "var(--border-cell)" }}>
+                      {item.snapshots.map((snap) => (
+                        <div key={snap.id} className="flex justify-between font-mono text-[11px]" style={{ color: "var(--text-subtle)" }}>
+                          <span>{snap.observedDate}</span>
+                          <span>售价 {formatMissing(snap.priceUsd, (v) => `$${v}`)}</span>
+                          <span>评论 {snap.reviewCount ?? "暂无"}</span>
+                          <span>差评率 {snap.negativeReviewRatePct !== null ? `${snap.negativeReviewRatePct}%` : "暂无"}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Tab 3: 规则、防跑偏与自动化 */}
       {activeTab === "guardrails" && (
         <section className="grid gap-5 lg:grid-cols-2">
+          <div className="space-y-3 rounded-xl border p-4 lg:col-span-2" style={{ background: "var(--bg-surface)", borderColor: "var(--border-default)" }}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold">类目范围与防跑偏配置（全品类通用）</h2>
+                <p className="mt-0.5 text-xs" style={{ color: "var(--text-muted)" }}>
+                  不同类目各自配置搜索锚点词、必含类目词与排除词（存于当前类目策略包中，无需改代码即可扩展任意品类）
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={busy || !activePack}
+                onClick={() =>
+                  void runAction("已保存类目防跑偏配置，下次自动选品搜索将立即生效。", async () => {
+                    const parseTerms = (raw: string) =>
+                      raw
+                        .split(/[,，\n]+/)
+                        .map((item) => item.trim())
+                        .filter(Boolean);
+                    await radarApi(`strategy-packs/${packId}`, {
+                      method: "PUT",
+                      body: JSON.stringify({
+                        categoryScope: {
+                          ...(activePack?.config.categoryScope ?? {}),
+                          searchAnchorTerm: scopeAnchor.trim() || undefined,
+                          platformCategoryUrl: scopeCategoryUrl.trim() || undefined,
+                          includeTerms: parseTerms(scopeIncludeText),
+                          excludeTerms: parseTerms(scopeExcludeText),
+                        },
+                      }),
+                    });
+                  })
+                }
+                className="rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
+                style={{ background: "var(--accent-primary)" }}
+              >
+                保存类目防跑偏配置
+              </button>
+            </div>
+
+            <div className="grid gap-3 text-xs md:grid-cols-2">
+              <label className="grid gap-1">
+                <span className="font-medium" style={{ color: "var(--text-secondary)" }}>
+                  搜索锚点词（搜索词太宽泛时自动追加，例如 women shoes / women dress）
+                </span>
+                <input
+                  value={scopeAnchor}
+                  onChange={(e) => setScopeAnchor(e.target.value)}
+                  placeholder="例如：women shoes"
+                  className="rounded border px-2.5 py-1.5"
+                  style={{ borderColor: "var(--border-default)", background: "var(--bg-subtle)" }}
+                />
+              </label>
+              <label className="grid gap-1">
+                <span className="font-medium" style={{ color: "var(--text-secondary)" }}>
+                  平台频道类目页 URL（新品/热销频道采集时使用）
+                </span>
+                <input
+                  value={scopeCategoryUrl}
+                  onChange={(e) => setScopeCategoryUrl(e.target.value)}
+                  placeholder="例如：https://us.shein.com/Women-Shoes-c-1745.html"
+                  className="rounded border px-2.5 py-1.5 font-mono"
+                  style={{ borderColor: "var(--border-default)", background: "var(--bg-subtle)" }}
+                />
+              </label>
+              <label className="grid gap-1">
+                <span className="font-medium" style={{ color: "var(--text-secondary)" }}>
+                  类目必含词（逗号分隔；竞品标题或类目名至少命中一个才放行，留空则不限制）
+                </span>
+                <textarea
+                  rows={2}
+                  value={scopeIncludeText}
+                  onChange={(e) => setScopeIncludeText(e.target.value)}
+                  placeholder="例如：shoe, shoes, heel, heels, sandal, boot, loafer, sneaker, flat"
+                  className="rounded border px-2.5 py-1.5 font-mono"
+                  style={{ borderColor: "var(--border-default)", background: "var(--bg-subtle)" }}
+                />
+              </label>
+              <label className="grid gap-1">
+                <span className="font-medium" style={{ color: "var(--text-secondary)" }}>
+                  类目排除词（逗号分隔；命中即拦截配件/跨类目商品，例如 sock, insole, bag）
+                </span>
+                <textarea
+                  rows={2}
+                  value={scopeExcludeText}
+                  onChange={(e) => setScopeExcludeText(e.target.value)}
+                  placeholder="例如：sock, insole, shoelace, shoe rack, handbag, earrings"
+                  className="rounded border px-2.5 py-1.5 font-mono"
+                  style={{ borderColor: "var(--border-default)", background: "var(--bg-subtle)" }}
+                />
+              </label>
+            </div>
+          </div>
+          <div className="space-y-3 rounded-xl border p-4 lg:col-span-2" style={{ background: "var(--bg-surface)", borderColor: "var(--border-default)" }}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold">雷达自动化调度（定时拉新 / 高潜自动派单 / 盯盘巡检）</h2>
+                <p className="mt-0.5 text-xs" style={{ color: "var(--text-muted)" }}>
+                  开启后由后台 Worker 按周期自动拉取市场信号、检测异动、把高分蓝海方向自动下发至自动选品，并定期巡检盯盘竞品。
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={busy || !activePack}
+                onClick={() =>
+                  void runAction("已保存雷达自动化调度配置，后台 Worker 将按周期执行。", async () => {
+                    await radarApi(`strategy-packs/${packId}`, {
+                      method: "PUT",
+                      body: JSON.stringify({
+                        automation: {
+                          autoRefreshEnabled,
+                          refreshMode: autoRefreshMode,
+                          refreshStoreId: autoRefreshStoreId.trim() || "",
+                          refreshIntervalHours: Number(autoRefreshIntervalHours) || 24,
+                          autoDispatchEnabled,
+                          autoDispatchMinScore: Number(autoDispatchMinScore) || 75,
+                          autoDispatchCooldownDays: Number(autoDispatchCooldownDays) || 14,
+                          autoDispatchMaxNichesPerCycle: Number(autoDispatchMaxNiches) || 3,
+                          watchlistAutoCheckEnabled,
+                          watchlistCheckIntervalHours: Number(watchlistCheckIntervalHours) || 168,
+                        },
+                      }),
+                    });
+                  })
+                }
+                className="rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
+                style={{ background: "var(--accent-primary)" }}
+              >
+                保存自动化调度
+              </button>
+            </div>
+
+            <div className="grid gap-3 text-xs md:grid-cols-3">
+              <div className="space-y-2 rounded-lg border p-3" style={{ background: "var(--bg-subtle)", borderColor: "var(--border-cell)" }}>
+                <label className="flex cursor-pointer items-center gap-2 font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={autoRefreshEnabled}
+                    onChange={(e) => setAutoRefreshEnabled(e.target.checked)}
+                    className="size-4 rounded"
+                  />
+                  <span>1. 定时拉取市场信号</span>
+                </label>
+                <select
+                  value={autoRefreshMode}
+                  onChange={(e) => setAutoRefreshMode(e.target.value as "local_csv" | "live_store" | "external_google_trends")}
+                  className="w-full rounded border px-2 py-1.5"
+                  style={{ borderColor: "var(--border-default)", background: "var(--bg-surface)" }}
+                >
+                  <option value="local_csv">本地热词 CSV</option>
+                  <option value="live_store">紫鸟店铺实时市场分析</option>
+                  <option value="external_google_trends">Google Trends 站外趋势</option>
+                </select>
+                {autoRefreshMode === "live_store" && (
+                  <input
+                    value={autoRefreshStoreId}
+                    onChange={(e) => setAutoRefreshStoreId(e.target.value)}
+                    placeholder="店铺 ID（可选）"
+                    className="w-full rounded border px-2 py-1.5"
+                    style={{ borderColor: "var(--border-default)", background: "var(--bg-surface)" }}
+                  />
+                )}
+                <label className="flex items-center justify-between gap-2">
+                  <span style={{ color: "var(--text-secondary)" }}>拉取间隔（小时）</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={168}
+                    value={autoRefreshIntervalHours}
+                    onChange={(e) => setAutoRefreshIntervalHours(e.target.value)}
+                    className="w-20 rounded border px-2 py-1 font-mono"
+                    style={{ borderColor: "var(--border-default)", background: "var(--bg-surface)" }}
+                  />
+                </label>
+                {activePack?.config.automation?.lastAutoRefreshAt && (
+                  <div className="text-[11px]" style={{ color: "var(--text-subtle)" }}>
+                    上次执行：{activePack.config.automation.lastAutoRefreshAt.slice(0, 19).replace("T", " ")}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2 rounded-lg border p-3" style={{ background: "var(--bg-subtle)", borderColor: "var(--border-cell)" }}>
+                <label className="flex cursor-pointer items-center gap-2 font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={autoDispatchEnabled}
+                    onChange={(e) => setAutoDispatchEnabled(e.target.checked)}
+                    className="size-4 rounded"
+                  />
+                  <span>2. 高潜异动自动派单</span>
+                </label>
+                <label className="flex items-center justify-between gap-2">
+                  <span style={{ color: "var(--text-secondary)" }}>触发最低分 (0-100)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={autoDispatchMinScore}
+                    onChange={(e) => setAutoDispatchMinScore(e.target.value)}
+                    className="w-20 rounded border px-2 py-1 font-mono"
+                    style={{ borderColor: "var(--border-default)", background: "var(--bg-surface)" }}
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-2">
+                  <span style={{ color: "var(--text-secondary)" }}>同方向冷却期（天）</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={90}
+                    value={autoDispatchCooldownDays}
+                    onChange={(e) => setAutoDispatchCooldownDays(e.target.value)}
+                    className="w-20 rounded border px-2 py-1 font-mono"
+                    style={{ borderColor: "var(--border-default)", background: "var(--bg-surface)" }}
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-2">
+                  <span style={{ color: "var(--text-secondary)" }}>每轮最多下发方向数</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={8}
+                    value={autoDispatchMaxNiches}
+                    onChange={(e) => setAutoDispatchMaxNiches(e.target.value)}
+                    className="w-20 rounded border px-2 py-1 font-mono"
+                    style={{ borderColor: "var(--border-default)", background: "var(--bg-surface)" }}
+                  />
+                </label>
+              </div>
+
+              <div className="space-y-2 rounded-lg border p-3" style={{ background: "var(--bg-subtle)", borderColor: "var(--border-cell)" }}>
+                <label className="flex cursor-pointer items-center gap-2 font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={watchlistAutoCheckEnabled}
+                    onChange={(e) => setWatchlistAutoCheckEnabled(e.target.checked)}
+                    className="size-4 rounded"
+                  />
+                  <span>3. 盯盘竞品定期巡检</span>
+                </label>
+                <label className="flex items-center justify-between gap-2">
+                  <span style={{ color: "var(--text-secondary)" }}>巡检间隔（小时）</span>
+                  <input
+                    type="number"
+                    min={6}
+                    max={720}
+                    value={watchlistCheckIntervalHours}
+                    onChange={(e) => setWatchlistCheckIntervalHours(e.target.value)}
+                    className="w-20 rounded border px-2 py-1 font-mono"
+                    style={{ borderColor: "var(--border-default)", background: "var(--bg-surface)" }}
+                  />
+                </label>
+                {activePack?.config.automation?.lastWatchlistCheckAt && (
+                  <div className="text-[11px]" style={{ color: "var(--text-subtle)" }}>
+                    上次巡检：{activePack.config.automation.lastWatchlistCheckAt.slice(0, 19).replace("T", " ")}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
           <div className="space-y-3 rounded-xl border p-4" style={{ background: "var(--bg-surface)", borderColor: "var(--border-default)" }}>
             <div>
               <h2 className="text-sm font-bold">自动拦截的禁卖词（商标/大牌/自营品牌 {riskRules.length} 条）</h2>

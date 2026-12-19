@@ -3,6 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePublicationBlocks } from "./publication-blocks";
+import { useStorePublishQuotas } from "./store-publish-quotas";
 import { PublicationProgress, usePublicationProgress } from "./publication-progress";
 import { StatusBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -59,6 +60,13 @@ export function PlatformDraftBatchDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const blocks = usePublicationBlocks(drafts.map((draft) => draft.draftId));
+  const connectedStoreIds = useMemo(
+    () => stores
+      .filter((store) => !store.connectionStatus || store.connectionStatus === "connected")
+      .map((store) => store.storeId),
+    [stores],
+  );
+  const quotas = useStorePublishQuotas(stage === "review" ? connectedStoreIds : []);
   const choices = stores.map((store) => {
     const disconnected = !!store.connectionStatus && store.connectionStatus !== "connected";
     const skipped = drafts.filter((draft) => blocks.reason(draft.draftId, store.storeId)).length;
@@ -228,7 +236,21 @@ export function PlatformDraftBatchDialog({
                   <span className="block text-sm font-medium text-[var(--text-primary)]">{store.name}</span>
                   {disconnected ? <span className="mt-0.5 block text-xs text-[var(--status-warning-text)]">
                     店铺未连接：<Link href="/stores" className="font-medium underline underline-offset-2 hover:text-[var(--accent-brand)]">前往店铺管理</Link>
-                  </span> : null}
+                  </span> : (() => {
+                    const quota = quotas.label(store.storeId);
+                    if (!quota) return null;
+                    return (
+                      <span className={`mt-0.5 block text-xs tabular-nums ${
+                        quota.tone === "danger"
+                          ? "font-medium text-[var(--status-danger-text)]"
+                          : quota.tone === "normal"
+                            ? "text-[var(--text-secondary)]"
+                            : "text-[var(--text-muted)]"
+                      }`}>
+                        {quota.text}
+                      </span>
+                    );
+                  })()}
                 </span>
                 {!disconnected ? <span className="text-xs tabular-nums text-[var(--text-muted)]">
                   {drafts.length > batchPublishLimits.maxDrafts ? "请减少商品" : !drafts.length ? "未选商品" : !blocks.ready ? (blocks.failed ? "状态未知" : "正在查询…") : skipped && disabled ? (drafts.length === 1 ? blocks.reason(drafts[0]!.draftId, store.storeId) : "全部已发布或处理中")

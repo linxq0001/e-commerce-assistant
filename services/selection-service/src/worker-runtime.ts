@@ -7,12 +7,16 @@ import {
 import type { CollectionServiceClient, PublishingServiceClient } from "./collection-service-client.js";
 import { selectionServiceDefinition } from "./definition.js";
 import { processAutoSelectionRuns } from "./auto-selection-runner.js";
+import { triggerScheduledAutoSelectionRuns } from "./auto-selection-store.js";
 import type { SelectionVlmReviewer } from "./auto-selection-vlm.js";
 import { migrateProductSelections, processProductSelectionPublishing } from "./product-selection.js";
+import { processRadarAutomationTick } from "./radar/radar-automation.js";
+import type { StoreServiceClient } from "./store-service-client.js";
 
 export interface SelectionWorkerOptions extends LocalWorkerOptions {
   collectionService: CollectionServiceClient;
   publishingService: PublishingServiceClient;
+  storeService?: StoreServiceClient;
   now?: () => Date;
   pollIntervalMs?: number;
   autoSelectionThrottleMs?: number;
@@ -38,15 +42,25 @@ export async function createSelectionWorker(options: SelectionWorkerOptions): Pr
     if (closed || running) return false;
     running = true;
     try {
+      const currentNow = now();
       const publishingAdvanced = await processProductSelectionPublishing(
         database,
-        now(),
+        currentNow,
         options.collectionService,
         options.publishingService,
       );
+      const scheduledSpawned = await triggerScheduledAutoSelectionRuns(
+        database,
+        currentNow,
+        options.storeService,
+      );
+      const radarAdvanced = await processRadarAutomationTick(database, currentNow, {
+        collectionService: options.collectionService,
+        ...(options.storeService ? { storeService: options.storeService } : {}),
+      });
       const autoSelectionAdvanced = await processAutoSelectionRuns(
         database,
-        now(),
+        currentNow,
         options.collectionService,
         {
           ...(options.autoSelectionThrottleMs !== undefined
@@ -55,7 +69,7 @@ export async function createSelectionWorker(options: SelectionWorkerOptions): Pr
           ...(options.vlmReviewer !== undefined ? { vlmReviewer: options.vlmReviewer } : {}),
         },
       );
-      return publishingAdvanced || autoSelectionAdvanced;
+      return publishingAdvanced || scheduledSpawned > 0 || radarAdvanced || autoSelectionAdvanced;
     } finally {
       running = false;
     }

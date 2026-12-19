@@ -1090,40 +1090,58 @@ export function createZiniaoStoreAdapter(
     readOrders: (input) => readCommerce<StoreOrderLine>(input, "orders"),
     readReturns: (input) => readCommerce<StoreReturnCase>(input, "returns"),
     fetchSheinMarketKeywords: async (input) => {
-      const externalStoreId = await openMaintenancePage(
-        runner,
-        ownedSessions,
-        input,
-        sheinMarketAnalysisUrl,
-        identityWaitMs,
-        pollIntervalMs,
-      );
-      const parsed = readJsonResult(await runPageAction(() => runner.run([
-        "page", "exec", "--store-id", externalStoreId,
-        "--script", sheinMarketAnalysisScript(input), "--timeout", "180000",
-      ]), "fetch-shein-market-keywords"));
-      return parseSheinMarketKeywordsPayload(parsed, {
-        ...(input.limit !== undefined ? { limit: input.limit } : {}),
-        now,
-      });
+      try {
+        const externalStoreId = await openMaintenancePage(
+          runner,
+          ownedSessions,
+          input,
+          sheinMarketAnalysisUrl,
+          identityWaitMs,
+          pollIntervalMs,
+        );
+        const parsed = readJsonResult(await runPageAction(() => runner.run([
+          "page", "exec", "--store-id", externalStoreId,
+          "--script", sheinMarketAnalysisScript(input), "--timeout", "180000",
+        ]), "fetch-shein-market-keywords"));
+        return parseSheinMarketKeywordsPayload(parsed, {
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          now,
+        });
+      } catch (error) {
+        if (error instanceof StoreRequestError) throw error;
+        throw new StoreRequestError(
+          "market_analysis_unrecognized",
+          error instanceof Error ? error.message : "The SHEIN market keywords page could not be read.",
+          409,
+        );
+      }
     },
     fetchSheinTrendingProducts: async (input) => {
-      const externalStoreId = await openMaintenancePage(
-        runner,
-        ownedSessions,
-        input,
-        sheinTrendingProductsUrl,
-        identityWaitMs,
-        pollIntervalMs,
-      );
-      const parsed = readJsonResult(await runPageAction(() => runner.run([
-        "page", "exec", "--store-id", externalStoreId,
-        "--script", sheinTrendingProductsScript(input), "--timeout", "180000",
-      ]), "fetch-shein-trending-products"));
-      return parseSheinTrendingProductsPayload(parsed, {
-        ...(input.limit !== undefined ? { limit: input.limit } : {}),
-        now,
-      });
+      try {
+        const externalStoreId = await openMaintenancePage(
+          runner,
+          ownedSessions,
+          input,
+          sheinTrendingProductsUrl,
+          identityWaitMs,
+          pollIntervalMs,
+        );
+        const parsed = readJsonResult(await runPageAction(() => runner.run([
+          "page", "exec", "--store-id", externalStoreId,
+          "--script", sheinTrendingProductsScript(input), "--timeout", "180000",
+        ]), "fetch-shein-trending-products"));
+        return parseSheinTrendingProductsPayload(parsed, {
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          now,
+        });
+      } catch (error) {
+        if (error instanceof StoreRequestError) throw error;
+        throw new StoreRequestError(
+          "market_analysis_unrecognized",
+          error instanceof Error ? error.message : "The SHEIN trending products page could not be read.",
+          409,
+        );
+      }
     },
     listOnlineProducts: async (input) => {
       const externalStoreId = await openMaintenancePage(

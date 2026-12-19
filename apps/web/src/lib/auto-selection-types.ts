@@ -37,24 +37,70 @@ export type AutoSelectionRunStatus =
 export type SheinDiscoveryChannel = "new_arrivals" | "promotions" | "bestsellers" | "keyword";
 export type PlatformDiscoveryChannel = "new_arrivals" | "promotions" | "bestsellers";
 
+export type AutoSelectionStageId = "discover" | "filter" | "source_1688" | "evaluate";
+
+export type AutoSelectionStageStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "warning"
+  | "paused"
+  | "failed";
+
+export interface AutoSelectionStageRecord {
+  stage: AutoSelectionStageId;
+  label: string;
+  status: AutoSelectionStageStatus;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  summary?: string;
+  completed?: number;
+  total?: number;
+}
+
+export interface AutoSelectionSourceLog {
+  sourceKey: string;
+  label: string;
+  sourceType: "market_ranking" | "platform_channel" | "radar_niche" | "keyword" | "csv_import";
+  mode?: "live" | "cache" | "store_api" | "csv";
+  pagesFetched?: number;
+  rawFetchedCount: number;
+  discoveredCount: number;
+  passedCount: number;
+  filteredOutCount: number;
+  alreadyKnownCount?: number;
+  filterBreakdown?: Record<string, number>;
+  status: "pending" | "running" | "ok" | "empty" | "error" | "paused";
+  errorMessage?: string;
+  updatedAt: string;
+}
+
 export interface AutoSelectionRunRecord {
   runId: string;
-  category: "women_shoes" | "women_apparel";
+  category: string;
   status: AutoSelectionRunStatus;
   config: {
-    category: "women_shoes" | "women_apparel";
+    category: string;
     channels?: PlatformDiscoveryChannel[];
     includeMarketRanking?: boolean;
     bypassCache?: boolean;
+    enableVlmReview?: boolean;
+    enableSeasonGate?: boolean;
     keywords: Array<{
       keyword: string;
       rankingType?: string;
       translation?: string;
       channel?: SheinDiscoveryChannel;
       page?: number;
+      nicheId?: string;
+      nicheMeta?: NicheMetaSummary;
     }>;
     sort: "newest" | "recommend";
+    minReviewCount?: number;
     maxReviewCount: number;
+    minSalesCount?: number;
+    maxSalesCount?: number;
+    maxListingAgeDays?: number;
     minPriceUsd: number;
     maxPriceUsd: number;
     maxCompetitors: number;
@@ -73,6 +119,11 @@ export interface AutoSelectionRunRecord {
     matchedCandidates: number;
     recommendedCount: number;
     failedSourcingCount: number;
+    currentStage?: AutoSelectionStageId | null;
+    stages?: AutoSelectionStageRecord[];
+    sourceLogs?: AutoSelectionSourceLog[];
+    warnings?: string[];
+    lastUpdatedAt?: string;
   };
   scheduleConfig: {
     enabled: boolean;
@@ -112,6 +163,14 @@ export type RejectionReason =
   | "craft_unsupported"
   | "wrong_category";
 
+export interface NicheMetaSummary {
+  nicheId: string;
+  displayName: string;
+  lifecycleStage?: string;
+  nicheOpportunityScore?: number;
+  blueOceanGapScore?: number;
+}
+
 export type HardGateCode =
   | "GATE_MARGIN"
   | "GATE_PRICE_RESILIENCE"
@@ -119,7 +178,8 @@ export type HardGateCode =
   | "GATE_SIZE_GAP"
   | "GATE_OFF_SEASON"
   | "GATE_IP_RISK"
-  | "GATE_VISUAL_QUALITY";
+  | "GATE_VISUAL_QUALITY"
+  | "GATE_VISUAL_MISMATCH";
 
 export type TrafficLightDecision = "green" | "yellow" | "red";
 
@@ -131,6 +191,8 @@ export interface VlmComparisonResult {
     | "skipped_hard_gate"
     | "error";
   model?: string;
+  matchLevel?: "exact" | "close_variant" | "mismatch";
+  matchNote?: string;
   ipRisk?: "none" | "medium" | "high";
   ipRiskNote?: string;
   visualQuality?: "good" | "acceptable" | "poor";
@@ -138,6 +200,17 @@ export interface VlmComparisonResult {
   diffPoints?: string[];
   summary?: string;
   error?: string;
+}
+
+export interface CandidateProfitSandbox {
+  bestForwarderId: string;
+  bestForwarderName: string;
+  returnBufferRate: number;
+  returnAdjustedNetProfitUsd: number;
+  returnAdjustedNetMarginPct: number;
+  profitableCells3x3: number;
+  totalCells3x3: number;
+  forwarderCount: number;
 }
 
 export interface CandidateScoreBreakdown {
@@ -155,6 +228,7 @@ export interface CandidateScoreBreakdown {
   };
   deductions: string[];
   vlm: VlmComparisonResult;
+  profitSandbox?: CandidateProfitSandbox | null;
 }
 
 export interface CandidateCurrentPricingPlan {
@@ -180,6 +254,8 @@ export interface AutoSelectionCandidateRecord {
   category: "women_shoes" | "women_apparel";
   sourceKeyword: string;
   keywordRankingType: "popular" | "fast_growing" | "manual";
+  nicheId?: string | null;
+  nicheMeta?: NicheMetaSummary | null;
   competitorProductId: string;
   productRelationId?: string | null;
   competitorProductUrl: string;
@@ -187,6 +263,9 @@ export interface AutoSelectionCandidateRecord {
   competitorPriceUsd: number;
   priceEstimated?: boolean;
   competitorReviewCount: number;
+  competitorSalesCount?: number | null;
+  competitorSalesText?: string | null;
+  competitorListedAt?: string | null;
   competitorImageUrl: string;
   imageDhash: string | null;
   rankSignal?: string | null;

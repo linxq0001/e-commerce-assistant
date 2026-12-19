@@ -3204,6 +3204,34 @@ describe("Ziniao store browser adapter", () => {
       expect(JSON.stringify(result)).not.toMatch(placeholderGap);
     }
   });
+
+  test("maps unexpected runner errors in market analysis reads to StoreRequestError instead of 500", async () => {
+    const adapter = createZiniaoStoreAdapter({
+      run: vi.fn(async () => {
+        throw new Error("Ziniao command timed out while visiting market analysis.");
+      }),
+    }, { loginWaitMs: 0 });
+
+    const input = {
+      storeId: "store-1",
+      platformStoreId: "GS10001",
+      profileDirectory: "/unused",
+      visible: false,
+      externalStoreId: "zn-1",
+      externalStoreName: "紫鸟女鞋一店",
+    };
+
+    await expect(adapter.fetchSheinTrendingProducts!(input)).rejects.toMatchObject({
+      code: "market_analysis_unrecognized",
+      status: 409,
+      message: "Ziniao command timed out while visiting market analysis.",
+    });
+    await expect(adapter.fetchSheinMarketKeywords!(input)).rejects.toMatchObject({
+      code: "market_analysis_unrecognized",
+      status: 409,
+      message: "Ziniao command timed out while visiting market analysis.",
+    });
+  });
 });
 
 /**

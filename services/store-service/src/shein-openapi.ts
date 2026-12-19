@@ -109,6 +109,13 @@ export interface SheinUploadPicResult {
   imageHexType?: string;
 }
 
+export interface SheinPublishQuota {
+  isControlled: boolean;
+  totalQuota: number | null;
+  availableQuota: number | null;
+  usedCount: number | null;
+}
+
 export interface SheinPublishFillInStandard {
   defaultLanguage?: string;
   currency?: string;
@@ -169,6 +176,10 @@ export interface SheinOpenApiClient {
     extraHeaders?: Record<string, string>,
   ): Promise<T>;
   queryStoreInfo(credentials: SheinOpenApiStoreCredentials): Promise<Record<string, unknown>>;
+  queryPublishQuota(
+    credentials: SheinOpenApiStoreCredentials,
+    input?: { brandCode?: string },
+  ): Promise<SheinPublishQuota>;
   listWarehouses(credentials: SheinOpenApiStoreCredentials): Promise<SheinOpenApiWarehouse[]>;
   readCategories(credentials: SheinOpenApiStoreCredentials): Promise<StoreCategoryCatalog>;
   suggestCategories(
@@ -1406,6 +1417,20 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
         {},
       );
       return info ?? {};
+    },
+    queryPublishQuota: async (credentials, input) => {
+      const brandCode = clean(input?.brandCode);
+      const info = await postBusinessApi<Record<string, unknown>>(
+        credentials,
+        "/open-api/goods-publish-quotas/detail",
+        brandCode ? { brand_code: brandCode } : {},
+      );
+      return {
+        isControlled: Boolean(info?.isControlled),
+        totalQuota: finiteNumber(info?.totalQuota) ?? null,
+        availableQuota: finiteNumber(info?.availableQuota) ?? null,
+        usedCount: finiteNumber(info?.usedCount) ?? null,
+      };
     },
     listWarehouses,
     readCategories: async (credentials) => {

@@ -109,12 +109,14 @@ async function callModelOnce(
   timer.unref?.();
 
   const prompt = [
-    "你是资深跨境女鞋（SHEIN 美国站）选品买手。请对比图 1（SHEIN 对标竞品）和图 2（1688 候选货源），只输出严格 JSON，不要包含 Markdown 代码块之外的多余文字：",
+    "你是资深跨境女鞋/女装（SHEIN 美国站）选品买手。请对比图 1（SHEIN 对标竞品）和图 2（1688 候选货源），只输出严格 JSON，不要包含 Markdown 代码块之外的多余文字：",
     `SHEIN 标题: ${input.competitorTitle}（售价 $${input.competitorPriceUsd.toFixed(2)}）`,
     `1688 标题: ${input.supplierTitle}`,
     "",
     "请返回 JSON 对象，字段必须严格为：",
     '{',
+    '  "matchLevel": "exact" | "close_variant" | "mismatch",',
+    '  "matchNote": "简短中文说明两图是否为同款或近似款（若鞋型/款式完全不同必须标 mismatch 并指出差异）",',
     '  "ipRisk": "none" | "medium" | "high",',
     '  "ipRiskNote": "简短中文说明（如无风险可写 无明显侵权特征；若发现大牌Logo/红底/老花/标志性五金则具体指出）",',
     '  "visualQuality": "good" | "acceptable" | "poor",',
@@ -172,6 +174,8 @@ async function callModelOnce(
 }
 
 export function parseVlmJson(rawText: string): {
+  matchLevel: "exact" | "close_variant" | "mismatch";
+  matchNote: string;
   ipRisk: "none" | "medium" | "high";
   ipRiskNote: string;
   visualQuality: "good" | "acceptable" | "poor";
@@ -189,6 +193,10 @@ export function parseVlmJson(rawText: string): {
     throw new Error("VLM output did not contain a JSON object.");
   }
   const obj = JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+  const matchLevel = obj.matchLevel === "exact" || obj.matchLevel === "mismatch"
+    ? obj.matchLevel
+    : "close_variant";
+  const matchNote = typeof obj.matchNote === "string" ? obj.matchNote.trim() : "";
   const ipRisk = obj.ipRisk === "high" || obj.ipRisk === "medium" ? obj.ipRisk : "none";
   const visualQuality = obj.visualQuality === "good" || obj.visualQuality === "poor"
     ? obj.visualQuality
@@ -202,6 +210,8 @@ export function parseVlmJson(rawText: string): {
   const ipRiskNote = typeof obj.ipRiskNote === "string" ? obj.ipRiskNote.trim() : "";
   const summary = typeof obj.summary === "string" ? obj.summary.trim() : "";
   return {
+    matchLevel,
+    matchNote,
     ipRisk,
     ipRiskNote,
     visualQuality,

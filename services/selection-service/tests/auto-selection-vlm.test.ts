@@ -71,6 +71,25 @@ describe("auto selection VLM reviewer", () => {
       diffDirection: "upgrade",
       diffPoints: ["鞋头更圆润百搭", "鞋垫带加厚回弹层"],
       summary: "版型微创新且质感更佳",
+      matchLevel: "close_variant",
+      matchNote: "",
+    });
+
+    const parsedMismatch = parseVlmJson(
+      JSON.stringify({
+        ipRisk: "none",
+        ipRiskNote: "无侵权风险",
+        visualQuality: "good",
+        diffDirection: "downgrade",
+        diffPoints: ["鞋头明显不同"],
+        summary: "并非同款",
+        matchLevel: "mismatch",
+        matchNote: "竞品是尖头细跟，1688是圆头平底",
+      }),
+    );
+    expect(parsedMismatch).toMatchObject({
+      matchLevel: "mismatch",
+      matchNote: "竞品是尖头细跟，1688是圆头平底",
     });
 
     const fetchMock = vi

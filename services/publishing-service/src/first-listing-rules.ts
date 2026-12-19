@@ -58,9 +58,10 @@ export function firstListingSkuTargets(content: DraftContent, quoteCents: number
   const platformVariants = items.map(({ size, color }) => `${color.replace(/\s+/g, "").replace(/色$/, "").toLowerCase()}:${size}`);
   if (new Set(platformVariants).size !== items.length) throw invalidColors();
   const smallest = Math.min(...regular.map(({ size }) => size));
+  const ppPriceCents = Math.round(quoteCents / 2);
   return items.map(({ storeSku, size, color }) => ({
     storeSku, size, color,
-    priceCents: size === smallest ? quoteCents - 1 : quoteCents,
+    priceCents: size === smallest ? ppPriceCents : quoteCents,
     inventory: size === 32 || size === 48 ? 0 : size === smallest ? 1 : 100,
   }));
 }

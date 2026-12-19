@@ -16,6 +16,8 @@ export interface SheinSearchCompetitorItem {
   productId: string;
   goodsSn?: string;
   productRelationId?: string;
+  platformCategoryId?: string;
+  platformCategoryName?: string;
   canonicalUrl: string;
   title: string;
   priceUsd: number;
@@ -24,6 +26,9 @@ export interface SheinSearchCompetitorItem {
   isPromotion?: boolean;
   channel?: SheinDiscoveryChannel;
   reviewCount: number;
+  salesCount?: number | null;
+  salesText?: string | null;
+  listedAt?: string | null;
   mainImageUrl: string;
   imageDhash?: string | null;
   isNewArrival: boolean;
@@ -72,7 +77,10 @@ export interface CollectionServiceClient {
   searchSheinCompetitors?(input: {
     keyword?: string;
     channel?: SheinDiscoveryChannel;
-    category?: "women_shoes" | "women_apparel";
+    category?: string;
+    categoryUrl?: string;
+    promoSlug?: string;
+    categoryId?: string;
     sort?: "newest" | "recommend" | "bestselling";
     page?: number;
     limit?: number;

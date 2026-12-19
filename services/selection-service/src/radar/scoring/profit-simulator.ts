@@ -199,7 +199,7 @@ export function simulateFullChainProfit(input: ProfitSimulationInput): ProfitSim
     }];
 
   const actualWeightKg = weightEstimated
-    ? DEFAULT_ESTIMATED_WEIGHT_KG[input.strategyPack.categoryCode]
+    ? (DEFAULT_ESTIMATED_WEIGHT_KG[input.strategyPack.categoryCode] ?? 0.5)
     : input.weightGrams! / 1000;
   const volumetricWeightKg = input.dimensionsCm
     && input.dimensionsCm.length > 0

@@ -24,6 +24,28 @@ export interface StrategyPackItem {
       watchMinOpportunityScore: number;
       minCompletenessForGo: number;
     };
+    categoryScope?: {
+      platformCategoryUrl?: string;
+      platformPromoSlug?: string;
+      platformCategoryIds?: string[];
+      searchAnchorTerm?: string;
+      includeTerms?: string[];
+      excludeTerms?: string[];
+    };
+    automation?: {
+      autoRefreshEnabled?: boolean;
+      refreshMode?: "local_csv" | "live_store" | "external_google_trends";
+      refreshStoreId?: string;
+      refreshIntervalHours?: number;
+      lastAutoRefreshAt?: string | null;
+      autoDispatchEnabled?: boolean;
+      autoDispatchMinScore?: number;
+      autoDispatchCooldownDays?: number;
+      autoDispatchMaxNichesPerCycle?: number;
+      watchlistAutoCheckEnabled?: boolean;
+      watchlistCheckIntervalHours?: number;
+      lastWatchlistCheckAt?: string | null;
+    };
   };
 }
 
@@ -47,6 +69,9 @@ export interface NicheItem {
   riskStatus: string;
   riskReasons: string[];
   sourceSignalCount: number;
+  deltaStatus?: "new_entry" | "surging" | "steady";
+  prevOpportunityScore?: number | null;
+  lastDispatchedAt?: string | null;
 }
 
 export interface VisualComboItem {

@@ -43,11 +43,11 @@ export interface StoreTrendingProductsResult {
 export interface StoreServiceClient {
   fetchSheinMarketKeywords(
     storeId: string,
-    options?: { category?: "women_shoes" | "women_apparel"; site?: "US"; limit?: number },
+    options?: { category?: string; site?: "US"; limit?: number },
   ): Promise<StoreMarketKeywordsResult>;
   fetchSheinTrendingProducts?(
     storeId: string,
-    options?: { category?: "women_shoes" | "women_apparel"; site?: "US"; limit?: number },
+    options?: { category?: string; site?: "US"; limit?: number },
   ): Promise<StoreTrendingProductsResult>;
 }
 

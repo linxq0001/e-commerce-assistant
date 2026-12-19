@@ -11,6 +11,7 @@ import {
   PublicationResultBanner,
   PlatformProductPool,
 } from "../../src/components/platform-product-pool.js";
+import { formatStorePublishQuota } from "../../src/components/store-publish-quotas.js";
 import {
   PlatformProductSpecSelector,
   buildAxisValueSelection,
@@ -479,5 +480,24 @@ describe("platform product pool", () => {
     />);
     expect(selectorHtml).toContain("平台规格映射（读取类目字段后可调整）");
     expect(selectorHtml).not.toContain("平台值 ID");
+  });
+
+  test("formats store publish quota labels for all states", () => {
+    expect(formatStorePublishQuota(undefined, true)).toEqual({ text: "额度查询中…", tone: "muted" });
+    expect(formatStorePublishQuota(undefined, false)).toBeNull();
+    expect(formatStorePublishQuota({ storeId: "s1", status: "unsupported" }, false)).toBeNull();
+    expect(formatStorePublishQuota({ storeId: "s1", status: "error", detail: "boom" }, false)).toEqual({
+      text: "额度读取失败",
+      tone: "muted",
+    });
+    expect(formatStorePublishQuota({
+      storeId: "s1", status: "ok", isControlled: false, totalQuota: null, availableQuota: null, usedCount: null,
+    }, false)).toEqual({ text: "可发布额度：不限", tone: "muted" });
+    expect(formatStorePublishQuota({
+      storeId: "s1", status: "ok", isControlled: true, totalQuota: 232, availableQuota: 221, usedCount: 11,
+    }, false)).toEqual({ text: "可发布额度 221 / 232", tone: "normal" });
+    expect(formatStorePublishQuota({
+      storeId: "s1", status: "ok", isControlled: true, totalQuota: 232, availableQuota: 0, usedCount: 232,
+    }, false)).toEqual({ text: "可发布额度 0 / 232", tone: "danger" });
   });
 });

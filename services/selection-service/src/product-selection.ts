@@ -470,6 +470,7 @@ async function createDefaultPricingPlan(
   selectionId: string,
   evaluation: ProductSelectionEvaluation,
   settings?: Pick<ProductSelectionForwarderSettings, "quoteUsd" | "marketingDiscountRate">,
+  isCurrent = true,
 ) {
   const discountRate = settings?.marketingDiscountRate ?? evaluation.parameters.marketingDiscountRate;
   const defaultQuoteUsd = calculateQuoteUsdForProfitRate(
@@ -482,7 +483,7 @@ async function createDefaultPricingPlan(
     name: "默认方案",
     quoteUsd: settings?.quoteUsd ?? defaultQuoteUsd,
     discountRate,
-    isCurrent: true,
+    isCurrent,
   });
 }
 
@@ -491,6 +492,7 @@ async function ensurePresetPricingPlans(
   selectionId: string,
   evaluation: ProductSelectionEvaluation,
   existingPlans?: Array<{ forwarderId: string; name: string }>,
+  activatePreset65 = false,
 ) {
   const forwarderId = evaluation.forwarder.forwarderId;
   const forwarderPlans = existingPlans
@@ -513,7 +515,7 @@ async function ensurePresetPricingPlans(
         name: PRESET_65_10_PLAN_NAME,
         quoteUsd,
         discountRate: PRESET_65_10_DISCOUNT_RATE,
-        isCurrent: false,
+        isCurrent: activatePreset65,
       }));
     }
   }
@@ -545,10 +547,14 @@ async function createInitialPricingPlans(
   evaluation: ProductSelectionEvaluation,
   settings?: Pick<ProductSelectionForwarderSettings, "quoteUsd" | "marketingDiscountRate">,
 ) {
-  const defaultPlan = await createDefaultPricingPlan(database, selectionId, evaluation, settings);
-  await ensurePresetPricingPlans(database, selectionId, evaluation, [
+  const hasCustomPricing = settings?.quoteUsd != null || settings?.marketingDiscountRate != null;
+  const defaultPlan = await createDefaultPricingPlan(database, selectionId, evaluation, settings, hasCustomPricing);
+  const createdPresets = await ensurePresetPricingPlans(database, selectionId, evaluation, [
     { ...defaultPlan, forwarderId: evaluation.forwarder.forwarderId },
-  ]);
+  ], !hasCustomPricing);
+  if (!hasCustomPricing) {
+    return createdPresets.find((plan) => plan.isCurrent) ?? defaultPlan;
+  }
   return defaultPlan;
 }
 

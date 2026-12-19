@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { sendJson, type AsyncServiceDatabase } from "@commerce/service-runtime";
+import { createAutoSelectionRun } from "../auto-selection-store.js";
 import type { CollectionServiceClient } from "../collection-service-client.js";
 import { saveSelectedProduct, startProductSelectionCollection } from "../product-selection.js";
 import { SelectionRequestError } from "../selection-errors.js";
@@ -15,9 +16,21 @@ import type { SettlementFeedbackClient } from "./feedback/settlement-feedback-cl
 import { applyCalibrationProposal, generateSettlementCalibrationProposal } from "./feedback/weight-calibrator.js";
 import { listWatchlistTimeline, recordCompetitorSnapshot } from "./monitors/watchlist-monitor.js";
 import { persistSignalSnapshot, rebuildNichesForStrategyPack } from "./niche-aggregator.js";
+import {
+  enrollCompetitorInWatchlist,
+  hasBootKeyword,
+  pickRadarKeywordsForNiche,
+  runWatchlistInspection,
+} from "./radar-automation.js";
 import { listStrategyPacks, readStrategyPack } from "./radar-schema.js";
 import { createRiskRule, deleteRiskRule, listRiskRules, type RiskRuleType } from "./risk-rules.js";
-import { normalizeDimensionWeights, type CategoryStrategyPack } from "./strategy-packs.js";
+import {
+  buildCustomStrategyPack,
+  normalizeDimensionWeights,
+  type CategoryStrategyPack,
+  type RadarAutomationConfig,
+  type RadarPlatform,
+} from "./strategy-packs.js";
 
 export interface RadarRouteDependencies {
   now: () => Date;
@@ -30,6 +43,95 @@ function asObject(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+function normalizeStringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return Array.from(
+    new Set(
+      value
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+        .filter(Boolean),
+    ),
+  );
+}
+
+function normalizeCategoryScopeUpdate(
+  current: CategoryStrategyPack["categoryScope"],
+  patch: Record<string, unknown>,
+): NonNullable<CategoryStrategyPack["categoryScope"]> {
+  const next: NonNullable<CategoryStrategyPack["categoryScope"]> = {
+    ...(current ?? {}),
+  };
+  if (typeof patch.platformCategoryUrl === "string") {
+    const trimmed = patch.platformCategoryUrl.trim();
+    if (trimmed) next.platformCategoryUrl = trimmed;
+    else delete next.platformCategoryUrl;
+  }
+  if (typeof patch.platformPromoSlug === "string") {
+    const trimmed = patch.platformPromoSlug.trim();
+    if (trimmed) next.platformPromoSlug = trimmed;
+    else delete next.platformPromoSlug;
+  }
+  if (typeof patch.searchAnchorTerm === "string") {
+    const trimmed = patch.searchAnchorTerm.trim();
+    if (trimmed) next.searchAnchorTerm = trimmed;
+    else delete next.searchAnchorTerm;
+  }
+  const catIds = normalizeStringList(patch.platformCategoryIds);
+  if (catIds !== undefined) next.platformCategoryIds = catIds;
+  const includes = normalizeStringList(patch.includeTerms);
+  if (includes !== undefined) next.includeTerms = includes;
+  const excludes = normalizeStringList(patch.excludeTerms);
+  if (excludes !== undefined) next.excludeTerms = excludes;
+  return next;
+}
+
+function normalizeAutomationUpdate(
+  current: RadarAutomationConfig | undefined,
+  patch: Record<string, unknown>,
+): RadarAutomationConfig {
+  const next: RadarAutomationConfig = { ...(current ?? {}) };
+  if (typeof patch.autoRefreshEnabled === "boolean") next.autoRefreshEnabled = patch.autoRefreshEnabled;
+  if (
+    patch.refreshMode === "local_csv" ||
+    patch.refreshMode === "live_store" ||
+    patch.refreshMode === "external_google_trends"
+  ) {
+    next.refreshMode = patch.refreshMode;
+  }
+  if (typeof patch.refreshStoreId === "string") {
+    const trimmed = patch.refreshStoreId.trim();
+    if (trimmed) next.refreshStoreId = trimmed;
+    else delete next.refreshStoreId;
+  }
+  if (typeof patch.refreshIntervalHours === "number" && Number.isFinite(patch.refreshIntervalHours)) {
+    next.refreshIntervalHours = Math.max(1, Math.min(168, Math.trunc(patch.refreshIntervalHours)));
+  }
+  if (typeof patch.autoDispatchEnabled === "boolean") next.autoDispatchEnabled = patch.autoDispatchEnabled;
+  if (typeof patch.autoDispatchMinScore === "number" && Number.isFinite(patch.autoDispatchMinScore)) {
+    next.autoDispatchMinScore = Math.max(0, Math.min(100, patch.autoDispatchMinScore));
+  }
+  if (typeof patch.autoDispatchCooldownDays === "number" && Number.isFinite(patch.autoDispatchCooldownDays)) {
+    next.autoDispatchCooldownDays = Math.max(1, Math.min(90, Math.trunc(patch.autoDispatchCooldownDays)));
+  }
+  if (
+    typeof patch.autoDispatchMaxNichesPerCycle === "number" &&
+    Number.isFinite(patch.autoDispatchMaxNichesPerCycle)
+  ) {
+    next.autoDispatchMaxNichesPerCycle = Math.max(1, Math.min(8, Math.trunc(patch.autoDispatchMaxNichesPerCycle)));
+  }
+  if (typeof patch.watchlistAutoCheckEnabled === "boolean") {
+    next.watchlistAutoCheckEnabled = patch.watchlistAutoCheckEnabled;
+  }
+  if (
+    typeof patch.watchlistCheckIntervalHours === "number" &&
+    Number.isFinite(patch.watchlistCheckIntervalHours)
+  ) {
+    next.watchlistCheckIntervalHours = Math.max(6, Math.min(720, Math.trunc(patch.watchlistCheckIntervalHours)));
+  }
+  return next;
 }
 
 function requirePackId(value: unknown): string {
@@ -63,6 +165,55 @@ export async function handleRadarRequest(
       return true;
     }
 
+    if (method === "POST" && path === "/strategy-packs") {
+      const body = asObject(await readRequestJson(request));
+      const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
+      const rawCategoryCode = typeof body.categoryCode === "string" ? body.categoryCode.trim() : "";
+      const categoryCode = rawCategoryCode.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+      if (!displayName || !categoryCode) {
+        throw new SelectionRequestError("invalid_request", "请填写品类名称和英文品类编码（如 pet_supplies）。", 400);
+      }
+      const platform: RadarPlatform =
+        body.platform === "amazon" || body.platform === "temu" || body.platform === "tiktok_shop" || body.platform === "noon"
+          ? body.platform
+          : "shein";
+      const market = typeof body.market === "string" && body.market.trim() ? body.market.trim().toUpperCase() : "US";
+      const rawId = typeof body.id === "string" && body.id.trim()
+        ? body.id.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-")
+        : `${platform}-${market.toLowerCase()}-${categoryCode.replace(/_/g, "-")}`;
+      const existing = await readStrategyPack(database, rawId);
+      if (existing) {
+        throw new SelectionRequestError("conflict", `品类策略包 ${rawId} 已存在，请更换品类编码。`, 409);
+      }
+      const categoryScope = body.categoryScope && typeof body.categoryScope === "object" && !Array.isArray(body.categoryScope)
+        ? normalizeCategoryScopeUpdate(undefined, body.categoryScope as Record<string, unknown>)
+        : undefined;
+      const automation = body.automation && typeof body.automation === "object" && !Array.isArray(body.automation)
+        ? normalizeAutomationUpdate(undefined, body.automation as Record<string, unknown>)
+        : undefined;
+      const pack = buildCustomStrategyPack({
+        id: rawId,
+        displayName,
+        categoryCode,
+        platform,
+        market,
+        ...(typeof body.minNetMarginPct === "number" ? { minNetMarginPct: body.minNetMarginPct } : {}),
+        ...(typeof body.returnBufferRate === "number" ? { returnBufferRate: body.returnBufferRate } : {}),
+        ...(categoryScope ? { categoryScope } : {}),
+        ...(automation ? { automation } : {}),
+      });
+      const nowIso = deps.now().toISOString();
+      await database.execute(
+        `
+          INSERT INTO radar_strategy_packs (id, platform, market, category_code, config_json, version, updated_at)
+          VALUES ($1, $2, $3, $4, $5::jsonb, 1, $6)
+        `,
+        [pack.id, pack.platform, pack.market, pack.categoryCode, JSON.stringify(pack), nowIso],
+      );
+      sendJson(response, 201, { id: pack.id, version: 1, updatedAt: nowIso, config: pack });
+      return true;
+    }
+
     const packMatch = /^\/strategy-packs\/([^/]+)$/.exec(path);
     if (method === "PUT" && packMatch) {
       const packId = decodeURIComponent(packMatch[1]!);
@@ -84,6 +235,22 @@ export async function handleRadarRequest(
           : {}),
         ...(typeof body.seasonLeadDays === "number" && body.seasonLeadDays >= 0 && body.seasonLeadDays <= 120
           ? { seasonLeadDays: Math.trunc(body.seasonLeadDays) }
+          : {}),
+        ...(body.categoryScope && typeof body.categoryScope === "object" && !Array.isArray(body.categoryScope)
+          ? {
+              categoryScope: normalizeCategoryScopeUpdate(
+                current.categoryScope,
+                body.categoryScope as Record<string, unknown>,
+              ),
+            }
+          : {}),
+        ...(body.automation && typeof body.automation === "object" && !Array.isArray(body.automation)
+          ? {
+              automation: normalizeAutomationUpdate(
+                current.automation,
+                body.automation as Record<string, unknown>,
+              ),
+            }
           : {}),
       };
       const updatedAt = deps.now().toISOString();
@@ -216,7 +383,9 @@ export async function handleRadarRequest(
             data_completeness_ratio AS "dataCompletenessRatio",
             missing_fields_json AS "missingFields",
             risk_status AS "riskStatus", risk_reasons AS "riskReasons",
-            source_signal_count AS "sourceSignalCount", updated_at AS "updatedAt"
+            source_signal_count AS "sourceSignalCount",
+            delta_status AS "deltaStatus", prev_opportunity_score AS "prevOpportunityScore",
+            last_dispatched_at AS "lastDispatchedAt", updated_at AS "updatedAt"
           FROM radar_opportunity_niches
           WHERE strategy_pack_id = $1
             ${includeBlocked ? "" : "AND risk_status NOT LIKE 'blocked%'"}
@@ -226,6 +395,133 @@ export async function handleRadarRequest(
         [packId, limit],
       );
       sendJson(response, 200, { items: rows });
+      return true;
+    }
+
+    if (method === "POST" && path === "/niches/dispatch") {
+      const body = asObject(await readRequestJson(request));
+      const packId = requirePackId(body.strategyPackId);
+      const pack = await requireStrategyPack(database, packId);
+      const rawNicheIds = Array.isArray(body.nicheIds)
+        ? body.nicheIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim())
+        : [];
+      if (rawNicheIds.length === 0) {
+        throw new SelectionRequestError("invalid_request", "请至少选择一个蓝海机会方向后再下发自动选品。", 400);
+      }
+      const nicheRows = await database.query<{
+        id: string;
+        displayName: string;
+        canonicalKeywords: string[] | string;
+        lifecycleStage: string;
+        nicheOpportunityScore: number;
+        blueOceanGapScore: number;
+        riskStatus: string;
+      }>(
+        `
+          SELECT id, display_name AS "displayName", canonical_keywords AS "canonicalKeywords",
+            lifecycle_stage AS "lifecycleStage",
+            niche_opportunity_score AS "nicheOpportunityScore",
+            blue_ocean_gap_score AS "blueOceanGapScore",
+            risk_status AS "riskStatus"
+          FROM radar_opportunity_niches
+          WHERE strategy_pack_id = $1 AND id = ANY($2::text[])
+          ORDER BY niche_opportunity_score DESC
+        `,
+        [pack.id, rawNicheIds],
+      );
+      const allowBlocked = body.allowBlocked === true;
+      const eligibleNiches = nicheRows.filter((n) => allowBlocked || !String(n.riskStatus ?? "").startsWith("blocked"));
+      if (eligibleNiches.length === 0) {
+        throw new SelectionRequestError(
+          "invalid_request",
+          "所选方向不存在或已被禁卖词/侵权规则拦截，请取消勾选受限方向后重试。",
+          400,
+        );
+      }
+      const keywordsPerNiche = typeof body.keywordsPerNiche === "number" && Number.isInteger(body.keywordsPerNiche)
+        ? Math.max(1, Math.min(3, body.keywordsPerNiche))
+        : 1;
+      const seenSignatures = new Set<string>();
+      const keywords: Array<{
+        keyword: string;
+        rankingType: "popular" | "fast_growing" | "manual";
+        translation?: string;
+        nicheId: string;
+        nicheMeta: {
+          nicheId: string;
+          displayName: string;
+          lifecycleStage: string;
+          nicheOpportunityScore: number;
+          blueOceanGapScore: number;
+        };
+      }> = [];
+      for (const niche of eligibleNiches) {
+        const rawList = Array.isArray(niche.canonicalKeywords)
+          ? niche.canonicalKeywords
+          : typeof niche.canonicalKeywords === "string"
+            ? niche.canonicalKeywords.split(",")
+            : [];
+        const candidates = rawList.map((k) => String(k).trim()).filter(Boolean);
+        const selected = pickRadarKeywordsForNiche(candidates, niche.displayName, keywordsPerNiche, seenSignatures);
+        const rankingType = niche.lifecycleStage === "emerging" || niche.lifecycleStage === "growing"
+          ? "fast_growing"
+          : "popular";
+        const nicheMeta = {
+          nicheId: niche.id,
+          displayName: niche.displayName,
+          lifecycleStage: niche.lifecycleStage,
+          nicheOpportunityScore: Number(niche.nicheOpportunityScore ?? 0),
+          blueOceanGapScore: Number(niche.blueOceanGapScore ?? 0),
+        };
+        for (const kw of selected) {
+          keywords.push({
+            keyword: kw,
+            rankingType,
+            translation: niche.displayName,
+            nicheId: niche.id,
+            nicheMeta,
+          });
+          if (keywords.length >= 15) break;
+        }
+        if (keywords.length >= 15) break;
+      }
+      const dispatchSort = body.sort === "newest" ? "newest" : "recommend";
+      const defaultMinReview = dispatchSort === "newest" ? 0 : 5;
+      const defaultMaxPriceUsd = hasBootKeyword(keywords) ? 65 : 55;
+      const run = await createAutoSelectionRun(
+        database,
+        {
+          category: pack.categoryCode,
+          keywords,
+          sort: dispatchSort,
+          maxCompetitors: typeof body.maxCompetitors === "number" ? body.maxCompetitors : 30,
+          perKeywordLimit: typeof body.perKeywordLimit === "number" ? body.perKeywordLimit : 30,
+          minReviewCount: typeof body.minReviewCount === "number" ? body.minReviewCount : defaultMinReview,
+          maxReviewCount: typeof body.maxReviewCount === "number" ? body.maxReviewCount : 200,
+          minPriceUsd: typeof body.minPriceUsd === "number" ? body.minPriceUsd : 10,
+          maxPriceUsd: typeof body.maxPriceUsd === "number" ? body.maxPriceUsd : defaultMaxPriceUsd,
+          enableVlmReview: body.enableVlmReview !== false,
+          enableSeasonGate: body.enableSeasonGate !== false,
+          ...(typeof body.forwarderId === "string" && body.forwarderId.trim() ? { forwarderId: body.forwarderId.trim() } : {}),
+          ...(body.scheduleConfig && typeof body.scheduleConfig === "object" ? { scheduleConfig: body.scheduleConfig } : {}),
+        },
+        deps.now(),
+        deps.storeService,
+      );
+      const nowIso = deps.now().toISOString();
+      await database.execute(
+        `
+          UPDATE radar_opportunity_niches
+          SET last_dispatched_at = $2, updated_at = $2
+          WHERE id = ANY($1::text[])
+        `,
+        [eligibleNiches.map((n) => n.id), nowIso],
+      );
+      sendJson(response, 201, {
+        run,
+        dispatchedNiches: eligibleNiches.map((n) => ({ id: n.id, displayName: n.displayName })),
+        keywordCount: keywords.length,
+      });
       return true;
     }
 
@@ -557,6 +853,41 @@ export async function handleRadarRequest(
     if (method === "GET" && path === "/watchlist/timeline") {
       const packId = requirePackId(url.searchParams.get("strategyPackId"));
       sendJson(response, 200, { items: await listWatchlistTimeline(database, packId) });
+      return true;
+    }
+
+    if (method === "POST" && path === "/watchlist/enroll") {
+      const body = asObject(await readRequestJson(request));
+      const title = typeof body.title === "string" ? body.title.trim() : "";
+      const productUrl = typeof body.productUrl === "string" ? body.productUrl.trim() : "";
+      if (!title || !productUrl) {
+        throw new SelectionRequestError("invalid_request", "title 和 productUrl 为必填项。", 400);
+      }
+      const enrolled = await enrollCompetitorInWatchlist(
+        database,
+        {
+          ...(typeof body.strategyPackId === "string" ? { strategyPackId: body.strategyPackId } : {}),
+          ...(typeof body.category === "string" ? { category: body.category } : {}),
+          title,
+          productUrl,
+          imageUrl: typeof body.imageUrl === "string" ? body.imageUrl : null,
+          priceUsd: typeof body.priceUsd === "number" ? body.priceUsd : null,
+          reviewCount: typeof body.reviewCount === "number" ? body.reviewCount : null,
+          rating: typeof body.rating === "number" ? body.rating : null,
+          opportunityScore: typeof body.opportunityScore === "number" ? body.opportunityScore : null,
+        },
+        deps.now(),
+      );
+      sendJson(response, 201, enrolled);
+      return true;
+    }
+
+    if (method === "POST" && path === "/watchlist/inspect") {
+      const body = asObject(await readRequestJson(request));
+      const packId = requirePackId(body.strategyPackId);
+      await requireStrategyPack(database, packId);
+      const summary = await runWatchlistInspection(database, packId, deps.collectionService, deps.now());
+      sendJson(response, 200, { strategyPackId: packId, ...summary });
       return true;
     }
 

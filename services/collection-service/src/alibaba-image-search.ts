@@ -366,9 +366,10 @@ export async function search1688ByImage(
     const candidates = hints
       .map((hint) => build1688CandidateFromSearchCard(hint))
       .filter((item): item is AlibabaSupplierCandidate => item !== null);
-    // 仅对最匹配的首位候选打开详情页补充真实国内运费、尺码与重量，避免逐个访问触发反爬与耗时膨胀
-    if (candidates.length > 0) {
-      candidates[0] = await enrich1688CandidateFromDetailPage(context, candidates[0]!);
+    // 智能预排后对前 3 个高优候选补充详情页真实国内运费、尺码与重量，兼顾搜款准确率与反爬安全
+    const enrichIndices = pickDetailEnrichmentIndices(candidates, 3);
+    for (const idx of enrichIndices) {
+      candidates[idx] = await enrich1688CandidateFromDetailPage(context, candidates[idx]!);
     }
     return candidates;
   } finally {
@@ -378,6 +379,25 @@ export async function search1688ByImage(
     await page.close().catch(() => undefined);
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
+}
+
+export function pickDetailEnrichmentIndices(
+  candidates: readonly AlibabaSupplierCandidate[],
+  maxCount = 3,
+): number[] {
+  if (candidates.length === 0 || maxCount <= 0) return [];
+  const bounded = Math.min(candidates.length, maxCount);
+  const scored = candidates.map((c, idx) => {
+    const moqOk = c.moq === null || c.moq <= 2;
+    const baseCost = c.supplierPriceCny + (c.shippingCostCny ?? 5);
+    return { idx, moqOk, baseCost };
+  });
+  scored.sort((a, b) => {
+    if (a.moqOk !== b.moqOk) return a.moqOk ? -1 : 1;
+    if (a.idx === 0 || b.idx === 0) return a.idx === 0 ? -1 : 1;
+    return a.baseCost - b.baseCost;
+  });
+  return scored.slice(0, bounded).map((item) => item.idx);
 }
 
 export async function enrich1688CandidateFromDetailPage(

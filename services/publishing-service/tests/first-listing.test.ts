@@ -31,7 +31,7 @@ afterEach(closePublicationFixtures);
 const now = new Date("2026-12-13T06:00:00.000Z");
 const plan: FirstListingPlan = {
   selectionId: "selected", forwarderId: "actual", planId: "current", quoteCents: 2500,
-  padResourceIds: ["red-1", "red-2", "red-3"], skus: [{ storeSku: "red-35", color: "红色", size: 35, priceCents: 2499, inventory: 1 }],
+  padResourceIds: ["red-1", "red-2", "red-3"], skus: [{ storeSku: "red-35", color: "红色", size: 35, priceCents: 1250, inventory: 1 }],
 };
 const observation: FirstListingObservation = {
   spu: "original-spu", pendingListing: false, canRecolor: false, recolorVerified: false,
@@ -178,10 +178,17 @@ describe("SHEIN 首次上架", () => {
       selections: [{ axisCode: "color", valueId: color }, { axisCode: "size", valueId: String(size) }] }));
     expect(firstListingSkuTargets({ variantAxes, skus }, 2500)).toEqual([
       { storeSku: "red-32", color: "red", size: 32, priceCents: 2500, inventory: 0 },
-      { storeSku: "red-35", color: "red", size: 35, priceCents: 2499, inventory: 1 },
-      { storeSku: "white-35", color: "white", size: 35, priceCents: 2499, inventory: 1 },
+      { storeSku: "red-35", color: "red", size: 35, priceCents: 1250, inventory: 1 },
+      { storeSku: "white-35", color: "white", size: 35, priceCents: 1250, inventory: 1 },
       { storeSku: "brown-36", color: "brown", size: 36, priceCents: 2500, inventory: 100 },
       { storeSku: "white-48", color: "white", size: 48, priceCents: 2500, inventory: 0 },
+    ]);
+    expect(firstListingSkuTargets({ variantAxes, skus }, 2501)).toEqual([
+      { storeSku: "red-32", color: "red", size: 32, priceCents: 2501, inventory: 0 },
+      { storeSku: "red-35", color: "red", size: 35, priceCents: 1251, inventory: 1 },
+      { storeSku: "white-35", color: "white", size: 35, priceCents: 1251, inventory: 1 },
+      { storeSku: "brown-36", color: "brown", size: 36, priceCents: 2501, inventory: 100 },
+      { storeSku: "white-48", color: "white", size: 48, priceCents: 2501, inventory: 0 },
     ]);
     expect(() => firstListingSkuTargets({ variantAxes, skus: [skus[0]!, skus[4]!] }, 2500)).toThrow(/常规码/);
   });
@@ -353,7 +360,7 @@ describe("SHEIN 首次上架", () => {
       expect(lockedPlan).toMatchObject({
         selectionId: "selection", planId: "plan", quoteCents: 2501,
         skus: [
-          { color: "红色", size: 32, priceCents: 2501, inventory: 0 }, { color: "红色", size: 35, priceCents: 2500, inventory: 1 },
+          { color: "红色", size: 32, priceCents: 2501, inventory: 0 }, { color: "红色", size: 35, priceCents: 1251, inventory: 1 },
           { color: "红色", size: 36, priceCents: 2501, inventory: 100 }, { color: "红色", size: 48, priceCents: 2501, inventory: 0 },
         ],
       });

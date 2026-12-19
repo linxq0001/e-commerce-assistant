@@ -7,6 +7,7 @@ import {
   extractShoeSizesFromSkuText,
   extractWeightKgFromText,
   parse1688SearchCandidateLinks,
+  pickDetailEnrichmentIndices,
 } from "../src/alibaba-image-search.js";
 import type { CapturedProduct } from "../src/browser-session.js";
 
@@ -199,5 +200,66 @@ describe("1688 image search discovery", () => {
       supplierPriceCny: 29,
       shippingCostCny: 3.8,
     });
+  });
+
+  test("pickDetailEnrichmentIndices selects up to top 3 MOQ-compliant lowest-price candidates", () => {
+    const indices = pickDetailEnrichmentIndices(
+      [
+        {
+          productId: "88112233",
+          canonicalUrl: "https://detail.1688.com/offer/88112233.html",
+          title: "高起批低价",
+          mainImageUrl: "",
+          supplierPriceCny: 15,
+          shippingCostCny: 0,
+          weightKg: null,
+          moq: 20,
+          salesHint: null,
+          availableSizes: [],
+          coreSizeCoverage: { covered: 0, total: 5, missingSizes: [] },
+        },
+        {
+          productId: "979537901734",
+          canonicalUrl: "https://detail.1688.com/offer/979537901734.html",
+          title: "一件代发35元",
+          mainImageUrl: "",
+          supplierPriceCny: 35,
+          shippingCostCny: 0,
+          weightKg: null,
+          moq: 1,
+          salesHint: null,
+          availableSizes: [],
+          coreSizeCoverage: { covered: 0, total: 5, missingSizes: [] },
+        },
+        {
+          productId: "99001122",
+          canonicalUrl: "https://detail.1688.com/offer/99001122.html",
+          title: "一件代发25元",
+          mainImageUrl: "",
+          supplierPriceCny: 25,
+          shippingCostCny: 0,
+          weightKg: null,
+          moq: 1,
+          salesHint: null,
+          availableSizes: [],
+          coreSizeCoverage: { covered: 0, total: 5, missingSizes: [] },
+        },
+        {
+          productId: "1092120659376",
+          canonicalUrl: "https://detail.1688.com/offer/1092120659376.html",
+          title: "2双起批28元",
+          mainImageUrl: "",
+          supplierPriceCny: 28,
+          shippingCostCny: 0,
+          weightKg: null,
+          moq: 2,
+          salesHint: null,
+          availableSizes: [],
+          coreSizeCoverage: { covered: 0, total: 5, missingSizes: [] },
+        },
+      ],
+      3,
+    );
+    expect(indices).toEqual([2, 3, 1]);
   });
 });

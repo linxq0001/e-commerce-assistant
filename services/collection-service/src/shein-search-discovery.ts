@@ -7,7 +7,10 @@ export type SheinDiscoveryChannel = "keyword" | "new_arrivals" | "promotions" | 
 export interface SheinSearchInput {
   keyword?: string;
   channel?: SheinDiscoveryChannel;
-  category?: "women_shoes" | "women_apparel";
+  category?: string;
+  categoryUrl?: string;
+  promoSlug?: string;
+  categoryId?: string;
   sort?: "newest" | "recommend" | "bestselling";
   page?: number;
   limit?: number;
@@ -17,6 +20,8 @@ export interface SheinSearchCompetitor {
   productId: string;
   goodsSn?: string;
   productRelationId?: string;
+  platformCategoryId?: string;
+  platformCategoryName?: string;
   canonicalUrl: string;
   title: string;
   priceUsd: number;
@@ -25,6 +30,9 @@ export interface SheinSearchCompetitor {
   isPromotion?: boolean;
   channel?: SheinDiscoveryChannel;
   reviewCount: number;
+  salesCount?: number | null;
+  salesText?: string | null;
+  listedAt?: string | null;
   mainImageUrl: string;
   imageDhash?: string | null;
   isNewArrival: boolean;
@@ -50,10 +58,12 @@ export function buildSheinDiscoveryUrl(input: SheinSearchInput): string {
   const channel = input.channel ?? "keyword";
   const page = Math.max(1, Math.min(20, Math.trunc(input.page ?? 1)));
   const category = input.category === "women_apparel" ? "women_apparel" : "women_shoes";
-  const categoryBase = category === "women_apparel"
-    ? "https://us.shein.com/Women-Clothing-c-2030.html"
-    : "https://us.shein.com/Shoes-c-1745.html";
-  const promoSlug = category === "women_apparel" ? "women-clothing-sale" : "women-shoes-sale";
+  const categoryBase = input.categoryUrl?.trim()
+    || (category === "women_apparel"
+      ? "https://us.shein.com/Women-Clothing-c-2030.html"
+      : "https://us.shein.com/Shoes-c-1745.html");
+  const promoSlug = input.promoSlug?.trim()
+    || (category === "women_apparel" ? "women-clothing-sale" : "women-shoes-sale");
 
   if (channel === "new_arrivals") {
     return `${categoryBase}?sort=9&page=${page}`;
@@ -62,7 +72,7 @@ export function buildSheinDiscoveryUrl(input: SheinSearchInput): string {
     return `${categoryBase}?sort=7&page=${page}`;
   }
   if (channel === "promotions") {
-    return `https://us.shein.com/pdsearch/${promoSlug}/?sort=7&page=${page}`;
+    return `https://us.shein.com/pdsearch/${encodeURIComponent(promoSlug)}/?sort=7&page=${page}`;
   }
   return buildSheinSearchUrl(
     input.keyword ?? "",
@@ -88,6 +98,12 @@ export function parseSheinSearchItemsFromPayload(
     const goodsSn = cleanText(rec.goods_sn ?? rec.goodsSn ?? rec.skc);
     const productRelationId = cleanText(
       rec.productRelationID ?? rec.productRelationId ?? rec.product_relation_id ?? rec.spu,
+    );
+    const platformCategoryId = cleanText(
+      rec.cat_id ?? rec.catId ?? rec.category_id ?? rec.categoryId,
+    );
+    const platformCategoryName = cleanText(
+      rec.cate_name ?? rec.category_name ?? rec.cat_name ?? rec.categoryName,
     );
     const title = cleanText(rec.goods_name ?? rec.goodsName ?? rec.title ?? rec.name);
     const rawUrl = cleanText(
@@ -121,6 +137,35 @@ export function parseSheinSearchItemsFromPayload(
     const reviewCount = parseReviewCount(
       rec.comment_num ?? rec.commentNum ?? rec.reviewCount ?? rec.reviews,
     );
+    const rawSales =
+      rec.sales_num ??
+      rec.salesNum ??
+      rec.sold_num ??
+      rec.soldNum ??
+      rec.salesCount ??
+      rec.soldCount ??
+      rec.sold ??
+      rec.sales ??
+      rec.salesVolume ??
+      rec.sale_num ??
+      rec.salesText;
+    const salesCount = parseSheinSalesCount(rawSales);
+    const salesText = typeof rawSales === "string" ? cleanText(rawSales) : "";
+    const rawListedAt =
+      rec.add_time ??
+      rec.addTime ??
+      rec.on_sale_time ??
+      rec.onSaleTime ??
+      rec.online_time ??
+      rec.onlineTime ??
+      rec.listedAt ??
+      rec.listed_at ??
+      rec.create_time ??
+      rec.createTime ??
+      rec.publish_time ??
+      rec.publishTime ??
+      rec.new_time;
+    const listedAt = parseSheinListedAt(rawListedAt);
     const mainImageUrl = normalizeImageUrl(
       rec.goods_img ?? rec.goodsImg ?? rec.mainImageUrl ?? rec.image ?? rec.img,
     );
@@ -136,6 +181,8 @@ export function parseSheinSearchItemsFromPayload(
       productId,
       ...(goodsSn ? { goodsSn } : {}),
       ...(productRelationId ? { productRelationId } : {}),
+      ...(platformCategoryId ? { platformCategoryId } : {}),
+      ...(platformCategoryName ? { platformCategoryName } : {}),
       canonicalUrl,
       title,
       priceUsd,
@@ -144,6 +191,9 @@ export function parseSheinSearchItemsFromPayload(
       ...(isPromotion ? { isPromotion: true } : {}),
       ...(options?.channel ? { channel: options.channel } : {}),
       reviewCount,
+      ...(salesCount !== null ? { salesCount } : {}),
+      ...(salesText ? { salesText } : {}),
+      ...(listedAt ? { listedAt } : {}),
       mainImageUrl,
       isNewArrival,
     });
@@ -235,6 +285,8 @@ export async function searchSheinCompetitors(
             salePrice: { usdAmount: detailPrice },
             retailPrice: detail?.retailPrice ? { usdAmount: detail.retailPrice.usdAmount ?? detail.retailPrice.amount } : undefined,
             comment_num: detail?.comment_num ?? ldProduct?.aggregateRating?.reviewCount ?? 0,
+            sales_num: detail?.sales_num ?? detail?.sold_num ?? detail?.salesNum ?? detail?.salesCount ?? detail?.sold ?? undefined,
+            add_time: detail?.add_time ?? detail?.on_sale_time ?? detail?.online_time ?? detail?.create_time ?? undefined,
             goods_img: detailImage,
           }];
         }
@@ -265,6 +317,12 @@ export async function searchSheinCompetitors(
         const discountText = discountEl?.textContent || "";
         const reviewEl = card.querySelector(".bs-product-card__review-num, .product-card__review-num, .S-product-item__comment, [class*='comment'], [class*='review']");
         const reviewText = reviewEl?.textContent || "0";
+        const salesEl = card.querySelector("[class*='sold'], [class*='sales'], [class*='sell-point'], .product-card__sales, .bs-product-card__sales");
+        const rawSalesAttr = salesEl?.textContent || "";
+        const matchedSalesFromCard = (card.textContent || "").match(
+          /\\b\\d+(?:[.,]\\d+)?\\s*[kKwW]?\\+?\\s*sold(?:\\s+recently)?\\b|(?:已售|月销|销量)\\s*\\d+(?:\\.\\d+)?\\s*[万wWkK]?\\+?/i,
+        )?.[0] || "";
+        const salesText = /\\d/.test(rawSalesAttr) ? rawSalesAttr.trim() : matchedSalesFromCard;
         const newBadge = card.querySelector("[class*='new'], [data-tag*='new']");
         const isPromotion = Boolean(discountEl) || /-\\d+%|\\bsale\\b|\\bflash\\b|\\bdeal\\b/i.test(discountText || card.textContent || "");
         return {
@@ -276,6 +334,7 @@ export async function searchSheinCompetitors(
           discount: discountText,
           isPromotion,
           reviews: reviewText,
+          salesText,
           image,
           isNewArrival: Boolean(newBadge),
         };
@@ -369,6 +428,43 @@ function parseReviewCount(raw: unknown): number {
   if (kMatch) return Math.round(Number(kMatch[1]) * 1000);
   const digits = text.match(/\d+/);
   return digits ? Math.max(0, Number(digits[0])) : 0;
+}
+
+export function parseSheinSalesCount(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : null;
+  }
+  const text = cleanText(raw).replace(/,/g, "");
+  if (!text) return null;
+  const match = text.match(/(\d+(?:\.\d+)?)\s*(k|w|万)?/i);
+  if (!match) return null;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num < 0) return null;
+  const unit = match[2]?.toLowerCase();
+  const multiplier = unit === "k" ? 1000 : unit === "w" || unit === "万" ? 10_000 : 1;
+  return Math.round(num * multiplier);
+}
+
+export function parseSheinListedAt(raw: unknown): string | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const minMs = Date.UTC(2015, 0, 1);
+  const maxMs = Date.now() + 7 * 24 * 60 * 60 * 1000;
+  let ms: number | null = null;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    ms = raw >= 1e12 ? raw : raw >= 1e9 ? raw * 1000 : null;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d{10,13}$/.test(trimmed)) {
+      const num = Number(trimmed);
+      ms = trimmed.length >= 13 ? num : num * 1000;
+    } else {
+      const parsed = Date.parse(trimmed);
+      if (Number.isFinite(parsed)) ms = parsed;
+    }
+  }
+  if (ms === null || !Number.isFinite(ms) || ms < minMs || ms > maxMs) return null;
+  return new Date(ms).toISOString();
 }
 
 function cleanText(value: unknown): string {

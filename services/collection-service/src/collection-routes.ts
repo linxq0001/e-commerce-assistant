@@ -390,6 +390,9 @@ export function createCollectionServiceExtension(
             keyword?: unknown;
             channel?: unknown;
             category?: unknown;
+            categoryUrl?: unknown;
+            promoSlug?: unknown;
+            categoryId?: unknown;
             sort?: unknown;
             page?: unknown;
             limit?: unknown;
@@ -412,7 +415,18 @@ export function createCollectionServiceExtension(
           if (channel === "keyword" && !keyword) {
             throw new CollectionRequestError("invalid_request", "Keyword is required.", 400);
           }
-          const category = body.category === "women_apparel" ? "women_apparel" : "women_shoes";
+          const category = typeof body.category === "string" && body.category.trim()
+            ? body.category.trim()
+            : "women_shoes";
+          const categoryUrl = typeof body.categoryUrl === "string" && /^https?:\/\//i.test(body.categoryUrl.trim())
+            ? body.categoryUrl.trim()
+            : undefined;
+          const promoSlug = typeof body.promoSlug === "string" && body.promoSlug.trim()
+            ? body.promoSlug.trim()
+            : undefined;
+          const categoryId = typeof body.categoryId === "string" && body.categoryId.trim()
+            ? body.categoryId.trim()
+            : undefined;
           const defaultSort = channel === "bestsellers" || channel === "promotions" ? "bestselling" : "newest";
           const sort = body.sort === undefined ? defaultSort : body.sort;
           if (sort !== "newest" && sort !== "recommend" && sort !== "bestselling") {
@@ -435,6 +449,9 @@ export function createCollectionServiceExtension(
               ...(keyword ? { keyword } : {}),
               channel,
               category,
+              ...(categoryUrl ? { categoryUrl } : {}),
+              ...(promoSlug ? { promoSlug } : {}),
+              ...(categoryId ? { categoryId } : {}),
               sort,
               page: rawPage,
               limit: rawLimit,

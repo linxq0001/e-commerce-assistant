@@ -34,6 +34,19 @@ describe("Selection Engine v2 /v2/radar HTTP integration", () => {
       async getBatch() {
         return { batchId: "batch-radar-1", status: "queued", items: [{ status: "queued" }] };
       },
+      async searchSheinCompetitors() {
+        return [
+          {
+            productId: "99887766",
+            canonicalUrl: "https://us.shein.com/Burgundy-Bow-Kitten-Heel-p-99887766.html",
+            title: "Burgundy Pointed Toe Bow Kitten Heel Slingback",
+            priceUsd: 46.99,
+            reviewCount: 110,
+            mainImageUrl: "https://img.example.com/burgundy-bow.jpg",
+            isNewArrival: false,
+          },
+        ];
+      },
     };
     const settlementClient: SettlementFeedbackClient = {
       async fetchOrderProfits() {
@@ -248,5 +261,134 @@ describe("Selection Engine v2 /v2/radar HTTP integration", () => {
     });
     expect(applyRes.status).toBe(200);
     expect(await applyRes.json()).toMatchObject({ applied: true, newVersion: 2 });
+
+    // 8. Dispatch clear niches from Radar to Auto Selection (blocked niches skipped automatically)
+    const dispatchRes = await api(baseUrl, "/v2/radar/niches/dispatch", {
+      method: "POST",
+      body: JSON.stringify({
+        strategyPackId: "shein-us-women-shoes",
+        nicheIds: nichesBody.items.map((n) => n.id),
+        keywordsPerNiche: 2,
+      }),
+    });
+    expect(dispatchRes.status).toBe(201);
+    const dispatchBody = (await dispatchRes.json()) as {
+      run: {
+        runId: string;
+        config: {
+          keywords: Array<{ keyword: string; nicheId?: string; nicheMeta?: { displayName: string } }>;
+        };
+      };
+      dispatchedNiches: Array<{ id: string; displayName: string }>;
+      keywordCount: number;
+    };
+    expect(dispatchBody.dispatchedNiches).toHaveLength(1);
+    expect(dispatchBody.dispatchedNiches[0]?.displayName).toContain("burgundy");
+    expect(dispatchBody.keywordCount).toBeGreaterThanOrEqual(1);
+    expect(dispatchBody.run.config.keywords[0]).toMatchObject({
+      nicheId: burgundyNiche!.id,
+      nicheMeta: { displayName: burgundyNiche!.displayName },
+    });
+
+    // 9. Update categoryScope via PUT /v2/radar/strategy-packs/:packId and verify persistence
+    const updateScopeRes = await api(baseUrl, "/v2/radar/strategy-packs/shein-us-women-shoes", {
+      method: "PUT",
+      body: JSON.stringify({
+        categoryScope: {
+          searchAnchorTerm: "women footwear",
+          includeTerms: ["shoe", "shoes", "heel", "boot"],
+          excludeTerms: ["sock", "insole", "handbag"],
+        },
+      }),
+    });
+    expect(updateScopeRes.status).toBe(200);
+    const updatedPacksRes = await api(baseUrl, "/v2/radar/strategy-packs");
+    const updatedPacksBody = (await updatedPacksRes.json()) as {
+      items: Array<{
+        id: string;
+        config: { categoryScope?: { searchAnchorTerm?: string; includeTerms?: string[]; excludeTerms?: string[] } };
+      }>;
+    };
+    const updatedShoesPack = updatedPacksBody.items.find((p) => p.id === "shein-us-women-shoes");
+    expect(updatedShoesPack?.config.categoryScope?.searchAnchorTerm).toBe("women footwear");
+    expect(updatedShoesPack?.config.categoryScope?.excludeTerms).toEqual(["sock", "insole", "handbag"]);
+
+    // 10. Create custom full-category strategy pack via POST /v2/radar/strategy-packs
+    const createPackRes = await api(baseUrl, "/v2/radar/strategy-packs", {
+      method: "POST",
+      body: JSON.stringify({
+        displayName: "SHEIN US 宠物用品",
+        categoryCode: "pet_supplies",
+        minNetMarginPct: 26,
+        categoryScope: {
+          searchAnchorTerm: "pet supplies",
+          includeTerms: ["dog", "cat", "pet", "leash", "collar"],
+          excludeTerms: ["shoes", "dress"],
+        },
+      }),
+    });
+    expect(createPackRes.status).toBe(201);
+    const createdPack = (await createPackRes.json()) as {
+      id: string;
+      config: { categoryCode: string; categoryScope?: { searchAnchorTerm?: string } };
+    };
+    expect(createdPack.id).toBe("shein-us-pet-supplies");
+    expect(createdPack.config.categoryCode).toBe("pet_supplies");
+    expect(createdPack.config.categoryScope?.searchAnchorTerm).toBe("pet supplies");
+
+    // 11. Update automation schedule on the custom pack
+    const autoRes = await api(baseUrl, `/v2/radar/strategy-packs/${createdPack.id}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        automation: {
+          autoRefreshEnabled: true,
+          refreshMode: "external_google_trends",
+          refreshIntervalHours: 12,
+          autoDispatchEnabled: true,
+          autoDispatchMinScore: 70,
+          autoDispatchCooldownDays: 7,
+          watchlistAutoCheckEnabled: true,
+          watchlistCheckIntervalHours: 48,
+        },
+      }),
+    });
+    expect(autoRes.status).toBe(200);
+    const autoBody = (await autoRes.json()) as {
+      config: { automation?: { autoRefreshEnabled?: boolean; autoDispatchMinScore?: number } };
+    };
+    expect(autoBody.config.automation?.autoRefreshEnabled).toBe(true);
+    expect(autoBody.config.automation?.autoDispatchMinScore).toBe(70);
+
+    // 12. Verify deltaStatus & lastDispatchedAt on GET /v2/radar/niches
+    const nichesAfterDispatchRes = await api(baseUrl, "/v2/radar/niches?strategyPackId=shein-us-women-shoes");
+    const nichesAfterDispatch = (await nichesAfterDispatchRes.json()) as {
+      items: Array<{ id: string; deltaStatus?: string; lastDispatchedAt?: string | null }>;
+    };
+    const dispatchedBurgundy = nichesAfterDispatch.items.find((n) => n.id === burgundyNiche!.id);
+    expect(dispatchedBurgundy?.deltaStatus).toBe("new_entry");
+    expect(dispatchedBurgundy?.lastDispatchedAt).toBeTruthy();
+
+    // 13. Enroll competitor directly from Auto Selection into Watchlist & run inspection
+    const enrollRes = await api(baseUrl, "/v2/radar/watchlist/enroll", {
+      method: "POST",
+      body: JSON.stringify({
+        category: "women_shoes",
+        title: "Burgundy Pointed Toe Bow Kitten Heel Slingback",
+        productUrl: "https://us.shein.com/Burgundy-Bow-Kitten-Heel-p-99887766.html",
+        priceUsd: 49.99,
+        reviewCount: 72,
+      }),
+    });
+    expect(enrollRes.status).toBe(201);
+    const enrollBody = (await enrollRes.json()) as { candidateId: string; strategyPackId: string };
+    expect(enrollBody.strategyPackId).toBe("shein-us-women-shoes");
+
+    const inspectRes = await api(baseUrl, "/v2/radar/watchlist/inspect", {
+      method: "POST",
+      body: JSON.stringify({ strategyPackId: "shein-us-women-shoes" }),
+    });
+    expect(inspectRes.status).toBe(200);
+    const inspectBody = (await inspectRes.json()) as { checkedCount: number };
+    expect(inspectBody.checkedCount).toBeGreaterThanOrEqual(1);
   });
 });

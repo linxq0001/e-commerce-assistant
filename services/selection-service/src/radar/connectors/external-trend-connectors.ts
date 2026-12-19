@@ -192,9 +192,12 @@ export function createExternalTrendConnector(
       }
 
       if (sourceType === "external_google_trends") {
-        const categoryHints = context.strategyPack.categoryCode === "women_shoes"
-          ? ["shoe", "boot", "heel", "sandal", "sneaker", "loafer", "slipper", "clog", "flat", "mule"]
-          : ["dress", "skirt", "jacket", "coat", "sweater", "jeans", "top", "hoodie", "fashion", "outfit"];
+        const scopeHints = context.strategyPack.categoryScope?.includeTerms ?? [];
+        const categoryHints = scopeHints.length > 0
+          ? scopeHints
+          : (context.strategyPack.categoryCode === "women_shoes"
+            ? ["shoe", "boot", "heel", "sandal", "sneaker", "loafer", "slipper", "clog", "flat", "mule"]
+            : ["dress", "skirt", "jacket", "coat", "sweater", "jeans", "top", "hoodie", "fashion", "outfit"]);
         const items = parseGoogleTrendsRss(response.body, categoryHints);
         return {
           sourceType,

@@ -149,8 +149,8 @@ describe("selection service HTTP API", () => {
     expect(await json(request(baseUrl, path))).toMatchObject({
       plans: [
         { planId, name: "周末活动", isCurrent: true },
-        { name: "65% 折扣 · 10% 毛利", discountRate: 0.65, isCurrent: false },
         { name: "75% 折扣 · 10% 毛利", discountRate: 0.75, isCurrent: false },
+        { name: "默认方案", discountRate: 0.5, isCurrent: false },
       ],
     });
   });

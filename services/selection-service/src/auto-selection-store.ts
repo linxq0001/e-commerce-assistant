@@ -15,8 +15,10 @@ import {
   resolveRejectionCooldownDays,
   resolveSupplierEffectiveCostInputs,
   type AutoSelectionConfig,
+  type CandidateProfitSandbox,
   type CandidateScoreBreakdown,
   type MarketRankingSnapshotItem,
+  type NicheMetaSummary,
   type RejectionReason,
   type ShoeTypePriceBand,
   type VlmComparisonResult,
@@ -41,9 +43,24 @@ import {
 } from "./product-selection.js";
 import {
   calculateQuoteUsdForProfitRate,
-  DEFAULT_FLOOR_PROFIT_RATE,
+  PRESET_65_10_DISCOUNT_RATE,
+  PRESET_65_10_PLAN_NAME,
+  PRESET_65_10_PROFIT_RATE,
 } from "./product-selection-pricing-plans.js";
-import type { ForwarderRecord } from "./forwarders.js";
+import {
+  enabledForwarders,
+  readForwarderDirectory,
+  resolveEffectiveForwarder,
+  type ForwarderRecord,
+} from "./forwarders.js";
+import { readStrategyPack, readStrategyPackByCategoryCode } from "./radar/radar-schema.js";
+import { listRiskRules, type RiskRuleRecord } from "./radar/risk-rules.js";
+import { simulateFullChainProfit } from "./radar/scoring/profit-simulator.js";
+import {
+  SHEIN_US_WOMEN_APPAREL_PACK,
+  SHEIN_US_WOMEN_SHOES_PACK,
+  type CategoryStrategyPack,
+} from "./radar/strategy-packs.js";
 import { SelectionRequestError } from "./selection-errors.js";
 import type {
   StoreMarketKeywordEntry,
@@ -63,6 +80,44 @@ export interface AutoSelectionScheduleConfig {
   cronExpression?: string;
 }
 
+export type AutoSelectionStageId = "discover" | "filter" | "source_1688" | "evaluate";
+
+export type AutoSelectionStageStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "warning"
+  | "paused"
+  | "failed";
+
+export interface AutoSelectionStageRecord {
+  stage: AutoSelectionStageId;
+  label: string;
+  status: AutoSelectionStageStatus;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  summary?: string;
+  completed?: number;
+  total?: number;
+}
+
+export interface AutoSelectionSourceLog {
+  sourceKey: string;
+  label: string;
+  sourceType: "market_ranking" | "platform_channel" | "radar_niche" | "keyword" | "csv_import";
+  mode?: "live" | "cache" | "store_api" | "csv";
+  pagesFetched?: number;
+  rawFetchedCount: number;
+  discoveredCount: number;
+  passedCount: number;
+  filteredOutCount: number;
+  alreadyKnownCount?: number;
+  filterBreakdown?: Record<string, number>;
+  status: "pending" | "running" | "ok" | "empty" | "error" | "paused";
+  errorMessage?: string;
+  updatedAt: string;
+}
+
 export interface AutoSelectionRunProgress {
   keywordIndex: number;
   totalKeywords: number;
@@ -72,6 +127,376 @@ export interface AutoSelectionRunProgress {
   matchedCandidates: number;
   recommendedCount: number;
   failedSourcingCount: number;
+  currentStage?: AutoSelectionStageId | null;
+  stages?: AutoSelectionStageRecord[];
+  sourceLogs?: AutoSelectionSourceLog[];
+  warnings?: string[];
+  lastUpdatedAt?: string;
+}
+
+export function describeAutoSelectionSource(entry: {
+  keyword: string;
+  translation?: string;
+  channel?: SheinDiscoveryChannel;
+  nicheId?: string;
+  nicheMeta?: NicheMetaSummary;
+}): { sourceKey: string; label: string; sourceType: AutoSelectionSourceLog["sourceType"] } {
+  if (entry.keyword === "channel:market_ranking") {
+    return {
+      sourceKey: "channel:market_ranking",
+      label: "热销排行（市场分析）",
+      sourceType: "market_ranking",
+    };
+  }
+  if (entry.channel && entry.channel !== "keyword") {
+    const channelLabel =
+      entry.channel === "new_arrivals"
+        ? "平台新品"
+        : entry.channel === "promotions"
+          ? "平台促销品"
+          : "平台热销品";
+    return {
+      sourceKey: `channel:${entry.channel}`,
+      label: entry.translation || channelLabel,
+      sourceType: "platform_channel",
+    };
+  }
+  if (entry.nicheMeta?.displayName || entry.nicheId) {
+    const name = entry.nicheMeta?.displayName || entry.keyword;
+    return {
+      sourceKey: `niche:${entry.nicheId ?? entry.keyword}`,
+      label: `雷达方向：${name} (${entry.keyword})`,
+      sourceType: "radar_niche",
+    };
+  }
+  return {
+    sourceKey: `keyword:${entry.keyword}`,
+    label: entry.translation ? `${entry.keyword}（${entry.translation}）` : entry.keyword,
+    sourceType: "keyword",
+  };
+}
+
+export function buildInitialAutoSelectionProgress(
+  config: Pick<AutoSelectionConfig, "keywords" | "includeMarketRanking">,
+  nowIso: string,
+  options?: { seededSource?: { sourceKey: string; label: string; sourceType: AutoSelectionSourceLog["sourceType"]; mode: AutoSelectionSourceLog["mode"] } },
+): AutoSelectionRunProgress {
+  const sourceLogs: AutoSelectionSourceLog[] = [];
+  if (options?.seededSource) {
+    sourceLogs.push({
+      sourceKey: options.seededSource.sourceKey,
+      label: options.seededSource.label,
+      sourceType: options.seededSource.sourceType,
+      ...(options.seededSource.mode ? { mode: options.seededSource.mode } : {}),
+      rawFetchedCount: 0,
+      discoveredCount: 0,
+      passedCount: 0,
+      filteredOutCount: 0,
+      alreadyKnownCount: 0,
+      status: "pending",
+      updatedAt: nowIso,
+    });
+  } else if (config.includeMarketRanking) {
+    sourceLogs.push({
+      sourceKey: "channel:market_ranking",
+      label: "热销排行（市场分析）",
+      sourceType: "market_ranking",
+      mode: "store_api",
+      rawFetchedCount: 0,
+      discoveredCount: 0,
+      passedCount: 0,
+      filteredOutCount: 0,
+      alreadyKnownCount: 0,
+      status: "pending",
+      updatedAt: nowIso,
+    });
+  }
+  for (const kw of config.keywords) {
+    const desc = describeAutoSelectionSource(kw);
+    if (!sourceLogs.some((item) => item.sourceKey === desc.sourceKey)) {
+      sourceLogs.push({
+        sourceKey: desc.sourceKey,
+        label: desc.label,
+        sourceType: desc.sourceType,
+        rawFetchedCount: 0,
+        discoveredCount: 0,
+        passedCount: 0,
+        filteredOutCount: 0,
+        alreadyKnownCount: 0,
+        status: "pending",
+        updatedAt: nowIso,
+      });
+    }
+  }
+  const stages: AutoSelectionStageRecord[] = [
+    { stage: "discover", label: "竞品数据抓取", status: "pending", completed: 0, total: Math.max(1, sourceLogs.length) },
+    { stage: "filter", label: "规则过滤与去重", status: "pending" },
+    { stage: "source_1688", label: "1688 以图寻源", status: "pending" },
+    { stage: "evaluate", label: "利润试算与 AI 评估", status: "pending" },
+  ];
+  return {
+    keywordIndex: 0,
+    totalKeywords: config.keywords.length,
+    discoveredCompetitors: 0,
+    filteredOutCompetitors: 0,
+    passedCompetitors: 0,
+    matchedCandidates: 0,
+    recommendedCount: 0,
+    failedSourcingCount: 0,
+    currentStage: "discover",
+    stages,
+    sourceLogs,
+    warnings: [],
+    lastUpdatedAt: nowIso,
+  };
+}
+
+export function upsertAutoSelectionSourceLog(
+  progress: AutoSelectionRunProgress,
+  log: AutoSelectionSourceLog,
+): AutoSelectionRunProgress {
+  const existing = Array.isArray(progress.sourceLogs) ? [...progress.sourceLogs] : [];
+  const idx = existing.findIndex((item) => item.sourceKey === log.sourceKey);
+  if (idx >= 0) {
+    existing[idx] = log;
+  } else {
+    existing.push(log);
+  }
+  return { ...progress, sourceLogs: existing };
+}
+
+const SOURCE_FILTER_REASON_LABELS: Record<string, string> = {
+  review_count_exceeded: "评论超上限",
+  no_traction_zero_sales_and_low_reviews: "0销且评论不足",
+  price_out_of_range: "价格超范围",
+  sales_out_of_range: "销量超范围",
+  listing_too_old: "上架超期",
+  wrong_category: "类目不符",
+  risk_rule: "风控/自营词拦截",
+  brand_blocked: "品牌词拦截",
+  duplicate_relation_spu: "同款SPU去重",
+  duplicate_image_in_run: "同批次同图去重",
+  duplicate_image_dhash: "历史同图去重",
+  already_selected_competitor: "已选竞品去重",
+  rejected_in_cooldown: "淘汰冷却期",
+};
+
+export function formatSourceFilterBreakdown(
+  log: Pick<AutoSelectionSourceLog, "alreadyKnownCount" | "filteredOutCount" | "filterBreakdown">,
+): string {
+  const breakdown = log.filterBreakdown ?? {};
+  const duplicateFiltered =
+    (breakdown.duplicate_relation_spu ?? 0) + (breakdown.already_selected_competitor ?? 0);
+  const priorBatchDup = Math.max(0, (log.alreadyKnownCount ?? 0) - duplicateFiltered);
+  const parts: string[] = [];
+  if (priorBatchDup > 0) {
+    parts.push(`同批前词重复 ${priorBatchDup} 条`);
+  }
+  if (log.filteredOutCount > 0) {
+    const entries = Object.entries(breakdown)
+      .filter(([, count]) => count > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([code, count]) => `${SOURCE_FILTER_REASON_LABELS[code] ?? code} ${count}`);
+    parts.push(
+      entries.length > 0
+        ? `规则/去重淘汰 ${log.filteredOutCount} 条（${entries.join("、")}）`
+        : `规则/去重淘汰 ${log.filteredOutCount} 条`,
+    );
+  }
+  return parts.join("；");
+}
+
+export function syncAutoSelectionProgressTelemetry(
+  progress: AutoSelectionRunProgress,
+  runStatus: AutoSelectionRunStatus,
+  nowIso: string,
+  options?: {
+    currentStage?: AutoSelectionStageId | null;
+    pausePlatform?: "shein" | "1688" | null;
+    errorDetail?: string | null;
+  },
+): AutoSelectionRunProgress {
+  const prevStages = new Map((progress.stages ?? []).map((s) => [s.stage, s]));
+  const sourceLogs = Array.isArray(progress.sourceLogs) ? progress.sourceLogs : [];
+  const totalSources = Math.max(sourceLogs.length, progress.totalKeywords);
+  const doneSources = sourceLogs.length > 0
+    ? sourceLogs.filter((s) => s.status !== "pending" && s.status !== "running").length
+    : progress.keywordIndex;
+  const discoveryDone =
+    runStatus === "completed" ||
+    (progress.keywordIndex >= progress.totalKeywords && (sourceLogs.length === 0 || doneSources >= sourceLogs.length));
+  const emptyOrErrorSources = sourceLogs.filter((s) => s.status === "empty" || s.status === "error");
+  const hasAnyErrorSource = sourceLogs.some((s) => s.status === "error");
+  const hasAnyEmptySource = sourceLogs.some((s) => s.status === "empty");
+
+  const processed1688 = progress.matchedCandidates + progress.failedSourcingCount;
+  const sourcingTarget = progress.passedCompetitors;
+  const sourcingDone = discoveryDone && (sourcingTarget === 0 || processed1688 >= sourcingTarget);
+
+  const warnings: string[] = [];
+  for (const log of sourceLogs) {
+    if (log.status === "error") {
+      warnings.push(`数据源「${log.label}」抓取失败：${log.errorMessage || "未知错误"}`);
+    } else if (log.status === "empty") {
+      warnings.push(`数据源「${log.label}」未获取到商品（返回 0 条），请检查关键词/渠道或登录状态`);
+    } else if (log.status === "ok" && log.rawFetchedCount > 0 && log.passedCount === 0) {
+      const detail = formatSourceFilterBreakdown(log);
+      warnings.push(
+        `数据源「${log.label}」抓到 ${log.rawFetchedCount} 条，进入寻源池 0 条（${detail || "全部被规则淘汰或去重"}）`,
+      );
+    }
+  }
+  if (progress.failedSourcingCount > 0) {
+    warnings.push(`1688 以图寻源有 ${progress.failedSourcingCount} 款未匹配到货源或搜图失败`);
+  }
+  if (runStatus === "completed" && progress.discoveredCompetitors === 0) {
+    warnings.push("本次任务未抓取到任何竞品数据，请检查选品来源或重新验证平台登录状态");
+  }
+
+  const computeDiscoverStatus = (): AutoSelectionStageStatus => {
+    if (
+      runStatus === "paused_auth" &&
+      !discoveryDone &&
+      (options?.currentStage === "discover" || options?.pausePlatform === "shein")
+    ) {
+      return "paused";
+    }
+    if (runStatus === "failed" && !discoveryDone) return "failed";
+    if (discoveryDone) {
+      if (progress.discoveredCompetitors === 0 && (hasAnyErrorSource || hasAnyEmptySource)) return "warning";
+      return emptyOrErrorSources.length > 0 ? "warning" : "completed";
+    }
+    if (doneSources > 0 || runStatus === "running" || sourceLogs.some((s) => s.status === "running")) {
+      return "running";
+    }
+    return "pending";
+  };
+
+  const computeFilterStatus = (): AutoSelectionStageStatus => {
+    if (discoveryDone) {
+      if (progress.discoveredCompetitors > 0 && progress.passedCompetitors === 0) return "warning";
+      return "completed";
+    }
+    if (progress.discoveredCompetitors > 0) return "running";
+    return "pending";
+  };
+
+  const computeSourcingStatus = (): AutoSelectionStageStatus => {
+    if (
+      runStatus === "paused_auth" &&
+      (options?.currentStage === "source_1688" || (discoveryDone && !sourcingDone) || options?.pausePlatform === "1688")
+    ) {
+      return "paused";
+    }
+    if (runStatus === "failed" && discoveryDone && !sourcingDone) return "failed";
+    if (runStatus === "completed" || sourcingDone) {
+      if (sourcingTarget === 0) return progress.discoveredCompetitors === 0 ? "warning" : "completed";
+      return progress.failedSourcingCount > 0 ? "warning" : "completed";
+    }
+    if (processed1688 > 0 || (discoveryDone && sourcingTarget > 0 && runStatus === "running")) {
+      return "running";
+    }
+    return "pending";
+  };
+
+  const computeEvaluateStatus = (): AutoSelectionStageStatus => {
+    if (runStatus === "completed") return "completed";
+    if (runStatus === "paused_auth" && progress.matchedCandidates > 0) return "paused";
+    if (runStatus === "failed" && sourcingDone) return "failed";
+    if (progress.matchedCandidates > 0) return "running";
+    return "pending";
+  };
+
+  const makeStage = (
+    stage: AutoSelectionStageId,
+    label: string,
+    status: AutoSelectionStageStatus,
+    summary: string,
+    completed?: number,
+    total?: number,
+  ): AutoSelectionStageRecord => {
+    const prev = prevStages.get(stage);
+    const startedAt = prev?.startedAt ?? (status !== "pending" ? nowIso : null);
+    const finishedAt =
+      status === "completed" || status === "warning" || status === "failed"
+        ? (prev?.finishedAt ?? nowIso)
+        : null;
+    return {
+      stage,
+      label,
+      status,
+      startedAt,
+      finishedAt,
+      summary,
+      ...(completed !== undefined ? { completed } : {}),
+      ...(total !== undefined ? { total } : {}),
+    };
+  };
+
+  const discoverStatus = computeDiscoverStatus();
+  const filterStatus = computeFilterStatus();
+  const sourcingStatus = computeSourcingStatus();
+  const evaluateStatus = computeEvaluateStatus();
+
+  const stages: AutoSelectionStageRecord[] = [
+    makeStage(
+      "discover",
+      "竞品数据抓取",
+      discoverStatus,
+      totalSources > 0
+        ? `来源 ${doneSources}/${totalSources} · 抓取 ${progress.discoveredCompetitors} 款`
+        : `抓取 ${progress.discoveredCompetitors} 款`,
+      doneSources,
+      totalSources,
+    ),
+    makeStage(
+      "filter",
+      "规则过滤与去重",
+      filterStatus,
+      `通过 ${progress.passedCompetitors} 款 · 淘汰 ${progress.filteredOutCompetitors} 款`,
+      progress.passedCompetitors,
+      progress.discoveredCompetitors,
+    ),
+    makeStage(
+      "source_1688",
+      "1688 以图寻源",
+      sourcingStatus,
+      sourcingTarget > 0
+        ? `已匹配 ${progress.matchedCandidates}/${sourcingTarget} 款${progress.failedSourcingCount > 0 ? ` · 失败 ${progress.failedSourcingCount}` : ""}`
+        : "待进入寻源池",
+      Math.min(processed1688, sourcingTarget),
+      sourcingTarget,
+    ),
+    makeStage(
+      "evaluate",
+      "利润试算与 AI 评估",
+      evaluateStatus,
+      `已评估 ${progress.matchedCandidates} 款 · 推荐 ${progress.recommendedCount} 款`,
+      progress.matchedCandidates,
+      sourcingTarget,
+    ),
+  ];
+
+  const derivedCurrentStage: AutoSelectionStageId | null =
+    options?.currentStage !== undefined
+      ? options.currentStage
+      : runStatus === "completed" || runStatus === "cancelled"
+        ? null
+        : !discoveryDone
+          ? "discover"
+          : !sourcingDone
+            ? "source_1688"
+            : "evaluate";
+
+  return {
+    ...progress,
+    currentStage: derivedCurrentStage,
+    stages,
+    sourceLogs,
+    warnings,
+    lastUpdatedAt: nowIso,
+  };
 }
 
 export interface AutoSelectionRunRecord {
@@ -97,6 +522,8 @@ export interface AutoSelectionCandidateRecord {
   category: ProductSelectionCategory;
   sourceKeyword: string;
   keywordRankingType: "popular" | "fast_growing" | "manual";
+  nicheId: string | null;
+  nicheMeta: NicheMetaSummary | null;
   competitorProductId: string;
   productRelationId: string | null;
   competitorProductUrl: string;
@@ -104,6 +531,9 @@ export interface AutoSelectionCandidateRecord {
   competitorPriceUsd: number;
   priceEstimated: boolean;
   competitorReviewCount: number;
+  competitorSalesCount: number | null;
+  competitorSalesText: string | null;
+  competitorListedAt: string | null;
   competitorImageUrl: string;
   imageDhash: string | null;
   rankSignal: string | null;
@@ -264,6 +694,12 @@ export async function migrateAutoSelection(database: AsyncServiceDatabase): Prom
     ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
     ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS rank_signal TEXT;
     ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS price_estimated INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS niche_id TEXT;
+    ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS niche_meta_json TEXT;
+    ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS competitor_sales_count INTEGER;
+    ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS competitor_sales_text TEXT;
+    ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS competitor_listed_at TEXT;
+    ALTER TABLE auto_selection_runs ADD COLUMN IF NOT EXISTS last_scheduled_at TEXT;
     CREATE INDEX IF NOT EXISTS auto_selection_candidates_relation_idx
       ON auto_selection_candidates(product_relation_id, cooldown_until);
 
@@ -382,19 +818,34 @@ export async function ingestCompetitorSeeds(
     rankingType?: "popular" | "fast_growing" | "manual";
     rankSignal?: string | null;
     priceEstimated?: boolean;
+    nicheId?: string;
+    nicheMeta?: NicheMetaSummary;
   })[],
   defaultKeyword: string,
   defaultRankingType: "popular" | "fast_growing" | "manual",
   now: Date,
-  options?: { channel?: SheinDiscoveryChannel; maxPassedInBatch?: number },
+  options?: {
+    channel?: SheinDiscoveryChannel;
+    maxPassedInBatch?: number;
+    nicheId?: string;
+    nicheMeta?: NicheMetaSummary;
+  },
 ): Promise<{
   discoveredCount: number;
   filteredOutCount: number;
   passedCount: number;
   alreadyKnownCount: number;
+  filterBreakdown: Record<string, number>;
 }> {
   const timestamp = now.toISOString();
   const dedup = await loadCompetitorDedupState(database, now, run.runId);
+  const strategyPack = await loadStrategyPackForCategory(database, run.category);
+  let riskRules: RiskRuleRecord[] = [];
+  try {
+    riskRules = await listRiskRules(database, strategyPack.id);
+  } catch {
+    riskRules = [];
+  }
   const runRows = await database.query<{
     imageDhash: string | null;
     productRelationId: string | null;
@@ -415,6 +866,7 @@ export async function ingestCompetitorSeeds(
   let filteredOutCount = 0;
   let passedCount = 0;
   let alreadyKnownCount = 0;
+  const filterBreakdown: Record<string, number> = {};
 
   for (const item of items) {
     if (run.progress.passedCompetitors + passedCount >= run.config.maxCompetitors) break;
@@ -430,6 +882,8 @@ export async function ingestCompetitorSeeds(
 
     const sourceKeyword = item.sourceKeyword?.trim() || defaultKeyword;
     const rankingType = item.rankingType ?? defaultRankingType;
+    const nicheId = item.nicheId ?? options?.nicheId ?? null;
+    const nicheMeta = item.nicheMeta ?? options?.nicheMeta ?? null;
     discoveredCount += 1;
     const filterResult = filterCompetitorCandidate(item, sourceKeyword, {
       config: run.config,
@@ -437,7 +891,9 @@ export async function ingestCompetitorSeeds(
       existingCompetitorIds: dedup.existingCompetitorIds,
       existingRelationIds: seenRelationIds,
       recentImageDhashes: seenHashes,
-    }, options);
+      riskRules,
+      categoryScope: strategyPack.categoryScope ?? null,
+    }, { ...options, now });
 
     const sameRunHashDuplicate = item.imageDhash
       ? seenHashes.some((h) => hammingDistanceHex64(item.imageDhash!, h) <= run.config.dhashMaxDistance)
@@ -461,16 +917,20 @@ export async function ingestCompetitorSeeds(
       if (item.productRelationId) seenRelationIds.add(item.productRelationId);
     } else {
       filteredOutCount += 1;
+      const reasonKey = filterReason ? filterReason.split(":")[0] || "other" : "other";
+      filterBreakdown[reasonKey] = (filterBreakdown[reasonKey] ?? 0) + 1;
     }
 
     await database.execute(
       `
         INSERT INTO auto_selection_candidates (
           candidate_id, run_id, category, source_keyword, keyword_ranking_type,
+          niche_id, niche_meta_json,
           competitor_product_id, product_relation_id, competitor_product_url, competitor_title,
-          competitor_price_usd, price_estimated, competitor_review_count, competitor_image_url,
+          competitor_price_usd, price_estimated, competitor_review_count,
+          competitor_sales_count, competitor_sales_text, competitor_listed_at, competitor_image_url,
           image_dhash, rank_signal, filter_status, filter_reason, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
         ON CONFLICT(run_id, competitor_product_id) DO NOTHING
       `,
       [
@@ -479,6 +939,8 @@ export async function ingestCompetitorSeeds(
         run.category,
         sourceKeyword,
         rankingType,
+        nicheId,
+        nicheMeta ? JSON.stringify(nicheMeta) : null,
         item.productId,
         item.productRelationId ?? null,
         item.canonicalUrl,
@@ -486,6 +948,9 @@ export async function ingestCompetitorSeeds(
         item.priceUsd,
         item.priceEstimated ? 1 : 0,
         item.reviewCount,
+        typeof item.salesCount === "number" && Number.isFinite(item.salesCount) ? Math.trunc(item.salesCount) : null,
+        typeof item.salesText === "string" && item.salesText.trim() ? item.salesText.trim() : null,
+        typeof item.listedAt === "string" && item.listedAt.trim() ? item.listedAt.trim() : null,
         item.mainImageUrl,
         item.imageDhash ?? null,
         item.rankSignal ?? null,
@@ -497,7 +962,7 @@ export async function ingestCompetitorSeeds(
     );
   }
 
-  return { discoveredCount, filteredOutCount, passedCount, alreadyKnownCount };
+  return { discoveredCount, filteredOutCount, passedCount, alreadyKnownCount, filterBreakdown };
 }
 
 export async function saveKeywordSnapshot(
@@ -640,32 +1105,42 @@ export async function createAutoSelectionRun(
     await requestForwarder(database, { forwarderId: parsedConfig.forwarderId });
   }
 
+  const hasOtherSources = (parsedConfig.channels?.length ?? 0) > 0 || parsedConfig.keywords.length > 0;
+
   let marketRankingSeeds: ImportedCompetitorSeedInput[] = [];
+  let marketRankingError: string | null = null;
   if (includeMarketRanking) {
     const storeId = typeof rec.storeId === "string" ? rec.storeId.trim() : "";
     if (!storeId) {
       throw new SelectionRequestError("invalid_request", "Provide a storeId to fetch market ranking products.", 400);
     }
-    if (!storeService?.fetchSheinTrendingProducts) {
-      throw new SelectionRequestError("store_service_unavailable", "Trending products fetch is unavailable.", 409);
+    try {
+      if (!storeService?.fetchSheinTrendingProducts) {
+        throw new SelectionRequestError("store_service_unavailable", "Trending products fetch is unavailable.", 409);
+      }
+      const rawLimit = Number(rec.fetchLimit);
+      const fetchLimit = Number.isInteger(rawLimit) && rawLimit >= 1
+        ? Math.min(200, rawLimit)
+        : Math.max(30, parsedConfig.maxCompetitors);
+      const rawBenchmark = Number(rec.benchmarkPriceUsd);
+      const benchmarkPriceUsd = Number.isFinite(rawBenchmark) && rawBenchmark > 0 ? rawBenchmark : 25;
+      marketRankingSeeds = await prepareMarketRankingSeeds(
+        database,
+        storeService,
+        {
+          storeId,
+          category: parsedConfig.category,
+          fetchLimit,
+          benchmarkPriceUsd,
+        },
+        now,
+      );
+    } catch (error) {
+      if (!hasOtherSources) {
+        throw error;
+      }
+      marketRankingError = error instanceof Error ? error.message : "读取热销排行（市场分析）失败。";
     }
-    const rawLimit = Number(rec.fetchLimit);
-    const fetchLimit = Number.isInteger(rawLimit) && rawLimit >= 1
-      ? Math.min(200, rawLimit)
-      : Math.max(30, parsedConfig.maxCompetitors);
-    const rawBenchmark = Number(rec.benchmarkPriceUsd);
-    const benchmarkPriceUsd = Number.isFinite(rawBenchmark) && rawBenchmark > 0 ? rawBenchmark : 25;
-    marketRankingSeeds = await prepareMarketRankingSeeds(
-      database,
-      storeService,
-      {
-        storeId,
-        category: parsedConfig.category,
-        fetchLimit,
-        benchmarkPriceUsd,
-      },
-      now,
-    );
   }
 
   let resolvedKeywords = parsedConfig.keywords;
@@ -718,18 +1193,9 @@ export async function createAutoSelectionRun(
       ? { cronExpression: rawSchedule.cronExpression.trim() }
       : {}),
   };
-  const progress: AutoSelectionRunProgress = {
-    keywordIndex: 0,
-    totalKeywords: config.keywords.length,
-    discoveredCompetitors: 0,
-    filteredOutCompetitors: 0,
-    passedCompetitors: 0,
-    matchedCandidates: 0,
-    recommendedCount: 0,
-    failedSourcingCount: 0,
-  };
   const runId = randomUUID();
   const timestamp = now.toISOString();
+  const progress: AutoSelectionRunProgress = buildInitialAutoSelectionProgress(config, timestamp);
   await database.execute(
     `
       INSERT INTO auto_selection_runs (
@@ -748,42 +1214,69 @@ export async function createAutoSelectionRun(
     ],
   );
   const createdRun = (await getAutoSelectionRun(database, runId))!;
-  if (marketRankingSeeds.length > 0) {
-    const normalizedMarketItems = marketRankingSeeds.map((seed) => ({
-      productId: seed.productId?.trim()
-        || /-p-(\d+)/.exec(seed.canonicalUrl)?.[1]
-        || createHash("sha256").update(seed.canonicalUrl).digest("hex").slice(0, 16),
-      canonicalUrl: seed.canonicalUrl.trim(),
-      title: seed.title.trim(),
-      priceUsd: seed.priceUsd,
-      reviewCount: Math.max(0, Math.trunc(seed.reviewCount ?? 0)),
-      mainImageUrl: seed.mainImageUrl.trim(),
-      isNewArrival: false,
-      ...(seed.sourceKeyword ? { sourceKeyword: seed.sourceKeyword } : {}),
-      ...(seed.rankingType ? { rankingType: seed.rankingType } : {}),
-      ...(seed.rankSignal ? { rankSignal: seed.rankSignal } : {}),
-    }));
-    const maxPassedInBatch = resolvedKeywords.length > 0
-      ? Math.max(1, Math.ceil(config.maxCompetitors / (resolvedKeywords.length + 1)))
-      : undefined;
-    const stats = await ingestCompetitorSeeds(
-      database,
-      createdRun,
-      normalizedMarketItems,
-      "channel:market_ranking",
-      "fast_growing",
-      now,
+  if (includeMarketRanking) {
+    let stats = { discoveredCount: 0, filteredOutCount: 0, passedCount: 0, alreadyKnownCount: 0 };
+    if (marketRankingSeeds.length > 0) {
+      const normalizedMarketItems = marketRankingSeeds.map((seed) => ({
+        productId: seed.productId?.trim()
+          || /-p-(\d+)/.exec(seed.canonicalUrl)?.[1]
+          || createHash("sha256").update(seed.canonicalUrl).digest("hex").slice(0, 16),
+        canonicalUrl: seed.canonicalUrl.trim(),
+        title: seed.title.trim(),
+        priceUsd: seed.priceUsd,
+        reviewCount: Math.max(0, Math.trunc(seed.reviewCount ?? 0)),
+        mainImageUrl: seed.mainImageUrl.trim(),
+        isNewArrival: false,
+        ...(seed.sourceKeyword ? { sourceKeyword: seed.sourceKeyword } : {}),
+        ...(seed.rankingType ? { rankingType: seed.rankingType } : {}),
+        ...(seed.rankSignal ? { rankSignal: seed.rankSignal } : {}),
+      }));
+      const maxPassedInBatch = resolvedKeywords.length > 0
+        ? Math.max(1, Math.ceil(config.maxCompetitors / (resolvedKeywords.length + 1)))
+        : undefined;
+      stats = await ingestCompetitorSeeds(
+        database,
+        createdRun,
+        normalizedMarketItems,
+        "channel:market_ranking",
+        "fast_growing",
+        now,
+        {
+          channel: "bestsellers",
+          ...(maxPassedInBatch !== undefined ? { maxPassedInBatch } : {}),
+        },
+      );
+    }
+    const withSourceLog = upsertAutoSelectionSourceLog(
       {
-        channel: "bestsellers",
-        ...(maxPassedInBatch !== undefined ? { maxPassedInBatch } : {}),
+        ...progress,
+        discoveredCompetitors: stats.discoveredCount,
+        filteredOutCompetitors: stats.filteredOutCount,
+        passedCompetitors: stats.passedCount,
+      },
+      {
+        sourceKey: "channel:market_ranking",
+        label: "热销排行（市场分析）",
+        sourceType: "market_ranking",
+        mode: "store_api",
+        pagesFetched: 1,
+        rawFetchedCount: marketRankingSeeds.length,
+        discoveredCount: stats.discoveredCount,
+        passedCount: stats.passedCount,
+        filteredOutCount: stats.filteredOutCount,
+        alreadyKnownCount: stats.alreadyKnownCount,
+        status: marketRankingError ? "error" : (marketRankingSeeds.length === 0 ? "empty" : "ok"),
+        ...(marketRankingError ? { errorMessage: marketRankingError } : {}),
+        updatedAt: timestamp,
       },
     );
-    const nextProgress: AutoSelectionRunProgress = {
-      ...progress,
-      discoveredCompetitors: stats.discoveredCount,
-      filteredOutCompetitors: stats.filteredOutCount,
-      passedCompetitors: stats.passedCount,
-    };
+    const nextProgress = syncAutoSelectionProgressTelemetry(withSourceLog, "queued", timestamp);
+    if (marketRankingError) {
+      const degradedWarning = `热销排行（市场分析）获取失败，已继续执行其他已勾选来源：${marketRankingError}`;
+      if (!nextProgress.warnings?.includes(degradedWarning)) {
+        nextProgress.warnings = [degradedWarning, ...(nextProgress.warnings ?? [])];
+      }
+    }
     await database.execute(
       `UPDATE auto_selection_runs SET progress_json = $1, updated_at = $2 WHERE run_id = $3`,
       [JSON.stringify(nextProgress), timestamp, runId],
@@ -799,6 +1292,9 @@ export interface ImportedCompetitorSeedInput {
   title: string;
   priceUsd: number;
   reviewCount?: number;
+  salesCount?: number | null;
+  salesText?: string | null;
+  listedAt?: string | null;
   mainImageUrl: string;
   sourceKeyword?: string;
   rankingType?: "popular" | "fast_growing" | "manual";
@@ -947,6 +1443,8 @@ export function parseCompetitorImportCsv(csvText: string): ImportedCompetitorSee
   const priceIdx = col("price", "priceusd", "price_usd", "competitorpriceusd", "competitor_price_usd", "售价", "美元售价");
   const imageIdx = col("image", "imageurl", "image_url", "mainimageurl", "main_image_url", "competitorimageurl", "competitor_image_url", "主图", "图片链接");
   const reviewIdx = col("reviews", "reviewcount", "review_count", "competitorreviewcount", "competitor_review_count", "comment_num", "评论数");
+  const salesIdx = col("sales", "sold", "salescount", "sales_count", "competitorsalescount", "competitor_sales_count", "销量");
+  const listedIdx = col("listedat", "listed_at", "add_time", "onsaletime", "on_sale_time", "上架时间");
   const keywordIdx = col("keyword", "sourcekeyword", "source_keyword", "关键词");
   const idIdx = col("productid", "product_id", "goods_id", "competitorproductid", "competitor_product_id", "商品id");
 
@@ -973,6 +1471,21 @@ export function parseCompetitorImportCsv(csvText: string): ImportedCompetitorSee
     const inferredId = /-p-(\d+)/.exec(canonicalUrl)?.[1]
       ?? createHash("sha256").update(canonicalUrl).digest("hex").slice(0, 16);
     const reviewRaw = reviewIdx >= 0 ? Number((cells[reviewIdx] ?? "").replace(/[^0-9]/g, "")) : 0;
+    const rawSalesText = salesIdx >= 0 ? (cells[salesIdx] ?? "").trim() : "";
+    const parsedSalesMatch = rawSalesText.replace(/,/g, "").match(/(\d+(?:\.\d+)?)\s*(k|w|万)?/i);
+    const parsedSalesCount = parsedSalesMatch
+      ? Math.round(
+          Number(parsedSalesMatch[1]) *
+            (parsedSalesMatch[2]?.toLowerCase() === "k"
+              ? 1000
+              : parsedSalesMatch[2]?.toLowerCase() === "w" || parsedSalesMatch[2] === "万"
+                ? 10_000
+                : 1),
+        )
+      : null;
+    const rawListedAt = listedIdx >= 0 ? (cells[listedIdx] ?? "").trim() : "";
+    const parsedListedMs = rawListedAt ? Date.parse(rawListedAt) : NaN;
+    const listedAt = Number.isFinite(parsedListedMs) ? new Date(parsedListedMs).toISOString() : null;
     const sourceKeyword = keywordIdx >= 0 ? (cells[keywordIdx] ?? "").trim() : "";
     seeds.push({
       productId: rawId || inferredId,
@@ -980,6 +1493,9 @@ export function parseCompetitorImportCsv(csvText: string): ImportedCompetitorSee
       title,
       priceUsd,
       reviewCount: Number.isFinite(reviewRaw) ? reviewRaw : 0,
+      ...(parsedSalesCount !== null && Number.isFinite(parsedSalesCount) ? { salesCount: parsedSalesCount } : {}),
+      ...(rawSalesText ? { salesText: rawSalesText } : {}),
+      ...(listedAt ? { listedAt } : {}),
       mainImageUrl,
       ...(sourceKeyword ? { sourceKeyword } : {}),
       rankingType: "manual",
@@ -1023,18 +1539,27 @@ export async function createSeededAutoSelectionRun(
       : {}),
   };
 
-  const initialProgress: AutoSelectionRunProgress = {
-    keywordIndex: 0,
-    totalKeywords: 0,
-    discoveredCompetitors: 0,
-    filteredOutCompetitors: 0,
-    passedCompetitors: 0,
-    matchedCandidates: 0,
-    recommendedCount: 0,
-    failedSourcingCount: 0,
-  };
   const runId = randomUUID();
   const timestamp = now.toISOString();
+  const isMarketRanking = input.sourceKeywordDefault === "channel:market_ranking";
+  const seededMeta = isMarketRanking
+    ? {
+        sourceKey: "channel:market_ranking",
+        label: "热销排行（市场分析）",
+        sourceType: "market_ranking" as const,
+        mode: "store_api" as const,
+      }
+    : {
+        sourceKey: "csv:import",
+        label: "导入竞品 CSV",
+        sourceType: "csv_import" as const,
+        mode: "csv" as const,
+      };
+  const initialProgress: AutoSelectionRunProgress = buildInitialAutoSelectionProgress(
+    config,
+    timestamp,
+    { seededSource: seededMeta },
+  );
   await database.execute(
     `
       INSERT INTO auto_selection_runs (
@@ -1063,6 +1588,9 @@ export async function createSeededAutoSelectionRun(
     title: seed.title.trim(),
     priceUsd: seed.priceUsd,
     reviewCount: Math.max(0, Math.trunc(seed.reviewCount ?? 0)),
+    ...(typeof seed.salesCount === "number" && Number.isFinite(seed.salesCount) ? { salesCount: seed.salesCount } : {}),
+    ...(seed.salesText ? { salesText: seed.salesText } : {}),
+    ...(seed.listedAt ? { listedAt: seed.listedAt } : {}),
     mainImageUrl: seed.mainImageUrl.trim(),
     isNewArrival: true,
     ...(seed.sourceKeyword ? { sourceKeyword: seed.sourceKeyword } : {}),
@@ -1080,12 +1608,29 @@ export async function createSeededAutoSelectionRun(
     now,
     input.channel ? { channel: input.channel } : undefined,
   );
-  const nextProgress: AutoSelectionRunProgress = {
-    ...initialProgress,
-    discoveredCompetitors: stats.discoveredCount,
-    filteredOutCompetitors: stats.filteredOutCount,
-    passedCompetitors: stats.passedCount,
-  };
+  const withSourceLog = upsertAutoSelectionSourceLog(
+    {
+      ...initialProgress,
+      discoveredCompetitors: stats.discoveredCount,
+      filteredOutCompetitors: stats.filteredOutCount,
+      passedCompetitors: stats.passedCount,
+    },
+    {
+      sourceKey: seededMeta.sourceKey,
+      label: seededMeta.label,
+      sourceType: seededMeta.sourceType,
+      mode: seededMeta.mode,
+      pagesFetched: 1,
+      rawFetchedCount: normalizedItems.length,
+      discoveredCount: stats.discoveredCount,
+      passedCount: stats.passedCount,
+      filteredOutCount: stats.filteredOutCount,
+      alreadyKnownCount: stats.alreadyKnownCount,
+      status: normalizedItems.length === 0 ? "empty" : "ok",
+      updatedAt: timestamp,
+    },
+  );
+  const nextProgress = syncAutoSelectionProgressTelemetry(withSourceLog, "running", timestamp);
   await database.execute(
     `UPDATE auto_selection_runs SET progress_json = $1, updated_at = $2 WHERE run_id = $3`,
     [JSON.stringify(nextProgress), timestamp, runId],
@@ -1681,12 +2226,28 @@ function parseAutoSelectionConfig(
           : entry.rankingType === "popular"
             ? "popular"
             : "manual";
+        const rawMeta = entry.nicheMeta && typeof entry.nicheMeta === "object" && !Array.isArray(entry.nicheMeta)
+          ? entry.nicheMeta as Record<string, unknown>
+          : null;
+        const nicheMeta: NicheMetaSummary | undefined = rawMeta && typeof rawMeta.nicheId === "string" && typeof rawMeta.displayName === "string"
+          ? {
+              nicheId: rawMeta.nicheId,
+              displayName: rawMeta.displayName,
+              ...(typeof rawMeta.lifecycleStage === "string" ? { lifecycleStage: rawMeta.lifecycleStage } : {}),
+              ...(typeof rawMeta.nicheOpportunityScore === "number" ? { nicheOpportunityScore: rawMeta.nicheOpportunityScore } : {}),
+              ...(typeof rawMeta.blueOceanGapScore === "number" ? { blueOceanGapScore: rawMeta.blueOceanGapScore } : {}),
+            }
+          : undefined;
         return {
           keyword: kw,
           rankingType,
           ...(typeof entry.translation === "string" && entry.translation.trim()
             ? { translation: entry.translation.trim() }
             : {}),
+          ...(typeof entry.nicheId === "string" && entry.nicheId.trim()
+            ? { nicheId: entry.nicheId.trim() }
+            : {}),
+          ...(nicheMeta ? { nicheMeta } : {}),
         };
       }
       return null;
@@ -1729,7 +2290,11 @@ function parseAutoSelectionConfig(
     enableVlmReview: rec.enableVlmReview !== false,
     enableSeasonGate: rec.enableSeasonGate !== false,
     sort: rec.sort === "recommend" ? "recommend" : "newest",
+    minReviewCount: Math.trunc(bounded(rec.minReviewCount, defaultAutoSelectionConfig.minReviewCount ?? 5, 0, 10_000)),
     maxReviewCount: Math.trunc(bounded(rec.maxReviewCount, defaultAutoSelectionConfig.maxReviewCount, 0, 10_000)),
+    minSalesCount: Math.trunc(bounded(rec.minSalesCount, defaultAutoSelectionConfig.minSalesCount ?? 50, 0, 1_000_000)),
+    maxSalesCount: Math.trunc(bounded(rec.maxSalesCount, defaultAutoSelectionConfig.maxSalesCount ?? 1000, 0, 10_000_000)),
+    maxListingAgeDays: Math.trunc(bounded(rec.maxListingAgeDays, defaultAutoSelectionConfig.maxListingAgeDays ?? 90, 0, 3650)),
     minPriceUsd,
     maxPriceUsd,
     maxCompetitors: Math.trunc(bounded(rec.maxCompetitors, defaultAutoSelectionConfig.maxCompetitors, 1, 100)),
@@ -1767,6 +2332,218 @@ export async function loadShoeTypePriceBand(
   const p25 = prices[Math.floor((prices.length - 1) * 0.25)]!;
   const p50 = prices[Math.floor((prices.length - 1) * 0.5)]!;
   return { p25, p50, sampleSize: prices.length };
+}
+
+export async function loadStrategyPackForCategory(
+  database: AsyncServiceDatabase,
+  category: string,
+): Promise<CategoryStrategyPack> {
+  try {
+    const byCode = await readStrategyPackByCategoryCode(database, category);
+    if (byCode) return byCode;
+    const packId = category === "women_apparel" ? "shein-us-women-apparel" : "shein-us-women-shoes";
+    const stored = await readStrategyPack(database, packId);
+    if (stored) return stored;
+  } catch {
+    // Fallback to built-in pack if radar_strategy_packs table is unavailable
+  }
+  return category === "women_apparel" ? SHEIN_US_WOMEN_APPAREL_PACK : SHEIN_US_WOMEN_SHOES_PACK;
+}
+
+export async function computeCandidateProfitSandbox(
+  database: AsyncServiceDatabase,
+  input: {
+    category: ProductSelectionCategory;
+    competitorPriceUsd: number;
+    supplierPriceCny: number;
+    shippingCostCny: number;
+    weightKg: number;
+    primaryForwarderId?: string | null;
+  },
+): Promise<CandidateProfitSandbox | null> {
+  try {
+    const [pack, directory] = await Promise.all([
+      loadStrategyPackForCategory(database, input.category),
+      readForwarderDirectory(database),
+    ]);
+    const activeForwarders = enabledForwarders(directory);
+    const sim = simulateFullChainProfit({
+      strategyPack: pack,
+      targetPriceUsd: input.competitorPriceUsd,
+      unitCostCny: input.supplierPriceCny,
+      domesticFreightCny: input.shippingCostCny,
+      weightGrams: Math.round(input.weightKg * 1000),
+      forwarders: activeForwarders,
+      primaryForwarderId: input.primaryForwarderId ?? directory.primaryForwarderId,
+    });
+    if (!sim.canSimulate || !sim.bestForwarder) return null;
+    const flatCells = sim.sensitivityMatrix3x3.flat();
+    const profitableCells3x3 = flatCells.filter((cell) => cell.profitable).length;
+    return {
+      bestForwarderId: sim.bestForwarder.forwarderId,
+      bestForwarderName: sim.bestForwarder.forwarderName,
+      returnBufferRate: pack.returnBufferRate,
+      returnAdjustedNetProfitUsd: sim.bestForwarder.netProfitUsd,
+      returnAdjustedNetMarginPct: sim.bestForwarder.netMarginPct,
+      profitableCells3x3,
+      totalCells3x3: flatCells.length,
+      forwarderCount: sim.forwarderComparisons.length,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function selectBestForwarderForCandidate(
+  database: AsyncServiceDatabase,
+  input: {
+    category: ProductSelectionCategory;
+    competitorPriceUsd: number;
+    supplierPriceCny: number;
+    shippingCostCny: number;
+    weightKg: number;
+    lockedForwarderId?: string | null;
+  },
+): Promise<ForwarderRecord | null> {
+  if (input.lockedForwarderId) {
+    return await requestForwarder(database, { forwarderId: input.lockedForwarderId });
+  }
+  const directory = await readForwarderDirectory(database);
+  const active = enabledForwarders(directory);
+  if (active.length <= 1) {
+    return resolveEffectiveForwarder(directory, null);
+  }
+  const sandbox = await computeCandidateProfitSandbox(database, {
+    category: input.category,
+    competitorPriceUsd: input.competitorPriceUsd,
+    supplierPriceCny: input.supplierPriceCny,
+    shippingCostCny: input.shippingCostCny,
+    weightKg: input.weightKg,
+    primaryForwarderId: directory.primaryForwarderId,
+  });
+  if (sandbox?.bestForwarderId) {
+    const best = active.find((f) => f.forwarderId === sandbox.bestForwarderId);
+    if (best) return best;
+  }
+  return resolveEffectiveForwarder(directory, null);
+}
+
+export async function loadHistoricallyBlockedSupplierIds(
+  database: AsyncServiceDatabase,
+): Promise<Set<string>> {
+  try {
+    const rows = await database.query<{ supplierProductId: string }>(
+      `
+        SELECT supplier_product_id AS "supplierProductId"
+        FROM auto_selection_candidates
+        WHERE review_status = 'rejected'
+          AND rejection_reason IN ('infringement', 'craft_unsupported')
+          AND supplier_product_id IS NOT NULL
+        GROUP BY supplier_product_id
+        HAVING COUNT(*) >= 2
+      `,
+    );
+    return new Set(rows.map((r) => r.supplierProductId));
+  } catch {
+    return new Set();
+  }
+}
+
+function matchCronField(field: string, value: number, min: number, max: number): boolean {
+  const trimmed = field.trim();
+  if (!trimmed || trimmed === "*") return true;
+  for (const part of trimmed.split(",")) {
+    const token = part.trim();
+    if (!token) continue;
+    if (token.startsWith("*/")) {
+      const step = Number(token.slice(2));
+      if (Number.isInteger(step) && step > 0 && (value - min) % step === 0) return true;
+      continue;
+    }
+    const rangeMatch = /^(\d+)-(\d+)(?:\/(\d+))?$/.exec(token);
+    if (rangeMatch) {
+      const start = Number(rangeMatch[1]);
+      const end = Number(rangeMatch[2]);
+      const step = rangeMatch[3] ? Number(rangeMatch[3]) : 1;
+      if (value >= start && value <= end && step > 0 && (value - start) % step === 0) return true;
+      continue;
+    }
+    const exact = Number(token);
+    if (Number.isInteger(exact) && exact >= min && exact <= max && exact === value) return true;
+  }
+  return false;
+}
+
+export function matchesCronExpression(cronExpression: string, date: Date): boolean {
+  const parts = cronExpression.trim().split(/\s+/);
+  if (parts.length !== 5) return false;
+  const [minField, hourField, domField, monthField, dowField] = parts as [string, string, string, string, string];
+  const minute = date.getMinutes();
+  const hour = date.getHours();
+  const dom = date.getDate();
+  const month = date.getMonth() + 1;
+  const dow = date.getDay();
+  return (
+    matchCronField(minField, minute, 0, 59) &&
+    matchCronField(hourField, hour, 0, 23) &&
+    matchCronField(domField, dom, 1, 31) &&
+    matchCronField(monthField, month, 1, 12) &&
+    (matchCronField(dowField, dow, 0, 7) || (dow === 0 && matchCronField(dowField, 7, 0, 7)))
+  );
+}
+
+export async function triggerScheduledAutoSelectionRuns(
+  database: AsyncServiceDatabase,
+  now: Date,
+  storeService?: StoreServiceClient,
+): Promise<number> {
+  const activeRow = await database.queryOne<{ total: number | string }>(
+    `SELECT COUNT(*) AS total FROM auto_selection_runs WHERE status IN ('queued', 'running')`,
+  );
+  if (Number(activeRow?.total ?? 0) > 0) return 0;
+
+  const rows = await database.query<AutoSelectionRunRow & { lastScheduledAt: string | null }>(
+    `
+      SELECT ${runSelectColumns}, last_scheduled_at AS "lastScheduledAt"
+      FROM auto_selection_runs
+      WHERE status IN ('completed', 'failed', 'cancelled')
+        AND schedule_config_json LIKE '%"enabled":true%'
+      ORDER BY created_at DESC
+      LIMIT 20
+    `,
+  );
+  let spawned = 0;
+  const nowIso = now.toISOString();
+  for (const row of rows) {
+    const run = mapRunRow(row);
+    if (!run.scheduleConfig.enabled) continue;
+    const cron = run.scheduleConfig.cronExpression?.trim() || "0 9 * * *";
+    if (!matchesCronExpression(cron, now)) continue;
+    const lastTs = row.lastScheduledAt ?? run.finishedAt ?? run.createdAt;
+    if (lastTs) {
+      const elapsedMs = now.getTime() - new Date(lastTs).getTime();
+      if (Number.isFinite(elapsedMs) && elapsedMs < 55 * 60 * 1000) continue;
+    }
+    try {
+      await createAutoSelectionRun(
+        database,
+        {
+          ...run.config,
+          scheduleConfig: { enabled: false },
+        },
+        now,
+        storeService,
+      );
+      await database.execute(
+        `UPDATE auto_selection_runs SET last_scheduled_at = $1, updated_at = $1 WHERE run_id = $2`,
+        [nowIso, run.runId],
+      );
+      spawned += 1;
+    } catch {
+      // Ignore individual schedule spawn failures so other schedules or worker loops continue
+    }
+  }
+  return spawned;
 }
 
 export async function evaluateCandidateFunnel(
@@ -1813,7 +2590,17 @@ export async function evaluateCandidateFunnel(
     stressedMargin10Pct = input.evaluation.calculations.competitorMargin - 0.1;
   }
 
-  const shoeTypePriceBand = await loadShoeTypePriceBand(database, input.shoeType);
+  const [shoeTypePriceBand, profitSandbox] = await Promise.all([
+    loadShoeTypePriceBand(database, input.shoeType),
+    computeCandidateProfitSandbox(database, {
+      category: input.category,
+      competitorPriceUsd: input.competitor.priceUsd,
+      supplierPriceCny: input.supplierPriceCny,
+      shippingCostCny: input.shippingCostCny,
+      weightKg: input.weightKg,
+      primaryForwarderId: input.forwarder?.forwarderId ?? null,
+    }),
+  ]);
   const localGate = evaluateCandidateHardGates({
     evaluation: input.evaluation,
     stressedMargin10Pct,
@@ -1855,6 +2642,7 @@ export async function evaluateCandidateFunnel(
     ...(input.rankSignal !== undefined ? { rankSignal: input.rankSignal } : {}),
     shoeTypePriceBand,
     vlm,
+    profitSandbox,
     ...(input.enableSeasonGate !== undefined ? { enableSeasonGate: input.enableSeasonGate } : {}),
     now: input.now,
   });
@@ -2005,6 +2793,8 @@ export type AutoSelectionCandidateRow = {
   category: ProductSelectionCategory;
   sourceKeyword: string;
   keywordRankingType: "popular" | "fast_growing" | "manual";
+  nicheId: string | null;
+  nicheMetaJson: string | null;
   competitorProductId: string;
   productRelationId: string | null;
   competitorProductUrl: string;
@@ -2012,6 +2802,9 @@ export type AutoSelectionCandidateRow = {
   competitorPriceUsd: number;
   priceEstimated: number;
   competitorReviewCount: number;
+  competitorSalesCount: number | null;
+  competitorSalesText: string | null;
+  competitorListedAt: string | null;
   competitorImageUrl: string;
   imageDhash: string | null;
   rankSignal: string | null;
@@ -2048,6 +2841,7 @@ export type AutoSelectionCandidateRow = {
 export const candidateSelectColumns = `
   candidate_id AS "candidateId", run_id AS "runId", category,
   source_keyword AS "sourceKeyword", keyword_ranking_type AS "keywordRankingType",
+  niche_id AS "nicheId", niche_meta_json AS "nicheMetaJson",
   competitor_product_id AS "competitorProductId",
   product_relation_id AS "productRelationId",
   competitor_product_url AS "competitorProductUrl",
@@ -2055,6 +2849,9 @@ export const candidateSelectColumns = `
   competitor_price_usd AS "competitorPriceUsd",
   price_estimated AS "priceEstimated",
   competitor_review_count AS "competitorReviewCount",
+  competitor_sales_count AS "competitorSalesCount",
+  competitor_sales_text AS "competitorSalesText",
+  competitor_listed_at AS "competitorListedAt",
   competitor_image_url AS "competitorImageUrl",
   image_dhash AS "imageDhash", rank_signal AS "rankSignal", shoe_type AS "shoeType",
   filter_status AS "filterStatus", filter_reason AS "filterReason",
@@ -2090,11 +2887,11 @@ export function buildCandidateCurrentPricingPlan(
   const source: CandidateCurrentPricingPlan["source"] = activeSelectionPlan
     ? "selection_current_plan"
     : "default_plan";
-  const planName = activeSelectionPlan?.name ?? "默认方案";
-  const discountRate = activeSelectionPlan?.discountRate ?? evaluation.parameters.marketingDiscountRate;
+  const planName = activeSelectionPlan?.name ?? PRESET_65_10_PLAN_NAME;
+  const discountRate = activeSelectionPlan?.discountRate ?? PRESET_65_10_DISCOUNT_RATE;
   const quoteUsd = activeSelectionPlan
     ? round2(activeSelectionPlan.quoteUsd)
-    : calculateQuoteUsdForProfitRate(totalCostCny, exchangeRate, discountRate, DEFAULT_FLOOR_PROFIT_RATE);
+    : calculateQuoteUsdForProfitRate(totalCostCny, exchangeRate, discountRate, PRESET_65_10_PROFIT_RATE);
 
   const supplyPriceCny = round2(quoteUsd * exchangeRate * discountRate);
   const effectivePriceUsd = round2(quoteUsd * discountRate);
@@ -2178,12 +2975,22 @@ export function mapCandidateRow(row: AutoSelectionCandidateRow): AutoSelectionCa
   const evaluation = row.evaluationJson
     ? JSON.parse(row.evaluationJson) as ProductSelectionEvaluation
     : null;
+  let nicheMeta: NicheMetaSummary | null = null;
+  if (row.nicheMetaJson) {
+    try {
+      nicheMeta = JSON.parse(row.nicheMetaJson) as NicheMetaSummary;
+    } catch {
+      nicheMeta = null;
+    }
+  }
   return {
     candidateId: row.candidateId,
     runId: row.runId,
     category: row.category,
     sourceKeyword: row.sourceKeyword,
     keywordRankingType: row.keywordRankingType,
+    nicheId: row.nicheId ?? null,
+    nicheMeta,
     competitorProductId: row.competitorProductId,
     productRelationId: row.productRelationId ?? null,
     competitorProductUrl: row.competitorProductUrl,
@@ -2191,6 +2998,9 @@ export function mapCandidateRow(row: AutoSelectionCandidateRow): AutoSelectionCa
     competitorPriceUsd: row.competitorPriceUsd,
     priceEstimated: Boolean(row.priceEstimated),
     competitorReviewCount: row.competitorReviewCount,
+    competitorSalesCount: row.competitorSalesCount ?? null,
+    competitorSalesText: row.competitorSalesText ?? null,
+    competitorListedAt: row.competitorListedAt ?? null,
     competitorImageUrl: row.competitorImageUrl,
     imageDhash: row.imageDhash,
     rankSignal: row.rankSignal ?? null,

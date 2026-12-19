@@ -235,6 +235,10 @@ export async function migrateRadarSchema(database: AsyncServiceDatabase, now: Da
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       applied_at TIMESTAMPTZ
     );
+
+    ALTER TABLE radar_opportunity_niches ADD COLUMN IF NOT EXISTS delta_status TEXT NOT NULL DEFAULT 'steady';
+    ALTER TABLE radar_opportunity_niches ADD COLUMN IF NOT EXISTS prev_opportunity_score NUMERIC;
+    ALTER TABLE radar_opportunity_niches ADD COLUMN IF NOT EXISTS last_dispatched_at TIMESTAMPTZ;
   `);
 
   const timestamp = now.toISOString();
@@ -278,7 +282,20 @@ export async function readStrategyPack(
     `SELECT config_json AS "configJson" FROM radar_strategy_packs WHERE id = $1`,
     [packId],
   );
-  return row?.configJson;
+  if (!row?.configJson) return undefined;
+  return hydrateStrategyPackDefaults(row.configJson);
+}
+
+export async function readStrategyPackByCategoryCode(
+  database: AsyncDatabaseQueryable,
+  categoryCode: string,
+): Promise<CategoryStrategyPack | undefined> {
+  const row = await database.queryOne<{ configJson: CategoryStrategyPack }>(
+    `SELECT config_json AS "configJson" FROM radar_strategy_packs WHERE category_code = $1 ORDER BY updated_at DESC LIMIT 1`,
+    [categoryCode],
+  );
+  if (!row?.configJson) return undefined;
+  return hydrateStrategyPackDefaults(row.configJson);
 }
 
 export async function listStrategyPacks(database: AsyncDatabaseQueryable): Promise<Array<{
@@ -299,6 +316,16 @@ export async function listStrategyPacks(database: AsyncDatabaseQueryable): Promi
     id: row.id,
     version: Number(row.version),
     updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : String(row.updatedAt),
-    config: row.configJson,
+    config: hydrateStrategyPackDefaults(row.configJson),
   }));
+}
+
+function hydrateStrategyPackDefaults(pack: CategoryStrategyPack): CategoryStrategyPack {
+  if (pack.categoryScope) return pack;
+  const builtin = BUILTIN_STRATEGY_PACKS.find((p) => p.id === pack.id);
+  if (!builtin?.categoryScope) return pack;
+  return {
+    ...pack,
+    categoryScope: builtin.categoryScope,
+  };
 }

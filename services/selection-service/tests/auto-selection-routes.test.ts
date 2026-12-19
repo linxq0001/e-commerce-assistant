@@ -6,6 +6,7 @@ import { close, listen } from "../../../tests/support/http-service.js";
 import type { CollectionServiceClient } from "../src/collection-service-client.js";
 import type { StoreServiceClient } from "../src/store-service-client.js";
 import { createSelectionService } from "../src/service.js";
+import { SelectionRequestError } from "../src/selection-errors.js";
 import { createSelectionWorker } from "../src/worker-runtime.js";
 
 const resources: Array<{ close: () => Promise<void> }> = [];
@@ -27,7 +28,7 @@ describe("auto selection HTTP routes", () => {
           canonicalUrl: "https://us.shein.com/Flats-p-20001.html",
           title: "Ballet Flats",
           priceUsd: 24,
-          reviewCount: 4,
+          reviewCount: 6,
           mainImageUrl: "https://img.ltwebstatic.com/20001.jpg",
           imageDhash: "0011223344556677",
           isNewArrival: true,
@@ -210,8 +211,8 @@ describe("auto selection HTTP routes", () => {
       productCode: "MJ-70002",
       currentPricingPlan: {
         source: "default_plan",
-        planName: "默认方案",
-        discountRate: 0.5,
+        planName: "65% 折扣 · 10% 毛利",
+        discountRate: 0.65,
       },
     });
     expect(patchedJson.item.currentPricingPlan.quoteUsd).toBeGreaterThan(0);
@@ -418,7 +419,7 @@ describe("auto selection HTTP routes", () => {
         canonicalUrl: "https://us.shein.com/New-Ballet-Flats-p-30011.html",
         title: "New Arrival Ballet Flats",
         priceUsd: 22,
-        reviewCount: 3,
+        reviewCount: 6,
         mainImageUrl: "https://img.ltwebstatic.com/30011.jpg",
         imageDhash: "1111222233334444",
         isNewArrival: true,
@@ -474,6 +475,106 @@ describe("auto selection HTTP routes", () => {
     expect(rejectedLong.rejectionReason).toBe("infringement");
     const diffDays = (Date.parse(rejectedLong.cooldownUntil) - Date.parse(c30010.createdAt)) / (24 * 60 * 60 * 1000);
     expect(diffDays).toBeGreaterThan(170);
+  });
+
+  test("degrades gracefully when market ranking fails alongside other selected channels, but fails when market ranking is the sole source", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "auto-selection-market-fallback-"));
+    const collectionService: CollectionServiceClient = {
+      createBatch: vi.fn(async () => ({ batchId: "batch-fallback-1" })),
+      getBatch: vi.fn(async () => ({ batchId: "batch-fallback-1", status: "queued", items: [] })),
+      searchSheinCompetitors: vi.fn(async () => [
+        {
+          productId: "30021",
+          canonicalUrl: "https://us.shein.com/Flats-p-30021.html",
+          title: "Fallback Ballet Flats",
+          priceUsd: 24,
+          reviewCount: 6,
+          mainImageUrl: "https://img.ltwebstatic.com/30021.jpg",
+          imageDhash: "2222333344445555",
+          isNewArrival: true,
+          channel: "new_arrivals" as const,
+        },
+      ]),
+      search1688ByImage: vi.fn(async () => []),
+    };
+
+    const storeService: StoreServiceClient = {
+      fetchSheinMarketKeywords: vi.fn(async () => {
+        throw new Error("not used");
+      }),
+      fetchSheinTrendingProducts: vi.fn(async () => {
+        throw new SelectionRequestError(
+          "store_market_keywords_failed",
+          "紫鸟店铺登录已失效，请先在店铺管理重新连接",
+          409,
+        );
+      }),
+    };
+
+    const service = await createSelectionService({
+      dataDir,
+      token: "selection-secret",
+      collectionService,
+      storeService,
+    });
+    const worker = await createSelectionWorker({
+      dataDir,
+      collectionService,
+      publishingService: { claimPublishingDraft: vi.fn() },
+      autoSelectionThrottleMs: 0,
+    });
+    const baseUrl = await listen(service.server);
+    resources.push({
+      close: async () => {
+        await worker.close();
+        await close(service.server);
+        await service.close();
+        await rm(dataDir, { recursive: true, force: true });
+      },
+    });
+
+    // 1) Mixed sources: channels + includeMarketRanking -> creates run with market_ranking marked error + warning
+    const degradedRes = await req(baseUrl, "/v1/auto-selection/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        channels: ["new_arrivals"],
+        includeMarketRanking: true,
+        storeId: "store-1",
+        maxReviewCount: 50,
+        maxCompetitors: 10,
+      }),
+    });
+    expect(degradedRes.status).toBe(201);
+    const degradedBody = await degradedRes.json() as {
+      item: {
+        runId: string;
+        progress: {
+          sourceLogs?: Array<{ sourceKey: string; status: string; errorMessage?: string }>;
+          warnings?: string[];
+        };
+      };
+    };
+    const marketLog = degradedBody.item.progress.sourceLogs?.find((l) => l.sourceKey === "channel:market_ranking");
+    expect(marketLog).toMatchObject({
+      sourceKey: "channel:market_ranking",
+      status: "error",
+      errorMessage: "紫鸟店铺登录已失效，请先在店铺管理重新连接",
+    });
+    expect(degradedBody.item.progress.warnings?.some((w) => w.includes("紫鸟店铺登录已失效"))).toBe(true);
+
+    // 2) Sole source: includeMarketRanking only -> bubbles the real error instead of silent fallback
+    const soleRes = await req(baseUrl, "/v1/auto-selection/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        includeMarketRanking: true,
+        storeId: "store-1",
+        maxReviewCount: 50,
+        maxCompetitors: 10,
+      }),
+    });
+    expect(soleRes.status).toBe(409);
+    const soleBody = await soleRes.json() as { detail?: string };
+    expect(soleBody.detail).toBe("紫鸟店铺登录已失效，请先在店铺管理重新连接");
   });
 });
 

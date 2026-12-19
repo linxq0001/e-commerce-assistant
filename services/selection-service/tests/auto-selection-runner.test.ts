@@ -7,9 +7,13 @@ import { processAutoSelectionRuns } from "../src/auto-selection-runner.js";
 import {
   createAutoSelectionRun,
   createTrendingProductsAutoSelectionRun,
+  formatSourceFilterBreakdown,
   getAutoSelectionRun,
   listAutoSelectionCandidates,
+  matchesCronExpression,
   resumeAutoSelectionRun,
+  syncAutoSelectionProgressTelemetry,
+  triggerScheduledAutoSelectionRuns,
 } from "../src/auto-selection-store.js";
 import {
   CollectionDiscoveryAuthError,
@@ -18,6 +22,7 @@ import {
 } from "../src/collection-service-client.js";
 import { selectionServiceDefinition } from "../src/definition.js";
 import { migrateProductSelections } from "../src/product-selection.js";
+import { hasBootKeyword, pickRadarKeywordsForNiche } from "../src/radar/radar-automation.js";
 
 const resources: Array<{ close: () => Promise<void> }> = [];
 
@@ -125,6 +130,23 @@ describe("auto selection runner", () => {
     expect(current.status).toBe("completed");
     expect(current.progress.matchedCandidates).toBe(1);
     expect(current.progress.recommendedCount).toBe(1);
+    expect(current.progress.stages?.map((s) => [s.stage, s.status])).toEqual([
+      ["discover", "completed"],
+      ["filter", "completed"],
+      ["source_1688", "completed"],
+      ["evaluate", "completed"],
+    ]);
+    expect(current.progress.sourceLogs).toEqual([
+      expect.objectContaining({
+        sourceKey: "keyword:mesh ballet flats",
+        status: "ok",
+        mode: "live",
+        rawFetchedCount: 2,
+        passedCount: 1,
+        filteredOutCount: 1,
+      }),
+    ]);
+    expect(current.progress.warnings ?? []).toEqual([]);
 
     const { items } = await listAutoSelectionCandidates(database, { runId: run.runId });
     expect(items).toHaveLength(1);
@@ -376,7 +398,7 @@ describe("auto selection runner", () => {
               canonicalUrl: "https://us.shein.com/New-Flat-p-401.html",
               title: "Women New Ballet Flats Black",
               priceUsd: 24,
-              reviewCount: 4,
+              reviewCount: 6,
               mainImageUrl: "https://img.ltwebstatic.com/na-1.jpg",
               imageDhash: "1".repeat(16),
               isNewArrival: true,
@@ -403,7 +425,7 @@ describe("auto selection runner", () => {
             canonicalUrl: `https://us.shein.com/New-Flat-p-40${p}.html`,
             title: `Women New Ballet Flats ${p}`,
             priceUsd: 24,
-            reviewCount: 4,
+            reviewCount: 6,
             mainImageUrl: `https://img.ltwebstatic.com/na-${p}.jpg`,
             imageDhash: hexDigit(p).repeat(16),
             isNewArrival: true,
@@ -638,5 +660,357 @@ describe("auto selection runner", () => {
       vlm: { status: "skipped_hard_gate" },
     });
     expect(bad.aiScoreDetail?.gateFailures).toContain("GATE_MARGIN");
+  });
+
+  test("Phase B auto-falls back to next 1688 supplier on VLM mismatch, persists nicheMeta and profitSandbox, and triggers scheduled runs", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "auto-selection-vlm-fallback-"));
+    const now = new Date("2026-04-10T09:00:00.000Z");
+    const database = await openAsyncServiceDatabase(
+      selectionServiceDefinition,
+      { dataDir },
+      (db) => migrateProductSelections(db, now),
+    );
+    resources.push({
+      close: async () => {
+        await database.close();
+        await rm(dataDir, { recursive: true, force: true });
+      },
+    });
+
+    const compare = vi.fn(async ({ supplierTitle }: { supplierTitle: string }) => {
+      if (supplierTitle.includes("错款工厂")) {
+        return {
+          status: "completed" as const,
+          model: "test-vl",
+          ipRisk: "none" as const,
+          ipRiskNote: "无侵权风险",
+          visualQuality: "acceptable" as const,
+          diffDirection: "downgrade" as const,
+          diffPoints: ["鞋头不匹配"],
+          summary: "1688图搜首位错款",
+          matchLevel: "mismatch" as const,
+          matchNote: "竞品为尖头，工厂为方头",
+        };
+      }
+      return {
+        status: "completed" as const,
+        model: "test-vl",
+        ipRisk: "none" as const,
+        ipRiskNote: "无侵权风险",
+        visualQuality: "good" as const,
+        diffDirection: "upgrade" as const,
+        diffPoints: ["同款尖头高质感"],
+        summary: "精准同款",
+        matchLevel: "exact" as const,
+        matchNote: "版型和细节高度一致",
+      };
+    });
+
+    const collectionService: CollectionServiceClient = {
+      createBatch: vi.fn(async () => ({ batchId: "b-fb" })),
+      getBatch: vi.fn(),
+      searchSheinCompetitors: vi.fn(async () => [
+        {
+          productId: "fb-1",
+          canonicalUrl: "https://us.shein.com/Mesh-Flats-p-7001.html",
+          title: "Women Burgundy Pointed Kitten Heels",
+          priceUsd: 32,
+          reviewCount: 7,
+          mainImageUrl: "https://img.ltwebstatic.com/7001.jpg",
+          imageDhash: "5566778899aabbcc",
+          isNewArrival: true,
+        },
+      ]),
+      search1688ByImage: vi.fn(async () => [
+        {
+          productId: "9007002",
+          canonicalUrl: "https://detail.1688.com/offer/9007002.html",
+          title: "错款工厂方头低价鞋",
+          mainImageUrl: "https://cbu01.alicdn.com/7002.jpg",
+          supplierPriceCny: 22,
+          shippingCostCny: 0,
+          weightKg: 0.45,
+          moq: 1,
+          salesHint: "已售500",
+          availableSizes: ["36", "37", "38", "39", "40"],
+          coreSizeCoverage: { covered: 5, total: 5, missingSizes: [] },
+        },
+        {
+          productId: "9007001",
+          canonicalUrl: "https://detail.1688.com/offer/9007001.html",
+          title: "同款工厂尖头酒红高跟鞋",
+          mainImageUrl: "https://cbu01.alicdn.com/7001.jpg",
+          supplierPriceCny: 28,
+          shippingCostCny: 0,
+          weightKg: 0.45,
+          moq: 1,
+          salesHint: "已售300",
+          availableSizes: ["36", "37", "38", "39", "40", "41", "42"],
+          coreSizeCoverage: { covered: 5, total: 5, missingSizes: [] },
+        },
+      ]),
+    };
+
+    const run = await createAutoSelectionRun(
+      database,
+      {
+        keywords: [
+          {
+            keyword: "burgundy heels",
+            rankingType: "fast_growing",
+            nicheId: "niche-burgundy-1",
+            nicheMeta: {
+              nicheId: "niche-burgundy-1",
+              displayName: "burgundy heels",
+              lifecycleStage: "rising",
+              nicheOpportunityScore: 84.5,
+              blueOceanGapScore: 76,
+            },
+          },
+        ],
+        scheduleConfig: {
+          enabled: true,
+          cronExpression: "0 9 * * *",
+        },
+      },
+      now,
+    );
+
+    // Discovery + Phase B + completion
+    for (let i = 0; i < 3; i += 1) {
+      await processAutoSelectionRuns(database, now, collectionService, {
+        throttleMs: 0,
+        vlmReviewer: { model: "test-vl", compare },
+      });
+    }
+
+    const { items } = await listAutoSelectionCandidates(database, { runId: run.runId });
+    expect(items).toHaveLength(1);
+    expect(compare).toHaveBeenCalledTimes(2);
+    expect(items[0]).toMatchObject({
+      supplierProductId: "9007001",
+      nicheId: "niche-burgundy-1",
+      nicheMeta: { displayName: "burgundy heels", lifecycleStage: "rising" },
+      recommended: true,
+    });
+    expect(items[0]?.aiScoreDetail?.vlm).toMatchObject({
+      status: "completed",
+      matchLevel: "exact",
+    });
+    expect(items[0]?.aiScoreDetail?.profitSandbox).toBeTruthy();
+    expect(items[0]?.aiScoreDetail?.profitSandbox?.bestForwarderName).toBeTruthy();
+
+    // Cron expression matcher & scheduled trigger
+    const nextMorning = new Date(2026, 3, 11, 9, 0, 0);
+    expect(matchesCronExpression("0 9 * * *", nextMorning)).toBe(true);
+    expect(matchesCronExpression("0 10 * * *", nextMorning)).toBe(false);
+    expect(matchesCronExpression("0 8,20 * * *", new Date(2026, 3, 11, 20, 0, 0))).toBe(true);
+
+    // Trigger scheduled run next morning at local 09:00 -> creates 1 cloned run, second call same minute is idempotent
+    const triggered1 = await triggerScheduledAutoSelectionRuns(database, nextMorning);
+    expect(triggered1).toBe(1);
+    const triggered2 = await triggerScheduledAutoSelectionRuns(database, nextMorning);
+    expect(triggered2).toBe(0);
+  });
+
+  test("records empty source log and warning telemetry when a discovery source returns zero items", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "auto-selection-empty-source-"));
+    const now = new Date("2026-12-18T10:00:00.000Z");
+    const database = await openAsyncServiceDatabase(
+      selectionServiceDefinition,
+      { dataDir },
+      (db) => migrateProductSelections(db, now),
+    );
+    resources.push({
+      close: async () => {
+        await database.close();
+        await rm(dataDir, { recursive: true, force: true });
+      },
+    });
+
+    const collectionService: CollectionServiceClient = {
+      createBatch: vi.fn(async () => ({ batchId: "b-empty" })),
+      getBatch: vi.fn(),
+      searchSheinCompetitors: vi.fn(async () => []),
+      search1688ByImage: vi.fn(async () => []),
+    };
+
+    const run = await createAutoSelectionRun(
+      database,
+      {
+        keywords: [{ keyword: "nonexistent niche query", rankingType: "manual" }],
+      },
+      now,
+    );
+
+    // Discovery tick + completion tick
+    await processAutoSelectionRuns(database, now, collectionService, { throttleMs: 0 });
+    await processAutoSelectionRuns(database, now, collectionService, { throttleMs: 0 });
+
+    const finished = (await getAutoSelectionRun(database, run.runId))!;
+    expect(finished.status).toBe("completed");
+    expect(finished.progress.sourceLogs).toEqual([
+      expect.objectContaining({
+        sourceKey: "keyword:nonexistent niche query",
+        status: "empty",
+        rawFetchedCount: 0,
+        passedCount: 0,
+      }),
+    ]);
+    expect(finished.progress.stages?.find((s) => s.stage === "discover")?.status).toBe("warning");
+    expect((finished.progress.warnings ?? []).length).toBeGreaterThan(0);
+  });
+
+  test("marks sourcing as paused instead of completed discovery when paused on SHEIN auth during stage 3", () => {
+    const nowIso = "2026-12-18T15:35:00.000Z";
+    const duringSourcingPause = syncAutoSelectionProgressTelemetry(
+      {
+        keywordIndex: 3,
+        totalKeywords: 3,
+        discoveredCompetitors: 182,
+        filteredOutCompetitors: 132,
+        passedCompetitors: 50,
+        matchedCandidates: 16,
+        recommendedCount: 3,
+        failedSourcingCount: 0,
+        sourceLogs: [
+          {
+            sourceKey: "channel:platform_new",
+            label: "平台新品",
+            sourceType: "platform_channel",
+            rawFetchedCount: 60,
+            discoveredCount: 60,
+            passedCount: 20,
+            filteredOutCount: 40,
+            status: "ok",
+            updatedAt: nowIso,
+          },
+          {
+            sourceKey: "channel:platform_promo",
+            label: "平台促销品",
+            sourceType: "platform_channel",
+            rawFetchedCount: 60,
+            discoveredCount: 60,
+            passedCount: 15,
+            filteredOutCount: 45,
+            status: "ok",
+            updatedAt: nowIso,
+          },
+          {
+            sourceKey: "channel:market_ranking",
+            label: "热销排行（市场分析）",
+            sourceType: "market_ranking",
+            rawFetchedCount: 62,
+            discoveredCount: 62,
+            passedCount: 15,
+            filteredOutCount: 47,
+            status: "ok",
+            updatedAt: nowIso,
+          },
+        ],
+      },
+      "paused_auth",
+      nowIso,
+      { currentStage: "source_1688", pausePlatform: "shein" },
+    );
+
+    const byStage = new Map(duringSourcingPause.stages?.map((s) => [s.stage, s.status]));
+    expect(byStage.get("discover")).toBe("completed");
+    expect(byStage.get("filter")).toBe("completed");
+    expect(byStage.get("source_1688")).toBe("paused");
+    expect(byStage.get("evaluate")).toBe("paused");
+
+    const duringDiscoverPause = syncAutoSelectionProgressTelemetry(
+      {
+        keywordIndex: 1,
+        totalKeywords: 3,
+        discoveredCompetitors: 40,
+        filteredOutCompetitors: 20,
+        passedCompetitors: 20,
+        matchedCandidates: 0,
+        recommendedCount: 0,
+        failedSourcingCount: 0,
+      },
+      "paused_auth",
+      nowIso,
+      { currentStage: "discover", pausePlatform: "shein" },
+    );
+
+    const discoverByStage = new Map(duringDiscoverPause.stages?.map((s) => [s.stage, s.status]));
+    expect(discoverByStage.get("discover")).toBe("paused");
+    expect(discoverByStage.get("source_1688")).toBe("pending");
+  });
+
+  test("formats per-source duplicate and filter-reason breakdown in Chinese warnings and dedupes radar keywords", () => {
+    const nowIso = "2026-12-19T01:00:00.000Z";
+    expect(
+      formatSourceFilterBreakdown({
+        alreadyKnownCount: 17,
+        filteredOutCount: 3,
+        filterBreakdown: {
+          review_count_exceeded: 2,
+          price_out_of_range: 1,
+        },
+      }),
+    ).toBe("同批前词重复 17 条；规则/去重淘汰 3 条（评论超上限 2、价格超范围 1）");
+
+    // Do not double-count duplicate_relation_spu when alreadyKnownCount already includes it
+    expect(
+      formatSourceFilterBreakdown({
+        alreadyKnownCount: 5,
+        filteredOutCount: 8,
+        filterBreakdown: {
+          duplicate_relation_spu: 5,
+          price_out_of_range: 3,
+        },
+      }),
+    ).toBe("规则/去重淘汰 8 条（同款SPU去重 5、价格超范围 3）");
+
+    const telemetry = syncAutoSelectionProgressTelemetry(
+      {
+        keywordIndex: 1,
+        totalKeywords: 1,
+        discoveredCompetitors: 10,
+        filteredOutCompetitors: 10,
+        passedCompetitors: 0,
+        matchedCandidates: 0,
+        recommendedCount: 0,
+        failedSourcingCount: 0,
+        sourceLogs: [
+          {
+            sourceKey: "keyword:knee high boots women",
+            label: "雷达方向：boots knee high (knee high boots women)",
+            sourceType: "radar_niche",
+            rawFetchedCount: 20,
+            discoveredCount: 10,
+            passedCount: 0,
+            filteredOutCount: 10,
+            alreadyKnownCount: 10,
+            filterBreakdown: {
+              price_out_of_range: 6,
+              review_count_exceeded: 4,
+            },
+            status: "ok",
+            updatedAt: nowIso,
+          },
+        ],
+      },
+      "completed",
+      nowIso,
+    );
+
+    expect(telemetry.warnings?.[0]).toContain("同批前词重复 10 条");
+    expect(telemetry.warnings?.[0]).toContain("价格超范围 6");
+    expect(telemetry.warnings?.[0]).toContain("评论超上限 4");
+
+    const seen = new Set<string>();
+    expect(
+      pickRadarKeywordsForNiche(["botas", "boots knee high", "knee high boots women"], "boots knee high", 2, seen),
+    ).toEqual(["boots knee high"]);
+    expect(
+      pickRadarKeywordsForNiche(["knee high boots women", "women's boots"], "women boots", 2, seen),
+    ).toEqual(["women's boots"]);
+    expect(hasBootKeyword([{ keyword: "cowgirl boots" }])).toBe(true);
+    expect(hasBootKeyword([{ keyword: "women loafers" }])).toBe(false);
   });
 });

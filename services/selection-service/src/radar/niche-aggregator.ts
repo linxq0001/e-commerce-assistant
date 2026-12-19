@@ -237,6 +237,8 @@ export interface AggregatedNicheRecord {
   riskReasons: string[];
   sourceSignalCount: number;
   hasSpanishDemand: boolean;
+  deltaStatus?: "new_entry" | "surging" | "steady";
+  prevOpportunityScore?: number | null;
 }
 
 interface SignalBucket {
@@ -457,10 +459,35 @@ export async function rebuildNichesForStrategyPack(
     metricsJson: (row.metricsJson && typeof row.metricsJson === "object" ? row.metricsJson : {}) as Record<string, unknown>,
   }));
 
+  const existingRows = await database.query<{ clusterKey: string; prevScore: number | string | null }>(
+    `
+      SELECT cluster_key AS "clusterKey", niche_opportunity_score AS "prevScore"
+      FROM radar_opportunity_niches
+      WHERE strategy_pack_id = $1
+    `,
+    [strategyPack.id],
+  );
+  const existingScoreMap = new Map<string, number>(
+    existingRows.map((row) => [row.clusterKey, Number(row.prevScore ?? 0)]),
+  );
+  const hadExistingNiches = existingScoreMap.size > 0;
+
   const niches = aggregateSignalsIntoNiches(items, strategyPack, riskRules, now);
   const timestamp = now.toISOString();
 
   for (const niche of niches) {
+    const prevScore = existingScoreMap.has(niche.clusterKey) ? existingScoreMap.get(niche.clusterKey)! : null;
+    let deltaStatus: "new_entry" | "surging" | "steady" = "steady";
+    if (!hadExistingNiches) {
+      deltaStatus = niche.lifecycleStage === "emerging" || niche.lifecycleStage === "rising" ? "new_entry" : "steady";
+    } else if (prevScore === null) {
+      deltaStatus = "new_entry";
+    } else if (niche.nicheOpportunityScore - prevScore >= 5) {
+      deltaStatus = "surging";
+    }
+    niche.deltaStatus = deltaStatus;
+    niche.prevOpportunityScore = prevScore;
+
     await database.execute(
       `
         INSERT INTO radar_opportunity_niches (
@@ -468,13 +495,13 @@ export async function rebuildNichesForStrategyPack(
           lifecycle_stage, weighted_search_volume, top_competitor_coverage_pct, blue_ocean_gap_score,
           demand_index, momentum_index, external_convergence_score, seasonality_stability_score,
           niche_opportunity_score, data_completeness_ratio, missing_fields_json,
-          risk_status, risk_reasons, source_signal_count, updated_at
+          risk_status, risk_reasons, source_signal_count, delta_status, prev_opportunity_score, updated_at
         ) VALUES (
           $1, $2, $3, $4, $5::jsonb, $6::jsonb,
           $7, $8, $9, $10,
           $11, $12, $13, $14,
           $15, $16, $17::jsonb,
-          $18, $19::jsonb, $20, $21
+          $18, $19::jsonb, $20, $21, $22, $23
         )
         ON CONFLICT (strategy_pack_id, cluster_key) DO UPDATE SET
           display_name = EXCLUDED.display_name,
@@ -494,6 +521,8 @@ export async function rebuildNichesForStrategyPack(
           risk_status = EXCLUDED.risk_status,
           risk_reasons = EXCLUDED.risk_reasons,
           source_signal_count = EXCLUDED.source_signal_count,
+          delta_status = EXCLUDED.delta_status,
+          prev_opportunity_score = EXCLUDED.prev_opportunity_score,
           updated_at = EXCLUDED.updated_at
       `,
       [
@@ -517,6 +546,8 @@ export async function rebuildNichesForStrategyPack(
         niche.riskStatus,
         JSON.stringify(niche.riskReasons),
         niche.sourceSignalCount,
+        deltaStatus,
+        prevScore,
         timestamp,
       ],
     );

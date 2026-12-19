@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -168,6 +169,16 @@ describe("SHEIN OpenAPI Stage 3", () => {
     expect(await sharp(source).metadata()).toMatchObject({ width: 750 });
     await expect(prepareUploadImage(source, 6)).rejects.toThrow(/80×80/);
     await expect(prepareUploadImage(Buffer.from("bad"), 2)).rejects.toThrow(/无法读取/);
+  });
+
+  test("无损 PNG 超过 3 MB 时自动降级为高质量 JPEG", async () => {
+    const source = await sharp(randomBytes(1600 * 1200 * 3), { raw: { width: 1600, height: 1200, channels: 3 } })
+      .jpeg({ quality: 90 })
+      .toBuffer();
+    const image = await prepareUploadImage(source, 2);
+    expect(image.extension).toBe("jpg");
+    expect(image.data.length).toBeLessThanOrEqual(3 * 1024 * 1024);
+    expect(await sharp(image.data).metadata()).toMatchObject({ width: 1600, height: 1600, format: "jpeg" });
   });
 
   test("网络异常只重试三次，保留最后失败的图号", async () => {
@@ -858,4 +869,30 @@ test("配置 SHEIN_OPENAPI_MEDIA_BATCH_SIZE 时按批量并发上传图片并保
     if (previous === undefined) delete process.env.SHEIN_OPENAPI_MEDIA_BATCH_SIZE;
     else process.env.SHEIN_OPENAPI_MEDIA_BATCH_SIZE = previous;
   }
+});
+
+test("queryPublishQuota 查询店铺可发布额度并解析返回值", async () => {
+  const calls: Array<{ url: string; body: string }> = [];
+  const fetchMock = vi.fn(async (url, init) => {
+    calls.push({ url: String(url), body: String(init?.body ?? "") });
+    return okJson({
+      code: "0",
+      info: {
+        isControlled: true,
+        totalQuota: 232,
+        availableQuota: 221,
+        usedCount: 11,
+      },
+    });
+  }) as unknown as typeof fetch;
+
+  const client = makeTestClient(fetchMock);
+  await expect(client.queryPublishQuota(testCreds)).resolves.toEqual({
+    isControlled: true,
+    totalQuota: 232,
+    availableQuota: 221,
+    usedCount: 11,
+  });
+  expect(calls[0]?.url).toContain("/open-api/goods-publish-quotas/detail");
+  expect(JSON.parse(calls[0]!.body)).toEqual({});
 });

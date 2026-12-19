@@ -885,7 +885,7 @@ describe("product selection service", () => {
       forwarderId: subsidized.forwarder.forwarderId,
       quoteUsd: 30.77,
       discountRate: 0.65,
-      isCurrent: false,
+      isCurrent: true,
     });
     expect(subsidized.pricingPlans.find((plan) => plan.name === PRESET_75_10_PLAN_NAME)).toMatchObject({
       name: PRESET_75_10_PLAN_NAME,
@@ -894,10 +894,11 @@ describe("product selection service", () => {
       discountRate: 0.75,
       isCurrent: false,
     });
-    expect(subsidized.pricingPlans.find((plan) => plan.isCurrent)).toMatchObject({
+    expect(subsidized.pricingPlans.find((plan) => plan.name === "默认方案")).toMatchObject({
       name: "默认方案",
       quoteUsd: 40,
       discountRate: 0.5,
+      isCurrent: false,
     });
 
     const unsubsidizedPreset = unsubsidized.pricingPlans.find((plan) => plan.name === PRESET_65_10_PLAN_NAME);
@@ -906,7 +907,7 @@ describe("product selection service", () => {
       forwarderId: unsubsidized.forwarder.forwarderId,
       quoteUsd: 43.59,
       discountRate: 0.65,
-      isCurrent: false,
+      isCurrent: true,
     });
     expect(unsubsidized.pricingPlans.find((plan) => plan.name === PRESET_75_10_PLAN_NAME)).toMatchObject({
       name: PRESET_75_10_PLAN_NAME,
@@ -941,7 +942,7 @@ describe("product selection service", () => {
         PRESET_65_10_PROFIT_RATE,
       ),
       discountRate: 0.65,
-      isCurrent: false,
+      isCurrent: true,
     });
     expect(withOther.pricingPlans.find(
       (plan) => plan.forwarderId === other.forwarderId && plan.name === PRESET_75_10_PLAN_NAME,
@@ -964,6 +965,11 @@ describe("product selection service", () => {
     const now = new Date();
     const { item } = await saveSelectedProduct(database, input(), "preset-backfill", now);
     const existingPreset = item.pricingPlans.find((plan) => plan.name === PRESET_65_10_PLAN_NAME)!;
+    const defaultPlan = item.pricingPlans.find((plan) => plan.name === "默认方案")!;
+    await changeProductSelectionPricingPlans(database, item.selectionId, item.forwarder.forwarderId, {
+      action: "activate",
+      planId: defaultPlan.planId,
+    }, now);
 
     // Simulate an existing DB before the preset existed: only "默认方案" and no seed row.
     await database.execute("DELETE FROM product_selection_pricing_plans WHERE plan_id = $1", [existingPreset.planId]);

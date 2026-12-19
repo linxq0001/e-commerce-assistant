@@ -25,7 +25,13 @@ export async function prepareUploadImage(input: Buffer, type: number) {
     const top = Math.floor((square - height) / 2);
     image.extend({ top, left, right: square - width - left, bottom: square - height - top, background: "white" });
   }
-  const data = await image.png({ compressionLevel: 9 }).toBuffer().catch(() => { throw invalid("图片解码失败，请替换。"); });
-  if (data.length > limit) throw invalid("无损处理后仍超过 3 MB，请替换图片。");
-  return { data, extension: "png" };
+  const data = await image.clone().png({ compressionLevel: 9 }).toBuffer().catch(() => { throw invalid("图片解码失败，请替换。"); });
+  if (data.length <= limit) return { data, extension: "png" };
+  for (const quality of [92, 85, 78, 70]) {
+    const jpg = await image.clone().flatten({ background: "white" }).jpeg({ quality, mozjpeg: true }).toBuffer().catch(() => {
+      throw invalid("图片解码失败，请替换。");
+    });
+    if (jpg.length <= limit) return { data: jpg, extension: "jpg" };
+  }
+  throw invalid("压缩处理后仍超过 3 MB，请替换图片。");
 }

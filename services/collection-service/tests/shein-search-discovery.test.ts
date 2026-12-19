@@ -14,6 +14,8 @@ import { createCollectionService } from "../src/service.js";
 import {
   buildSheinDiscoveryUrl,
   buildSheinSearchUrl,
+  parseSheinListedAt,
+  parseSheinSalesCount,
   parseSheinSearchItemsFromPayload,
 } from "../src/shein-search-discovery.js";
 
@@ -80,6 +82,32 @@ describe("shein search discovery & dHash", () => {
     });
     expect(items[1]?.reviewCount).toBe(1200);
     expect(items[1]?.canonicalUrl).toBe("https://us.shein.com/Leather-Loafers-p-99999999.html");
+
+    expect(parseSheinSalesCount("200+ sold")).toBe(200);
+    expect(parseSheinSalesCount("100+ sold recently")).toBe(100);
+    expect(parseSheinSalesCount("1k+ sold")).toBe(1000);
+    expect(parseSheinSalesCount("1.2k+ sold")).toBe(1200);
+    expect(parseSheinSalesCount("已售 350+")).toBe(350);
+    expect(parseSheinSalesCount("")).toBeNull();
+
+    const withSales = parseSheinSearchItemsFromPayload([
+      {
+        goods_id: "55511122",
+        goods_name: "Chunky Sandals",
+        salePrice: { usdAmount: "21.00" },
+        salesText: "300+ sold recently",
+        add_time: "2026-12-01T00:00:00.000Z",
+        goods_img: "https://img.ltwebstatic.com/sandal.jpg",
+      },
+    ], 10);
+    expect(withSales[0]?.salesCount).toBe(300);
+    expect(withSales[0]?.salesText).toBe("300+ sold recently");
+    expect(withSales[0]?.listedAt).toBe("2026-12-01T00:00:00.000Z");
+
+    expect(parseSheinListedAt(1764547200)).toBe("2025-12-01T00:00:00.000Z");
+    expect(parseSheinListedAt("1764547200000")).toBe("2025-12-01T00:00:00.000Z");
+    expect(parseSheinListedAt("0")).toBeNull();
+    expect(parseSheinListedAt("invalid")).toBeNull();
   });
 
   test("returns 409 source_auth_required when SHEIN search hits CAPTCHA/login wall", async () => {

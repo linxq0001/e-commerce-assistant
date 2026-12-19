@@ -205,7 +205,7 @@ export async function generateSettlementCalibrationProposal(
     `
       SELECT c.id, c.engine_origin AS "engineOrigin", c.visual_dna_json AS "visualDnaJson",
         c.score_breakdown_json AS "scoreBreakdownJson", c.profit_simulation_json AS "profitSimulationJson",
-        ps.product_code AS "productCode"
+        ps.selection_id AS "selectionId", ps.product_code AS "productCode"
       FROM radar_candidates c
       INNER JOIN product_selections ps ON ps.selection_id = c.promoted_selection_id
       WHERE c.strategy_pack_id = $1 AND c.review_status = 'promoted'
@@ -214,10 +214,13 @@ export async function generateSettlementCalibrationProposal(
   );
 
   const samples: PromotedOutcomeSample[] = [];
+  const seenSelectionIds = new Set<string>();
   for (const row of promotedRows) {
+    const selectionId = String(row.selectionId ?? "");
     const productCode = String(row.productCode ?? "");
     const profit = profitMap.get(productCode);
     if (!profit) continue;
+    if (selectionId) seenSelectionIds.add(selectionId);
     const ret = returnMap.get(productCode);
     const returnRate = ret?.returnRatePct !== undefined
       ? ret.returnRatePct / 100
@@ -249,6 +252,81 @@ export async function generateSettlementCalibrationProposal(
     });
   }
 
+  // 同时纳入从自动选品审核池转正的正式选品，打通自动选品 -> 真实结算 -> 策略包退货率/权重校准闭环
+  try {
+    const autoPromotedRows = await database.query<Record<string, unknown>>(
+      `
+        SELECT ac.candidate_id AS "candidateId", ac.niche_id AS "nicheId", ac.shoe_type AS "shoeType",
+          ac.ai_score_detail_json AS "aiScoreDetailJson", ac.evaluation_json AS "evaluationJson",
+          ps.selection_id AS "selectionId", ps.product_code AS "productCode"
+        FROM auto_selection_candidates ac
+        INNER JOIN product_selections ps ON ps.selection_id = ac.promoted_selection_id
+        WHERE ac.category = $1 AND ac.review_status = 'promoted'
+      `,
+      [strategyPack.categoryCode],
+    );
+    for (const row of autoPromotedRows) {
+      const selectionId = String(row.selectionId ?? "");
+      if (selectionId && seenSelectionIds.has(selectionId)) continue;
+      const productCode = String(row.productCode ?? "");
+      const profit = profitMap.get(productCode);
+      if (!profit) continue;
+      if (selectionId) seenSelectionIds.add(selectionId);
+      const ret = returnMap.get(productCode);
+      const returnRate = ret?.returnRatePct !== undefined
+        ? ret.returnRatePct / 100
+        : (profit.orderCount > 0 ? (ret?.returnCount ?? 0) / profit.orderCount : 0);
+
+      type ParsedAiDetail = {
+        dimensions?: { market?: number; price?: number; supply?: number; vlm?: number };
+        profitSandbox?: { returnAdjustedNetMarginPct?: number } | null;
+      };
+      type ParsedEvaluation = { calculations?: { competitorMargin?: number } };
+
+      let aiDetail: ParsedAiDetail | null = null;
+      if (typeof row.aiScoreDetailJson === "string") {
+        try { aiDetail = JSON.parse(row.aiScoreDetailJson) as ParsedAiDetail; } catch { aiDetail = null; }
+      } else if (row.aiScoreDetailJson && typeof row.aiScoreDetailJson === "object") {
+        aiDetail = row.aiScoreDetailJson as ParsedAiDetail;
+      }
+      let evaluation: ParsedEvaluation | null = null;
+      if (typeof row.evaluationJson === "string") {
+        try { evaluation = JSON.parse(row.evaluationJson) as ParsedEvaluation; } catch { evaluation = null; }
+      } else if (row.evaluationJson && typeof row.evaluationJson === "object") {
+        evaluation = row.evaluationJson as ParsedEvaluation;
+      }
+
+      const predictedMarginPct = aiDetail?.profitSandbox?.returnAdjustedNetMarginPct !== undefined
+        ? Number(aiDetail.profitSandbox.returnAdjustedNetMarginPct)
+        : Number(((evaluation?.calculations?.competitorMargin ?? 0) * 100).toFixed(2));
+      const marketNorm = Math.round(((aiDetail?.dimensions?.market ?? 15) / 30) * 100);
+      const priceNorm = Math.round(((aiDetail?.dimensions?.price ?? 12.5) / 25) * 100);
+      const supplyNorm = Math.round(((aiDetail?.dimensions?.supply ?? 10) / 20) * 100);
+      const vlmNorm = Math.round(((aiDetail?.dimensions?.vlm ?? 12.5) / 25) * 100);
+
+      samples.push({
+        candidateId: String(row.candidateId),
+        productCode,
+        engineOrigin: row.nicheId ? "radar_dispatched_auto" : "auto_selection",
+        predictedMarginPct,
+        realizedMarginPct: profit.netMarginPct,
+        realizedReturnRate: Number(Math.min(1, Math.max(0, returnRate)).toFixed(4)),
+        orderCount: profit.orderCount,
+        dimensionScores: {
+          demand: marketNorm,
+          momentum: marketNorm,
+          competition: marketNorm,
+          economics: priceNorm,
+          supply: supplyNorm,
+          fitRisk: vlmNorm,
+        },
+        visualDnaTags: row.shoeType ? [`shoeType:${String(row.shoeType)}`] : [],
+      });
+    }
+  } catch {
+    // 兼容仅迁移了雷达表而未迁移自动选品表的单测环境
+  }
+
   const rejectionRows = await database.query<{ code: string; total: number }>(
     `
       SELECT reject_reason_code AS code, COUNT(*) AS total
@@ -261,6 +339,29 @@ export async function generateSettlementCalibrationProposal(
   const rejectionCounts: Record<string, number> = {};
   for (const row of rejectionRows) {
     rejectionCounts[row.code] = Number(row.total);
+  }
+  try {
+    const autoRejectionRows = await database.query<{ code: string; total: number }>(
+      `
+        SELECT rejection_reason AS code, COUNT(*) AS total
+        FROM auto_selection_candidates
+        WHERE category = $1 AND review_status = 'rejected' AND rejection_reason IS NOT NULL
+        GROUP BY rejection_reason
+      `,
+      [strategyPack.categoryCode],
+    );
+    const reasonMap: Record<string, string> = {
+      infringement: "ip_risk",
+      craft_unsupported: "bad_supply",
+      wrong_category: "outdated_style",
+      temporary: "low_margin",
+    };
+    for (const row of autoRejectionRows) {
+      const mapped = reasonMap[row.code] ?? row.code;
+      rejectionCounts[mapped] = (rejectionCounts[mapped] ?? 0) + Number(row.total);
+    }
+  } catch {
+    // ignore if auto_selection_candidates table is not present in isolated unit tests
   }
 
   const proposal = computeCalibrationProposal({
