@@ -14,7 +14,8 @@ import {
 export const maxDraftCopyTitleLength = 150;
 export const targetDraftCopyTitleMinLength = 100;
 export const targetDraftCopyTitleMaxLength = 145;
-export const draftCopyPromptVersion = "draft-copy-v9";
+export const draftCopyPromptVersion = "draft-copy-v10";
+export const initialDraftCopyTemperature = 0.3;
 export const maxSearchKeywordsCount = 10;
 
 export function draftCopyTitleLength(value: string): number {
@@ -88,7 +89,7 @@ export function createDraftCopyAi(
             : {};
           const payload = await postChatCompletion(config, fetchImpl, {
             model,
-            temperature: 0,
+            temperature: initialDraftCopyTemperature,
             ...thinkingOpt,
             messages: [{ role: "user", content: draftCopyPrompt(evidence) }],
           });
@@ -172,6 +173,7 @@ export function draftCopyPrompt(evidence: DraftCopyEvidence, correctiveFeedback?
           "description: \"Effortlessly elevate your everyday wardrobe with this flattering square-neck blouse designed for easy day-to-night styling.\\n• Romantic square neckline with soft ruched front detailing\\n• Voluminous puff sleeves with a relaxed, breathable drape\\n• Pairs seamlessly with high-waisted jeans, skirts, or tailored trousers\\n• Available in black and ivory across S-XL\"",
         ].join("\n")
       : getWomenShoesSeoProfile("fluffy_slippers").fewShotExample;
+  const cleanedSourceTitle = cleanSourceTitleSeasonalNoise(evidence.sourceTitle);
 
   return [
     "你是 SHEIN US（北美站）资深母语级电商文案专家，负责撰写让美国女性消费者觉得像本土品牌原生的商品文案，彻底摆脱 1688 中文逐字翻译感。",
@@ -204,7 +206,7 @@ export function draftCopyPrompt(evidence: DraftCopyEvidence, correctiveFeedback?
     ] : []),
     "",
     "【次级背景：1688 来源原标题（用于了解供应商的商品定位，规格和性能以核验后的对应参数为准）】",
-    `1688 原标题：${evidence.sourceTitle || "（缺失）"}`,
+    `1688 原标题：${cleanedSourceTitle || "（缺失）"}`,
     ...(brief?.misleadingSourceTerms?.length
       ? [`视觉已标出与实拍图不符或应丢弃的来源杂讯词（严禁写入文案）：${brief.misleadingSourceTerms.join("、")}`]
       : []),
@@ -212,8 +214,8 @@ export function draftCopyPrompt(evidence: DraftCopyEvidence, correctiveFeedback?
     "爆款英文标题规范（单行标题）：",
     `1. 按自然美式短语组织：${titleFormula}。`,
     ...(shoesProfile ? [
-      `2. 去掉首尾空白后目标长度 ${targetDraftCopyTitleMinLength}-${targetDraftCopyTitleMaxLength} 个字符（硬上限 ${maxDraftCopyTitleLength}，对照 SHEIN US TOP 200 中位数 137 字符）。证据有限时允许短于 ${targetDraftCopyTitleMinLength} 字符，严禁硬凑废词。全标题优先覆盖 2–3 个醒目的已核验结构或装饰卖点；前 60 字符内放最准确的细分鞋型和最强卖点。Women's 后严禁放 Stylish、Fashionable、Trendy、Cute 等零搜索空词，直接放颜色、标准外观材质词（如 Faux Suede、Faux Leather、Patent、Faux Fur、Mesh、Braided，严禁写 Sueded Texture / Glossy Surface）和核心版型卖点。证据支持时优先用 Riding Boots、Chelsea Boots、Mary Janes 或 Slingback Pumps。`,
-      "3. 标题采用 2–3 段自然逗号结构（最多 2 个逗号）：第一段（前 55–65 字符）锁人群 + 核心视觉卖点 + 细分主品类词；第二段必须包含贴合实物的同义品类大词（如 Riding Boots / Mid-Calf Boots 配 Tall Boots / Flat Boots、Slides 配 House Slippers、Mary Janes 配 Ballet Flats、Pumps 配 Kitten Heels）以及鞋头/跟型/闭合等剩余具体构造（闭合用 Pull-On、Back Lace-Up、Back Tie、Side Zip、Slip-On 等地道词，不用 Tie Closure）；第三段（有依据时可选）按鞋款气质选风格词、具体穿着场景、适用季节或已核验的版型/趋势尾标（如 Goth Punk Streetwear、Party & Date Night、Country Concert、Office & Daily Wear、Wide Calf、Balletcore、Y2K、Vacationcore），不要机械地把每双靴子都以 Fall & Winter 收尾（仅基础保暖/冬季款优先写季节）。没有补充依据就省略多余分段。标题和关键词禁用 Casual Outings、Everyday Styling、Fashionable Wear、Daily Outfits 等泛化填充词，避免连续 12 个以上孤立词堆砌。",
+      `2. 去掉首尾空白后目标长度 ${targetDraftCopyTitleMinLength}-${targetDraftCopyTitleMaxLength} 个字符（硬上限 ${maxDraftCopyTitleLength}，对照 SHEIN US TOP 200 中位数 137 字符）。前两段已完整覆盖核心卖点与同义大词时允许直接 2 段收尾，严禁为了凑满 ${targetDraftCopyTitleMinLength} 字符硬加 Fall & Winter 等季节尾标。全标题优先覆盖 2–3 个醒目的已核验结构或装饰卖点；前 60 字符内放最准确的细分鞋型和最强卖点。Women's 后严禁放 Stylish、Fashionable、Trendy、Cute 等零搜索空词，直接放颜色、标准外观材质词（如 Faux Suede、Faux Leather、Patent、Faux Fur、Mesh、Braided，严禁写 Sueded Texture / Glossy Surface）和核心版型卖点。证据支持时优先用 Riding Boots、Chelsea Boots、Mary Janes 或 Slingback Pumps。`,
+      "3. 标题采用 2–3 段自然逗号结构（最多 2 个逗号）：第一段（前 55–65 字符）锁人群 + 核心视觉卖点 + 细分主品类词；第二段必须包含贴合实物的同义品类大词（如 Riding Boots / Mid-Calf Boots 配 Tall Boots / Flat Boots、Slides 配 House Slippers、Mary Janes 配 Ballet Flats、Pumps 配 Kitten Heels）以及鞋头/跟型/闭合等剩余具体构造（闭合用 Pull-On、Back Lace-Up、Back Tie、Side Zip、Slip-On 等地道词，不用 Tie Closure）；第三段（仅在有额外依据时可选）优先按鞋款气质匹配风格或具体穿着场景（如 Goth Punk Streetwear、Date Night & Office Wear、Country Concert、Balletcore、Y2K、Vacationcore）或已核验版型词（如 Wide Calf），仅当实拍或已核验参数明确体现加绒、毛绒、雪地靴等保暖特征时才可使用 Fall & Winter / Winter。前两段已完整或缺少补充依据时直接 2 段收尾。标题和关键词禁用 Casual Outings、Everyday Styling、Fashionable Wear、Daily Outfits 等泛化填充词，避免连续 12 个以上孤立词堆砌。",
     ] : [
       `2. 去掉首尾空白后目标长度为 ${targetDraftCopyTitleMinLength}-${targetDraftCopyTitleMaxLength} 个字符（硬上限 ${maxDraftCopyTitleLength}），前 60 个字符内放核心视觉特征和品类主词。`,
       "3. 用自然短语组织标题，避免 12 个以上孤立词平铺或多个逗号碎片堆砌。",
@@ -358,6 +360,37 @@ function parseDraftCopy(payload: unknown): { title: string; description: string;
     );
   }
   return { title, description, searchKeywords };
+}
+
+const sourceTitleYearSeasonNoisePattern =
+  /(?<![A-Za-z0-9.])20\d{2}(?:\s*[-/]\s*20?\d{2})?\s*(?:年)?(?:\s*(?:早春|初秋|深秋|初冬|寒冬|盛夏|暖冬|春夏|秋冬|春秋|夏秋|冬春|四季|春季|夏季|秋季|冬季|春|夏|秋|冬))?(?:\s*(?:新款|新品|爆款|热卖|款|季))?/g;
+const sourceTitleChineseSeasonNoisePattern =
+  /(?:早春|初秋|深秋|初冬|寒冬|盛夏|暖冬|春夏|秋冬|春秋|夏秋|冬春|四季|春季|夏季|秋季|冬季|春款|夏款|秋款|冬款)(?:\s*(?:新款|新品|爆款|热卖|通用|款|季))*/g;
+const sourceTitleEnglishSeasonNoisePattern =
+  /\b(?:20\d{2}(?:\s*[-/]\s*20?\d{2})?(?:\s+new)?|(?:autumn|fall)\s*(?:&|and|\/|\s)+\s*winter)\b/gi;
+
+function stripSeasonalPattern(text: string, pattern: RegExp): string {
+  return text.replace(pattern, (match, ...args) => {
+    const offset = args.at(-2) as number;
+    const source = args.at(-1) as string;
+    const prev = offset > 0 ? source[offset - 1] ?? "" : "";
+    const next = source[offset + match.length] ?? "";
+    return /[\u4e00-\u9fa5]/.test(prev) && /[\u4e00-\u9fa5]/.test(next) ? "" : " ";
+  });
+}
+
+/**
+ * 剥离 1688 原标题中的纯营销性年份与季节前缀，仅保留鞋型、材质与工艺信息，
+ * 避免“秋冬新款”等噪声引导模型机械生成 Fall & Winter 尾标。
+ */
+export function cleanSourceTitleSeasonalNoise(sourceTitle: string): string {
+  let cleaned = stripSeasonalPattern(sourceTitle, sourceTitleYearSeasonNoisePattern);
+  cleaned = stripSeasonalPattern(cleaned, sourceTitleChineseSeasonNoisePattern);
+  cleaned = stripSeasonalPattern(cleaned, sourceTitleEnglishSeasonNoisePattern);
+  return cleaned
+    .replaceAll(/\s+/g, " ")
+    .replace(/^[ /|,;，、；-]+|[ /|,;，、；-]+$/g, "")
+    .trim();
 }
 
 export function normalizeSearchKeywords(value: unknown): string[] {

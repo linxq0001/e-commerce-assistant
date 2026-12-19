@@ -1,11 +1,15 @@
 import { describe, expect, test, vi } from "vitest";
 import {
+  cleanSourceTitleSeasonalNoise,
   createDraftCopyAi,
+  draftCopyPrompt,
   draftCopyTitleLength,
+  initialDraftCopyTemperature,
   maxDraftCopyTitleLength,
   type DraftCopyEvidence,
 } from "../src/draft-copy-ai.js";
 import { readDraftCopyAiConfig } from "../src/draft-copy-ai-config.js";
+import { getWomenShoesSeoProfile, inspectWomenShoesSeoIssues } from "../src/shein-women-shoes-seo.js";
 
 const evidence: DraftCopyEvidence = {
   platform: "shein-us-marketplace",
@@ -58,16 +62,20 @@ describe("draft copy AI boundary", () => {
       searchKeywords: ["women slip on loafers", "casual comfort flats"],
       provider: "commandcode",
       model: "commandcode/deepseek-v4.1-flash",
-      promptVersion: "draft-copy-v9",
+      promptVersion: "draft-copy-v10",
     });
     const [url, init] = fetchImpl.mock.calls[0]! as unknown as [string, RequestInit];
     expect(url).toBe("https://copy.example/v1/chat/completions");
     expect(init.headers).toMatchObject({ authorization: "Bearer test-key" });
     const body = JSON.parse(String(init.body)) as {
       model: string;
+      temperature: number;
       messages: Array<{ content: string }>;
     };
     expect(body.model).toBe("commandcode/deepseek-v4.1-flash");
+    expect(body.temperature).toBe(initialDraftCopyTemperature);
+    expect(body.temperature).toBeGreaterThanOrEqual(0.25);
+    expect(body.temperature).toBeLessThanOrEqual(0.35);
     const prompt = body.messages[0]!.content;
     expect(prompt).toContain("Women loafers casual shoes");
     expect(prompt).toContain("女鞋 > 乐福鞋");
@@ -136,7 +144,7 @@ describe("draft copy AI boundary", () => {
   });
 
   test("rewrites a conflicting toe shape and filler, and accepts a verified 3-segment title within 100-145 characters", async () => {
-    const longTitle = "Women's Almond-Toe Double Buckle Strap Riding Boots, Knee-High Side-Zip Low Block Heel Tall Boots, Fall & Winter Daily Wear";
+    const longTitle = "Women's Almond-Toe Double Buckle Strap Riding Boots, Knee-High Side-Zip Low Block Heel Tall Boots, Classic Equestrian Streetwear";
     expect(draftCopyTitleLength(longTitle)).toBeGreaterThanOrEqual(100);
     expect(draftCopyTitleLength(longTitle)).toBeLessThanOrEqual(145);
     const fetchImpl = vi.fn<typeof fetch>()
@@ -326,8 +334,8 @@ describe("draft copy AI boundary", () => {
         });
       }
       return content({
-        title: "Women's Black Buckle Strap Knee-High Riding Boots, Low Block Heel Side Zip Tall Boots for Fall & Winter",
-        description: "Anchor your cold-weather wardrobe with these timeless knee-high riding boots.\n• Dual buckle straps and full-length side zip\n• Steady low block heel for daily fall and winter styling",
+        title: "Women's Black Buckle Strap Knee-High Riding Boots, Low Block Heel Side Zip Tall Boots",
+        description: "Anchor your wardrobe with these timeless knee-high riding boots.\n• Dual buckle straps and full-length side zip\n• Steady low block heel for daily styling",
         searchKeywords: ["knee high riding boots", "black boots for women", "buckle strap tall boots"],
       });
     });
@@ -357,7 +365,7 @@ describe("draft copy AI boundary", () => {
     expect(prompts[1]).toContain("Wide Calf");
     expect(prompts[1]).toContain("Genuine Leather");
     expect(result.title).toBe(
-      "Women's Black Buckle Strap Knee-High Riding Boots, Low Block Heel Side Zip Tall Boots for Fall & Winter",
+      "Women's Black Buckle Strap Knee-High Riding Boots, Low Block Heel Side Zip Tall Boots",
     );
   });
 
@@ -374,7 +382,7 @@ describe("draft copy AI boundary", () => {
         });
       }
       return content({
-        title: "Women's Black Buckle Strap Riding Boots, Round-Toe Side-Zip Low Block Heel Tall Boots, Fall & Winter Daily Wear",
+        title: "Women's Black Buckle Strap Riding Boots, Round-Toe Side-Zip Low Block Heel Tall Boots, Classic Equestrian Style",
         description: "Knee-high riding boots with buckle straps and a side zipper.",
         searchKeywords: ["riding boots", "black tall boots"],
       });
@@ -391,7 +399,7 @@ describe("draft copy AI boundary", () => {
     expect(fetchRewrite).toHaveBeenCalledTimes(2);
     expect(prompts[1]).toContain("标题最多使用 2 个自然逗号");
     expect(result.title).toBe(
-      "Women's Black Buckle Strap Riding Boots, Round-Toe Side-Zip Low Block Heel Tall Boots, Fall & Winter Daily Wear",
+      "Women's Black Buckle Strap Riding Boots, Round-Toe Side-Zip Low Block Heel Tall Boots, Classic Equestrian Style",
     );
   });
 
@@ -408,7 +416,7 @@ describe("draft copy AI boundary", () => {
         });
       }
       return content({
-        title: "Women's Black Faux Suede Slouchy Mid-Calf Boots, Round-Toe Back Lace-Up Flat Heel Pull-On Tall Boots, Fall & Winter Daily Wear",
+        title: "Women's Black Faux Suede Slouchy Mid-Calf Boots, Round-Toe Back Lace-Up Flat Heel Pull-On Tall Boots, Minimalist Streetwear",
         description: "Soft faux suede slouchy mid-calf boots with a back lace-up collar.\n• Round toe and flat rubber heel\n• Easy pull-on shaft with back tie detail",
         searchKeywords: ["black mid calf boots", "faux suede slouchy boots", "pull on tall boots"],
       });
@@ -429,8 +437,109 @@ describe("draft copy AI boundary", () => {
     expect(prompts[1]).toContain("非搜索习惯的生硬表述");
     expect(prompts[1]).toContain("标题第二段缺少贴合实物的同义鞋类大词");
     expect(result.title).toBe(
-      "Women's Black Faux Suede Slouchy Mid-Calf Boots, Round-Toe Back Lace-Up Flat Heel Pull-On Tall Boots, Fall & Winter Daily Wear",
+      "Women's Black Faux Suede Slouchy Mid-Calf Boots, Round-Toe Back Lace-Up Flat Heel Pull-On Tall Boots, Minimalist Streetwear",
     );
+  });
+
+  test("flags Fall & Winter on non-thermal boots and triggers a zero-temperature rewrite", async () => {
+    const nonThermalEvidence: DraftCopyEvidence = {
+      ...evidence,
+      standardCategoryId: "women-shoes.boots",
+      sourceCategoryPath: ["女鞋", "靴子", "短靴"],
+      sourceTitle: "2025/2026新款秋冬法式尖头猫跟短靴切尔西靴",
+      sourceParameters: [
+        { name: "鞋面材质", value: "PU" },
+        { name: "是否加绒", value: "否" },
+      ],
+      variantValues: ["black", "36", "37", "38"],
+      visualBrief: {
+        productPositioning: "black pointed-toe kitten heel ankle boots",
+        silhouetteAndDetails: ["side zip", "low kitten heel"],
+      },
+    };
+    const seasonalIssues = inspectWomenShoesSeoIssues({
+      title: "Women's Black Pointed-Toe Kitten Heel Ankle Boots, Side-Zip Dress Booties, Fall & Winter Daily Wear",
+      description: "Sleek pointed-toe ankle boots with a side zipper.",
+      searchKeywords: ["kitten heel ankle boots", "black dress booties"],
+    }, nonThermalEvidence);
+    expect(seasonalIssues.join("\n")).toContain("Fall & Winter / Winter");
+
+    const temperatures: number[] = [];
+    const fetchRewrite = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        temperature: number;
+        messages?: Array<{ content?: string }>;
+      };
+      temperatures.push(body.temperature);
+      if (temperatures.length === 1) {
+        return content({
+          title: "Women's Black Pointed-Toe Kitten Heel Ankle Boots, Side-Zip Dress Booties, Fall & Winter Daily Wear",
+          description: "Sleek pointed-toe ankle boots with a side zipper.",
+          searchKeywords: ["kitten heel ankle boots", "black dress booties"],
+        });
+      }
+      return content({
+        title: "Women's Black Pointed-Toe Kitten Heel Ankle Boots, Side-Zip Dress Booties, Date Night & Office Wear",
+        description: "Sleek pointed-toe ankle boots with a side zipper.",
+        searchKeywords: ["kitten heel ankle boots", "black dress booties"],
+      });
+    });
+
+    const ai = createDraftCopyAi(config(), fetchRewrite)!;
+    const result = await ai.generateCopy(nonThermalEvidence);
+    expect(temperatures).toEqual([initialDraftCopyTemperature, 0]);
+    expect(result.title).toBe(
+      "Women's Black Pointed-Toe Kitten Heel Ankle Boots, Side-Zip Dress Booties, Date Night & Office Wear",
+    );
+    expect(result.promptVersion).toBe("draft-copy-v10");
+  });
+
+  test("allows Fall & Winter / Winter when visual brief or parameters confirm thermal warmth features", () => {
+    const fleeceBootsEvidence: DraftCopyEvidence = {
+      ...evidence,
+      standardCategoryId: "women-shoes.boots",
+      sourceCategoryPath: ["女鞋", "靴子", "雪地靴"],
+      sourceTitle: "厚底加绒雪地靴",
+      sourceParameters: [{ name: "内里材质", value: "人造短毛绒" }],
+      visualBrief: {
+        productPositioning: "chestnut fleece-lined snow boots",
+        silhouetteAndDetails: ["plush shearling collar", "platform sole"],
+      },
+    };
+    expect(inspectWomenShoesSeoIssues({
+      title: "Women's Chestnut Fleece-Lined Snow Boots, Round-Toe Platform Winter Boots, Fall & Winter Cozy Wear",
+      description: "Plush fleece lining keeps feet warm.",
+      searchKeywords: ["fleece lined snow boots", "winter platform boots"],
+    }, fleeceBootsEvidence)).toEqual([]);
+
+    const paramOnlyThermalEvidence: DraftCopyEvidence = {
+      ...evidence,
+      standardCategoryId: "women-shoes.boots",
+      sourceParameters: [{ name: "内里", value: "加绒" }],
+    };
+    expect(inspectWomenShoesSeoIssues({
+      title: "Women's Black Chelsea Boots, Lug Sole Pull-On Winter Boots, Fall & Winter",
+      description: "Warm lined Chelsea boots.",
+      searchKeywords: ["winter chelsea boots", "fleece lined boots"],
+    }, paramOnlyThermalEvidence)).toEqual([]);
+  });
+
+  test("cleans seasonal and year marketing noise from 1688 sourceTitle without harming style terms", () => {
+    expect(cleanSourceTitleSeasonalNoise("2025/2026新款秋冬新款黑色搭扣骑士靴长筒靴")).toBe("黑色搭扣骑士靴长筒靴");
+    expect(cleanSourceTitleSeasonalNoise("秋冬季法式平底单鞋春秋款玛丽珍四季乐福鞋")).toBe("法式平底单鞋玛丽珍乐福鞋");
+    expect(cleanSourceTitleSeasonalNoise("2026新款冬季加绒保暖雪地靴女短筒棉靴")).toBe("加绒保暖雪地靴女短筒棉靴");
+    expect(cleanSourceTitleSeasonalNoise("黑色搭扣侧拉链及膝骑士靴低粗跟秋冬长筒靴")).toBe("黑色搭扣侧拉链及膝骑士靴低粗跟长筒靴");
+
+    const prompt = draftCopyPrompt({
+      ...evidence,
+      standardCategoryId: "women-shoes.boots",
+      sourceCategoryPath: ["女鞋", "靴子", "骑士靴"],
+      sourceTitle: "2025/2026新款秋冬新款黑色搭扣骑士靴",
+    });
+    expect(prompt).toContain("1688 原标题：黑色搭扣骑士靴");
+    expect(prompt).not.toContain("1688 原标题：2025/2026新款秋冬新款");
+    expect(prompt).toContain("允许直接 2 段收尾");
+    expect(getWomenShoesSeoProfile("boots").fewShotExample).not.toContain("Fall & Winter Daily Wear");
   });
 
   test("rewrites unnatural literal translation calques once and fails if calques persist", async () => {

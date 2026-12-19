@@ -176,7 +176,7 @@ describe("SHEIN US women's shoes SEO profiles and checks", () => {
       }),
       badTitle: "Women's Stylish Mid-Calf Boots, Round Toe Low Heel Lace-Up, Sueded Texture Daily Wear",
       expectedIssues: ["空洞形容词", "非搜索习惯的生硬表述", "标题第二段缺少贴合实物的同义鞋类大词"],
-      goodTitle: "Women's Black Faux Suede Slouchy Mid-Calf Boots, Round-Toe Back Lace-Up Flat Heel Pull-On Tall Boots, Fall & Winter Daily Wear",
+      goodTitle: "Women's Black Faux Suede Slouchy Mid-Calf Boots, Round-Toe Back Lace-Up Flat Heel Pull-On Tall Boots, Minimalist Streetwear",
     },
     {
       name: "fluffy platform slides",
