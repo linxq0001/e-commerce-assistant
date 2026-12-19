@@ -1,15 +1,32 @@
-import { describe, expect, test } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openAsyncServiceDatabase } from "@commerce/service-runtime";
+import type { BrowserContext } from "playwright-core";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   build1688CandidateFromSearchCard,
+  enrich1688CandidateFromDetailPage,
+  enrich1688SuppliersDetails,
   extract1688SupplierDetailsFromProduct,
   extractCoreShoeSizeCoverage,
+  extractCoreSizeCoverage,
   extractDomesticShippingCny,
   extractShoeSizesFromSkuText,
+  extractSizesFromSkuText,
   extractWeightKgFromText,
   parse1688SearchCandidateLinks,
   pickDetailEnrichmentIndices,
 } from "../src/alibaba-image-search.js";
 import type { CapturedProduct } from "../src/browser-session.js";
+import { migrateCollectionStore } from "../src/collection-store.js";
+import { collectionServiceDefinition } from "../src/definition.js";
+
+const resources: Array<{ close: () => Promise<void> }> = [];
+
+afterEach(async () => {
+  await Promise.all(resources.splice(0).map((r) => r.close()));
+});
 
 describe("1688 image search discovery", () => {
   test("computes women's shoes core size coverage (CN36-40)", () => {
@@ -261,5 +278,105 @@ describe("1688 image search discovery", () => {
       3,
     );
     expect(indices).toEqual([2, 3, 1]);
+  });
+
+  test("supports apparel/non-size coverage, flags 1688 detail captcha warnings, and caches detail enrichment by productId", async () => {
+    expect(extractCoreSizeCoverage(["S", "M", "XL"], ["S", "M", "L", "XL"])).toEqual({
+      covered: 3,
+      total: 4,
+      missingSizes: ["L"],
+    });
+    expect(extractCoreSizeCoverage(["均码"], [])).toEqual({
+      covered: 0,
+      total: 0,
+      missingSizes: [],
+    });
+    expect(extractSizesFromSkuText("尺码：S M L XL", { coreSizes: ["S", "M", "L", "XL"] })).toEqual([
+      "S",
+      "M",
+      "L",
+      "XL",
+    ]);
+
+    const baseCandidate = build1688CandidateFromSearchCard(
+      {
+        url: "https://detail.1688.com/offer/888999000.html",
+        offerId: "888999000",
+        title: "通勤单肩包",
+        priceCny: 32,
+      },
+      { coreSizes: [] },
+    )!;
+    expect(baseCandidate.coreSizeCoverage).toEqual({ covered: 0, total: 0, missingSizes: [] });
+
+    // 1) Detail page captcha must NOT silently return un-enriched candidate
+    const captchaPage = {
+      on: vi.fn(),
+      goto: vi.fn(async () => undefined),
+      waitForTimeout: vi.fn(async () => undefined),
+      url: vi.fn(() => "https://sec.1688.com/baxia/verify"),
+      locator: vi.fn(() => ({ innerText: vi.fn(async () => "请拖动滑块完成安全验证") })),
+      close: vi.fn(async () => undefined),
+    };
+    const captchaContext = {
+      newPage: vi.fn(async () => captchaPage),
+    } as unknown as BrowserContext;
+    const blocked = await enrich1688CandidateFromDetailPage(captchaContext, baseCandidate, { coreSizes: [] });
+    expect(blocked.detailAuthBlocked).toBe(true);
+    expect(blocked.authRecoveryUrl).toBe("https://sec.1688.com/baxia/verify");
+    expect(blocked.warnings?.some((w) => w.includes("风控"))).toBe(true);
+
+    // 2) Successful enrichment writes cache and second call skips browser completely
+    const dataDir = await mkdtemp(join(tmpdir(), "1688-detail-cache-"));
+    const now = new Date("2026-12-19T08:00:00.000Z");
+    const database = await openAsyncServiceDatabase(
+      collectionServiceDefinition,
+      { dataDir },
+      (db) => migrateCollectionStore(db),
+    );
+    resources.push({
+      close: async () => {
+        await database.close();
+        await rm(dataDir, { recursive: true, force: true });
+      },
+    });
+
+    const okPage = {
+      on: vi.fn(),
+      goto: vi.fn(async () => undefined),
+      waitForTimeout: vi.fn(async () => undefined),
+      url: vi.fn(() => "https://detail.1688.com/offer/888999000.html"),
+      locator: vi.fn(() => ({ innerText: vi.fn(async () => "正品保障 运费¥4.5 重量: 380g") })),
+      evaluate: vi.fn(async () => ({
+        logisticsText: "运费¥4.5",
+        skuDomText: "颜色 黑色",
+        bodyText: "重量: 380g 运费¥4.5",
+        availableSizes: [],
+        freightJsonText: "",
+        weightText: "",
+      })),
+      close: vi.fn(async () => undefined),
+    };
+    const okContext = {
+      newPage: vi.fn(async () => okPage),
+    } as unknown as BrowserContext;
+
+    const first = await enrich1688SuppliersDetails(okContext, [baseCandidate], {
+      database,
+      now,
+      sizeConfig: { coreSizes: [] },
+    });
+    expect(first.warnings).toEqual([]);
+    expect(first.items[0]?.shippingCostCny).toBe(4.5);
+    expect(first.items[0]?.weightKg).toBe(0.38);
+    expect(okContext.newPage).toHaveBeenCalledTimes(1);
+
+    const second = await enrich1688SuppliersDetails(null, [baseCandidate], {
+      database,
+      now: new Date(now.getTime() + 60_000),
+      sizeConfig: { coreSizes: [] },
+    });
+    expect(second.items[0]?.shippingCostCny).toBe(4.5);
+    expect(second.items[0]?.weightKg).toBe(0.38);
   });
 });

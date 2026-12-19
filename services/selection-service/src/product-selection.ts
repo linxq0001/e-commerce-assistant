@@ -48,12 +48,17 @@ import { SelectionRequestError } from "./selection-errors.js";
 import { migrateAutoSelection } from "./auto-selection-store.js";
 import { migrateRadarSchema } from "./radar/radar-schema.js";
 
-export type ProductSelectionCategory = "women_apparel" | "women_shoes";
+export type KnownProductSelectionCategory = "women_apparel" | "women_shoes";
+export type ProductSelectionCategory = KnownProductSelectionCategory | (string & {});
 
-const originalProductDiscountRates: Record<ProductSelectionCategory, number> = {
+const originalProductDiscountRates: Record<string, number> = {
   women_apparel: 0.8,
   women_shoes: 0.8,
 };
+
+function resolveOriginalDiscountRate(category: ProductSelectionCategory): number {
+  return originalProductDiscountRates[category] ?? 0.8;
+}
 
 const maximumBackupSupplierProductUrlCount = 10;
 
@@ -716,11 +721,11 @@ function evaluateProductSelectionWithForwarder(
     packingFeeCny: forwarder.packingFeeCny,
     operationFeeCny: forwarder.operationFeeCny,
     lastMileFeeCny: forwarder.lastMileFeeCny,
-    discountRate: originalProductDiscountRates[input.category],
+    discountRate: resolveOriginalDiscountRate(input.category),
   };
-  const purchaseLimitCny = input.category === "women_apparel"
-    ? parameters.womenApparelPurchaseLimitCny
-    : parameters.womenShoesPurchaseLimitCny;
+  const purchaseLimitCny = input.category === "women_shoes"
+    ? parameters.womenShoesPurchaseLimitCny
+    : parameters.womenApparelPurchaseLimitCny;
   const competitorPriceCny = input.competitorPriceUsd * parameters.exchangeRateCnyPerUsd;
   const competitorShippingSubsidyCny = input.competitorPriceUsd < parameters.shippingSubsidyThresholdUsd
     ? parameters.shippingSubsidyCny
@@ -1568,13 +1573,14 @@ async function setPublishFailure(
 function parseInput(body: unknown): ProductSelectionInput {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new SelectionRequestError("invalid_request", "Provide product selection inputs.", 400);
   const input = body as Record<string, unknown>;
-  if (input.category !== "women_apparel" && input.category !== "women_shoes") throw new SelectionRequestError("invalid_request", "Choose women apparel or women shoes.", 400);
+  const category = typeof input.category === "string" ? input.category.trim() : "";
+  if (!category) throw new SelectionRequestError("invalid_request", "Choose a valid category.", 400);
   const supplierProduct = optionalPlatformUrl(input.supplierProductUrl, "1688", "supplier");
   const competitorProduct = optionalPlatformUrl(input.competitorProductUrl, "shein", "competitor");
   const explicitProductCode = typeof input.productCode === "string" ? input.productCode.trim() : "";
   const productCode = explicitProductCode || supplierProduct.productId || "";
   return {
-    category: input.category,
+    category,
     productCode,
     supplierProductUrl: supplierProduct.canonicalUrl,
     supplierPriceCny: positiveNumber(input.supplierPriceCny, "supplier price"),

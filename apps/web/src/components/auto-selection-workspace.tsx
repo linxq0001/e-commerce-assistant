@@ -19,6 +19,7 @@ import type {
   HardGateCode,
   PlatformDiscoveryChannel,
   RejectionReason,
+  StrategyPackSummary,
 } from "@/lib/auto-selection-types";
 import type { ForwarderDirectory } from "@/lib/product-selection-types";
 import type { ManagedStore } from "@/lib/store-service-client";
@@ -29,9 +30,45 @@ interface AutoSelectionWorkspaceProps {
     keywords: AutoSelectionKeywordsOverview;
     runs: AutoSelectionRunRecord[];
     candidates: AutoSelectionCandidateRecord[];
+    strategyPacks?: StrategyPackSummary[];
   };
   forwarders: ForwarderDirectory | null;
   stores: ManagedStore[];
+}
+
+const FALLBACK_STRATEGY_PACKS: StrategyPackSummary[] = [
+  {
+    id: "shein-us-women-shoes",
+    displayName: "SHEIN US 女鞋",
+    platform: "shein",
+    market: "US",
+    categoryCode: "women_shoes",
+    requiredUsSizes: ["US6", "US7", "US8", "US9", "US10", "US11"],
+    coreSizeTemplate: {
+      sizes: ["36", "37", "38", "39", "40"],
+      largeSizes: ["41", "42", "43"],
+    },
+  },
+  {
+    id: "shein-us-women-apparel",
+    displayName: "SHEIN US 女装",
+    platform: "shein",
+    market: "US",
+    categoryCode: "women_apparel",
+    requiredUsSizes: ["S", "M", "L", "XL"],
+    coreSizeTemplate: {
+      sizes: ["S", "M", "L", "XL"],
+      largeSizes: ["XL", "XXL", "2XL"],
+    },
+  },
+];
+
+function getPackCoreSizes(pack?: StrategyPackSummary | null): string[] {
+  if (!pack) return [];
+  if (pack.coreSizeTemplate !== undefined) {
+    return pack.coreSizeTemplate?.sizes ?? [];
+  }
+  return pack.requiredUsSizes ?? [];
 }
 
 type DiscoveryTrackMode = "platform_channels" | "keyword_search" | "trending" | "csv_import";
@@ -74,6 +111,7 @@ const SOURCE_FILTER_REASON_LABELS: Record<string, string> = {
   listing_too_old: "上架超期",
   wrong_category: "类目不符",
   risk_rule: "风控/自营词拦截",
+  blocked_brand: "品牌词拦截",
   brand_blocked: "品牌词拦截",
   duplicate_relation_spu: "同款SPU去重",
   duplicate_image_in_run: "同批次同图去重",
@@ -192,15 +230,23 @@ function buildCandidateGateChecklist(candidate: AutoSelectionCandidateRecord): {
 
     const coverage = candidate.coreSizeCoverage ?? activeMatch?.coreSizeCoverage ?? null;
     const sizeFailed = failedHard.has("GATE_SIZE_GAP");
-    const covText = coverage ? `${coverage.covered}/${coverage.total}` : "?/?";
-    items.push({
-      key: "GATE_SIZE_GAP",
-      status: sizeFailed ? "fail" : "pass",
-      label: sizeFailed
-        ? `核心码不足（${covText}）`
-        : `核心码覆盖 ${covText}`,
-    });
-    if (sizeFailed) failedSummaries.push(HARD_GATE_LABELS.GATE_SIZE_GAP);
+    if (coverage && coverage.total === 0) {
+      items.push({
+        key: "GATE_SIZE_GAP",
+        status: "skip",
+        label: "尺码校验：非尺码类目跳过",
+      });
+    } else {
+      const covText = coverage ? `${coverage.covered}/${coverage.total}` : "?/?";
+      items.push({
+        key: "GATE_SIZE_GAP",
+        status: sizeFailed ? "fail" : "pass",
+        label: sizeFailed
+          ? `核心码不足（${covText}）`
+          : `核心码覆盖 ${covText}`,
+      });
+      if (sizeFailed) failedSummaries.push(HARD_GATE_LABELS.GATE_SIZE_GAP);
+    }
 
     const seasonFailed = failedHard.has("GATE_OFF_SEASON");
     items.push({
@@ -277,15 +323,17 @@ function formatMatchLevel(level?: "exact" | "close_variant" | "mismatch"): {
   return null;
 }
 
-const PLATFORM_CHANNEL_OPTIONS: Array<{
+function buildPlatformChannelOptions(categoryDisplayName: string): Array<{
   id: PlatformDiscoveryChannel;
   label: string;
   description: string;
-}> = [
-  { id: "new_arrivals", label: "平台新品", description: "us.shein.com 最新上架女鞋，自动翻页" },
-  { id: "promotions", label: "平台促销品", description: "us.shein.com 折扣/活动促销款，自动翻页" },
-  { id: "bestsellers", label: "平台热销品", description: "us.shein.com 实时热销女鞋，自动翻页" },
-];
+}> {
+  return [
+    { id: "new_arrivals", label: "平台新品", description: `us.shein.com 最新上架「${categoryDisplayName}」，放宽评论门槛并按上架时间与视觉去重` },
+    { id: "promotions", label: "平台促销品", description: `us.shein.com「${categoryDisplayName}」折扣/活动促销款，自动翻页` },
+    { id: "bestsellers", label: "平台热销品", description: `us.shein.com 实时热销「${categoryDisplayName}」，维持动销门槛` },
+  ];
+}
 
 function formatSourceLabel(sourceKeyword: string): string {
   if (sourceKeyword === "channel:new_arrivals") return "平台新品";
@@ -317,6 +365,7 @@ function isEstimatedCompetitorPrice(
 
 const CATEGORY_LABELS: Record<string, string> = {
   women_shoes: "女鞋",
+  women_apparel: "女装",
   women_clothing: "女装",
   mens_clothing: "男装",
   bags: "箱包",
@@ -324,8 +373,10 @@ const CATEGORY_LABELS: Record<string, string> = {
   home_living: "家居",
 };
 
-function formatCategoryLabel(category?: string | null): string {
+function formatCategoryLabel(category?: string | null, packs?: readonly StrategyPackSummary[]): string {
   if (!category) return "全品类";
+  const matched = packs?.find((pack) => pack.categoryCode === category);
+  if (matched) return matched.displayName;
   return CATEGORY_LABELS[category] ?? category;
 }
 
@@ -386,6 +437,8 @@ function formatSourceLogStatus(status: AutoSelectionSourceLog["status"]): {
       return { label: "风控暂停", tone: "danger" };
     case "error":
       return { label: "抓取失败", tone: "danger" };
+    case "skipped":
+      return { label: "已跳过", tone: "neutral" };
     default:
       return { label: "待抓取", tone: "neutral" };
   }
@@ -678,6 +731,28 @@ export function AutoSelectionWorkspace({
   forwarders,
   stores,
 }: AutoSelectionWorkspaceProps) {
+  const strategyPacks = useMemo(
+    () => (initialData.strategyPacks && initialData.strategyPacks.length > 0
+      ? initialData.strategyPacks
+      : FALLBACK_STRATEGY_PACKS),
+    [initialData.strategyPacks],
+  );
+  const [selectedStrategyId, setSelectedStrategyId] = useState(
+    () => strategyPacks[0]?.id ?? "shein-us-women-shoes",
+  );
+  const activeStrategyPack = useMemo(
+    () => strategyPacks.find((pack) => pack.id === selectedStrategyId) ?? strategyPacks[0]!,
+    [selectedStrategyId, strategyPacks],
+  );
+  const activeCoreSizes = useMemo(
+    () => getPackCoreSizes(activeStrategyPack),
+    [activeStrategyPack],
+  );
+  const channelOptions = useMemo(
+    () => buildPlatformChannelOptions(activeStrategyPack.displayName),
+    [activeStrategyPack.displayName],
+  );
+
   const [keywordsOverview, setKeywordsOverview] = useState(initialData.keywords);
   const [runs, setRuns] = useState(initialData.runs);
   const [selectedRunId, setSelectedRunId] = useState(initialData.runs[0]?.runId ?? "");
@@ -733,6 +808,7 @@ export function AutoSelectionWorkspace({
   const [scheduleCron, setScheduleCron] = useState("0 9 * * *");
 
   // 状态与提示
+  const [retryingSourceKey, setRetryingSourceKey] = useState<string | null>(null);
   const [refreshingKeywords, setRefreshingKeywords] = useState(false);
   const [startingRun, setStartingRun] = useState(false);
   const [verifyingAuth, setVerifyingAuth] = useState(false);
@@ -918,6 +994,88 @@ export function AutoSelectionWorkspace({
       weightKg: candidate.weightKg !== null ? String(candidate.weightKg) : "",
     };
   }, [draftEdits]);
+
+  const handleStrategyChange = useCallback(async (nextId: string) => {
+    setSelectedStrategyId(nextId);
+    const nextPack = strategyPacks.find((pack) => pack.id === nextId);
+    if (!nextPack) return;
+    const nextSizes = getPackCoreSizes(nextPack);
+    setMinCoreSizesCovered(nextSizes.length === 0 ? 0 : Math.min(4, nextSizes.length));
+    setSelectedKeywords({});
+    const kwRes = await fetch(`/api/selection/auto/keywords?category=${encodeURIComponent(nextPack.categoryCode)}`, {
+      cache: "no-store",
+    });
+    if (kwRes.ok) {
+      const overview = await kwRes.json() as AutoSelectionKeywordsOverview;
+      setKeywordsOverview(overview);
+      const seed = overview.latestSnapshot?.fastGrowing ?? overview.localCsvSnapshot?.fastGrowing ?? [];
+      const nextSelected: Record<string, AutoSelectionKeywordEntry> = {};
+      for (const item of seed.slice(0, 3)) {
+        nextSelected[item.keyword] = item;
+      }
+      setSelectedKeywords(nextSelected);
+    }
+  }, [strategyPacks]);
+
+  const reSourceCandidate = useCallback(async (candidate: AutoSelectionCandidateRecord) => {
+    setActingCandidateId(candidate.candidateId);
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(candidate.candidateId)}/re-source`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      const body = await res.json().catch(() => ({})) as {
+        item?: AutoSelectionCandidateRecord;
+        detail?: string;
+        code?: string;
+      };
+      if (!res.ok || !body.item) {
+        setError(body.detail ?? "重新以图寻源失败。");
+        return;
+      }
+      setCandidates((prev) => prev.map((c) => (c.candidateId === body.item!.candidateId ? body.item! : c)));
+      setDraftEdits((prev) => {
+        const next = { ...prev };
+        delete next[candidate.candidateId];
+        return next;
+      });
+      setNotice(
+        body.item.supplierProductUrl
+          ? `已重新匹配到 1688 货源 #${body.item.supplierProductId} 并完成毛利评估。`
+          : "已完成重新图搜，仍未找到可用 1688 货源，可尝试手动粘贴 1688 链接。",
+      );
+    } finally {
+      setActingCandidateId(null);
+    }
+  }, []);
+
+  const retryRunSource = useCallback(async (runId: string, sourceKey?: string) => {
+    setRetryingSourceKey(sourceKey ?? "__all__");
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch(`/api/selection/auto/runs/${encodeURIComponent(runId)}/sources/retry`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...(sourceKey ? { sourceKey } : {}),
+          ...(selectedStoreId ? { storeId: selectedStoreId } : {}),
+        }),
+      });
+      const body = await res.json().catch(() => ({})) as { item?: AutoSelectionRunRecord; detail?: string };
+      if (!res.ok || !body.item) {
+        setError(body.detail ?? "重试异常数据源失败。");
+        return;
+      }
+      setRuns((prev) => prev.map((r) => (r.runId === body.item!.runId ? body.item! : r)));
+      setNotice(sourceKey ? "已重新提交该数据源抓取任务。" : "已重新提交异常/空抓数据源。");
+    } finally {
+      setRetryingSourceKey(null);
+    }
+  }, [selectedStoreId]);
 
   const updateCandidateField = useCallback(async (
     candidate: AutoSelectionCandidateRecord,
@@ -1167,21 +1325,24 @@ export function AutoSelectionWorkspace({
     setError("");
     setNotice("");
     try {
+      const categoryCode = activeStrategyPack.categoryCode;
       const res = await fetch("/api/selection/auto/keywords/refresh", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ storeId: selectedStoreId, category: "women_shoes", limit: 200 }),
+        body: JSON.stringify({ storeId: selectedStoreId, category: categoryCode, limit: 200 }),
       });
       const body = await res.json().catch(() => ({})) as { detail?: string };
       if (!res.ok) {
         setError(body.detail ?? "读取 SHEIN 市场分析热词失败。");
         return;
       }
-      const kwRes = await fetch("/api/selection/auto/keywords?category=women_shoes", { cache: "no-store" });
+      const kwRes = await fetch(`/api/selection/auto/keywords?category=${encodeURIComponent(categoryCode)}`, {
+        cache: "no-store",
+      });
       if (kwRes.ok) {
         setKeywordsOverview(await kwRes.json() as AutoSelectionKeywordsOverview);
         setSourceMode("latest");
-        setNotice("已从紫鸟店铺同步最新 SHEIN US 女鞋热搜词与飙升词。");
+        setNotice(`已从紫鸟店铺同步最新「${activeStrategyPack.displayName}」热搜词与飙升词。`);
       }
     } finally {
       setRefreshingKeywords(false);
@@ -1190,7 +1351,9 @@ export function AutoSelectionWorkspace({
 
   async function startAutoRun() {
     const sharedConfig = {
-      category: "women_shoes" as const,
+      category: activeStrategyPack.categoryCode,
+      strategyId: activeStrategyPack.id,
+      ...(activeStrategyPack.categoryScope ? { categoryScope: activeStrategyPack.categoryScope } : {}),
       sort,
       minReviewCount,
       maxReviewCount,
@@ -1203,7 +1366,7 @@ export function AutoSelectionWorkspace({
       perKeywordLimit,
       imageSearchLimit,
       maxMoq,
-      minCoreSizesCovered,
+      minCoreSizesCovered: activeCoreSizes.length === 0 ? 0 : minCoreSizesCovered,
       enableVlmReview,
       ...(bypassCache ? { bypassCache: true } : {}),
       ...(forwarderId ? { forwarderId } : {}),
@@ -1388,7 +1551,7 @@ export function AutoSelectionWorkspace({
               </StatusBadge>
             ) : activeRun ? (
               <StatusBadge tone="neutral">
-                当前批次 · {formatCategoryLabel(activeRun.config.category)} · {activeRun.createdAt.slice(5, 16).replace("T", " ")}
+                当前批次 · {formatCategoryLabel(activeRun.config.category, strategyPacks)} · {activeRun.createdAt.slice(5, 16).replace("T", " ")}
               </StatusBadge>
             ) : null}
           </div>
@@ -1474,10 +1637,37 @@ export function AutoSelectionWorkspace({
           </div>
         </div>
 
+        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs">
+          <label className="flex items-center gap-2">
+            <span className="font-medium text-[var(--text-primary)]">品类策略包</span>
+            <select
+              aria-label="选择品类策略包"
+              value={activeStrategyPack.id}
+              onChange={(e) => void handleStrategyChange(e.target.value)}
+              className="h-8 rounded-md border border-[var(--border)] bg-[var(--bg-card)] px-2 text-xs font-medium"
+            >
+              {strategyPacks.map((pack) => (
+                <option key={pack.id} value={pack.id}>
+                  {pack.displayName} ({pack.categoryCode})
+                </option>
+              ))}
+            </select>
+          </label>
+          <span className="text-[var(--text-secondary)]">
+            {activeStrategyPack.categoryScope?.searchAnchorTerm
+              ? `搜索锚点：${activeStrategyPack.categoryScope.searchAnchorTerm}`
+              : "未配置搜索锚点"}
+            {" · "}
+            {activeCoreSizes.length > 0
+              ? `核心尺码：${activeCoreSizes.join("/")}`
+              : "非尺码类目（自动跳过齐码门槛）"}
+          </span>
+        </div>
+
         {discoveryTrack === "platform_channels" && (
           <div className="space-y-3">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              {PLATFORM_CHANNEL_OPTIONS.slice(0, 2).map((option) => {
+              {channelOptions.slice(0, 2).map((option) => {
                 const checked = selectedChannels.includes(option.id);
                 return (
                   <button
@@ -1528,12 +1718,12 @@ export function AutoSelectionWorkspace({
                 <div>
                   <div className="text-sm font-semibold text-[var(--text-primary)]">热销排行（市场分析）</div>
                   <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                    商家后台「热销排行 · shein-us 女士鞋子」，零前台风控
+                    商家后台「热销排行 · {activeStrategyPack.displayName}」，优先复用快照价格，零前台风控
                   </div>
                 </div>
               </button>
 
-              {PLATFORM_CHANNEL_OPTIONS.slice(2).map((option) => {
+              {channelOptions.slice(2).map((option) => {
                 const checked = selectedChannels.includes(option.id);
                 return (
                   <button
@@ -1677,7 +1867,7 @@ export function AutoSelectionWorkspace({
             {discoveryTrack === "trending" ? (
               <div className="rounded-md border border-emerald-200 bg-emerald-50/60 p-3 text-xs space-y-2">
                 <div className="font-medium text-emerald-950">
-                  读取已绑定紫鸟店铺的 SHEIN 商家后台「热销商品榜 (MarketingGoodsRank · US 女鞋)」。
+                  读取已绑定紫鸟店铺的 SHEIN 商家后台「热销商品榜 ({activeStrategyPack.displayName})」。
                 </div>
                 <div className="flex flex-wrap items-center gap-4">
                   <label className="flex items-center gap-2">
@@ -1690,7 +1880,7 @@ export function AutoSelectionWorkspace({
                       onChange={(e) => setTrendingFetchLimit(Math.max(1, Math.min(200, Number(e.target.value) || 50)))}
                       className="h-8 w-20 rounded-md border border-[var(--border)] bg-[var(--bg-card)] px-2 text-sm"
                     />
-                    <span className="text-[var(--text-secondary)]">名商品（自动剔除鞋配）</span>
+                    <span className="text-[var(--text-secondary)]">名商品（按策略包边界自动过滤）</span>
                   </label>
                   <label className="flex items-center gap-2">
                     <span className="text-[var(--text-secondary)]">对标参考售价 ($)</span>
@@ -1954,18 +2144,24 @@ export function AutoSelectionWorkspace({
                   className="h-8 w-full rounded-md border border-[var(--border)] bg-[var(--bg-card)] px-2 text-xs"
                 />
               </div>
-              <label className="flex items-center gap-1.5 text-[var(--text-secondary)]">
-                <span>核心码(36-40)最少覆盖</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={5}
-                  value={minCoreSizesCovered}
-                  onChange={(e) => setMinCoreSizesCovered(Number(e.target.value) || 0)}
-                  className="h-8 w-14 rounded-md border border-[var(--border)] bg-[var(--bg-card)] px-2 text-sm"
-                />
-                <span>码</span>
-              </label>
+              {activeCoreSizes.length > 0 ? (
+                <label className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+                  <span>核心码({activeCoreSizes.join("/")})最少覆盖</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={activeCoreSizes.length}
+                    value={minCoreSizesCovered}
+                    onChange={(e) => setMinCoreSizesCovered(Number(e.target.value) || 0)}
+                    className="h-8 w-14 rounded-md border border-[var(--border)] bg-[var(--bg-card)] px-2 text-sm"
+                  />
+                  <span>码</span>
+                </label>
+              ) : (
+                <span className="text-[var(--text-secondary)]">
+                  当前策略包无尺码门槛（自动跳过齐码检验）
+                </span>
+              )}
               <label className="flex items-center gap-1.5 text-[var(--text-secondary)]" title="仅当页面展示销量时按此区间过滤；填 0 表示不限">
                 <span>销量大于</span>
                 <input
@@ -2192,7 +2388,7 @@ export function AutoSelectionWorkspace({
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                 <span className="font-semibold text-[var(--text-primary)]">本次选品数据来源</span>
                 <span className="text-[var(--text-primary)]">
-                  品类：<strong>{formatCategoryLabel(activeRun.config.category)}</strong>
+                  品类：<strong>{formatCategoryLabel(activeRun.config.category, strategyPacks)}</strong>
                 </span>
                 <span className="text-[var(--text-primary)]">
                   来源：<strong>{summarizeRunDataSource(activeRun)}</strong>
@@ -2282,23 +2478,34 @@ export function AutoSelectionWorkspace({
             {/* 各数据源抓取明细（有空抓或异常时自动展开） */}
             {activeSourceLogs.length > 0 && (
               <div className="rounded-lg border border-[var(--border)]">
-                <button
-                  type="button"
-                  onClick={() => setSourceDetailsOpen(!effectiveShowSourceDetails)}
-                  className="flex w-full items-center justify-between px-3.5 py-2 text-left text-xs hover:bg-[var(--bg-subtle)]"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
+                <div className="flex w-full items-center justify-between px-3.5 py-2 text-left text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setSourceDetailsOpen(!effectiveShowSourceDetails)}
+                    className="flex flex-1 flex-wrap items-center gap-2 text-left hover:opacity-80"
+                  >
                     <span className="font-semibold text-[var(--text-primary)]">
                       各数据源抓取明细 ({activeSourceLogs.length} 个来源)
                     </span>
                     {hasSourceIssues && (
                       <StatusBadge tone="warning">存在空抓或失败源</StatusBadge>
                     )}
-                  </div>
-                  <span className="text-[var(--text-secondary)]">
-                    {effectiveShowSourceDetails ? "收起明细" : "展开明细"}
-                  </span>
-                </button>
+                    <span className="text-[var(--text-secondary)]">
+                      {effectiveShowSourceDetails ? "（收起明细）" : "（展开明细）"}
+                    </span>
+                  </button>
+                  {hasSourceIssues && activeRun.status !== "running" && activeRun.status !== "queued" && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={retryingSourceKey !== null}
+                      onClick={() => void retryRunSource(activeRun.runId)}
+                    >
+                      {retryingSourceKey === "__all__" ? "重试中..." : "重试异常数据源"}
+                    </Button>
+                  )}
+                </div>
                 {effectiveShowSourceDetails && (
                   <div className="overflow-x-auto border-t border-[var(--border)]">
                     <table className="w-full text-left text-xs">
@@ -2309,18 +2516,28 @@ export function AutoSelectionWorkspace({
                           <th className="px-3 py-2">原始抓取</th>
                           <th className="px-3 py-2">通过 / 过滤 / 已知</th>
                           <th className="px-3 py-2">状态</th>
-                          <th className="px-3 py-2">诊断说明</th>
+                          <th className="px-3 py-2">淘汰分布（filterBreakdown）与诊断</th>
+                          <th className="px-3 py-2 text-right">操作</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border)]">
                         {activeSourceLogs.map((log) => {
                           const statusBadge = formatSourceLogStatus(log.status);
+                          const breakdownEntries = Object.entries(log.filterBreakdown ?? {})
+                            .filter(([, count]) => count > 0)
+                            .sort((a, b) => b[1] - a[1]);
+                          const canRetrySource =
+                            (log.status === "empty" || log.status === "error") &&
+                            activeRun.status !== "running" &&
+                            activeRun.status !== "queued";
                           const rowClass =
                             log.status === "empty"
                               ? "bg-amber-50/60"
                               : log.status === "error" || log.status === "paused"
                                 ? "bg-rose-50/60"
-                                : "";
+                                : log.status === "skipped"
+                                  ? "bg-stone-50/60"
+                                  : "";
                           return (
                             <tr key={log.sourceKey} className={rowClass}>
                               <td className="px-3 py-2 font-medium text-[var(--text-primary)]">
@@ -2342,16 +2559,44 @@ export function AutoSelectionWorkspace({
                               <td className="px-3 py-2">
                                 <StatusBadge tone={statusBadge.tone}>{statusBadge.label}</StatusBadge>
                               </td>
-                              <td className="px-3 py-2 text-[var(--text-secondary)]">
-                                {log.errorMessage
-                                  ? log.errorMessage
-                                  : log.status === "empty"
-                                    ? "返回 0 条商品，建议检查品类/关键词或风控状态"
-                                    : log.filteredOutCount > 0 || (log.alreadyKnownCount ?? 0) > 0
-                                      ? formatSourceBreakdownText(log)
-                                      : log.rawFetchedCount > 0 && log.passedCount === 0
-                                        ? "抓取数据全部被规则或去重过滤"
-                                        : "正常"}
+                              <td className="px-3 py-2 text-[var(--text-secondary)] space-y-1">
+                                <div>
+                                  {log.status === "skipped"
+                                    ? (log.skipReason ?? "已达本批目标数量，跳过剩余来源")
+                                    : log.errorMessage
+                                      ? log.errorMessage
+                                      : log.status === "empty"
+                                        ? "返回 0 条商品，建议检查品类/关键词或风控状态"
+                                        : log.filteredOutCount > 0 || (log.alreadyKnownCount ?? 0) > 0
+                                          ? formatSourceBreakdownText(log)
+                                          : log.rawFetchedCount > 0 && log.passedCount === 0
+                                            ? "抓取数据全部被规则或去重过滤"
+                                            : "正常"}
+                                </div>
+                                {breakdownEntries.length > 0 && (
+                                  <div className="flex flex-wrap gap-1">
+                                    {breakdownEntries.map(([code, count]) => (
+                                      <StatusBadge key={code} tone="neutral">
+                                        {SOURCE_FILTER_REASON_LABELS[code] ?? code} {count}
+                                      </StatusBadge>
+                                    ))}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="px-3 py-2 text-right">
+                                {canRetrySource ? (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={retryingSourceKey !== null}
+                                    onClick={() => void retryRunSource(activeRun.runId, log.sourceKey)}
+                                  >
+                                    {retryingSourceKey === log.sourceKey ? "重试中..." : "重试此源"}
+                                  </Button>
+                                ) : (
+                                  <span className="text-[11px] text-[var(--text-secondary)]">-</span>
+                                )}
                               </td>
                             </tr>
                           );
@@ -2555,6 +2800,8 @@ export function AutoSelectionWorkspace({
             onPromote={() => void promoteCandidate(currentRapidCandidate)}
             onReject={(reason) => void rejectCandidate(currentRapidCandidate, reason)}
             onWatchlist={() => void enrollWatchlist(currentRapidCandidate)}
+            onReSource={() => void reSourceCandidate(currentRapidCandidate)}
+            onBindManualSupplier={(payload) => void updateCandidateField(currentRapidCandidate, payload)}
           />
         ) : (
           <div className="space-y-3">
@@ -2699,7 +2946,12 @@ export function AutoSelectionWorkspace({
                                 1688 #{item.supplierProductId}
                               </a>
                               <div className="text-[11px] text-[var(--text-secondary)]">
-                                起批 {item.moq ?? "-"} · 核心码 {item.coreSizeCoverage ? `${item.coreSizeCoverage.covered}/5` : "-"}
+                                起批 {item.moq ?? "-"} ·{" "}
+                                {item.coreSizeCoverage
+                                  ? (item.coreSizeCoverage.total > 0
+                                      ? `核心码 ${item.coreSizeCoverage.covered}/${item.coreSizeCoverage.total}`
+                                      : "非尺码类目")
+                                  : "核心码 -"}
                               </div>
                             </div>
                           ) : (
@@ -2850,6 +3102,17 @@ export function AutoSelectionWorkspace({
                           </Button>
                           {item.reviewStatus === "pending" && (
                             <>
+                              {!item.supplierProductUrl && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={actingCandidateId === item.candidateId}
+                                  onClick={() => void reSourceCandidate(item)}
+                                >
+                                  重新图搜
+                                </Button>
+                              )}
                               {item.supplierProductUrl && (
                                 <Button
                                   type="button"
@@ -2916,6 +3179,8 @@ function RapidCandidateCard({
   onPromote,
   onReject,
   onWatchlist,
+  onReSource,
+  onBindManualSupplier,
 }: {
   candidate: AutoSelectionCandidateRecord;
   index: number;
@@ -2948,8 +3213,19 @@ function RapidCandidateCard({
   onPromote: () => void;
   onReject: (reason?: RejectionReason) => void;
   onWatchlist: () => void;
+  onReSource: () => void;
+  onBindManualSupplier: (payload: {
+    supplierProductUrl: string;
+    supplierPriceCny: number;
+    shippingCostCny?: number;
+    weightKg?: number;
+  }) => void;
 }) {
   const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const [manual1688Url, setManual1688Url] = useState("");
+  const [manualPriceCny, setManualPriceCny] = useState("");
+  const [manualShippingCny, setManualShippingCny] = useState("5");
+  const [manualWeightKg, setManualWeightKg] = useState("");
   const activeMatch = candidate.supplierMatches[candidate.selectedSupplierIndex];
   const calc = candidate.evaluation?.calculations;
   const signalBadge = formatRankSignal(candidate.rankSignal);
@@ -3201,7 +3477,7 @@ function RapidCandidateCard({
               >
                 {candidate.supplierMatches.map((m, idx) => (
                   <option key={m.productId} value={idx}>
-                    #{idx + 1} ¥{m.supplierPriceCny} · 起批{m.moq ?? "?"} · 核心码{m.coreSizeCoverage.covered}/5 ({m.title.slice(0, 18)})
+                    #{idx + 1} ¥{m.supplierPriceCny} · 起批{m.moq ?? "?"} · {m.coreSizeCoverage.total > 0 ? `核心码${m.coreSizeCoverage.covered}/${m.coreSizeCoverage.total}` : "非尺码类目"} ({m.title.slice(0, 18)})
                   </option>
                 ))}
               </select>
@@ -3236,12 +3512,16 @@ function RapidCandidateCard({
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   <StatusBadge tone="neutral">起批 {activeMatch.moq ?? "未知"}</StatusBadge>
-                  <StatusBadge tone={activeMatch.coreSizeCoverage.covered >= 4 ? "success" : "danger"}>
-                    核心码 {activeMatch.coreSizeCoverage.covered}/{activeMatch.coreSizeCoverage.total}
-                    {activeMatch.coreSizeCoverage.missingSizes.length > 0
-                      ? ` (缺 ${activeMatch.coreSizeCoverage.missingSizes.join(",")})`
-                      : ""}
-                  </StatusBadge>
+                  {activeMatch.coreSizeCoverage.total > 0 ? (
+                    <StatusBadge tone={activeMatch.coreSizeCoverage.covered >= Math.min(4, activeMatch.coreSizeCoverage.total) ? "success" : "danger"}>
+                      核心码 {activeMatch.coreSizeCoverage.covered}/{activeMatch.coreSizeCoverage.total}
+                      {activeMatch.coreSizeCoverage.missingSizes.length > 0
+                        ? ` (缺 ${activeMatch.coreSizeCoverage.missingSizes.join(",")})`
+                        : ""}
+                    </StatusBadge>
+                  ) : (
+                    <StatusBadge tone="neutral">非尺码类目（跳过齐码）</StatusBadge>
+                  )}
                   {activeMatch.salesHint && <StatusBadge tone="info">{activeMatch.salesHint}</StatusBadge>}
                 </div>
                 <div className="text-[11px] text-[var(--text-secondary)]">
@@ -3250,8 +3530,80 @@ function RapidCandidateCard({
               </div>
             </div>
           ) : (
-            <div className="py-14 text-center text-xs text-[var(--text-secondary)]">
-              {candidate.sourcingError ?? "尚未匹配到 1688 货源"}
+            <div className="space-y-3 py-3 text-xs">
+              <div className="text-center text-[var(--text-secondary)]">
+                {candidate.sourcingError ?? "尚未匹配到 1688 货源"}
+              </div>
+              {candidate.reviewStatus !== "promoted" && (
+                <div className="space-y-2 rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-[var(--text-primary)]">异常款局部恢复</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={onReSource}
+                    >
+                      {busy ? "重新图搜中..." : "一键重新图搜 1688"}
+                    </Button>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+                    <input
+                      type="url"
+                      placeholder="粘贴 1688 链接 (https://detail.1688.com/offer/...)"
+                      value={manual1688Url}
+                      onChange={(e) => setManual1688Url(e.target.value)}
+                      className="h-8 rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 text-xs sm:col-span-2"
+                    />
+                    <input
+                      type="number"
+                      step="0.1"
+                      placeholder="供货价 ¥"
+                      value={manualPriceCny}
+                      onChange={(e) => setManualPriceCny(e.target.value)}
+                      className="h-8 rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 text-xs"
+                    />
+                    <div className="flex gap-1">
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="重量 kg(可选)"
+                        value={manualWeightKg}
+                        onChange={(e) => setManualWeightKg(e.target.value)}
+                        className="h-8 w-full rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 text-xs"
+                      />
+                      <input
+                        type="number"
+                        step="0.5"
+                        placeholder="运费 ¥"
+                        value={manualShippingCny}
+                        onChange={(e) => setManualShippingCny(e.target.value)}
+                        className="h-8 w-20 rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex justify-end">
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={busy || !manual1688Url.trim() || !(Number(manualPriceCny) > 0)}
+                      onClick={() =>
+                        onBindManualSupplier({
+                          supplierProductUrl: manual1688Url.trim(),
+                          supplierPriceCny: Number(manualPriceCny),
+                          ...(Number.isFinite(Number(manualShippingCny)) && Number(manualShippingCny) >= 0
+                            ? { shippingCostCny: Number(manualShippingCny) }
+                            : {}),
+                          ...(Number(manualWeightKg) > 0 ? { weightKg: Number(manualWeightKg) } : {}),
+                        })
+                      }
+                    >
+                      绑定 1688 链接并重算毛利
+                    </Button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -3287,7 +3639,9 @@ function RapidCandidateCard({
               <div className="rounded-md border border-amber-400 bg-amber-50 px-3 py-2 text-amber-900">
                 注意：
                 {candidate.weightEstimated
-                  ? `1688 详情未提供件重尺，当前重量（${candidate.weightKg}kg）按鞋型（${candidate.shoeType ?? "other"}）自动估算；`
+                  ? (candidate.category === "women_shoes"
+                      ? `1688 详情未提供件重尺，当前重量（${candidate.weightKg}kg）按鞋型（${candidate.shoeType ?? "other"}）自动估算；`
+                      : `1688 详情未提供件重尺，当前重量（${candidate.weightKg}kg）按品类策略包默认规则估算；`)
                   : ""}
                 {candidate.shippingEstimated
                   ? `国内运费未明确标明，按默认 ${candidate.shippingCostCny ?? 5} 元估算；`

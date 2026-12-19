@@ -6,7 +6,11 @@ import type {
 } from "./collection-service-client.js";
 import type { ProductSelectionCategory, ProductSelectionEvaluation } from "./product-selection.js";
 import { matchRiskRules, type RiskRuleRecord } from "./radar/risk-rules.js";
-import type { CategoryScopeConfig } from "./radar/strategy-packs.js";
+import {
+  resolveStrategyCoreSizes,
+  type CategoryScopeConfig,
+  type CategoryStrategyPack,
+} from "./radar/strategy-packs.js";
 
 export type { SheinDiscoveryChannel };
 
@@ -28,6 +32,9 @@ export interface NicheMetaSummary {
 
 export interface AutoSelectionConfig {
   category: ProductSelectionCategory;
+  strategyId?: string;
+  categoryScope?: CategoryScopeConfig;
+  storeId?: string;
   keywords: Array<{
     keyword: string;
     rankingType?: "popular" | "fast_growing" | "manual";
@@ -165,6 +172,28 @@ export function estimateWomenShoeWeight(title: string): {
     }
   }
   return { shoeType: "other", weightKg: 0.55 };
+}
+
+export function estimateProductWeight(
+  title: string,
+  strategyPack?: CategoryStrategyPack | null,
+): { shoeType: string; weightKg: number } {
+  if (strategyPack?.weightRules && strategyPack.weightRules.length > 0) {
+    for (const rule of strategyPack.weightRules) {
+      try {
+        if (new RegExp(rule.pattern, "i").test(title)) {
+          return { shoeType: rule.type, weightKg: rule.weightKg };
+        }
+      } catch {
+        // Ignore invalid user-configured regex pattern
+      }
+    }
+    return { shoeType: "other", weightKg: strategyPack.defaultWeightKg ?? 0.4 };
+  }
+  if (!strategyPack || strategyPack.categoryCode === "women_shoes") {
+    return estimateWomenShoeWeight(title);
+  }
+  return { shoeType: "other", weightKg: strategyPack.defaultWeightKg ?? 0.4 };
 }
 
 export function hammingDistanceHex64(a: string, b: string): number {
@@ -443,11 +472,12 @@ export function filterCompetitorCandidate(
       };
     }
   }
+  const isNewArrivalsChannel = channel === "new_arrivals";
   const hasSales = typeof competitor.salesCount === "number" && Number.isFinite(competitor.salesCount);
   if (hasSales) {
     const salesCount = competitor.salesCount!;
     const hasPlusSuffix = typeof competitor.salesText === "string" && /\+/.test(competitor.salesText);
-    if (typeof config.minSalesCount === "number" && config.minSalesCount > 0) {
+    if (!isNewArrivalsChannel && typeof config.minSalesCount === "number" && config.minSalesCount > 0) {
       if (salesCount < config.minSalesCount || (salesCount === config.minSalesCount && !hasPlusSuffix)) {
         return {
           passed: false,
@@ -466,6 +496,7 @@ export function filterCompetitorCandidate(
   } else {
     const isMarketRankingSource = sourceKeyword === "channel:market_ranking" || sourceKeyword === "trending-products";
     if (
+      !isNewArrivalsChannel &&
       !isMarketRankingSource &&
       typeof config.minReviewCount === "number" &&
       config.minReviewCount > 0 &&
@@ -495,15 +526,16 @@ export function filterCompetitorCandidate(
 export function resolveSupplierEffectiveCostInputs(
   supplier: AlibabaSupplierMatch,
   competitorTitle: string,
+  strategyPack?: CategoryStrategyPack | null,
 ): {
   supplierPriceCny: number;
   shippingCostCny: number;
   shippingEstimated: boolean;
   weightKg: number;
   weightEstimated: boolean;
-  shoeType: WomenShoeType;
+  shoeType: string;
 } {
-  const estimated = estimateWomenShoeWeight(`${competitorTitle} ${supplier.title}`);
+  const estimated = estimateProductWeight(`${competitorTitle} ${supplier.title}`, strategyPack);
   const weightEstimated = supplier.weightKg === null || supplier.weightKg <= 0;
   const shippingEstimated = supplier.shippingCostCny === null || supplier.shippingCostCny < 0;
   return {
@@ -645,17 +677,30 @@ export interface CandidateScoreBreakdown {
   profitSandbox?: CandidateProfitSandbox | null;
 }
 
-export function extractLargeShoeSizes(availableSizes: readonly string[]): string[] {
+export function extractLargeSizes(
+  availableSizes: readonly string[],
+  targetLargeSizes: readonly string[] = ["41", "42", "43"],
+): string[] {
   const large: string[] = [];
-  for (const target of ["41", "42", "43"]) {
+  for (const target of targetLargeSizes) {
+    const cleanTarget = target.toUpperCase().trim();
+    const isNumeric = /^\d+$/.test(cleanTarget);
     const found = availableSizes.some((size) => {
       const normalized = size.toUpperCase().trim();
-      const match = normalized.match(/(?:CN|EU|码)?\s*(\d{2})(?:\b|[^\d])/i);
-      return match?.[1] === target || normalized === target;
+      if (isNumeric) {
+        const match = normalized.match(/(?:CN|EU|码)?\s*(\d{2})(?:\b|[^\d])/i);
+        return match?.[1] === cleanTarget || normalized === cleanTarget;
+      }
+      const escaped = cleanTarget.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp(`(?:^|[^A-Z0-9])${escaped}(?:码|[^A-Z0-9]|$)`, "i").test(normalized);
     });
     if (found) large.push(target);
   }
   return large;
+}
+
+export function extractLargeShoeSizes(availableSizes: readonly string[]): string[] {
+  return extractLargeSizes(availableSizes, ["41", "42", "43"]);
 }
 
 export function isOffSeasonShoe(title: string, now: Date): boolean {
@@ -671,6 +716,41 @@ export function isOffSeasonShoe(title: string, now: Date): boolean {
   return false;
 }
 
+export function isOffSeasonProduct(
+  title: string,
+  now: Date,
+  strategyPack?: CategoryStrategyPack | null,
+): boolean {
+  if (strategyPack?.offSeasonRules !== undefined) {
+    if (strategyPack.offSeasonRules.length === 0) return false;
+    const leadDays = strategyPack.seasonLeadDays ?? 35;
+    const targetDate = new Date(now.getTime() + leadDays * 24 * 60 * 60 * 1000);
+    const month = targetDate.getUTCMonth() + 1;
+    for (const rule of strategyPack.offSeasonRules) {
+      if (!rule.offSeasonMonths.includes(month)) continue;
+      try {
+        if (new RegExp(rule.pattern, "i").test(title)) return true;
+      } catch {
+        // Ignore invalid pattern
+      }
+    }
+    return false;
+  }
+  if (!strategyPack || strategyPack.categoryCode === "women_shoes") {
+    return isOffSeasonShoe(title, now);
+  }
+  return false;
+}
+
+export function hasStrategySizeGate(
+  minCoreSizesCovered: number,
+  strategyPack?: CategoryStrategyPack | null,
+): boolean {
+  if (minCoreSizesCovered <= 0) return false;
+  if (!strategyPack) return true;
+  return resolveStrategyCoreSizes(strategyPack).length > 0;
+}
+
 export function evaluateCandidateHardGates(input: {
   evaluation: ProductSelectionEvaluation;
   stressedMargin10Pct: number;
@@ -678,6 +758,7 @@ export function evaluateCandidateHardGates(input: {
   supplier: AlibabaSupplierMatch;
   maxMoq: number;
   minCoreSizesCovered: number;
+  strategyPack?: CategoryStrategyPack | null;
   enableSeasonGate?: boolean;
   now?: Date;
 }): { passed: boolean; failures: HardGateCode[]; reasons: string[] } {
@@ -697,7 +778,10 @@ export function evaluateCandidateHardGates(input: {
     failures.push("GATE_MOQ");
     reasons.push(`起批量 ${input.supplier.moq} 高于上限 ${input.maxMoq}`);
   }
+  const sizeGateEnabled = hasStrategySizeGate(input.minCoreSizesCovered, input.strategyPack);
   if (
+    sizeGateEnabled &&
+    input.supplier.coreSizeCoverage.total > 0 &&
     input.supplier.availableSizes.length > 0 &&
     input.supplier.coreSizeCoverage.covered < input.minCoreSizesCovered
   ) {
@@ -706,7 +790,10 @@ export function evaluateCandidateHardGates(input: {
       `核心码仅覆盖 ${input.supplier.coreSizeCoverage.covered}/${input.supplier.coreSizeCoverage.total}`,
     );
   }
-  if (input.enableSeasonGate !== false && isOffSeasonShoe(input.competitorTitle, input.now ?? new Date())) {
+  if (
+    input.enableSeasonGate !== false &&
+    isOffSeasonProduct(input.competitorTitle, input.now ?? new Date(), input.strategyPack)
+  ) {
     failures.push("GATE_OFF_SEASON");
     reasons.push("命中美区反季款拦截窗口");
   }
@@ -725,6 +812,7 @@ export function computeWeightedSelectionScore(input: {
   supplier: AlibabaSupplierMatch;
   maxMoq: number;
   minCoreSizesCovered: number;
+  strategyPack?: CategoryStrategyPack | null;
   keywordRankingType?: "popular" | "fast_growing" | "manual";
   rankSignal?: string | null;
   shoeTypePriceBand?: ShoeTypePriceBand | null;
@@ -740,6 +828,7 @@ export function computeWeightedSelectionScore(input: {
     supplier: input.supplier,
     maxMoq: input.maxMoq,
     minCoreSizesCovered: input.minCoreSizesCovered,
+    ...(input.strategyPack !== undefined ? { strategyPack: input.strategyPack } : {}),
     ...(input.enableSeasonGate !== undefined ? { enableSeasonGate: input.enableSeasonGate } : {}),
     ...(input.now ? { now: input.now } : {}),
   });
@@ -817,20 +906,33 @@ export function computeWeightedSelectionScore(input: {
   if (input.supplier.moq === null || input.supplier.moq <= 1) supply += 7;
   else if (input.supplier.moq <= input.maxMoq) supply += 5;
 
-  if (input.supplier.availableSizes.length === 0) {
-    supply += 2;
-    deductions.push("1688 卡片未明确返回尺码列表，需人工核对齐码");
-  } else if (input.supplier.coreSizeCoverage.covered >= 5) {
-    supply += 6;
-  } else if (input.supplier.coreSizeCoverage.covered >= input.minCoreSizesCovered) {
-    supply += 4;
-  }
+  const sizeGateEnabled = hasStrategySizeGate(input.minCoreSizesCovered, input.strategyPack);
+  const targetLargeSizes = input.strategyPack?.coreSizeTemplate?.largeSizes
+    ?? (!input.strategyPack || input.strategyPack.categoryCode === "women_shoes" ? ["41", "42", "43"] : []);
+  let largeSizesCovered: string[] = [];
 
-  const largeSizesCovered = extractLargeShoeSizes(input.supplier.availableSizes);
-  if (largeSizesCovered.length >= 2) supply += 4;
-  else if (largeSizesCovered.length === 1) supply += 2;
-  else if (input.supplier.availableSizes.length > 0) {
-    deductions.push("缺少 41-43 美区大码覆盖");
+  if (!sizeGateEnabled) {
+    supply += 8;
+  } else {
+    if (input.supplier.availableSizes.length === 0) {
+      supply += 2;
+      deductions.push("1688 卡片未明确返回尺码列表，需人工核对齐码");
+    } else if (input.supplier.coreSizeCoverage.covered >= Math.max(1, input.supplier.coreSizeCoverage.total)) {
+      supply += 6;
+    } else if (input.supplier.coreSizeCoverage.covered >= input.minCoreSizesCovered) {
+      supply += 4;
+    }
+
+    if (targetLargeSizes.length > 0) {
+      largeSizesCovered = extractLargeSizes(input.supplier.availableSizes, targetLargeSizes);
+      if (largeSizesCovered.length >= 2) supply += 4;
+      else if (largeSizesCovered.length === 1) supply += 2;
+      else if (input.supplier.availableSizes.length > 0) {
+        deductions.push(`缺少 ${targetLargeSizes.join("/")} 大码覆盖`);
+      }
+    } else {
+      supply += 3;
+    }
   }
 
   if (input.supplier.weightKg !== null && input.supplier.weightKg > 0) supply += 3;

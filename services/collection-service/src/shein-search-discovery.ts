@@ -57,19 +57,32 @@ export function buildSheinSearchUrl(
 export function buildSheinDiscoveryUrl(input: SheinSearchInput): string {
   const channel = input.channel ?? "keyword";
   const page = Math.max(1, Math.min(20, Math.trunc(input.page ?? 1)));
-  const category = input.category === "women_apparel" ? "women_apparel" : "women_shoes";
-  const categoryBase = input.categoryUrl?.trim()
-    || (category === "women_apparel"
-      ? "https://us.shein.com/Women-Clothing-c-2030.html"
-      : "https://us.shein.com/Shoes-c-1745.html");
+  const rawCategory = input.category?.trim() || "women_shoes";
+  const explicitUrl = input.categoryUrl?.trim();
+  const explicitCategoryId = input.categoryId?.trim();
+  const categoryBase = explicitUrl
+    || (explicitCategoryId
+      ? `https://us.shein.com/category-c-${encodeURIComponent(explicitCategoryId)}.html`
+      : rawCategory === "women_apparel"
+        ? "https://us.shein.com/Women-Clothing-c-2030.html"
+        : rawCategory === "women_shoes"
+          ? "https://us.shein.com/Shoes-c-1745.html"
+          : `https://us.shein.com/pdsearch/${encodeURIComponent(
+              (input.keyword?.trim() || rawCategory).replace(/[_\s]+/g, "-"),
+            )}/`);
   const promoSlug = input.promoSlug?.trim()
-    || (category === "women_apparel" ? "women-clothing-sale" : "women-shoes-sale");
+    || (rawCategory === "women_apparel"
+      ? "women-clothing-sale"
+      : rawCategory === "women_shoes"
+        ? "women-shoes-sale"
+        : `${rawCategory.replace(/[_\s]+/g, "-").toLowerCase()}-sale`);
+  const separator = categoryBase.includes("?") ? "&" : "?";
 
   if (channel === "new_arrivals") {
-    return `${categoryBase}?sort=9&page=${page}`;
+    return `${categoryBase}${separator}sort=9&page=${page}`;
   }
   if (channel === "bestsellers") {
-    return `${categoryBase}?sort=7&page=${page}`;
+    return `${categoryBase}${separator}sort=7&page=${page}`;
   }
   if (channel === "promotions") {
     return `https://us.shein.com/pdsearch/${encodeURIComponent(promoSlug)}/?sort=7&page=${page}`;
@@ -349,18 +362,38 @@ export async function searchSheinCompetitors(
     const parsed = channel === "promotions" && parsedRaw.some((item) => item.isPromotion)
       ? parsedRaw.filter((item) => item.isPromotion).slice(0, limit)
       : parsedRaw.slice(0, limit);
-    const enriched: SheinSearchCompetitor[] = [];
-    for (const item of parsed) {
+    return await mapWithConcurrency(parsed, 5, async (item) => {
       const dhash = await computeImageDHashViaPage(page, item.mainImageUrl);
-      enriched.push({
+      return {
         ...item,
         imageDhash: dhash,
-      });
-    }
-    return enriched;
+      };
+    });
   } finally {
     await page.close().catch(() => undefined);
   }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= items.length) return;
+        results[index] = await worker(items[index]!, index);
+      }
+    }),
+  );
+  return results;
 }
 
 async function isSheinAuthOrChallengePage(page: Page): Promise<boolean> {

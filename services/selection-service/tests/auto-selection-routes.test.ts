@@ -576,6 +576,116 @@ describe("auto selection HTTP routes", () => {
     const soleBody = await soleRes.json() as { detail?: string };
     expect(soleBody.detail).toBe("紫鸟店铺登录已失效，请先在店铺管理重新连接");
   });
+
+  test("supports source retry and candidate re-source / manual 1688 URL HTTP endpoints", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "auto-selection-retry-routes-"));
+    let returnEmptySearch = true;
+    let returnEmpty1688 = true;
+    const collectionService: CollectionServiceClient = {
+      createBatch: vi.fn(async () => ({ batchId: "b-rt" })),
+      getBatch: vi.fn(),
+      searchSheinCompetitors: vi.fn(async () =>
+        returnEmptySearch
+          ? []
+          : [
+              {
+                productId: "rt-1",
+                canonicalUrl: "https://us.shein.com/Flats-p-9501.html",
+                title: "Women Flats",
+                priceUsd: 26,
+                reviewCount: 6,
+                mainImageUrl: "https://img.ltwebstatic.com/9501.jpg",
+                imageDhash: "aaaa111122223333",
+                isNewArrival: true,
+              },
+            ],
+      ),
+      search1688ByImage: vi.fn(async () =>
+        returnEmpty1688
+          ? []
+          : [
+              {
+                productId: "88009911",
+                canonicalUrl: "https://detail.1688.com/offer/88009911.html",
+                title: "重搜女鞋",
+                mainImageUrl: "https://cbu01.alicdn.com/9501.jpg",
+                supplierPriceCny: 26,
+                shippingCostCny: 0,
+                weightKg: 0.45,
+                moq: 1,
+                salesHint: null,
+                availableSizes: ["36", "37", "38", "39", "40"],
+                coreSizeCoverage: { covered: 5, total: 5, missingSizes: [] },
+              },
+            ],
+      ),
+    };
+
+    const service = await createSelectionService({
+      dataDir,
+      token: "selection-secret",
+      collectionService,
+    });
+    const worker = await createSelectionWorker({
+      dataDir,
+      collectionService,
+      publishingService: { claimPublishingDraft: vi.fn() },
+      autoSelectionThrottleMs: 0,
+    });
+    const baseUrl = await listen(service.server);
+    resources.push({
+      close: async () => {
+        await worker.close();
+        await close(service.server);
+        await service.close();
+        await rm(dataDir, { recursive: true, force: true });
+      },
+    });
+
+    const created = await req(baseUrl, "/v1/auto-selection/runs", {
+      method: "POST",
+      body: JSON.stringify({ keywords: [{ keyword: "ballet flats", rankingType: "manual" }] }),
+    });
+    const { item: run } = await created.json() as { item: { runId: string } };
+    await worker.runUntilIdle();
+
+    returnEmptySearch = false;
+    const retryRes = await req(baseUrl, `/v1/auto-selection/runs/${run.runId}/sources/retry`, {
+      method: "POST",
+      body: JSON.stringify({ sourceKey: "keyword:ballet flats" }),
+    });
+    expect(retryRes.status).toBe(200);
+    await worker.runUntilIdle();
+
+    const cands = await (await req(baseUrl, `/v1/auto-selection/candidates?runId=${run.runId}`)).json() as {
+      items: Array<{ candidateId: string; sourcingError: string | null }>;
+    };
+    expect(cands.items).toHaveLength(1);
+    expect(cands.items[0]?.sourcingError).toBe("no_1688_matches");
+
+    returnEmpty1688 = false;
+    const reSourceRes = await req(baseUrl, `/v1/auto-selection/candidates/${cands.items[0]!.candidateId}/re-source`, {
+      method: "POST",
+      body: "{}",
+    });
+    expect(reSourceRes.status).toBe(200);
+    expect(await reSourceRes.json()).toMatchObject({
+      item: { supplierProductId: "88009911", sourcingError: null },
+    });
+
+    const manualRes = await req(baseUrl, `/v1/auto-selection/candidates/${cands.items[0]!.candidateId}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        supplierProductUrl: "https://detail.1688.com/offer/77665544.html",
+        supplierPriceCny: 23,
+        weightKg: 0.42,
+      }),
+    });
+    expect(manualRes.status).toBe(200);
+    expect(await manualRes.json()).toMatchObject({
+      item: { supplierProductId: "77665544", sourcingError: null },
+    });
+  });
 });
 
 function req(baseUrl: string, path: string, init?: RequestInit) {

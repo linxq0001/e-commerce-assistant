@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import type { BrowserContext, Page } from "playwright-core";
 import {
   SourceLoginRequiredError,
@@ -9,6 +10,12 @@ import {
 } from "./browser-session.js";
 
 export const WOMEN_SHOES_CORE_SIZES = ["36", "37", "38", "39", "40"] as const;
+export const ALIBABA_DETAIL_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export interface CoreSizeConfig {
+  coreSizes?: readonly string[];
+  sizePattern?: string;
+}
 
 export interface CoreSizeCoverage {
   covered: number;
@@ -19,6 +26,10 @@ export interface CoreSizeCoverage {
 export interface AlibabaImageSearchInput {
   imageUrl: string;
   limit?: number;
+  enrichDetails?: boolean;
+  maxDetailEnrich?: number;
+  sizeConfig?: CoreSizeConfig;
+  bypassCache?: boolean;
 }
 
 export interface AlibabaSupplierCandidate {
@@ -33,6 +44,9 @@ export interface AlibabaSupplierCandidate {
   salesHint: string | null;
   availableSizes: string[];
   coreSizeCoverage: CoreSizeCoverage;
+  warnings?: string[];
+  detailAuthBlocked?: boolean;
+  authRecoveryUrl?: string;
 }
 
 export interface SearchCardHint {
@@ -47,22 +61,41 @@ export interface SearchCardHint {
   priceCny?: number | null;
 }
 
-export function extractCoreShoeSizeCoverage(availableSizes: readonly string[]): CoreSizeCoverage {
-  const normalized = availableSizes.map((s) => s.toUpperCase());
+export function extractCoreSizeCoverage(
+  availableSizes: readonly string[],
+  coreSizes: readonly string[] = WOMEN_SHOES_CORE_SIZES,
+): CoreSizeCoverage {
+  if (coreSizes.length === 0) {
+    return { covered: 0, total: 0, missingSizes: [] };
+  }
+  const normalized = availableSizes.map((s) => s.toUpperCase().trim());
   const missingSizes: string[] = [];
-  for (const core of WOMEN_SHOES_CORE_SIZES) {
+  for (const core of coreSizes) {
+    const cleanCore = core.toUpperCase().trim();
+    const isNumericShoeSize = /^\d+$/.test(cleanCore);
     const matched = normalized.some((size) => {
-      const match = size.match(/(?:CN|EU|码)?\s*(\d{2})(?:\b|[^\d])/i);
-      if (match?.[1] === core) return true;
-      return size === core;
+      if (isNumericShoeSize) {
+        const match = size.match(/(?:CN|EU|码)?\s*(\d{2})(?:\b|[^\d])/i);
+        if (match?.[1] === cleanCore) return true;
+        return size === cleanCore;
+      }
+      const escaped = cleanCore.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const tokenRegex = new RegExp(`(?:^|[^A-Z0-9])${escaped}(?:码|[^A-Z0-9]|$)`, "i");
+      return tokenRegex.test(size);
     });
-    if (!matched) missingSizes.push(`CN${core}`);
+    if (!matched) {
+      missingSizes.push(isNumericShoeSize ? `CN${cleanCore}` : cleanCore);
+    }
   }
   return {
-    covered: WOMEN_SHOES_CORE_SIZES.length - missingSizes.length,
-    total: WOMEN_SHOES_CORE_SIZES.length,
+    covered: coreSizes.length - missingSizes.length,
+    total: coreSizes.length,
     missingSizes,
   };
+}
+
+export function extractCoreShoeSizeCoverage(availableSizes: readonly string[]): CoreSizeCoverage {
+  return extractCoreSizeCoverage(availableSizes, WOMEN_SHOES_CORE_SIZES);
 }
 
 export function parse1688SearchCandidateLinks(
@@ -117,6 +150,7 @@ export function parse1688SearchCandidateLinks(
 
 export function build1688CandidateFromSearchCard(
   hint: SearchCardHint,
+  sizeConfig?: CoreSizeConfig,
 ): AlibabaSupplierCandidate | null {
   const offerId =
     (typeof hint.offerId === "string" && /^\d+$/.test(hint.offerId.trim()) ? hint.offerId.trim() : undefined) ??
@@ -132,6 +166,7 @@ export function build1688CandidateFromSearchCard(
       : hint.freeShipping
         ? 0
         : null;
+  const targetSizes = sizeConfig?.coreSizes ?? WOMEN_SHOES_CORE_SIZES;
   return {
     productId: offerId,
     canonicalUrl,
@@ -143,17 +178,14 @@ export function build1688CandidateFromSearchCard(
     moq: hint.moq ?? null,
     salesHint: hint.salesHint ?? null,
     availableSizes: [],
-    coreSizeCoverage: {
-      covered: 0,
-      total: WOMEN_SHOES_CORE_SIZES.length,
-      missingSizes: WOMEN_SHOES_CORE_SIZES.map((s) => `CN${s}`),
-    },
+    coreSizeCoverage: extractCoreSizeCoverage([], targetSizes),
   };
 }
 
 export function extract1688SupplierDetailsFromProduct(
   captured: CapturedProduct,
   hint?: SearchCardHint,
+  sizeConfig?: CoreSizeConfig,
 ): AlibabaSupplierCandidate | null {
   const executablePrices = captured.priceCandidates
     .filter((candidate) => candidate.executable)
@@ -184,7 +216,10 @@ export function extract1688SupplierDetailsFromProduct(
     axis.code === "size" || /尺码|鞋码|码数|size/i.test(axis.name ?? ""),
   );
   const availableSizes = sizeAxis ? sizeAxis.values.map((v) => v.label) : [];
-  const coreSizeCoverage = extractCoreShoeSizeCoverage(availableSizes);
+  const coreSizeCoverage = extractCoreSizeCoverage(
+    availableSizes,
+    sizeConfig?.coreSizes ?? WOMEN_SHOES_CORE_SIZES,
+  );
   const mainImageUrl =
     captured.mediaCandidates.find((media) => media.role === "main")?.url ??
     captured.mediaCandidates[0]?.url ??
@@ -209,6 +244,7 @@ export async function search1688ByImage(
   context: BrowserContext,
   _adapter: CollectionSourceAdapter,
   input: AlibabaImageSearchInput,
+  options?: { database?: AsyncServiceDatabase; now?: Date },
 ): Promise<AlibabaSupplierCandidate[]> {
   const limit = Math.max(1, Math.min(20, Math.trunc(input.limit ?? 5)));
   const tempDir = await mkdtemp(join(tmpdir(), "1688-img-search-"));
@@ -364,12 +400,25 @@ export async function search1688ByImage(
 
     const hints = parse1688SearchCandidateLinks(rawCards, limit);
     const candidates = hints
-      .map((hint) => build1688CandidateFromSearchCard(hint))
+      .map((hint) => build1688CandidateFromSearchCard(hint, input.sizeConfig))
       .filter((item): item is AlibabaSupplierCandidate => item !== null);
-    // 智能预排后对前 3 个高优候选补充详情页真实国内运费、尺码与重量，兼顾搜款准确率与反爬安全
-    const enrichIndices = pickDetailEnrichmentIndices(candidates, 3);
-    for (const idx of enrichIndices) {
-      candidates[idx] = await enrich1688CandidateFromDetailPage(context, candidates[idx]!);
+    if (input.enrichDetails === false) {
+      return candidates;
+    }
+    const enrichIndices = pickDetailEnrichmentIndices(candidates, input.maxDetailEnrich ?? 2);
+    if (enrichIndices.length > 0) {
+      const toEnrich = enrichIndices.map((idx) => candidates[idx]!);
+      const { items: enrichedItems } = await enrich1688SuppliersDetails(context, toEnrich, {
+        ...(options?.database ? { database: options.database } : {}),
+        ...(options?.now ? { now: options.now } : {}),
+        ...(input.sizeConfig ? { sizeConfig: input.sizeConfig } : {}),
+        ...(input.bypassCache ? { bypassCache: input.bypassCache } : {}),
+      });
+      enrichIndices.forEach((idx, pos) => {
+        if (enrichedItems[pos]) {
+          candidates[idx] = enrichedItems[pos]!;
+        }
+      });
     }
     return candidates;
   } finally {
@@ -400,9 +449,150 @@ export function pickDetailEnrichmentIndices(
   return scored.slice(0, bounded).map((item) => item.idx);
 }
 
+export interface Cached1688SupplierDetail {
+  productId: string;
+  shippingCostCny: number | null;
+  weightKg: number | null;
+  moq: number | null;
+  availableSizes: string[];
+}
+
+export async function read1688DetailCacheBatch(
+  database: AsyncServiceDatabase,
+  productIds: readonly string[],
+  now: Date,
+): Promise<Map<string, Cached1688SupplierDetail>> {
+  const result = new Map<string, Cached1688SupplierDetail>();
+  if (productIds.length === 0) return result;
+  try {
+    const rows = await database.query<{ productId: string; detailJson: string; expiresAt: string }>(
+      `
+        SELECT product_id AS "productId", detail_json AS "detailJson", expires_at AS "expiresAt"
+        FROM collection_1688_detail_cache
+        WHERE product_id = ANY($1::text[])
+      `,
+      [Array.from(new Set(productIds))],
+    );
+    const nowIso = now.toISOString();
+    for (const row of rows) {
+      if (row.expiresAt <= nowIso) continue;
+      try {
+        const parsed = JSON.parse(row.detailJson) as Cached1688SupplierDetail;
+        if (parsed && typeof parsed === "object" && parsed.productId) {
+          result.set(row.productId, parsed);
+        }
+      } catch {
+        // Ignore malformed cache entries
+      }
+    }
+  } catch {
+    // Ignore cache read failures so live enrichment continues
+  }
+  return result;
+}
+
+export async function write1688DetailCache(
+  database: AsyncServiceDatabase,
+  candidate: AlibabaSupplierCandidate,
+  now: Date,
+  ttlMs = ALIBABA_DETAIL_CACHE_TTL_MS,
+): Promise<void> {
+  if (candidate.detailAuthBlocked || (candidate.warnings && candidate.warnings.length > 0)) {
+    return;
+  }
+  try {
+    const payload: Cached1688SupplierDetail = {
+      productId: candidate.productId,
+      shippingCostCny: candidate.shippingCostCny,
+      weightKg: candidate.weightKg,
+      moq: candidate.moq,
+      availableSizes: candidate.availableSizes,
+    };
+    const fetchedAt = now.toISOString();
+    const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
+    await database.execute(
+      `
+        INSERT INTO collection_1688_detail_cache (product_id, detail_json, fetched_at, expires_at)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT(product_id) DO UPDATE SET
+          detail_json = excluded.detail_json,
+          fetched_at = excluded.fetched_at,
+          expires_at = excluded.expires_at
+      `,
+      [candidate.productId, JSON.stringify(payload), fetchedAt, expiresAt],
+    );
+  } catch {
+    // Ignore cache write errors
+  }
+}
+
+export function applyCached1688Detail(
+  candidate: AlibabaSupplierCandidate,
+  cached: Cached1688SupplierDetail,
+  sizeConfig?: CoreSizeConfig,
+): AlibabaSupplierCandidate {
+  const availableSizes = cached.availableSizes.length > 0 ? cached.availableSizes : candidate.availableSizes;
+  const targetSizes = sizeConfig?.coreSizes ?? WOMEN_SHOES_CORE_SIZES;
+  return {
+    ...candidate,
+    shippingCostCny: cached.shippingCostCny !== null ? cached.shippingCostCny : candidate.shippingCostCny,
+    weightKg: candidate.weightKg ?? cached.weightKg,
+    moq: candidate.moq ?? cached.moq,
+    availableSizes,
+    coreSizeCoverage: availableSizes.length > 0
+      ? extractCoreSizeCoverage(availableSizes, targetSizes)
+      : extractCoreSizeCoverage([], targetSizes),
+  };
+}
+
+export async function enrich1688SuppliersDetails(
+  context: BrowserContext | null,
+  candidates: readonly AlibabaSupplierCandidate[],
+  options?: {
+    database?: AsyncServiceDatabase;
+    now?: Date;
+    sizeConfig?: CoreSizeConfig;
+    bypassCache?: boolean;
+  },
+): Promise<{ items: AlibabaSupplierCandidate[]; warnings: string[] }> {
+  const now = options?.now ?? new Date();
+  const cachedMap = options?.database && !options?.bypassCache
+    ? await read1688DetailCacheBatch(options.database, candidates.map((c) => c.productId), now)
+    : new Map<string, Cached1688SupplierDetail>();
+
+  const items: AlibabaSupplierCandidate[] = [];
+  const warnings: string[] = [];
+
+  for (const candidate of candidates) {
+    const cached = cachedMap.get(candidate.productId);
+    if (cached) {
+      items.push(applyCached1688Detail(candidate, cached, options?.sizeConfig));
+      continue;
+    }
+    if (!context) {
+      items.push(candidate);
+      continue;
+    }
+    const enriched = await enrich1688CandidateFromDetailPage(context, candidate, options?.sizeConfig);
+    if (enriched.warnings && enriched.warnings.length > 0) {
+      warnings.push(...enriched.warnings);
+    }
+    if (options?.database && !enriched.detailAuthBlocked && !(enriched.warnings && enriched.warnings.length > 0)) {
+      await write1688DetailCache(options.database, enriched, now);
+    }
+    items.push(enriched);
+  }
+
+  return {
+    items,
+    warnings: Array.from(new Set(warnings)),
+  };
+}
+
 export async function enrich1688CandidateFromDetailPage(
   context: BrowserContext,
   candidate: AlibabaSupplierCandidate,
+  sizeConfig?: CoreSizeConfig,
 ): Promise<AlibabaSupplierCandidate> {
   const detailPage = await context.newPage();
   const capturedPayloads: string[] = [];
@@ -427,7 +617,16 @@ export async function enrich1688CandidateFromDetailPage(
     });
     await detailPage.waitForTimeout(1500);
     if (await is1688AuthOrCaptchaPage(detailPage)) {
-      return candidate;
+      const recoveryUrl = detailPage.url() || candidate.canonicalUrl;
+      return {
+        ...candidate,
+        detailAuthBlocked: true,
+        authRecoveryUrl: recoveryUrl,
+        warnings: Array.from(new Set([
+          ...(candidate.warnings ?? []),
+          `1688 详情页触发登录或滑块验证码风控（${recoveryUrl}），未能采集真实重量/运费/尺码`,
+        ])),
+      };
     }
 
     const detailSnapshot = await detailPage.evaluate(`(() => {
@@ -503,7 +702,7 @@ export async function enrich1688CandidateFromDetailPage(
       candidate.weightKg ??
       extractWeightKgFromText(`${detailSnapshot.weightText ?? ""} ${detailSnapshot.bodyText ?? ""}`);
 
-    const domSizes = extractShoeSizesFromSkuText(detailSnapshot.skuDomText || detailSnapshot.bodyText || "");
+    const domSizes = extractSizesFromSkuText(detailSnapshot.skuDomText || detailSnapshot.bodyText || "", sizeConfig);
     const initSizes = Array.isArray(detailSnapshot.availableSizes)
       ? detailSnapshot.availableSizes.filter((s) => typeof s === "string" && s.trim().length > 0)
       : [];
@@ -512,9 +711,10 @@ export async function enrich1688CandidateFromDetailPage(
       : domSizes.length > 0
         ? domSizes
         : candidate.availableSizes;
+    const targetCoreSizes = sizeConfig?.coreSizes ?? WOMEN_SHOES_CORE_SIZES;
     const coreSizeCoverage = availableSizes.length > 0
-      ? extractCoreShoeSizeCoverage(availableSizes)
-      : candidate.coreSizeCoverage;
+      ? extractCoreSizeCoverage(availableSizes, targetCoreSizes)
+      : extractCoreSizeCoverage([], targetCoreSizes);
 
     return {
       ...candidate,
@@ -523,19 +723,42 @@ export async function enrich1688CandidateFromDetailPage(
       availableSizes,
       coreSizeCoverage,
     };
-  } catch {
-    return candidate;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "detail page error";
+    return {
+      ...candidate,
+      warnings: Array.from(new Set([...(candidate.warnings ?? []), `1688 详情页抓取异常: ${message}`])),
+    };
   } finally {
     await detailPage.close().catch(() => undefined);
   }
 }
 
-export function extractShoeSizesFromSkuText(text: string): string[] {
+export function extractSizesFromSkuText(text: string, sizeConfig?: CoreSizeConfig): string[] {
   if (!text) return [];
-  const sectionMatch = text.match(/(?:尺码|鞋码|码数|Size)\s*[:：]?\s*([\s\S]{0,400})/i);
+  if (sizeConfig?.coreSizes && sizeConfig.coreSizes.length === 0 && !sizeConfig.sizePattern) {
+    return [];
+  }
+  const sectionMatch = text.match(/(?:尺码|鞋码|码数|规格|Size)\s*[:：]?\s*([\s\S]{0,400})/i);
   const target = sectionMatch?.[1] ?? "";
   if (!target) return [];
   const sizes: string[] = [];
+  if (sizeConfig?.sizePattern) {
+    const customRegex = new RegExp(sizeConfig.sizePattern, "gi");
+    for (const m of target.matchAll(customRegex)) {
+      const val = (m[1] ?? m[0])?.trim();
+      if (val && !sizes.includes(val)) sizes.push(val);
+    }
+    return sizes;
+  }
+  if (sizeConfig?.coreSizes && sizeConfig.coreSizes.some((s) => !/^\d+$/.test(s))) {
+    const letterMatches = target.matchAll(/(?:^|[\s|/])(XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL)(?=\s*(?:码|¥|￥|库存|$|[\s|/]))/gi);
+    for (const m of letterMatches) {
+      const val = m[1]?.trim().toUpperCase();
+      if (val && !sizes.includes(val)) sizes.push(val);
+    }
+    return sizes;
+  }
   // 匹配独立鞋码（如 35..44，或 CN36/EU38），排除价格 ¥29 和库存数字 9933
   const matches = target.matchAll(/(?:^|[\s|/])((?:CN|EU)?(?:3[4-9]|4[0-5]))(?=\s*(?:码|¥|￥|库存|$|[\s|/]))/gi);
   for (const m of matches) {
@@ -543,6 +766,10 @@ export function extractShoeSizesFromSkuText(text: string): string[] {
     if (val && !sizes.includes(val)) sizes.push(val);
   }
   return sizes;
+}
+
+export function extractShoeSizesFromSkuText(text: string): string[] {
+  return extractSizesFromSkuText(text);
 }
 
 export function extractWeightKgFromText(text: string): number | null {

@@ -145,6 +145,25 @@ export function SelectionRadarWorkbench() {
   const [watchlistAutoCheckEnabled, setWatchlistAutoCheckEnabled] = useState(false);
   const [watchlistCheckIntervalHours, setWatchlistCheckIntervalHours] = useState("168");
 
+  const syncPackForm = useCallback((pack: StrategyPackItem | undefined) => {
+    const scope = pack?.config.categoryScope;
+    setScopeAnchor(scope?.searchAnchorTerm ?? "");
+    setScopeIncludeText((scope?.includeTerms ?? []).join(", "));
+    setScopeExcludeText((scope?.excludeTerms ?? []).join(", "));
+    setScopeCategoryUrl(scope?.platformCategoryUrl ?? "");
+    const auto = pack?.config.automation;
+    setAutoRefreshEnabled(Boolean(auto?.autoRefreshEnabled));
+    setAutoRefreshMode(auto?.refreshMode ?? "local_csv");
+    setAutoRefreshStoreId(auto?.refreshStoreId ?? "");
+    setAutoRefreshIntervalHours(String(auto?.refreshIntervalHours ?? 24));
+    setAutoDispatchEnabled(Boolean(auto?.autoDispatchEnabled));
+    setAutoDispatchMinScore(String(auto?.autoDispatchMinScore ?? 75));
+    setAutoDispatchCooldownDays(String(auto?.autoDispatchCooldownDays ?? 14));
+    setAutoDispatchMaxNiches(String(auto?.autoDispatchMaxNichesPerCycle ?? 3));
+    setWatchlistAutoCheckEnabled(Boolean(auto?.watchlistAutoCheckEnabled));
+    setWatchlistCheckIntervalHours(String(auto?.watchlistCheckIntervalHours ?? 168));
+  }, []);
+
   const fetchRadarData = useCallback(async (selectedPackId: string) => {
     const [packsRes, nichesRes, combosRes, candsRes, timelineRes, rulesRes, watchRes, propRes] = await Promise.all([
       radarApi<{ items: StrategyPackItem[] }>("strategy-packs"),
@@ -167,6 +186,7 @@ export function SelectionRadarWorkbench() {
     try {
       const data = await fetchRadarData(selectedPackId);
       setPacks(data.packsRes.items);
+      syncPackForm(data.packsRes.items.find((p) => p.id === selectedPackId));
       setNiches(data.nichesRes.items);
       setCombos(data.combosRes.items);
       setCandidates(data.candsRes.items);
@@ -179,7 +199,7 @@ export function SelectionRadarWorkbench() {
     } finally {
       setBusy(false);
     }
-  }, [fetchRadarData]);
+  }, [fetchRadarData, syncPackForm]);
 
   useEffect(() => {
     let active = true;
@@ -187,6 +207,7 @@ export function SelectionRadarWorkbench() {
       .then((data) => {
         if (!active) return;
         setPacks(data.packsRes.items);
+        syncPackForm(data.packsRes.items.find((p) => p.id === packId));
         setNiches(data.nichesRes.items);
         setCombos(data.combosRes.items);
         setCandidates(data.candsRes.items);
@@ -203,7 +224,7 @@ export function SelectionRadarWorkbench() {
     return () => {
       active = false;
     };
-  }, [packId, fetchRadarData]);
+  }, [packId, fetchRadarData, syncPackForm]);
 
   const runAction = async (label: string, fn: () => Promise<string | void>) => {
     setBusy(true);
@@ -221,25 +242,6 @@ export function SelectionRadarWorkbench() {
   };
 
   const activePack = packs.find((p) => p.id === packId);
-
-  useEffect(() => {
-    const scope = activePack?.config.categoryScope;
-    setScopeAnchor(scope?.searchAnchorTerm ?? "");
-    setScopeIncludeText((scope?.includeTerms ?? []).join(", "));
-    setScopeExcludeText((scope?.excludeTerms ?? []).join(", "));
-    setScopeCategoryUrl(scope?.platformCategoryUrl ?? "");
-    const auto = activePack?.config.automation;
-    setAutoRefreshEnabled(Boolean(auto?.autoRefreshEnabled));
-    setAutoRefreshMode(auto?.refreshMode ?? "local_csv");
-    setAutoRefreshStoreId(auto?.refreshStoreId ?? "");
-    setAutoRefreshIntervalHours(String(auto?.refreshIntervalHours ?? 24));
-    setAutoDispatchEnabled(Boolean(auto?.autoDispatchEnabled));
-    setAutoDispatchMinScore(String(auto?.autoDispatchMinScore ?? 75));
-    setAutoDispatchCooldownDays(String(auto?.autoDispatchCooldownDays ?? 14));
-    setAutoDispatchMaxNiches(String(auto?.autoDispatchMaxNichesPerCycle ?? 3));
-    setWatchlistAutoCheckEnabled(Boolean(auto?.watchlistAutoCheckEnabled));
-    setWatchlistCheckIntervalHours(String(auto?.watchlistCheckIntervalHours ?? 168));
-  }, [activePack]);
 
   const clearNiches = useMemo(
     () => niches.filter((n) => !n.riskStatus.startsWith("blocked")),

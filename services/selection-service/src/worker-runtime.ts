@@ -37,42 +37,70 @@ export async function createSelectionWorker(options: SelectionWorkerOptions): Pr
   );
   const now = options.now ?? (() => new Date());
   let closed = false;
-  let running = false;
+  let publishingRunning = false;
+  let radarRunning = false;
+  let autoSelectionRunning = false;
   const runOnce = async () => {
-    if (closed || running) return false;
-    running = true;
-    try {
-      const currentNow = now();
-      const publishingAdvanced = await processProductSelectionPublishing(
-        database,
-        currentNow,
-        options.collectionService,
-        options.publishingService,
-      );
-      const scheduledSpawned = await triggerScheduledAutoSelectionRuns(
-        database,
-        currentNow,
-        options.storeService,
-      );
-      const radarAdvanced = await processRadarAutomationTick(database, currentNow, {
-        collectionService: options.collectionService,
-        ...(options.storeService ? { storeService: options.storeService } : {}),
-      });
-      const autoSelectionAdvanced = await processAutoSelectionRuns(
-        database,
-        currentNow,
-        options.collectionService,
-        {
-          ...(options.autoSelectionThrottleMs !== undefined
-            ? { throttleMs: options.autoSelectionThrottleMs }
-            : {}),
-          ...(options.vlmReviewer !== undefined ? { vlmReviewer: options.vlmReviewer } : {}),
-        },
-      );
-      return publishingAdvanced || scheduledSpawned > 0 || radarAdvanced || autoSelectionAdvanced;
-    } finally {
-      running = false;
-    }
+    if (closed) return false;
+    const currentNow = now();
+    const runPublishing = async (): Promise<boolean> => {
+      if (publishingRunning || closed) return false;
+      publishingRunning = true;
+      try {
+        return await processProductSelectionPublishing(
+          database,
+          currentNow,
+          options.collectionService,
+          options.publishingService,
+        );
+      } finally {
+        publishingRunning = false;
+      }
+    };
+    const runRadar = async (): Promise<boolean> => {
+      if (radarRunning || closed) return false;
+      radarRunning = true;
+      try {
+        return await processRadarAutomationTick(database, currentNow, {
+          collectionService: options.collectionService,
+          ...(options.storeService ? { storeService: options.storeService } : {}),
+        });
+      } finally {
+        radarRunning = false;
+      }
+    };
+    const runAutoSelection = async (): Promise<boolean> => {
+      if (autoSelectionRunning || closed) return false;
+      autoSelectionRunning = true;
+      try {
+        const scheduledSpawned = await triggerScheduledAutoSelectionRuns(
+          database,
+          currentNow,
+          options.storeService,
+        );
+        const autoSelectionAdvanced = await processAutoSelectionRuns(
+          database,
+          currentNow,
+          options.collectionService,
+          {
+            candidateBatchSize: 3,
+            ...(options.autoSelectionThrottleMs !== undefined
+              ? { throttleMs: options.autoSelectionThrottleMs }
+              : {}),
+            ...(options.vlmReviewer !== undefined ? { vlmReviewer: options.vlmReviewer } : {}),
+          },
+        );
+        return scheduledSpawned > 0 || autoSelectionAdvanced;
+      } finally {
+        autoSelectionRunning = false;
+      }
+    };
+    const [publishingAdvanced, radarAdvanced, autoSelectionAdvanced] = await Promise.all([
+      runPublishing(),
+      runRadar(),
+      runAutoSelection(),
+    ]);
+    return publishingAdvanced || radarAdvanced || autoSelectionAdvanced;
   };
   const polling = options.pollIntervalMs
     ? setInterval(() => void runOnce().catch(() => undefined), options.pollIntervalMs)

@@ -402,7 +402,10 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
           properties: {
             keyword: { type: "string" },
             channel: { enum: ["keyword", "new_arrivals", "promotions", "bestsellers"] },
-            category: { enum: ["women_shoes", "women_apparel"] },
+            category: { type: "string" },
+            categoryUrl: { type: "string" },
+            promoSlug: { type: "string" },
+            categoryId: { type: "string" },
             sort: { enum: ["newest", "recommend", "bestselling"] },
             page: { type: "integer", minimum: 1, maximum: 20 },
             limit: { type: "integer", minimum: 1, maximum: 100 },
@@ -427,6 +430,30 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
           properties: {
             imageUrl: { type: "string" },
             limit: { type: "integer", minimum: 1, maximum: 20 },
+            enrichDetails: { type: "boolean" },
+            maxDetailEnrich: { type: "integer", minimum: 0, maximum: 5 },
+            bypassCache: { type: "boolean" },
+          },
+        }),
+      },
+    ),
+  );
+  setOperation(
+    paths,
+    "enrich1688Details",
+    operation(
+      "enrich1688Details",
+      {
+        "200": { description: "Enriched 1688 supplier candidates returned." },
+        "409": { description: "1688 profile busy or login/CAPTCHA required." },
+      },
+      {
+        requestBody: jsonBody({
+          type: "object",
+          required: ["candidates"],
+          properties: {
+            candidates: { type: "array" },
+            bypassCache: { type: "boolean" },
           },
         }),
       },

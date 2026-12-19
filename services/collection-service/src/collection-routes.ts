@@ -7,7 +7,14 @@ import {
   withCollectionProfile,
   type CollectionConnectionDependencies,
 } from "./collection-connections.js";
-import { search1688ByImage } from "./alibaba-image-search.js";
+import {
+  applyCached1688Detail,
+  enrich1688SuppliersDetails,
+  read1688DetailCacheBatch,
+  search1688ByImage,
+  type AlibabaSupplierCandidate,
+  type CoreSizeConfig,
+} from "./alibaba-image-search.js";
 import { searchSheinCompetitors, type SheinDiscoveryChannel } from "./shein-search-discovery.js";
 import {
   cancelCollectionItem,
@@ -484,7 +491,12 @@ export function createCollectionServiceExtension(
       if (route.id === "discover1688ImageSearch") {
         try {
           const body = await readRequestJson(request) as {
-            imageUrl?: unknown; limit?: unknown;
+            imageUrl?: unknown;
+            limit?: unknown;
+            enrichDetails?: unknown;
+            maxDetailEnrich?: unknown;
+            sizeConfig?: unknown;
+            bypassCache?: unknown;
           };
           const imageUrl = typeof body.imageUrl === "string" ? body.imageUrl.trim() : "";
           if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) {
@@ -494,14 +506,101 @@ export function createCollectionServiceExtension(
           if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 20) {
             throw new CollectionRequestError("invalid_request", "Limit must be between 1 and 20.", 400);
           }
+          const sizeConfig = parseSizeConfig(body.sizeConfig);
+          const enrichDetails = body.enrichDetails !== false;
+          const maxDetailEnrich = body.maxDetailEnrich === undefined
+            ? undefined
+            : Math.max(0, Math.min(5, Math.trunc(Number(body.maxDetailEnrich))));
           const lease = await withCollectionProfile(
             database,
             "1688",
             dependencies,
             false,
-            (context) => search1688ByImage(context, dependencies.adapters["1688"], {
-              imageUrl,
-              limit: rawLimit,
+            (context) => search1688ByImage(
+              context,
+              dependencies.adapters["1688"],
+              {
+                imageUrl,
+                limit: rawLimit,
+                enrichDetails,
+                ...(maxDetailEnrich !== undefined && Number.isFinite(maxDetailEnrich) ? { maxDetailEnrich } : {}),
+                ...(sizeConfig ? { sizeConfig } : {}),
+                ...(body.bypassCache === true ? { bypassCache: true } : {}),
+              },
+              { database, now: dependencies.now() },
+            ),
+          );
+          if (!lease.acquired) {
+            sendJson(response, 409, {
+              code: "source_profile_busy",
+              platform: "1688",
+              detail: "The 1688 collection profile is currently in use.",
+            });
+            return true;
+          }
+          const items = lease.value ?? [];
+          const warnings = Array.from(new Set(items.flatMap((item) => item.warnings ?? [])));
+          sendJson(response, 200, { items, warnings });
+        } catch (error) {
+          if (error instanceof SourceLoginRequiredError) {
+            sendJson(response, 409, {
+              code: "source_auth_required",
+              platform: error.platform,
+              recoveryUrl: error.recoveryUrl ?? null,
+              detail: error.message,
+            });
+            return true;
+          }
+          sendCollectionError(response, error);
+        }
+        return true;
+      }
+
+      if (route.id === "enrich1688Details") {
+        try {
+          const body = await readRequestJson(request) as {
+            candidates?: unknown;
+            sizeConfig?: unknown;
+            bypassCache?: unknown;
+          };
+          if (!Array.isArray(body.candidates) || body.candidates.length === 0) {
+            throw new CollectionRequestError("invalid_request", "candidates array is required.", 400);
+          }
+          const candidates = body.candidates
+            .filter((item): item is AlibabaSupplierCandidate =>
+              Boolean(item && typeof item === "object" && typeof (item as { productId?: unknown }).productId === "string"),
+            )
+            .slice(0, 5);
+          if (candidates.length === 0) {
+            throw new CollectionRequestError("invalid_request", "Valid supplier candidates are required.", 400);
+          }
+          const sizeConfig = parseSizeConfig(body.sizeConfig);
+          const bypassCache = body.bypassCache === true;
+          const now = dependencies.now();
+
+          if (!bypassCache) {
+            const cachedMap = await read1688DetailCacheBatch(
+              database,
+              candidates.map((c) => c.productId),
+              now,
+            );
+            if (cachedMap.size === candidates.length) {
+              const items = candidates.map((c) => applyCached1688Detail(c, cachedMap.get(c.productId)!, sizeConfig));
+              sendJson(response, 200, { items, warnings: [] });
+              return true;
+            }
+          }
+
+          const lease = await withCollectionProfile(
+            database,
+            "1688",
+            dependencies,
+            false,
+            (context) => enrich1688SuppliersDetails(context, candidates, {
+              database,
+              now,
+              ...(sizeConfig ? { sizeConfig } : {}),
+              bypassCache,
             }),
           );
           if (!lease.acquired) {
@@ -512,7 +611,7 @@ export function createCollectionServiceExtension(
             });
             return true;
           }
-          sendJson(response, 200, { items: lease.value ?? [] });
+          sendJson(response, 200, lease.value ?? { items: candidates, warnings: [] });
         } catch (error) {
           if (error instanceof SourceLoginRequiredError) {
             sendJson(response, 409, {
@@ -529,5 +628,21 @@ export function createCollectionServiceExtension(
       }
       return false;
     },
+  };
+}
+
+function parseSizeConfig(raw: unknown): CoreSizeConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const coreSizes = Array.isArray(rec.coreSizes)
+    ? rec.coreSizes.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim())
+    : undefined;
+  const sizePattern = typeof rec.sizePattern === "string" && rec.sizePattern.trim()
+    ? rec.sizePattern.trim()
+    : undefined;
+  if (coreSizes === undefined && sizePattern === undefined) return undefined;
+  return {
+    ...(coreSizes !== undefined ? { coreSizes } : {}),
+    ...(sizePattern !== undefined ? { sizePattern } : {}),
   };
 }

@@ -5,10 +5,12 @@ import {
   checkCompetitorCategoryScope,
   computeWeightedSelectionScore,
   defaultAutoSelectionConfig,
+  estimateProductWeight,
   estimateWomenShoeWeight,
   evaluateCandidateHardGates,
   extractLargeShoeSizes,
   filterCompetitorCandidate,
+  isOffSeasonProduct,
   isOffSeasonShoe,
   rankSupplierMatches,
   resolveRejectionCooldownDays,
@@ -17,6 +19,7 @@ import {
   type AutoSelectionConfig,
 } from "../src/auto-selection-rules.js";
 import { evaluateWithForwarder } from "../src/product-selection.js";
+import { buildCustomStrategyPack, SHEIN_US_WOMEN_APPAREL_PACK } from "../src/radar/strategy-packs.js";
 
 const baseConfig: AutoSelectionConfig = {
   ...defaultAutoSelectionConfig,
@@ -587,5 +590,133 @@ describe("auto selection rules", () => {
         context,
       ),
     ).toMatchObject({ passed: false, reason: "wrong_category:unmatched" });
+  });
+
+  test("relaxes traction floor for new_arrivals while keeping age/price/cap gates, and skips GATE_SIZE_GAP for non-size packs", () => {
+    const now = new Date("2026-12-18T00:00:00.000Z");
+    const context = {
+      config: baseConfig,
+      existingCompetitorUrls: new Set<string>(),
+      existingCompetitorIds: new Set<string>(),
+      recentImageDhashes: [],
+    };
+    const zeroReviewNewArrival = {
+      productId: "801",
+      canonicalUrl: "https://us.shein.com/Fresh-Ballet-p-801.html",
+      title: "Fresh Ballet Flats",
+      priceUsd: 24,
+      reviewCount: 0,
+      listedAt: "2026-12-10T00:00:00.000Z",
+      mainImageUrl: "https://img.example.com/801.jpg",
+      isNewArrival: true,
+      channel: "new_arrivals" as const,
+    };
+
+    // new_arrivals passes with 0 reviews and missing salesCount
+    expect(filterCompetitorCandidate(zeroReviewNewArrival, "channel:new_arrivals", context, { channel: "new_arrivals", now }))
+      .toEqual({ passed: true });
+    // new_arrivals still enforces maxListingAgeDays and maxReviewCount
+    expect(
+      filterCompetitorCandidate(
+        { ...zeroReviewNewArrival, listedAt: "2026-08-01T00:00:00.000Z" },
+        "channel:new_arrivals",
+        context,
+        { channel: "new_arrivals", now },
+      ),
+    ).toMatchObject({ passed: false, reason: expect.stringContaining("listing_too_old") });
+    // bestsellers still enforces minSalesCount
+    expect(
+      filterCompetitorCandidate(
+        { ...zeroReviewNewArrival, salesCount: 10, channel: "bestsellers" },
+        "channel:bestsellers",
+        context,
+        { channel: "bestsellers", now },
+      ),
+    ).toMatchObject({ passed: false, reason: "sales_out_of_range:10<=50" });
+
+    // Non-size strategy pack (bags) uses pack default weight, skips shoe off-season, and skips GATE_SIZE_GAP
+    const bagsPack = buildCustomStrategyPack({
+      id: "shein-us-bags",
+      displayName: "SHEIN US 箱包",
+      categoryCode: "bags",
+    });
+    expect(estimateProductWeight("Women Quilted Crossbody Bag", bagsPack)).toEqual({
+      shoeType: "other",
+      weightKg: 0.4,
+    });
+    expect(estimateProductWeight("Women Oversized Puffer Coat", SHEIN_US_WOMEN_APPAREL_PACK)).toEqual({
+      shoeType: "coat",
+      weightKg: 0.65,
+    });
+    expect(isOffSeasonProduct("Beach Flip Flops Bag Charm", new Date("2026-12-15T00:00:00Z"), bagsPack)).toBe(false);
+
+    const bagEval = evaluateWithForwarder({
+      category: "bags",
+      productCode: "bag-1",
+      supplierProductUrl: "https://detail.1688.com/offer/8811.html",
+      supplierPriceCny: 25,
+      shippingCostCny: 0,
+      weightKg: 0.4,
+      competitorProductUrl: "https://us.shein.com/Bag-p-8811.html",
+      competitorPriceUsd: 26,
+    }, null);
+    const bagGate = evaluateCandidateHardGates({
+      evaluation: bagEval,
+      stressedMargin10Pct: 0.35,
+      competitorTitle: "Women Crossbody Bag",
+      supplier: {
+        productId: "8811",
+        canonicalUrl: "https://detail.1688.com/offer/8811.html",
+        title: "斜挎包女",
+        mainImageUrl: "",
+        supplierPriceCny: 25,
+        shippingCostCny: 0,
+        weightKg: 0.4,
+        moq: 1,
+        salesHint: null,
+        availableSizes: ["均码"],
+        coreSizeCoverage: { covered: 0, total: 0, missingSizes: [] },
+      },
+      maxMoq: 2,
+      minCoreSizesCovered: 4,
+      strategyPack: bagsPack,
+      now,
+    });
+    expect(bagGate.passed).toBe(true);
+    expect(bagGate.failures).not.toContain("GATE_SIZE_GAP");
+
+    const bagScore = computeWeightedSelectionScore({
+      evaluation: bagEval,
+      stressedMargin10Pct: 0.35,
+      competitor: {
+        productId: "8811",
+        canonicalUrl: "https://us.shein.com/Bag-p-8811.html",
+        title: "Women Crossbody Bag",
+        priceUsd: 26,
+        reviewCount: 10,
+        mainImageUrl: "https://img.example.com/8811.jpg",
+        isNewArrival: true,
+      },
+      supplier: {
+        productId: "8811",
+        canonicalUrl: "https://detail.1688.com/offer/8811.html",
+        title: "斜挎包女",
+        mainImageUrl: "",
+        supplierPriceCny: 25,
+        shippingCostCny: 0,
+        weightKg: 0.4,
+        moq: 1,
+        salesHint: null,
+        availableSizes: [],
+        coreSizeCoverage: { covered: 0, total: 0, missingSizes: [] },
+      },
+      maxMoq: 2,
+      minCoreSizesCovered: 0,
+      strategyPack: bagsPack,
+      vlm: { status: "skipped_unconfigured" },
+      now,
+    });
+    expect(bagScore.deductions.some((d) => d.includes("41-43"))).toBe(false);
+    expect(bagScore.largeSizesCovered).toEqual([]);
   });
 });
