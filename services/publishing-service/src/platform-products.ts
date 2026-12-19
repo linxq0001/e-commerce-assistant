@@ -39,7 +39,11 @@ import { enqueueDraftCopyJob } from "./draft-copy-job.js";
 import type { VisualStyleTagsResult } from "./draft-copy-vision.js";
 import { enqueueCategoryResolutionJob } from "./category-resolution-job.js";
 import { getDraft, saveStoreSnapshotRevision } from "./publishing-drafts.js";
-import type { DraftContent } from "./publishing-draft-readiness.js";
+import {
+  exceedsColorLimit,
+  isGalleryMediaRole,
+  type DraftContent,
+} from "./publishing-draft-readiness.js";
 import { PublishingRequestError } from "./target-store.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
 
@@ -1115,10 +1119,16 @@ function agreedSkuValue<T>(values: Array<T | undefined>): T | undefined {
   return values.some((value) => value !== first) ? undefined : first;
 }
 
-function presentPlatformDraft<T extends { platformProductId?: unknown; content: PlatformProductContent }>(draft: T) {
+const sheinDefaultMaxColorMedia = 11;
+
+function presentPlatformDraft<T extends { platformProductId?: unknown; platform?: unknown; content: PlatformProductContent }>(draft: T) {
   const copyGeneration = (draft as { copyGeneration?: PlatformCopyGeneration }).copyGeneration
     ?? draft.content.copyGeneration;
-  const validationIssues = evaluatePlatformDraftIssues(draft.content, copyGeneration);
+  const validationIssues = evaluatePlatformDraftIssues(
+    draft.content,
+    copyGeneration,
+    typeof draft.platform === "string" ? draft.platform : undefined,
+  );
   return {
     ...draft,
     draftId: String(draft.platformProductId ?? ""),
@@ -1130,6 +1140,7 @@ function presentPlatformDraft<T extends { platformProductId?: unknown; content: 
 function evaluatePlatformDraftIssues(
   content: PlatformProductContent,
   copyGeneration?: PlatformCopyGeneration,
+  platform?: string,
 ): string[] {
   const issues: string[] = [];
   if (!content.productCode?.value) issues.push("product-code:required");
@@ -1146,6 +1157,9 @@ function evaluatePlatformDraftIssues(
     issues.push("skus:incomplete");
   }
   if (!content.media.length) issues.push("media:required");
+  if (platform === "shein-us-marketplace" && exceedsColorLimit(content.media, sheinDefaultMaxColorMedia)) {
+    issues.push("media:maximum-count");
+  }
   if (content.mediaClassification?.status === "pending") issues.push("media:classification-pending");
   // 生成中和生成失败只是可见状态（copyGeneration），不算待完善：外部模型变慢或
   // 不可用不能挡住发布业务。只有已经落地的 AI 文案等待确认时才阻断发布。
@@ -1550,10 +1564,28 @@ function classifiedMedia(
   product: CollectedProduct,
   result: MediaColorClassificationResult,
 ): PlatformProductMedia[] {
-  return product.resources.filter((resource) => resource.kind === "image").map((resource) => {
+  const seenHashesByColor = new Map<string, Set<string>>();
+  const galleryCountsByColor = new Map<string, number>();
+  const media: PlatformProductMedia[] = [];
+  for (const resource of product.resources) {
+    if (resource.kind !== "image") continue;
     const colorValueId = result.assignments.get(resource.resourceId) ??
       (resource.role === "sku" && resource.skcId ? resource.skcId : undefined);
-    return {
+    const bucket = colorValueId ?? "";
+    const seenHashes = seenHashesByColor.get(bucket) ?? new Set<string>();
+    const hashKey = resource.sha256?.trim().toLowerCase();
+    if (hashKey && seenHashes.has(hashKey)) continue;
+    const gallery = isGalleryMediaRole(resource.role);
+    const currentCount = galleryCountsByColor.get(bucket) ?? 0;
+    if (gallery && currentCount >= sheinDefaultMaxColorMedia) continue;
+    if (hashKey) {
+      seenHashes.add(hashKey);
+      seenHashesByColor.set(bucket, seenHashes);
+    }
+    if (gallery) {
+      galleryCountsByColor.set(bucket, currentCount + 1);
+    }
+    media.push({
       assetRef: resource.localPath,
       sourceAssetRef: resource.resourceRef,
       sourceResourceId: resource.resourceId,
@@ -1561,8 +1593,9 @@ function classifiedMedia(
       width: resource.width ?? 0,
       height: resource.height ?? 0,
       ...(colorValueId ? { colorValueId } : {}),
-    };
-  });
+    });
+  }
+  return media;
 }
 
 async function mapWithConcurrency<T, R>(

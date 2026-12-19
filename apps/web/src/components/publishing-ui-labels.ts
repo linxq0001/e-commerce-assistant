@@ -143,6 +143,9 @@ const publicationFailureLabels: Record<string, string> = {
 
 /** 未覆盖的错误码退回服务原文，避免把没见过的失败原因隐藏掉。 */
 export function publicationFailureLabel(code?: string, detail?: string) {
+  if (code === "store_quota_insufficient") {
+    return detail || "店铺剩余可发布 SKC 额度不足，不可发布。";
+  }
   return (code ? publicationFailureLabels[code] : undefined) || detail || code || "该店铺未通过检查";
 }
 

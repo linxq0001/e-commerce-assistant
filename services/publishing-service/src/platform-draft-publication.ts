@@ -16,7 +16,7 @@ import { hashJson } from "./json-hash.js";
 import { mapSourceParameters } from "./source-parameter-mapping.js";
 import { PublishingRequestError, readTargetStoreRules, withTargetStoreProfile } from "./target-store.js";
 import { deriveVariantAxes } from "./publishing-claims.js";
-import { evaluateComplianceIssues, evaluateDraftIssues, exceedsColorLimit, isGalleryMediaRole } from "./publishing-draft-readiness.js";
+import { countDraftSkcs, evaluateComplianceIssues, evaluateDraftIssues, exceedsColorLimit, isGalleryMediaRole } from "./publishing-draft-readiness.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
 import { evaluateStorePublicationEligibility } from "./publication-history.js";
 import { readFirstListingQuote, type SelectionServiceConnection } from "./selection-service-client.js";
@@ -24,7 +24,7 @@ import { firstListingMedia, firstListingSkuTargets, firstListingWarehouse } from
 import { isFirstListingEnabled } from "./first-listing-workflow.js";
 import { getDraft, saveStoreSnapshotRevision } from "./publishing-drafts.js";
 import type { DraftContent } from "./publishing-draft-readiness.js";
-import type { StoreServiceClient } from "./store-service-client.js";
+import type { StorePublishQuotaView, StoreServiceClient } from "./store-service-client.js";
 
 export type StoreRules = Awaited<ReturnType<typeof readTargetStoreRules>>;
 
@@ -38,6 +38,49 @@ export interface PlatformDraftPreflightOptions {
   selectionService?: SelectionServiceConnection | undefined;
   storeService?: StoreServiceClient | undefined;
   firstListingWarehouses?: Map<string, Promise<void>>;
+  publishQuotas?: Map<string, Promise<StorePublishQuotaView | undefined>>;
+  remainingQuotaByStore?: Map<string, number>;
+}
+
+export async function prefetchStorePublishQuotas(
+  storeIds: string[],
+  storeService?: StoreServiceClient,
+  cache: Map<string, Promise<StorePublishQuotaView | undefined>> = new Map(),
+): Promise<Map<string, Promise<StorePublishQuotaView | undefined>>> {
+  const missing = [...new Set(storeIds)].filter((id) => !cache.has(id));
+  if (missing.length && storeService?.readPublishQuotas) {
+    const batchPromise = storeService.readPublishQuotas(missing).catch(() => []);
+    for (const storeId of missing) {
+      cache.set(
+        storeId,
+        batchPromise.then((items) => items.find((item) => item.storeId === storeId)),
+      );
+    }
+  }
+  return cache;
+}
+
+export async function assertStorePublishQuota(
+  storeId: string,
+  requiredSkcCount: number,
+  storeService?: StoreServiceClient,
+  publishQuotas?: Map<string, Promise<StorePublishQuotaView | undefined>>,
+  remainingQuotaByStore?: Map<string, number>,
+): Promise<void> {
+  if (!storeService?.readPublishQuotas) return;
+  const cache = await prefetchStorePublishQuotas([storeId], storeService, publishQuotas);
+  const quota = await cache.get(storeId);
+  if (!quota || quota.status !== "ok" || !quota.isControlled || quota.availableQuota === null) return;
+  const available = remainingQuotaByStore?.has(storeId)
+    ? remainingQuotaByStore.get(storeId)!
+    : quota.availableQuota;
+  if (available < requiredSkcCount) {
+    throw new PublishingRequestError(
+      "store_quota_insufficient",
+      `店铺剩余 SKC 可发布额度不足，不可发布（需要 ${requiredSkcCount}，剩余 ${available}）。`,
+      409,
+    );
+  }
 }
 
 export async function preflightPlatformDraft(
@@ -57,6 +100,12 @@ export async function preflightPlatformDraft(
     preferCached: options.preferCached ?? !refreshRules,
   };
   const draft = await getPlatformProduct(database, draftId);
+  const requiredSkcCount = countDraftSkcs(draft.content as DraftContent);
+  const publishQuotas = await prefetchStorePublishQuotas(
+    storeIds,
+    options.storeService,
+    options.publishQuotas,
+  );
   const product = collectionService
     ? await readCollectedProduct(collectionService, draft.sourceProductId)
     : undefined;
@@ -65,6 +114,13 @@ export async function preflightPlatformDraft(
     try {
       await validatePlatformDraftStore(database, draft.platform, storeId);
       await assertPublicationEligible(database, draft, storeId);
+      await assertStorePublishQuota(
+        storeId,
+        requiredSkcCount,
+        options.storeService,
+        publishQuotas,
+        options.remainingQuotaByStore,
+      );
       const rules = await readRulesOnce(
         database, dataDir, adapters, storeId, draft.content.categoryId, now, effectiveOptions,
       );
@@ -375,12 +431,13 @@ export async function publishPlatformDraft(
     `, [idempotencyKey, requestHash, JSON.stringify(partialResponse)]);
   }
   const items = partialResponse.items;
+  const publishQuotas = await prefetchStorePublishQuotas(storeIds, storeService);
   for (const storeId of storeIds) {
     if (items.some((item) => item.storeId === storeId)) continue;
     try {
       items.push(await confirmPlatformDraftStore(
         database, dataDir, collectionService, draftId, expectedRevisionId, storeId, idempotencyKey, now,
-        selectionService, storeService,
+        selectionService, storeService, { publishQuotas },
       ));
     } catch (error) {
       if (error instanceof PublishingRequestError) {
@@ -440,6 +497,10 @@ export async function confirmPlatformDraftStore(
   now: Date,
   selectionService?: SelectionServiceConnection,
   storeService?: StoreServiceClient,
+  quotaOptions?: {
+    publishQuotas?: Map<string, Promise<StorePublishQuotaView | undefined>>;
+    remainingQuotaByStore?: Map<string, number>;
+  },
 ): Promise<PublicationItem> {
   const recoveredAttemptId = await findConfirmedPlatformDraftStore(database, draftId, storeId, idempotencyKey);
   if (recoveredAttemptId) return { storeId, ok: true, attemptId: recoveredAttemptId, issues: [] };
@@ -449,6 +510,14 @@ export async function confirmPlatformDraftStore(
   }
   await validatePlatformDraftStore(database, draft.platform, storeId);
   await assertPublicationEligible(database, draft, storeId);
+  const requiredSkcCount = countDraftSkcs(draft.content as DraftContent);
+  await assertStorePublishQuota(
+    storeId,
+    requiredSkcCount,
+    storeService,
+    quotaOptions?.publishQuotas,
+    quotaOptions?.remainingQuotaByStore,
+  );
   // 正式提交复用预检缓存的平台规则，首次上架的目标仓库单独复核。
   const orderColumn = "ctid";
   const cachedRules = await database.queryOne<{ rulesJson: string; parserVersion: string }>(`
@@ -540,7 +609,7 @@ function validateFirstListingMedia(draft: Awaited<ReturnType<typeof getPlatformP
     return;
   }
   const { initial, final } = firstListingMedia(draft.content.media, draft.content.firstListingPadResourceIds ?? []);
-  if (!final.length || (rules.media?.maximumCount !== undefined && initial.length > rules.media.maximumCount)
+  if (!final.length || (rules.media?.maximumCount !== undefined && exceedsColorLimit(initial, rules.media.maximumCount))
     || final.some((photo) => photo.width < (rules.media?.minimumWidth ?? 1)
       || photo.height < (rules.media?.minimumHeight ?? 1))) {
     throw new PublishingRequestError("first_listing_media_invalid", "首次提交和移除垫图后的图库都须符合平台图片规则。", 409);
@@ -706,7 +775,7 @@ function evaluateStoreIssues(
     asset.height < (rules.media?.minimumHeight ?? 1))) {
     issues.push("media:dimensions");
   }
-  if (rules.media?.maximumCount !== undefined && (context.library ? exceedsColorLimit(media, rules.media.maximumCount) : media.length > rules.media.maximumCount)) {
+  if (rules.media?.maximumCount !== undefined && exceedsColorLimit(media, rules.media.maximumCount)) {
     issues.push("media:maximum-count");
   }
   return [...new Set(issues)];
@@ -797,7 +866,7 @@ export function prepareLibraryMedia(snapshot: DraftContent, pad: { assetRef: str
     assetRef: pad.assetRef, width: pad.width, height: pad.height, colorValueId, sourceRole: "detail",
     sourceResourceId: `library:${index}:${slot}`,
   })));
-  const counts = new Map<string, number>();
+  const keptCounts = new Map<string, number>();
   const seenByColor = new Map<string, Set<string>>();
   const media = originals.flatMap((item) => {
     const color = String(item.colorValueId);
@@ -812,12 +881,12 @@ export function prepareLibraryMedia(snapshot: DraftContent, pad: { assetRef: str
       if (seen.has(key)) return [];
       seen.add(key);
     }
-    const count = (counts.get(color) ?? 0) + 1;
-    counts.set(color, count);
-    if (limit && count > limit - 3) return [];
+    const nextCount = (keptCounts.get(color) ?? 0) + 1;
+    if (limit && nextCount > limit - 3) return [];
+    keptCounts.set(color, nextCount);
     return [item];
   });
-  if (!colors.size || (limit !== undefined && (limit < 4 || [...counts.values()].some(n => n > limit)))) {
+  if (!colors.size || (limit !== undefined && limit < 4) || [...colors].some((color) => (keptCounts.get(color) ?? 0) < 1)) {
     throw new PublishingRequestError("first_listing_media_invalid", "颜色或图片数量无法满足首次上架要求。", 409);
   }
   return { media: [...pads, ...media], ids: pads.map(m => m.sourceResourceId) };

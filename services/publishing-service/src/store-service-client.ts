@@ -39,6 +39,18 @@ export interface StoreConnectionStateView {
   recovery: StoreConnectionRecoveryView | null;
 }
 
+export type StorePublishQuotaView =
+  | {
+      storeId: string;
+      status: "ok";
+      isControlled: boolean;
+      totalQuota: number | null;
+      availableQuota: number | null;
+      usedCount: number | null;
+    }
+  | { storeId: string; status: "unsupported" }
+  | { storeId: string; status: "error"; detail?: string };
+
 /** 发布服务用到的店铺服务能力子集；测试替身只需要实现这些方法。 */
 export interface StoreConnectionRecoveryBoundary {
   startConnectionRecovery(storeId: string): Promise<StoreConnectionRecoveryView>;
@@ -47,6 +59,7 @@ export interface StoreConnectionRecoveryBoundary {
 
 export interface StoreServiceClient extends Partial<FirstListingBrowser> {
   verifyFirstListingWarehouse?(storeId: string): Promise<boolean>;
+  readPublishQuotas?(storeIds: string[]): Promise<StorePublishQuotaView[]>;
   createStore(body: unknown, idempotencyKey: string, storeId: string): Promise<{ storeId: string; idempotent: boolean }>;
   deleteStore(storeId: string): Promise<void>;
   setConnectionStatus(storeId: string, status: string): Promise<void>;
@@ -188,6 +201,21 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
         );
       }
       return await response.json() as StoreConnectionStateView;
+    },
+    async readPublishQuotas(storeIds) {
+      if (!storeIds.length) return [];
+      const query = new URLSearchParams(storeIds.map((id): [string, string] => ["storeId", id])).toString();
+      try {
+        const response = await request(
+          `/v1/stores/publish-quotas?${query}`,
+          { signal: AbortSignal.timeout(stateReadTimeoutMs) },
+        );
+        if (!response.ok) return [];
+        const body = await response.json() as { items?: unknown };
+        return Array.isArray(body.items) ? body.items as StorePublishQuotaView[] : [];
+      } catch {
+        return [];
+      }
     },
   };
 }

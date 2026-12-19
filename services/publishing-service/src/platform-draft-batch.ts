@@ -6,11 +6,13 @@ import { getPlatformProduct } from "./platform-products.js";
 import {
   confirmPlatformDraftStore,
   findConfirmedPlatformDraftStore,
+  prefetchStorePublishQuotas,
   preflightPlatformDraft,
   type StoreRules,
 } from "./platform-draft-publication.js";
+import { countDraftSkcs, type DraftContent } from "./publishing-draft-readiness.js";
 import type { SelectionServiceConnection } from "./selection-service-client.js";
-import type { StoreServiceClient } from "./store-service-client.js";
+import type { StorePublishQuotaView, StoreServiceClient } from "./store-service-client.js";
 import { hashJson } from "./json-hash.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
 import { PublishingRequestError } from "./target-store.js";
@@ -72,10 +74,13 @@ export async function batchPreflightPlatformDrafts(
   const request = await validateBatchRequest(database, body);
   const storeRules = new Map<string, Promise<StoreRules>>();
   const firstListingWarehouses = new Map<string, Promise<void>>();
+  const publishQuotas = await prefetchStorePublishQuotas(request.storeIds, storeService);
+  const remainingQuotaByStore = await initRemainingQuotaMap(request.storeIds, publishQuotas);
   const items: BatchCombinationResult[] = [];
   for (const draft of request.drafts) {
+    const current = await getPlatformProduct(database, draft.draftId);
     // 预检同样绑定请求里的修订：草稿已经被改过就在矩阵里直接说明，而不是留到确认才报错。
-    if ((await getPlatformProduct(database, draft.draftId)).revisionId !== draft.revisionId) {
+    if (current.revisionId !== draft.revisionId) {
       for (const storeId of request.storeIds) {
         items.push({
           draftId: draft.draftId, revisionId: draft.revisionId, storeId,
@@ -85,11 +90,23 @@ export async function batchPreflightPlatformDrafts(
       }
       continue;
     }
+    const draftSkcCount = countDraftSkcs(current.content as DraftContent);
     const preflight = await preflightPlatformDraft(
       database, dataDir, adapters, draft.draftId,
-      { storeIds: request.storeIds }, now, collectionService, { storeRules, selectionService, storeService, firstListingWarehouses },
+      { storeIds: request.storeIds }, now, collectionService,
+      {
+        storeRules,
+        selectionService,
+        storeService,
+        firstListingWarehouses,
+        publishQuotas,
+        remainingQuotaByStore,
+      },
     );
     for (const item of preflight.items) {
+      if (item.ok && remainingQuotaByStore.has(item.storeId)) {
+        remainingQuotaByStore.set(item.storeId, Math.max(0, remainingQuotaByStore.get(item.storeId)! - draftSkcCount));
+      }
       items.push({
         draftId: draft.draftId,
         revisionId: draft.revisionId,
@@ -159,11 +176,14 @@ export async function batchPublishPlatformDrafts(
   }
 
   const storeRules = new Map<string, Promise<StoreRules>>();
+  const publishQuotas = await prefetchStorePublishQuotas(request.storeIds, storeService);
+  const remainingQuotaByStore = await initRemainingQuotaMap(request.storeIds, publishQuotas);
   for (const draft of request.drafts) {
     for (const storeId of request.storeIds) {
       if (partial.items.some((item) => item.draftId === draft.draftId && item.storeId === storeId)) continue;
       partial.items.push(await publishCombination({
         database, dataDir, adapters, collectionService, selectionService, storeService, draft, storeId, storeRules,
+        publishQuotas, remainingQuotaByStore,
         idempotencyKey, now,
       }));
       await persistBatchProgress(database, idempotencyKey, partial, false, now);
@@ -193,6 +213,8 @@ async function publishCombination(input: {
   draft: BatchDraftRef;
   storeId: string;
   storeRules: Map<string, Promise<StoreRules>>;
+  publishQuotas: Map<string, Promise<StorePublishQuotaView | undefined>>;
+  remainingQuotaByStore: Map<string, number>;
   idempotencyKey: string;
   now: Date;
 }): Promise<BatchCombinationResult> {
@@ -201,14 +223,23 @@ async function publishCombination(input: {
   const combinationKey = `${input.idempotencyKey}:${draft.draftId}:${storeId}`;
   const recoveredAttemptId = await findConfirmedPlatformDraftStore(database, draft.draftId, storeId, combinationKey);
   if (recoveredAttemptId) return { ...base, ok: true, issues: [], attemptId: recoveredAttemptId };
+  const current = await getPlatformProduct(database, draft.draftId);
   // 预检后草稿被改过时只拦这一个草稿的组合，其他草稿照原请求继续。
-  if ((await getPlatformProduct(database, draft.draftId)).revisionId !== draft.revisionId) {
+  if (current.revisionId !== draft.revisionId) {
     return { ...base, ok: false, code: "draft_revision_changed", issues: [],
       detail: "The publishing draft changed after preflight. Run preflight again." };
   }
+  const draftSkcCount = countDraftSkcs(current.content as DraftContent);
   const preflight = await preflightPlatformDraft(
     database, dataDir, adapters, draft.draftId, { storeIds: [storeId] }, now, collectionService,
-    { storeRules: input.storeRules, preferCached: true, selectionService: input.selectionService, storeService: input.storeService },
+    {
+      storeRules: input.storeRules,
+      preferCached: true,
+      selectionService: input.selectionService,
+      storeService: input.storeService,
+      publishQuotas: input.publishQuotas,
+      remainingQuotaByStore: input.remainingQuotaByStore,
+    },
   );
   const item = preflight.items[0];
   if (!item || !item.ok) {
@@ -221,6 +252,7 @@ async function publishCombination(input: {
     const result = await confirmPlatformDraftStore(
       database, dataDir, collectionService, draft.draftId, draft.revisionId,
       storeId, combinationKey, now, input.selectionService, input.storeService,
+      { publishQuotas: input.publishQuotas, remainingQuotaByStore: input.remainingQuotaByStore },
     );
     if (!result.ok || !result.attemptId) {
       return {
@@ -228,6 +260,9 @@ async function publishCombination(input: {
         code: result.code ?? "publication_orchestration_failed",
         ...(result.detail ? { detail: result.detail } : {}),
       };
+    }
+    if (input.remainingQuotaByStore.has(storeId)) {
+      input.remainingQuotaByStore.set(storeId, Math.max(0, input.remainingQuotaByStore.get(storeId)! - draftSkcCount));
     }
     return { ...base, ok: true, issues: [], attemptId: result.attemptId };
   } catch (error) {
@@ -372,4 +407,18 @@ function limitExceeded() {
       `${batchPublicationLimits.maxStores} stores and ${batchPublicationLimits.maxCombinations} combinations.`,
     400,
   );
+}
+
+async function initRemainingQuotaMap(
+  storeIds: string[],
+  publishQuotas: Map<string, Promise<StorePublishQuotaView | undefined>>,
+): Promise<Map<string, number>> {
+  const remaining = new Map<string, number>();
+  for (const storeId of [...new Set(storeIds)]) {
+    const quota = await publishQuotas.get(storeId);
+    if (quota?.status === "ok" && quota.isControlled && quota.availableQuota !== null) {
+      remaining.set(storeId, quota.availableQuota);
+    }
+  }
+  return remaining;
 }

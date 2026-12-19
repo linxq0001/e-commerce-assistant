@@ -24,9 +24,12 @@ export interface DraftContent {
     width?: number;
     height?: number;
   }>;
+  mediaClassification?: { colorAxisCode?: unknown };
   variantAxes?: Array<{
     axisCode?: unknown;
+    sourceName?: unknown;
     platformAttributeId?: unknown;
+    platformAttributeLabel?: unknown;
     values?: Array<{
       valueId?: unknown;
       platformValueId?: unknown;
@@ -185,8 +188,9 @@ export async function evaluateDraftIssues(
   if (!media.length || media.some((asset) =>
     (asset.width ?? 0) < (rules.media?.minimumWidth ?? 1) ||
     (asset.height ?? 0) < (rules.media?.minimumHeight ?? 1))) issues.push("media:dimensions");
-  if (rules.media?.maximumCount !== undefined && (media.some(m => String(m.sourceResourceId).startsWith("library:"))
-    ? exceedsColorLimit(media, rules.media.maximumCount) : media.length > rules.media.maximumCount)) issues.push("media:maximum-count");
+  if (rules.media?.maximumCount !== undefined && exceedsColorLimit(media, rules.media.maximumCount)) {
+    issues.push("media:maximum-count");
+  }
   if (!await storeSkusAreUnique(database, draftId, content)) issues.push("skus:not-unique");
   return [...new Set(issues)];
 }
@@ -333,6 +337,41 @@ function skuIdentity(content: unknown): Array<{ sourceSkuId: string; storeSku: s
 export function isGalleryMediaRole(role: unknown): boolean {
   const normalized = String(role ?? "").trim().toLowerCase();
   return normalized !== "swatch" && normalized !== "square";
+}
+
+/** 计算发布草稿当前启用的 SKC（颜色分组）数量，用于校验店铺可发布 SKC 额度。 */
+export function countDraftSkcs(
+  content: DraftContent,
+  fallbackAxes?: Array<{ code?: string; name?: string }>,
+): number {
+  const activeSkus = (content.skus ?? []).filter((sku) => sku.enabled !== false);
+  if (!activeSkus.length) return 1;
+
+  const isColorName = (text: string) => /颜色|color|colour/i.test(text);
+  const classifiedColorAxis = typeof content.mediaClassification?.colorAxisCode === "string"
+    ? content.mediaClassification.colorAxisCode
+    : "";
+  const colorAxis = classifiedColorAxis
+    || String(
+      content.variantAxes?.find((axis) =>
+        String(axis.platformAttributeId ?? "") === "27"
+        || axis.axisCode === "color"
+        || isColorName(String(axis.platformAttributeLabel ?? axis.sourceName ?? axis.axisCode ?? "")))?.axisCode
+      ?? fallbackAxes?.find((axis) => axis.code === "color" || isColorName(axis.name ?? axis.code ?? ""))?.code
+      ?? content.variantAxes?.[0]?.axisCode
+      ?? fallbackAxes?.[0]?.code
+      ?? "",
+    );
+
+  const colors = new Set<string>();
+  for (const sku of activeSkus) {
+    const selections = sku.selections ?? [];
+    const match = colorAxis
+      ? selections.find((sel) => String(sel.axisCode ?? "") === colorAxis)?.valueId
+      : selections[0]?.valueId;
+    if (typeof match === "string" && match) colors.add(match);
+  }
+  return Math.max(1, colors.size);
 }
 
 export function exceedsColorLimit(media: NonNullable<DraftContent["media"]>, limit: number) {

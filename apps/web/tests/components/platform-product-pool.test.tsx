@@ -11,7 +11,7 @@ import {
   PublicationResultBanner,
   PlatformProductPool,
 } from "../../src/components/platform-product-pool.js";
-import { formatStorePublishQuota } from "../../src/components/store-publish-quotas.js";
+import { countDraftSkcs, formatStorePublishQuota, isStoreQuotaInsufficient } from "../../src/components/store-publish-quotas.js";
 import {
   PlatformProductSpecSelector,
   buildAxisValueSelection,
@@ -499,5 +499,36 @@ describe("platform product pool", () => {
     expect(formatStorePublishQuota({
       storeId: "s1", status: "ok", isControlled: true, totalQuota: 232, availableQuota: 0, usedCount: 232,
     }, false)).toEqual({ text: "可发布额度 0 / 232", tone: "danger" });
+    expect(formatStorePublishQuota({
+      storeId: "s1", status: "ok", isControlled: true, totalQuota: 29, availableQuota: 1, usedCount: 28,
+    }, false, 2)).toEqual({ text: "可发布额度 1 / 29", tone: "danger" });
+    expect(formatStorePublishQuota({
+      storeId: "s1", status: "ok", isControlled: true, totalQuota: 29, availableQuota: 1, usedCount: 28,
+    }, false, 1)).toEqual({ text: "可发布额度 1 / 29", tone: "normal" });
+  });
+
+  test("counts enabled SKCs and flags stores whose remaining quota is lower than required SKCs", () => {
+    expect(countDraftSkcs({
+      variantAxes: [
+        { axisCode: "color", sourceName: "颜色" },
+        { axisCode: "size", sourceName: "尺码" },
+      ],
+      skus: [
+        { enabled: true, selections: [{ axisCode: "color", valueId: "black" }, { axisCode: "size", valueId: "36" }] },
+        { enabled: true, selections: [{ axisCode: "color", valueId: "black" }, { axisCode: "size", valueId: "37" }] },
+        { enabled: true, selections: [{ axisCode: "color", valueId: "brown" }, { axisCode: "size", valueId: "36" }] },
+        { enabled: false, selections: [{ axisCode: "color", valueId: "beige" }, { axisCode: "size", valueId: "36" }] },
+      ],
+    })).toBe(2);
+
+    expect(isStoreQuotaInsufficient({
+      storeId: "s1", status: "ok", isControlled: true, totalQuota: 29, availableQuota: 1, usedCount: 28,
+    }, 2)).toBe(true);
+    expect(isStoreQuotaInsufficient({
+      storeId: "s1", status: "ok", isControlled: true, totalQuota: 29, availableQuota: 2, usedCount: 27,
+    }, 2)).toBe(false);
+    expect(isStoreQuotaInsufficient({
+      storeId: "s1", status: "ok", isControlled: false, totalQuota: null, availableQuota: null, usedCount: null,
+    }, 5)).toBe(false);
   });
 });
