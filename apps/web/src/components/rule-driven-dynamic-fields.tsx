@@ -346,6 +346,8 @@ function fieldSourceLabel(source: string | undefined): string {
     platform_rule: "平台规则",
     generated: "系统生成",
     ai_suggestion: "AI 建议",
+    auto_confirmed: "系统已自动确认",
+    manual_confirmed: "人工已确认",
   } as Record<string, string>)[source ?? ""] ?? "";
 }
 

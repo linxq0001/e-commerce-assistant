@@ -15,10 +15,16 @@ import {
 } from "./platform-products.js";
 import {
   DraftCopyAiError,
+  draftCopyTitleLength,
+  inspectDraftCopyNaturalness,
+  maxDraftCopyTitleLength,
+  maxSearchKeywordsCount,
+  type DraftCopyResult,
   type DraftCopyAiBoundary,
   type DraftCopyEvidence,
 } from "./draft-copy-ai.js";
 import { draftCopyVisualBriefVersion, type DraftCopyVisionBoundary, type VisualStyleTagsResult } from "./draft-copy-vision.js";
+import { sheinAiReviewMode } from "./publishing-draft-readiness.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
 import {
   claimPersistedJob,
@@ -30,6 +36,13 @@ export const DRAFT_COPY_JOB_KIND = "platform_draft_copy";
 export const defaultDraftCopyMaxAttempts = 3;
 /** 超过这个时长还停在 running 的作业说明 worker 已经不在了，重新排队继续。 */
 const runningLeaseMs = 10 * 60_000;
+const rejectedCopyReasons: Record<string, string> = {
+  invalid_content: "AI 未返回完整的英文标题和描述",
+  empty_title: "AI 生成的英文标题为空",
+  empty_description: "AI 生成的英文描述为空",
+  title_too_long: "AI 生成的英文标题超过 150 字符",
+  invalid_keywords: "AI 未生成有效的英文搜索关键词",
+};
 
 export interface DraftCopyJobPayload {
   attempts: number;
@@ -109,7 +122,9 @@ export async function processDraftCopyJobs(
       const code = error instanceof DraftCopyAiError ? error.code : "draft_copy_ai_failed";
       const attempts = job.attempts + 1;
       if (attempts >= maxAttempts) {
-        await failDraftCopyJob(database, job.jobId, job.platformProductId, code, now);
+        const reviewReason = code === "unnatural_translation_copy" && error instanceof DraftCopyAiError
+          ? error.message : rejectedCopyReasons[code];
+        await failDraftCopyJob(database, job.jobId, job.platformProductId, code, now, reviewReason);
         return;
       }
       await retryPersistedJob(database, { jobId: job.jobId, payload: job }, now, maxAttempts);
@@ -186,9 +201,10 @@ async function runDraftCopyJob(
     } : {}),
   };
   const copy = await ai.generateCopy(enrichedEvidence);
+  const qualityIssues = inspectDraftCopyForAutoConfirmation(copy, enrichedEvidence);
   const applied = await applyGeneratedPlatformCopy(
     database, job.platformProductId, copy, job.baseRevisionId, now,
-    { force, ...(visualStyleTags ? { visualStyleTags } : {}) },
+    { force, qualityIssues, ...(visualStyleTags ? { visualStyleTags } : {}) },
   );
   await recordPublishingOperation(database, applied.applied
     ? "platform_draft_copy_generated"
@@ -198,8 +214,40 @@ async function runDraftCopyJob(
     promptVersion: copy.promptVersion,
     baseRevisionId: job.baseRevisionId,
     ...(visualStyleTags?.tags.length ? { visualTagCount: visualStyleTags.tags.length } : {}),
+    ...(applied.applied ? { confirmation: qualityIssues.length || sheinAiReviewMode() === "manual" ? "pending_confirmation" : "auto_confirmed", qualityIssues } : {}),
     ...(applied.reason ? { reason: applied.reason } : {}),
   }, now);
+}
+
+export function inspectDraftCopyForAutoConfirmation(
+  copy: Pick<DraftCopyResult, "title" | "description" | "searchKeywords">,
+  evidence?: DraftCopyEvidence,
+): string[] {
+  const issues: string[] = [];
+  const title = copy.title.trim();
+  const description = copy.description.trim();
+  if (!/[a-z]/i.test(title)) issues.push("商品标题必须包含英文文字");
+  if (draftCopyTitleLength(title) > maxDraftCopyTitleLength) {
+    issues.push(`商品标题超过 ${maxDraftCopyTitleLength} 字符`);
+  }
+  if (!/[a-z]/i.test(description)) issues.push("商品描述必须包含英文文字");
+  const keywords = copy.searchKeywords;
+  if (!keywords.length || keywords.length > maxSearchKeywordsCount
+    || keywords.some((keyword) => !/^[a-z0-9][a-z0-9 &'’-]*$/i.test(keyword.trim()) || !/[a-z]/i.test(keyword))) {
+    issues.push("搜索关键词必须是独立的英文短语");
+  }
+  if ([title, description, ...keywords].some((value) => /\p{Script=Han}/u.test(value))) {
+    issues.push("英文文案含有中文字符");
+  }
+  const terms = process.env.SHEIN_COPY_RESTRICTED_TERMS?.split(",").map((term) => term.trim()).filter(Boolean) ?? [];
+  const normalized = [title, description, ...keywords].join("\n").normalize("NFKC").toLowerCase();
+  for (const term of terms) {
+    const escaped = term.normalize("NFKC").toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "u").test(normalized)) {
+      issues.push(`文案包含受限词：${term}`);
+    }
+  }
+  return [...issues, ...inspectDraftCopyNaturalness(copy, evidence)];
 }
 
 const excludedCopyParamNames = /^(?:货源类别|库存类型|是否外贸|是否跨境.*|最快出货时间|最晚发货时间|发货时间|发货地|产地|货号|毛重|净重|包装体积|体积|上市年份.*|适用人群类型|是否带USB|包装|条码|起批量)$/i;
@@ -269,8 +317,12 @@ async function failDraftCopyJob(
   platformProductId: string,
   reason: string,
   now: Date,
+  reviewReason?: string,
 ): Promise<void> {
-  await setPlatformCopyGeneration(database, platformProductId, { status: "failed", reason }, now);
+  await setPlatformCopyGeneration(database, platformProductId, {
+    status: reviewReason ? "pending_confirmation" : "failed",
+    reason: reviewReason ?? reason,
+  }, now);
   await recordPublishingOperation(database, "platform_draft_copy_failed", "platform_draft", platformProductId, {
     reason,
   }, now, "failed");

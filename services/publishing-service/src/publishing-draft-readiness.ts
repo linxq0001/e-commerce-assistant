@@ -4,7 +4,7 @@ import { PublishingRequestError } from "./target-store.js";
 export interface DraftContent {
   title?: { value?: unknown; source?: unknown };
   description?: { value?: unknown; source?: unknown };
-  dynamicFields?: Record<string, { value?: unknown; source?: unknown; evidenceRef?: unknown }>;
+  dynamicFields?: Record<string, { value?: unknown; source?: unknown; evidenceRef?: unknown; confidence?: unknown }>;
   skus?: Array<{
     sourceSkuId?: unknown;
     storeSku?: unknown;
@@ -38,7 +38,7 @@ export interface DraftContent {
   [key: string]: unknown;
 }
 
-interface RuleContent {
+export interface RuleContent {
   fields?: Array<{
     id: string;
     label?: string;
@@ -55,6 +55,79 @@ interface RuleContent {
     };
   }>;
   media?: { minimumWidth?: number; minimumHeight?: number; maximumCount?: number };
+}
+
+export function sheinAiReviewMode(storeId?: string): "auto" | "manual" {
+  const configuredStores = (value: string | undefined) => value?.split(",").map((id) => id.trim());
+  if (storeId && configuredStores(process.env.SHEIN_MANUAL_REVIEW_STORE_IDS)?.includes(storeId)) return "manual";
+  if (storeId && configuredStores(process.env.SHEIN_AUTO_REVIEW_STORE_IDS)?.includes(storeId)) return "auto";
+  return process.env.SHEIN_AI_REVIEW_MODE === "manual" ? "manual" : "auto";
+}
+
+export function evaluateSheinAiReviewIssues(
+  content: Pick<import("./platform-products.js").PlatformProductContent,
+    "categoryResolution" | "categoryId" | "title" | "description">,
+  generation: import("./platform-products.js").PlatformCopyGeneration | undefined,
+  mode: "auto" | "manual",
+): string[] {
+  const issues: string[] = [];
+  const category = content.categoryResolution;
+  if (category && (category.confidence === "low" || category.confidence === "none")) {
+    issues.push("category:ai-review");
+  }
+  const status = generation?.status;
+  const hasAiCopy = content.title.source === "ai_suggestion" || content.description.source === "ai_suggestion";
+  const systemAccepted = mode === "auto" && (status === "auto_confirmed" || generation?.qualityPassed === true);
+  if ((hasAiCopy || (status === "pending_confirmation" && generation?.reason))
+    && status !== "confirmed" && status !== "manual_confirmed" && !systemAccepted) {
+    issues.push("copy:ai-pending");
+  }
+  return issues;
+}
+
+export function evaluateSheinAiAttributes(
+  fields: DraftContent["dynamicFields"],
+  rules: RuleContent,
+  mode: "auto" | "manual",
+): { fields: NonNullable<DraftContent["dynamicFields"]>; issues: string[] } {
+  const resolved = { ...fields };
+  const issues: string[] = [];
+  for (const rule of rules.fields ?? []) {
+    const field = resolved[rule.id];
+    if (!field || (field.source !== "ai_suggestion" && field.source !== "auto_confirmed")) continue;
+    const required = rule.required && (rule.conditions ?? []).every(({ fieldId, equals }) =>
+      resolved[fieldId]?.value === equals);
+    if (mode === "manual") {
+      issues.push(`field:${rule.id}:ai-review`);
+      continue;
+    }
+    const optionIds = fieldOptionIds(field.value);
+    const eligible = (field.confidence === "high" || field.confidence === "medium")
+      && optionIds.length > 0 && optionIds.every((id) => rule.options?.includes(id))
+      && !isComplianceField(rule.id, rule.label, rule.labelEn);
+    if (eligible) {
+      resolved[rule.id] = { ...field, source: "auto_confirmed" };
+    } else {
+      delete resolved[rule.id];
+      if (required) issues.push(`field:${rule.id}:ai-review`);
+    }
+  }
+  return { fields: resolved, issues };
+}
+
+export function evaluateRequiredAiDraftFields(
+  fields: DraftContent["dynamicFields"],
+  rules: RuleContent,
+): string[] {
+  return (rules.fields ?? []).flatMap((field) => {
+    if (!field.required || !(field.conditions ?? []).every(({ fieldId, equals }) =>
+      fields?.[fieldId]?.value === equals)) return [];
+    const value = fields?.[field.id]?.value;
+    if (!hasFieldValue(value)) return [`field:${field.id}:required`];
+    const ids = fieldOptionIds(value);
+    return field.options?.length && (!ids.length || ids.some((id) => !field.options!.includes(id)))
+      ? [`field:${field.id}:option`] : [];
+  });
 }
 
 export async function prepareDraftContent(
@@ -277,14 +350,14 @@ export function evaluateComplianceIssues(
   return Object.entries(fields ?? {}).flatMap(([fieldId, field]) => {
     const rule = (rules.fields ?? []).find((candidate) => candidate.id === fieldId);
     return isComplianceField(fieldId, rule?.label, rule?.labelEn) && hasFieldValue(field.value) &&
-      field.source !== "manual" && field.source !== "platform_rule" &&
+      field.source !== "manual" && field.source !== "manual_confirmed" && field.source !== "platform_rule" &&
       !(field.source === "collected_product" && typeof field.evidenceRef === "string" && field.evidenceRef)
       ? [`field:${fieldId}:compliance-source`]
       : [];
   });
 }
 
-function isComplianceField(fieldId: string, label?: string, labelEn?: string): boolean {
+export function isComplianceField(fieldId: string, label?: string, labelEn?: string): boolean {
   return /material|certif|brand|origin|responsible|ean|upc|barcode|材质|危险品|产地|认证|品牌/i
     .test(`${fieldId} ${label ?? ""} ${labelEn ?? ""}`);
 }

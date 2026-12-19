@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 
 export type DraftCopyGeneration = {
-  status: "queued" | "running" | "pending_confirmation" | "confirmed" | "failed" | "stale";
+  status: "queued" | "running" | "pending_confirmation" | "confirmed" | "auto_confirmed" | "manual_confirmed" | "failed" | "stale";
   provider?: string;
   model?: string;
   reason?: string;
@@ -19,15 +19,19 @@ export function PlatformDraftCopyActions({
   hasAiCopy,
   allowGenerateWhenEmpty = false,
   compact = false,
+  adoptAll = false,
+  disabled = false,
 }: {
   draftId: string;
   generation: DraftCopyGeneration | undefined;
   hasAiCopy: boolean;
   allowGenerateWhenEmpty?: boolean;
   compact?: boolean;
+  adoptAll?: boolean;
+  disabled?: boolean;
 }) {
   const [overrideGeneration, setOverrideGeneration] = useState<DraftCopyGeneration | undefined>(undefined);
-  const [pending, setPending] = useState<"confirm" | "regenerate" | undefined>();
+  const [pending, setPending] = useState<"confirm" | "regenerate" | "adopt-all" | undefined>();
   const [error, setError] = useState("");
   const activeGeneration = overrideGeneration ?? generation;
 
@@ -64,9 +68,9 @@ export function PlatformDraftCopyActions({
     };
   }, [activeGeneration?.status, draftId]);
 
-  if (!activeGeneration && !allowGenerateWhenEmpty) return null;
+  if (!activeGeneration && !allowGenerateWhenEmpty && !adoptAll) return null;
 
-  async function run(action: "confirm" | "regenerate") {
+  async function run(action: "confirm" | "regenerate" | "adopt-all") {
     setPending(action);
     setError("");
     try {
@@ -91,6 +95,20 @@ export function PlatformDraftCopyActions({
     }
   }
 
+  if (adoptAll) {
+    return (
+      <div className="mt-3">
+        <button type="button" disabled={disabled || Boolean(pending)}
+          title={disabled ? "请先保存当前修改" : undefined}
+          onClick={() => void run("adopt-all")}
+          className="rounded-md border border-[var(--accent-brand)] px-2.5 py-1.5 text-xs font-medium text-[var(--accent-brand)] disabled:opacity-50">
+          {pending ? "正在采纳…" : "一键采纳全部 AI 建议并放行"}
+        </button>
+        {error ? <p role="alert" className="mt-1 text-xs text-[var(--status-danger-text)]">{error}</p> : null}
+      </div>
+    );
+  }
+
   if (compact) {
     return (
       <div className="inline-flex flex-wrap items-center gap-1.5">
@@ -100,6 +118,9 @@ export function PlatformDraftCopyActions({
               ? `文案生成失败（${formatFailureReason(activeGeneration.reason)}）`
               : statusLabel(activeGeneration.status)}
           </span>
+        ) : null}
+        {activeGeneration?.status === "pending_confirmation" && activeGeneration.reason ? (
+          <span className="text-xs text-[var(--status-warning-text)]">{activeGeneration.reason}</span>
         ) : null}
         {hasAiCopy && activeGeneration?.status === "pending_confirmation" ? (
           <button
@@ -129,7 +150,7 @@ export function PlatformDraftCopyActions({
       ) : null}
       {activeGeneration?.status === "pending_confirmation" ? (
         <p className="text-xs text-[var(--text-muted)]">
-          AI 生成，待确认：确认或自己改写后才能发布。
+          {activeGeneration.reason ?? "AI 生成，待确认：确认或自己改写后才能发布。"}
         </p>
       ) : null}
       {activeGeneration?.status === "failed" ? (
@@ -177,7 +198,9 @@ function statusLabel(status: DraftCopyGeneration["status"]) {
     queued: "文案生成中",
     running: "文案生成中",
     pending_confirmation: "AI 文案待确认",
-    confirmed: "AI 文案已确认",
+    confirmed: "人工已确认",
+    manual_confirmed: "人工已确认",
+    auto_confirmed: "系统已自动确认",
     failed: "文案生成失败",
     stale: "文案候选已过期",
   };
@@ -191,7 +214,7 @@ function chipClass(status: DraftCopyGeneration["status"]) {
   if (status === "failed") {
     return "border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]";
   }
-  if (status === "confirmed") {
+  if (status === "confirmed" || status === "manual_confirmed" || status === "auto_confirmed") {
     return "border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success-text)]";
   }
   return "border-[var(--border-default)] bg-[var(--bg-subtle)] text-[var(--text-muted)]";

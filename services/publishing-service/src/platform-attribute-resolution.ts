@@ -1,17 +1,28 @@
 import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import { readCollectedProduct, type CollectionServiceConnection } from "./collection-service-import.js";
 import { preparePlatformDraftFieldSchema } from "./platform-draft-publication.js";
-import type { AiFieldChoiceInput, PlatformDraftAiBoundary } from "./platform-draft-ai.js";
+import type { AiFieldChoice, AiFieldChoiceInput, PlatformDraftAiBoundary } from "./platform-draft-ai.js";
 import {
   getPlatformProduct,
   savePlatformProductRevision,
   type PlatformProductContent,
 } from "./platform-products.js";
+import { isComplianceField, sheinAiReviewMode } from "./publishing-draft-readiness.js";
 import type { PublishingAdapters } from "./publishing-browser.js";
 
 const MAX_FIELDS_PER_REQUEST = 12;
 const MAX_TOTAL_FIELDS = 24;
 const AUTO_FILL_CONFIDENCE = 0.6;
+
+export function eligibleAiAttributeConfidence(
+  choice: AiFieldChoice,
+  options: AiFieldChoiceInput["fields"][number]["options"],
+): "high" | "medium" | undefined {
+  const confidence = choice.confidence ?? 0;
+  if (!Number.isFinite(confidence) || confidence < AUTO_FILL_CONFIDENCE || confidence > 1
+    || !options.some((option) => option.optionId === choice.optionId)) return undefined;
+  return confidence >= 0.85 ? "high" : "medium";
+}
 
 // AI 只在平台枚举范围内选择属性值，用于补齐来源证据缺失的必填、重要和部分普通字段。
 // 没有枚举的自由文本字段保持留给人工，避免生成无法追溯的事实。
@@ -118,18 +129,28 @@ export async function fillMissingRequiredFieldsWithAi(
   const choices = batchResults.flat();
 
   const latest = await getPlatformProduct(database, platformProductId);
-  const latestFields = (latest.content as PlatformProductContent).dynamicFields ?? {};
+  if (latest.content.categoryId !== content.categoryId) {
+    return { filledFieldIds: [], candidateCount: candidateFields.length };
+  }
+  const latestFields = latest.content.dynamicFields;
   const dynamicFields: PlatformProductContent["dynamicFields"] = { ...existingFields, ...latestFields };
   const filledFieldIds: string[] = [];
   for (const choice of choices) {
     const field = candidateFields.find((candidate) => candidate.id === choice.fieldId);
-    if (!field || (choice.confidence ?? 0) < AUTO_FILL_CONFIDENCE) continue;
-    if (!field.options.some((option) => option.optionId === choice.optionId)) continue;
-    if (isPresent(dynamicFields[choice.fieldId])) continue;
+    if (!field) continue;
+    const rule = schema.fields.find(({ id }) => id === choice.fieldId);
+    const acceptedConfidence = eligibleAiAttributeConfidence(choice, field.options);
+    const requiredCandidate = rule?.required && field.options.some(({ optionId }) => optionId === choice.optionId)
+      && Number.isFinite(choice.confidence) && (choice.confidence ?? 0) >= 0
+      && (choice.confidence ?? 0) < AUTO_FILL_CONFIDENCE;
+    const confidence = acceptedConfidence ?? (requiredCandidate ? "low" : undefined);
+    if (!confidence || isPresent(dynamicFields[choice.fieldId])) continue;
+    const requiresEvidence = isComplianceField(choice.fieldId, rule?.label, rule?.labelEn);
     dynamicFields[choice.fieldId] = {
       value: fieldValueFor(field.control, choice.optionId),
-      source: "ai_suggestion",
-      confidence: (choice.confidence ?? 0) >= 0.85 ? "high" : "medium",
+      source: !acceptedConfidence || requiresEvidence || sheinAiReviewMode() === "manual"
+        ? "ai_suggestion" : "auto_confirmed",
+      confidence,
       ...(choice.reason ? { reason: choice.reason } : {}),
     };
     filledFieldIds.push(choice.fieldId);

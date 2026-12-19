@@ -44,6 +44,7 @@ export type AiGeneratedMediaCandidate = {
 type PlatformProduct = {
   platformProductId: string;
   revisionId?: string;
+  validationIssues?: string[];
   sourceProductId: string;
   platform: string;
   copyGeneration?: DraftCopyGeneration;
@@ -726,6 +727,10 @@ export function PlatformProductSpecSelector({
   const titleCharCount = [...titleValue.trim()].length;
   const titleOverLimit = titleCharCount > maxTitleLength;
   const copyGeneration = platformProduct.copyGeneration ?? platformProduct.content.copyGeneration;
+  const hasAiReview = copyGeneration?.status === "pending_confirmation"
+    || platformProduct.validationIssues?.includes("copy:ai-pending")
+    || Object.values(platformProduct.content.dynamicFields ?? {}).some((field) => field.source === "ai_suggestion")
+    || Boolean(platformProduct.validationIssues?.some((issue) => issue.endsWith(":ai-review") && issue.startsWith("field:")));
   const weightNumber = Number(weightValue);
   const weightIsDefault = sourcePackage?.weightGrams === undefined || sourcePackage?.weightSource === "generated";
   const dimensionsAreDefault = dimensionsSource === "generated";
@@ -742,20 +747,27 @@ export function PlatformProductSpecSelector({
     else if (titleOverLimit) items.push({ id: "title-len", label: `英文标题超出 ${maxTitleLength} 字符上限`, sectionId: "basic" });
     if (!descriptionValue.trim()) items.push({ id: "desc-req", label: "填写英文商品描述", sectionId: "basic" });
     if (
-      copyGeneration?.status === "pending_confirmation"
-      && (platformProduct.content.title?.source === "ai_suggestion"
-        || platformProduct.content.description?.source === "ai_suggestion")
+      platformProduct.validationIssues?.includes("copy:ai-pending")
+      || (copyGeneration?.status === "pending_confirmation"
+        && (platformProduct.content.title?.source === "ai_suggestion"
+          || platformProduct.content.description?.source === "ai_suggestion"))
     ) {
       items.push({ id: "copy-ai", label: "确认或改写 AI 英文文案", sectionId: "basic" });
     }
     if (!categoryId.trim()) items.push({ id: "cat-req", label: "识别或填写末级类目 ID", sectionId: "basic" });
+    else if (platformProduct.validationIssues?.includes("category:ai-review")) {
+      items.push({ id: "cat-ai", label: "复核低置信度的末级类目", sectionId: "basic" });
+    }
     if (fieldSchema) {
       const missingRequired = fieldSchema.fields.filter((rule) => {
-        if (!rule.required) return false;
+        if (!rule.required || !(rule.conditions ?? []).every(({ fieldId, equals }) =>
+          fieldSchema.dynamicFields[fieldId]?.value === equals)) return false;
         const val = fieldSchema.dynamicFields[rule.id]?.value;
         return Array.isArray(val) ? val.length === 0 : (val === undefined || val === null || String(val).trim() === "");
       });
-      const pendingAi = Object.values(fieldSchema.dynamicFields).filter((entry) => entry.source === "ai_suggestion");
+      const pendingAi = fieldSchema.fields.filter((rule) =>
+        (rule.required && fieldSchema.dynamicFields[rule.id]?.source === "ai_suggestion")
+        || platformProduct.validationIssues?.includes(`field:${rule.id}:ai-review`));
       if (missingRequired.length) {
         items.push({ id: "attr-req", label: `补齐 ${missingRequired.length} 项必填属性`, sectionId: "attributes" });
       }
@@ -784,6 +796,7 @@ export function PlatformProductSpecSelector({
     titleOverLimit,
     descriptionValue,
     copyGeneration?.status,
+    platformProduct.validationIssues,
     platformProduct.content.title?.source,
     platformProduct.content.description?.source,
     categoryId,
@@ -823,6 +836,10 @@ export function PlatformProductSpecSelector({
               </StatusBadge>
             </div>
 
+            {hasAiReview ? (
+              <PlatformDraftCopyActions draftId={platformProduct.platformProductId}
+                generation={copyGeneration} hasAiCopy={false} adoptAll disabled={isDirty} />
+            ) : null}
             <nav aria-label="草稿章节" className="mt-2.5 overflow-x-auto lg:overflow-visible">
               <ol className="flex gap-1 whitespace-nowrap lg:flex-col">
                 {draftSections.map((section, index) => {

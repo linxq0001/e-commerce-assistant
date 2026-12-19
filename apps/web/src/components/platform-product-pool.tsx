@@ -32,7 +32,7 @@ type PlatformProduct = {
   status?: "ready" | "needs_input";
   validationIssues?: string[];
   copyGeneration?: {
-    status: "queued" | "running" | "pending_confirmation" | "confirmed" | "failed" | "stale";
+    status: "queued" | "running" | "pending_confirmation" | "confirmed" | "auto_confirmed" | "manual_confirmed" | "failed" | "stale";
     provider?: string;
     model?: string;
     reason?: string;
@@ -60,7 +60,7 @@ type PlatformProduct = {
     title?: { value?: string; source?: string };
     description?: { value?: string; source?: string };
     copyGeneration?: {
-      status: "queued" | "running" | "pending_confirmation" | "confirmed" | "failed" | "stale";
+      status: "queued" | "running" | "pending_confirmation" | "confirmed" | "auto_confirmed" | "manual_confirmed" | "failed" | "stale";
       provider?: string;
       model?: string;
       reason?: string;
@@ -409,24 +409,26 @@ export function PlatformProductPool({
       const response = await fetch("/api/publishing/platform-drafts/batch-confirm-copy", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ draftIds: selectedDrafts.map((draft) => draft.draftId) }),
+        body: JSON.stringify({ draftIds: selectedDrafts.map((draft) => draft.draftId), includeAttributes: true }),
         signal: AbortSignal.timeout(30_000),
       });
       const body = await response.json().catch(() => null) as {
         detail?: string;
         summary?: { confirmed: number; skipped: number; total: number };
+        items?: Array<{ ok: boolean; detail?: string }>;
       } | null;
       if (!response.ok || !body?.summary) {
-        setBatchActionNotice({ tone: "error", text: body?.detail ?? "批量确认 AI 文案失败。" });
+        setBatchActionNotice({ tone: "error", text: body?.detail ?? "批量采纳 AI 文案与属性失败。" });
         return;
       }
       setBatchActionNotice({
-        tone: "ok",
-        text: `已确认 ${body.summary.confirmed} 个草稿文案${body.summary.skipped ? `，跳过 ${body.summary.skipped} 个` : ""}。`,
+        tone: body.summary.skipped ? "error" : "ok",
+        text: `已采纳 ${body.summary.confirmed} 个草稿的 AI 建议${body.summary.skipped ? `，跳过 ${body.summary.skipped} 个` : ""}。`
+          + (body.items?.find((item) => !item.ok)?.detail ?? ""),
       });
       router.refresh();
     } catch {
-      setBatchActionNotice({ tone: "error", text: "批量确认 AI 文案超时或网络异常。" });
+      setBatchActionNotice({ tone: "error", text: "批量采纳 AI 文案与属性超时或网络异常。" });
     } finally {
       setBatchActionPending(null);
     }
@@ -514,7 +516,7 @@ export function PlatformProductPool({
   const draftFilters: Array<{ value: DraftFilter; label: string; count: number }> = [
     { value: "all", label: "全部草稿", count: currentProducts.length },
     { value: "ready", label: "待发布", count: currentProducts.length - needsInputCount },
-    { value: "needs_input", label: "待完善", count: needsInputCount },
+    { value: "needs_input", label: "仅看需人工处理", count: needsInputCount },
   ];
   const visibleProducts = currentProducts.filter((product) => {
     if (draftFilter === "ready" && !isDraftReady(product)) return false;
@@ -620,7 +622,7 @@ export function PlatformProductPool({
             onClick={() => void runBatchConfirmCopy()}
             className="h-9 min-h-9 px-3 text-xs"
           >
-            {batchActionPending === "confirm-copy" ? "确认中…" : "批量确认文案"}
+            {batchActionPending === "confirm-copy" ? "确认中…" : "批量采纳 AI 文案与属性"}
           </Button>
           <Button
             variant="outline"
@@ -891,6 +893,11 @@ function PlatformDraftRow({
           </StatusBadge>
           {copyStatus === "queued" || copyStatus === "running" ? (
             <StatusBadge tone="info" className="px-1.5 text-xs">文案生成中</StatusBadge>
+          ) : null}
+          {copyStatus === "auto_confirmed" || copyStatus === "manual_confirmed" || copyStatus === "confirmed" ? (
+            <StatusBadge tone="success" className="px-1.5 text-xs">
+              {copyStatus === "auto_confirmed" ? "系统已自动确认" : "人工已确认"}
+            </StatusBadge>
           ) : null}
           {missing.length ? (
             <ul className="flex flex-wrap gap-1">
