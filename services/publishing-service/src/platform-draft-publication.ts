@@ -14,7 +14,7 @@ import {
 } from "./collection-service-import.js";
 import { hashJson } from "./json-hash.js";
 import { mapSourceParameters } from "./source-parameter-mapping.js";
-import { PublishingRequestError, readTargetStoreRules, withTargetStoreProfile } from "./target-store.js";
+import { PublishingRequestError, readTargetStoreRules } from "./target-store.js";
 import { deriveVariantAxes } from "./publishing-claims.js";
 import { countDraftSkcs, evaluateComplianceIssues, evaluateDraftIssues, exceedsColorLimit, isGalleryMediaRole } from "./publishing-draft-readiness.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
@@ -135,7 +135,7 @@ export async function preflightPlatformDraft(
       const firstListing = await resolveFirstListing(database, draft, storeId, options.selectionService);
       if (firstListing) {
         validateFirstListingMedia(draft, rules, dataDir);
-        await assertFirstListingWarehouse(database, storeId, now, options.storeService, options.firstListingWarehouses);
+        await assertFirstListingWarehouse(storeId, options.storeService, options.firstListingWarehouses);
         firstListingSkuTargets({
           variantAxes: product && rules.variantAxes?.length
             ? applyPlatformVariantMapping(deriveVariantAxes(product, rules.variantAxes), draft.content.variantAxes) as NonNullable<DraftContent["variantAxes"]>
@@ -540,7 +540,7 @@ export async function confirmPlatformDraftStore(
   const quote = await resolveFirstListing(database, draft, storeId, selectionService);
   if (quote) {
     validateFirstListingMedia(draft, rules, dataDir);
-    await assertFirstListingWarehouse(database, storeId, now, storeService);
+    await assertFirstListingWarehouse(storeId, storeService);
   }
   const queueSnapshot = async (): Promise<PublicationItem> => {
     if (quote) {
@@ -585,7 +585,7 @@ export async function confirmPlatformDraftStore(
     );
     return { storeId, ok: true, attemptId: attempt.attemptId, issues: [] };
   };
-  return quote ? withTargetStoreProfile(database, storeId, now, queueSnapshot) : queueSnapshot();
+  return await queueSnapshot();
 }
 
 async function resolveFirstListing(
@@ -617,18 +617,18 @@ function validateFirstListingMedia(draft: Awaited<ReturnType<typeof getPlatformP
 }
 
 async function assertFirstListingWarehouse(
-  database: AsyncServiceDatabase, storeId: string, now: Date, storeService?: StoreServiceClient,
+  storeId: string, storeService?: StoreServiceClient,
   cache?: Map<string, Promise<void>>,
 ) {
   const cached = cache?.get(storeId);
   if (cached) return await cached;
-  const verified = withTargetStoreProfile(database, storeId, now, async () => {
+  const verified = (async () => {
     const check = storeService?.verifyFirstListingWarehouse;
     if (!check) throw new PublishingRequestError("first_listing_warehouse_unverified", "店铺服务暂时无法核验 JFK 仓库。", 409);
     if (!await check(storeId)) {
       throw new PublishingRequestError("first_listing_warehouse_missing", `该店铺缺少可用仓库「${firstListingWarehouse}」。`, 409);
     }
-  });
+  })();
   cache?.set(storeId, verified);
   await verified;
 }

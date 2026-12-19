@@ -950,4 +950,89 @@ describe("SHEIN 首次上架", () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
+
+  it("后台任务占用店铺租约时仍允许首次上架预检与加入发布队列", async () => {
+    let selectedDraftId = "";
+    const selection = createServer((req, response) => {
+      const url = new URL(req.url!, "http://selection.test");
+      const selected = selectedDraftId && url.searchParams.get("publishingDraftId") === selectedDraftId;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({
+        items: selected ? [{
+          selectionId: "selection-busy", decision: "selected",
+          input: { category: "women_shoes", productCode: "SHOE-BUSY" },
+          forwarder: { forwarderId: "forwarder" },
+          publishing: { draftId: selectedDraftId, sourceProductId: "first-listing-product", platform: "shein-us-marketplace" },
+          pricingPlans: [{ planId: "plan", forwarderId: "forwarder", quoteUsd: 26, isCurrent: true }],
+        }] : [],
+        page: { total: selected ? 1 : 0 },
+      }));
+    });
+    resources.push({ close: () => close(selection) });
+    const selectionUrl = await listen(selection);
+    const adapter = recordingAdapter();
+    adapter.readRules = async () => ({
+      ...rules(),
+      variantAxes: [
+        { id: "27", label: "颜色", role: "main", options: [{ id: "red", label: "红色" }] },
+        { id: "size", label: "尺寸", role: "other", options: [32, 35, 36, 48].map((size) =>
+          ({ id: `cn-${size}`, label: `CN${size}`, groupLabel: "中国码单码" })) },
+      ],
+    });
+    const harness = await startHarness(adapter, {
+      selectionService: { baseUrl: selectionUrl, token: "test" },
+      httpStoreService: {
+        observeFirstListing: vi.fn(async () => observation),
+        applyFirstListing: vi.fn(),
+        createStore: vi.fn(async (_body, _key, storeId) => ({ storeId, idempotent: false })),
+        deleteStore: vi.fn(),
+        setConnectionStatus: vi.fn(),
+        startConnectionRecovery: vi.fn<StoreServiceClient["startConnectionRecovery"]>(async (storeId) => ({
+          recoveryId: "connected", storeId, status: "connected", detailCode: null,
+          attempts: 1, lastCheckedAt: now.toISOString(), nextCheckAt: null,
+          createdAt: now.toISOString(), updatedAt: now.toISOString(), endedAt: now.toISOString(),
+        })),
+        readConnectionRecovery: vi.fn(async () => ({ connectionStatus: "connected", recovery: null })),
+        verifyFirstListingWarehouse: vi.fn(async () => true),
+      },
+    });
+    const post = (path: string, body: unknown, key?: string, method = "POST") => request(harness.baseUrl, path, {
+      method, body: JSON.stringify(body), headers: { "content-type": "application/json", ...(key ? { "idempotency-key": key } : {}) },
+    });
+    const shop = await addPlatformStore(harness.baseUrl, "busy-shop", "shein-us-marketplace");
+    expect((await post(`/v1/stores/${shop}/first-listing`, { enabled: true }, undefined, "PUT")).status).toBe(200);
+    const folder = join(harness.dataDir, "图库");
+    await mkdir(join(folder, "通用"), { recursive: true });
+    await writeFile(join(folder, "通用", "pad.png"), createPng(1200, 1200));
+    expect((await post("/v1/pad-library", { path: folder })).status).toBe(200);
+
+    const [draft] = await readyPlatformDrafts(harness.baseUrl, "shein-us-marketplace", ["first-listing-product"], "busy-test");
+    selectedDraftId = draft!.platformProductId;
+    const rev = await post(`/v1/platform-drafts/${selectedDraftId}/revisions`, {
+      productCode: { value: "SHOE-BUSY", source: "manual" },
+      skus: [32, 35, 36, 48].map((size) => ({ sourceSkuId: `first-listing-${size}`, inventory: 17 })),
+    });
+    const revisionId = (await rev.json() as { revisionId: string }).revisionId;
+    await post(`/v1/platform-drafts/${selectedDraftId}/preflight`, { storeIds: [shop] });
+
+    // 模拟后台 worker 正占用该店铺的浏览器/首架巡检租约。
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: harness.dataDir });
+    try {
+      await database.execute(
+        `UPDATE target_stores SET lease_owner = 'worker-scan', lease_expires_at = $1 WHERE store_id = $2`,
+        [new Date(Date.now() + 5 * 60_000).toISOString(), shop],
+      );
+      const preflightWhileBusy = await post(`/v1/platform-drafts/${selectedDraftId}/preflight`, { storeIds: [shop] });
+      expect(preflightWhileBusy.status).toBe(200);
+      expect(await preflightWhileBusy.json()).toMatchObject({ items: [{ storeId: shop, ok: true }] });
+
+      const publishWhileBusy = await post(`/v1/platform-drafts/${selectedDraftId}/publish`, {
+        storeIds: [shop], revisionId, confirmed: true,
+      }, "busy-publish-confirm");
+      expect(publishWhileBusy.status).toBe(202);
+      expect(await publishWhileBusy.json()).toMatchObject({ items: [{ storeId: shop, ok: true, attemptId: expect.any(String) }] });
+    } finally {
+      await database.close();
+    }
+  });
 });
