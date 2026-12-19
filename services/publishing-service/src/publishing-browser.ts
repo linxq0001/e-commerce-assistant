@@ -159,6 +159,7 @@ export interface PublishingPlatformAdapter {
     reviewBatch?: { id: string; spus: string[] };
     openApiTarget?: string;
     mediaReceipts?: Record<string, string>;
+    mediaBatchSize?: number;
     attemptId: string;
     step: PublicationStep;
     storeId: string;

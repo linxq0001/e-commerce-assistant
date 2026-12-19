@@ -786,8 +786,9 @@ describe("SHEIN 首次上架", () => {
       expect(apply.mock.calls[0]?.slice(2)).toEqual(["accept_quote", 2600]);
       await database.close();
       database = await open();
-      expect(await processScheduledFirstListings(database, browser, new Date(now.getTime() + 14 * 60_000))).toBe(false);
-      await processScheduledFirstListings(database, browser, new Date(now.getTime() + 15 * 60_000));
+      // 待核价阶段前 2 分钟采用 30s 阶梯退避：29s 未到期，30s 触发复查。
+      expect(await processScheduledFirstListings(database, browser, new Date(now.getTime() + 29_000))).toBe(false);
+      await processScheduledFirstListings(database, browser, new Date(now.getTime() + 30_000));
       expect(apply).toHaveBeenCalledTimes(1);
       read.mockResolvedValue({
         ...observation, quoteCents: 2600, quoteStatus: "rejected", pendingListing: true,

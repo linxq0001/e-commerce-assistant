@@ -24,9 +24,34 @@ import { firstListingMedia, firstListingSkuTargets, firstListingWarehouse } from
 import { isFirstListingEnabled } from "./first-listing-workflow.js";
 import { getDraft, saveStoreSnapshotRevision } from "./publishing-drafts.js";
 import type { DraftContent } from "./publishing-draft-readiness.js";
-import type { StoreServiceClient } from "./store-service-client.js";
+import type { StorePublishQuotaSnapshot, StoreServiceClient } from "./store-service-client.js";
 
 export type StoreRules = Awaited<ReturnType<typeof readTargetStoreRules>>;
+
+const DEFAULT_PUBLICATION_DISPATCH_CONCURRENCY = 4;
+
+export function publicationDispatchConcurrency(): number {
+  const parsed = Number(process.env.PUBLICATION_DISPATCH_CONCURRENCY);
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.min(8, Math.trunc(parsed)) : DEFAULT_PUBLICATION_DISPATCH_CONCURRENCY;
+}
+
+export async function mapWithPublicationConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (!items.length) return [];
+  const limit = Math.max(1, Math.min(items.length, Math.trunc(concurrency)));
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: limit }, async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      results[index] = await worker(items[index]!, index);
+    }
+  }));
+  return results;
+}
 
 /**
  * 一次批量请求里 (店铺, 类目) 只读一次平台页面：单草稿预检本来就会逐店铺读规则，
@@ -38,6 +63,46 @@ export interface PlatformDraftPreflightOptions {
   selectionService?: SelectionServiceConnection | undefined;
   storeService?: StoreServiceClient | undefined;
   firstListingWarehouses?: Map<string, Promise<void>>;
+  publishQuotas?: Map<string, Promise<StorePublishQuotaSnapshot | undefined>>;
+}
+
+export async function prefetchStorePublishQuotas(
+  storeService: StoreServiceClient | undefined,
+  storeIds: readonly string[],
+  cache: Map<string, Promise<StorePublishQuotaSnapshot | undefined>>,
+): Promise<void> {
+  if (!storeService?.readPublishQuotas) return;
+  const missing = storeIds.filter((id) => !cache.has(id));
+  if (!missing.length) return;
+  const batchPromise = storeService.readPublishQuotas(missing).catch(() => [] as StorePublishQuotaSnapshot[]);
+  for (const storeId of missing) {
+    cache.set(
+      storeId,
+      batchPromise.then((items) => items.find((item) => item.storeId === storeId)),
+    );
+  }
+  await batchPromise;
+}
+
+async function assertPublishQuotaAvailable(
+  storeService: StoreServiceClient | undefined,
+  storeId: string,
+  cache?: Map<string, Promise<StorePublishQuotaSnapshot | undefined>>,
+): Promise<void> {
+  if (!storeService?.readPublishQuota && !cache?.has(storeId)) return;
+  let pending = cache?.get(storeId);
+  if (!pending) {
+    pending = storeService?.readPublishQuota?.(storeId).catch(() => undefined) ?? Promise.resolve(undefined);
+    cache?.set(storeId, pending);
+  }
+  const quota = await pending;
+  if (quota?.status === "ok" && quota.isControlled && quota.availableQuota !== null && quota.availableQuota <= 0) {
+    throw new PublishingRequestError(
+      "publish_quota_exceeded",
+      "该店铺今日可发布额度已用完，请刷新额度或明日再试。",
+      409,
+    );
+  }
 }
 
 export async function preflightPlatformDraft(
@@ -52,18 +117,21 @@ export async function preflightPlatformDraft(
 ) {
   const storeIds = parseStoreIds(body);
   const refreshRules = (body as { refreshRules?: unknown })?.refreshRules === true;
+  const publishQuotas = options.publishQuotas ?? new Map<string, Promise<StorePublishQuotaSnapshot | undefined>>();
   const effectiveOptions: PlatformDraftPreflightOptions = {
     ...options,
     preferCached: options.preferCached ?? !refreshRules,
+    publishQuotas,
   };
+  await prefetchStorePublishQuotas(options.storeService, storeIds, publishQuotas);
   const draft = await getPlatformProduct(database, draftId);
   const product = collectionService
     ? await readCollectedProduct(collectionService, draft.sourceProductId)
     : undefined;
-  const items = [];
-  for (const storeId of storeIds) {
+  const items = await mapWithPublicationConcurrency(storeIds, publicationDispatchConcurrency(), async (storeId) => {
     try {
       await validatePlatformDraftStore(database, draft.platform, storeId);
+      await assertPublishQuotaAvailable(options.storeService, storeId, publishQuotas);
       await assertPublicationEligible(database, draft, storeId);
       const rules = await readRulesOnce(
         database, dataDir, adapters, storeId, draft.content.categoryId, now, effectiveOptions,
@@ -93,28 +161,27 @@ export async function preflightPlatformDraft(
         defaults,
         ...(product ? { product } : {}),
       });
-      items.push({
+      return {
         storeId,
         ok: issues.length === 0,
         ...(issues.length ? { code: "draft_not_ready", detail: "The publishing draft is not ready for this store." } : {}),
         issues,
         fieldLabels: issueFieldLabels(rules, issues),
         sourceMappedFieldCount: Object.keys(sourceMappedFields).length,
-      });
+      };
     } catch (error) {
       if (error instanceof PublishingRequestError) {
-        items.push({ storeId, ok: false, code: error.code, detail: error.message, issues: [] });
-      } else {
-        items.push({
-          storeId,
-          ok: false,
-          code: "store_rules_unavailable",
-          detail: "The latest platform rules could not be read for this store.",
-          issues: [],
-        });
+        return { storeId, ok: false, code: error.code, detail: error.message, issues: [] };
       }
+      return {
+        storeId,
+        ok: false,
+        code: "store_rules_unavailable",
+        detail: "The latest platform rules could not be read for this store.",
+        issues: [],
+      };
     }
-  }
+  });
   return { draftId: draft.draftId, revisionId: draft.revisionId, items };
 }
 
@@ -374,29 +441,43 @@ export async function publishPlatformDraft(
       ) VALUES ($1, $2, $3, 0)
     `, [idempotencyKey, requestHash, JSON.stringify(partialResponse)]);
   }
-  const items = partialResponse.items;
-  for (const storeId of storeIds) {
-    if (items.some((item) => item.storeId === storeId)) continue;
+  const items = [...partialResponse.items];
+  const pendingStoreIds = storeIds.filter((storeId) => !items.some((item) => item.storeId === storeId));
+  const publishQuotas = new Map<string, Promise<StorePublishQuotaSnapshot | undefined>>();
+  await prefetchStorePublishQuotas(storeService, pendingStoreIds, publishQuotas);
+  let persistChain = Promise.resolve();
+  const recordItem = (item: PublicationItem) => {
+    persistChain = persistChain.then(async () => {
+      items.push(item);
+      await persistPublicationProgress(database, idempotencyKey, { ...partialResponse, items }, false);
+    });
+    return persistChain;
+  };
+  await mapWithPublicationConcurrency(pendingStoreIds, publicationDispatchConcurrency(), async (storeId) => {
+    let item: PublicationItem;
     try {
-      items.push(await confirmPlatformDraftStore(
+      item = await confirmPlatformDraftStore(
         database, dataDir, collectionService, draftId, expectedRevisionId, storeId, idempotencyKey, now,
-        selectionService, storeService,
-      ));
+        selectionService, storeService, publishQuotas,
+      );
     } catch (error) {
       if (error instanceof PublishingRequestError) {
-        items.push({ storeId, ok: false, code: error.code, detail: error.message, issues: [] });
+        item = { storeId, ok: false, code: error.code, detail: error.message, issues: [] };
       } else {
-        items.push({
+        item = {
           storeId,
           ok: false,
           code: "publication_orchestration_failed",
           detail: "This store could not be queued for publication.",
           issues: [],
-        });
+        };
       }
     }
-    await persistPublicationProgress(database, idempotencyKey, { ...partialResponse, items }, false);
-  }
+    await recordItem(item);
+  });
+  await persistChain;
+  const order = new Map(storeIds.map((id, index) => [id, index]));
+  items.sort((a, b) => (order.get(a.storeId) ?? 0) - (order.get(b.storeId) ?? 0));
   const response = { draftId, revisionId: expectedRevisionId, items };
   await persistPublicationProgress(database, idempotencyKey, response, true);
   return { response, idempotent: false };
@@ -440,6 +521,7 @@ export async function confirmPlatformDraftStore(
   now: Date,
   selectionService?: SelectionServiceConnection,
   storeService?: StoreServiceClient,
+  publishQuotas?: Map<string, Promise<StorePublishQuotaSnapshot | undefined>>,
 ): Promise<PublicationItem> {
   const recoveredAttemptId = await findConfirmedPlatformDraftStore(database, draftId, storeId, idempotencyKey);
   if (recoveredAttemptId) return { storeId, ok: true, attemptId: recoveredAttemptId, issues: [] };
@@ -448,6 +530,7 @@ export async function confirmPlatformDraftStore(
     throw new PublishingRequestError("draft_revision_changed", "The publishing draft changed. Refresh it before opening the editor.", 409);
   }
   await validatePlatformDraftStore(database, draft.platform, storeId);
+  await assertPublishQuotaAvailable(storeService, storeId, publishQuotas);
   await assertPublicationEligible(database, draft, storeId);
   // 正式提交复用预检缓存的平台规则，首次上架的目标仓库单独复核。
   const orderColumn = "ctid";

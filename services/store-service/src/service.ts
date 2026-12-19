@@ -15,11 +15,15 @@ export interface StoreServiceOptions extends LocalServiceOptions {
   /** 发起恢复后是否立刻跑一次检查；测试关掉它以便手动驱动调度。 */
   kickRecoveryOnStart?: boolean;
   recovery?: StoreConnectionRecoveryOptions;
+  /** 后台发布额度静默同步间隔；默认 15 分钟，测试可设为 0 后调用 tickPublishQuotas。 */
+  quotaSyncIntervalMs?: number;
 }
 
 export interface StoreService extends LocalService {
   /** 驱动一次连接恢复调度；自动间隔只是它的默认触发方式。 */
   tickRecoveries: () => Promise<boolean>;
+  /** 驱动一次后台店铺发布额度静默同步。 */
+  tickPublishQuotas: () => Promise<number>;
 }
 
 export async function createStoreService(options: StoreServiceOptions): Promise<StoreService> {
@@ -41,11 +45,19 @@ export async function createStoreService(options: StoreServiceOptions): Promise<
     ? setInterval(() => void extension.tickRecoveries().catch(() => undefined), intervalMs)
     : undefined;
   poller?.unref?.();
+  const quotaIntervalMs = options.quotaSyncIntervalMs
+    ?? Number(process.env.STORE_PUBLISH_QUOTA_SYNC_INTERVAL_MS ?? 15 * 60_000);
+  const quotaPoller = quotaIntervalMs > 0
+    ? setInterval(() => void extension.tickPublishQuotas().catch(() => undefined), quotaIntervalMs)
+    : undefined;
+  quotaPoller?.unref?.();
   return {
     server: service.server,
     tickRecoveries: extension.tickRecoveries,
+    tickPublishQuotas: extension.tickPublishQuotas,
     close: async () => {
       if (poller) clearInterval(poller);
+      if (quotaPoller) clearInterval(quotaPoller);
       await service.close();
     },
   };

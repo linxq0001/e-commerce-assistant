@@ -4,6 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePublicationBlocks } from "./publication-blocks";
 import { useStorePublishQuotas } from "./store-publish-quotas";
+import { StorePublishQuotaBar } from "./store-publish-quota-bar";
 import { PublicationProgress, usePublicationProgress } from "./publication-progress";
 import { StatusBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -208,6 +209,18 @@ export function PlatformDraftBatchDialog({
 
           <fieldset disabled={busy} className="min-w-0 overflow-hidden rounded-xl border border-[var(--border-default)]">
             <legend className="sr-only">选择目标店铺</legend>
+            {connectedStoreIds.length > 0 ? (
+              <div className="border-b border-[var(--border-cell)] bg-[var(--bg-surface)] px-4 pt-2">
+                <StorePublishQuotaBar
+                  visible={connectedStoreIds.length > 0}
+                  lastUpdatedAt={quotas.lastUpdatedAt}
+                  refreshing={quotas.refreshing}
+                  loading={quotas.loading}
+                  disabled={busy}
+                  onRefresh={quotas.refresh}
+                />
+              </div>
+            ) : null}
             <label className="flex min-h-11 cursor-pointer items-center gap-3 bg-[var(--bg-subtle)] px-4 py-2.5">
               <input
                 type="checkbox"
@@ -280,7 +293,7 @@ export function PlatformDraftBatchDialog({
 
         {stage === "done" && summary?.started === 0 ? <p role="alert" className="mt-4 text-sm text-red-700">没有创建发布任务，请检查各店铺的失败提示。</p>
           : stage === "done" && summary ? <p role="status" className="mt-4 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)] p-3 text-sm text-[var(--status-success-text)]">
-          已启动 {summary.started} 个发布任务，未启动 {summary.blocked} 个。
+          已启动 {summary.started} 个发布任务，未启动 {summary.blocked} 个。提交至平台后将自动转入后台核价与上架，可立即关闭弹窗继续处理下一批。
           <Link href="/publishing" className="ml-2 font-medium underline">到发布管理查看进度</Link>
         </p> : null}
         {error ? <p role="alert" className="mt-4 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-3 text-sm text-[var(--status-danger-text)]">{error}</p> : null}

@@ -6,11 +6,14 @@ import { getPlatformProduct } from "./platform-products.js";
 import {
   confirmPlatformDraftStore,
   findConfirmedPlatformDraftStore,
+  mapWithPublicationConcurrency,
+  prefetchStorePublishQuotas,
   preflightPlatformDraft,
+  publicationDispatchConcurrency,
   type StoreRules,
 } from "./platform-draft-publication.js";
 import type { SelectionServiceConnection } from "./selection-service-client.js";
-import type { StoreServiceClient } from "./store-service-client.js";
+import type { StorePublishQuotaSnapshot, StoreServiceClient } from "./store-service-client.js";
 import { hashJson } from "./json-hash.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
 import { PublishingRequestError } from "./target-store.js";
@@ -72,6 +75,8 @@ export async function batchPreflightPlatformDrafts(
   const request = await validateBatchRequest(database, body);
   const storeRules = new Map<string, Promise<StoreRules>>();
   const firstListingWarehouses = new Map<string, Promise<void>>();
+  const publishQuotas = new Map<string, Promise<StorePublishQuotaSnapshot | undefined>>();
+  await prefetchStorePublishQuotas(storeService, request.storeIds, publishQuotas);
   const items: BatchCombinationResult[] = [];
   for (const draft of request.drafts) {
     // 预检同样绑定请求里的修订：草稿已经被改过就在矩阵里直接说明，而不是留到确认才报错。
@@ -87,7 +92,7 @@ export async function batchPreflightPlatformDrafts(
     }
     const preflight = await preflightPlatformDraft(
       database, dataDir, adapters, draft.draftId,
-      { storeIds: request.storeIds }, now, collectionService, { storeRules, selectionService, storeService, firstListingWarehouses },
+      { storeIds: request.storeIds }, now, collectionService, { storeRules, selectionService, storeService, firstListingWarehouses, publishQuotas },
     );
     for (const item of preflight.items) {
       items.push({
@@ -152,6 +157,7 @@ export async function batchPublishPlatformDrafts(
       INSERT INTO platform_draft_batch_publications (
         idempotency_key, batch_id, request_hash, response_json, completed, created_at, updated_at
       ) VALUES ($1, $2, $3, $4, 0, $5, $6)
+      ON CONFLICT (idempotency_key) DO NOTHING
     `, [
       idempotencyKey, partial.batchId, requestHash, JSON.stringify(partial),
       now.toISOString(), now.toISOString(),
@@ -159,16 +165,32 @@ export async function batchPublishPlatformDrafts(
   }
 
   const storeRules = new Map<string, Promise<StoreRules>>();
-  for (const draft of request.drafts) {
-    for (const storeId of request.storeIds) {
-      if (partial.items.some((item) => item.draftId === draft.draftId && item.storeId === storeId)) continue;
-      partial.items.push(await publishCombination({
-        database, dataDir, adapters, collectionService, selectionService, storeService, draft, storeId, storeRules,
-        idempotencyKey, now,
-      }));
+  const publishQuotas = new Map<string, Promise<StorePublishQuotaSnapshot | undefined>>();
+  await prefetchStorePublishQuotas(storeService, request.storeIds, publishQuotas);
+  let persistChain = Promise.resolve();
+  const recordBatchItem = (item: BatchCombinationResult) => {
+    persistChain = persistChain.then(async () => {
+      partial.items.push(item);
       await persistBatchProgress(database, idempotencyKey, partial, false, now);
+    });
+    return persistChain;
+  };
+  await mapWithPublicationConcurrency(request.storeIds, publicationDispatchConcurrency(), async (storeId) => {
+    for (const draft of request.drafts) {
+      if (partial.items.some((item) => item.draftId === draft.draftId && item.storeId === storeId)) continue;
+      const item = await publishCombination({
+        database, dataDir, adapters, collectionService, selectionService, storeService, draft, storeId, storeRules,
+        publishQuotas, idempotencyKey, now,
+      });
+      await recordBatchItem(item);
     }
-  }
+  });
+  await persistChain;
+  const draftOrder = new Map(request.drafts.map((d, index) => [d.draftId, index]));
+  const storeOrder = new Map(request.storeIds.map((id, index) => [id, index]));
+  partial.items.sort((a, b) =>
+    (draftOrder.get(a.draftId) ?? 0) - (draftOrder.get(b.draftId) ?? 0)
+    || (storeOrder.get(a.storeId) ?? 0) - (storeOrder.get(b.storeId) ?? 0));
   partial.summary = summarize(partial.items);
   await persistBatchProgress(database, idempotencyKey, partial, true, now);
   await recordPublishingOperation(database, "platform_drafts_batch_published", "platform_draft_batch", partial.batchId, {
@@ -193,6 +215,7 @@ async function publishCombination(input: {
   draft: BatchDraftRef;
   storeId: string;
   storeRules: Map<string, Promise<StoreRules>>;
+  publishQuotas: Map<string, Promise<StorePublishQuotaSnapshot | undefined>>;
   idempotencyKey: string;
   now: Date;
 }): Promise<BatchCombinationResult> {
@@ -208,7 +231,7 @@ async function publishCombination(input: {
   }
   const preflight = await preflightPlatformDraft(
     database, dataDir, adapters, draft.draftId, { storeIds: [storeId] }, now, collectionService,
-    { storeRules: input.storeRules, preferCached: true, selectionService: input.selectionService, storeService: input.storeService },
+    { storeRules: input.storeRules, preferCached: true, selectionService: input.selectionService, storeService: input.storeService, publishQuotas: input.publishQuotas },
   );
   const item = preflight.items[0];
   if (!item || !item.ok) {
@@ -220,7 +243,7 @@ async function publishCombination(input: {
   try {
     const result = await confirmPlatformDraftStore(
       database, dataDir, collectionService, draft.draftId, draft.revisionId,
-      storeId, combinationKey, now, input.selectionService, input.storeService,
+      storeId, combinationKey, now, input.selectionService, input.storeService, input.publishQuotas,
     );
     if (!result.ok || !result.attemptId) {
       return {

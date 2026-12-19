@@ -135,6 +135,7 @@ const publicationFailureLabels: Record<string, string> = {
   platform_rules_not_cached: "这个类目的字段方案还没有本地缓存，请先读取一次平台字段。",
   store_rules_unavailable: "暂时读不到该店铺的最新平台规则，请稍后重试。",
   preflight_required: "请先对该草稿和店铺完成预检，再确认发布。",
+  publish_quota_exceeded: "该店铺今日可发布额度已用完，请刷新额度或明日再试。",
   publication_rejected_requires_revision: "这个修订已被平台审核拒绝，请先修改草稿形成新修订，再重新发布。",
   draft_revision_changed: "草稿在预检后被修改，请刷新后重新预检。",
   media_classification_pending: "商品图片颜色分类还在进行，请稍后重试。",

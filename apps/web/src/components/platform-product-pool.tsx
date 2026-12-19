@@ -17,6 +17,7 @@ import { SlideOverDrawer } from "@/components/ui/slide-over-drawer";
 import { draftIssueLabel, publicationFailureDetail } from "@/components/publishing-ui-labels";
 import { usePublicationBlocks } from "./publication-blocks";
 import { useStorePublishQuotas } from "./store-publish-quotas";
+import { StorePublishQuotaBar } from "./store-publish-quota-bar";
 import { StoreProgressSummary } from "./store-progress-summary";
 import { PublicationProgress, usePublicationProgress } from "./publication-progress";
 import { PlatformDraftBatchDialog } from "./platform-draft-batch-dialog";
@@ -981,7 +982,15 @@ type StorePublicationResult = {
   attemptId?: string;
 };
 
-export function PublicationResultBanner({ succeeded, attemptId }: { succeeded: number; attemptId?: string | undefined }) {
+export function PublicationResultBanner({
+  succeeded,
+  attemptId,
+  allSubmitted = false,
+}: {
+  succeeded: number;
+  attemptId?: string | undefined;
+  allSubmitted?: boolean;
+}) {
   if (!succeeded) {
     return (
       <p role="alert" className="mt-4 rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3 text-sm text-[var(--status-warning-text)]">
@@ -991,7 +1000,10 @@ export function PublicationResultBanner({ succeeded, attemptId }: { succeeded: n
   }
   return (
     <p role="status" className="mt-4 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)] p-3 text-sm text-[var(--status-success-text)]">
-      已启动 {succeeded} 个发布任务。<Link href={attemptId ? `/publishing?attemptId=${encodeURIComponent(attemptId)}` : "/publishing"} className="ml-1 font-medium underline">查看进度</Link>
+      {allSubmitted
+        ? "已全部提交至 SHEIN 平台，正在后台自动跟进核价与上架，可立即关闭弹窗处理下一款。"
+        : `已启动 ${succeeded} 个发布任务，可立即关闭弹窗，后台会继续自动提交与核价。`}
+      <Link href={attemptId ? `/publishing?attemptId=${encodeURIComponent(attemptId)}` : "/publishing"} className="ml-1 font-medium underline">查看进度</Link>
     </p>
   );
 }
@@ -1027,6 +1039,11 @@ export function PlatformProductPublishDialog({
   );
   const quotas = useStorePublishQuotas(stage === "select" ? connectedStoreIds : []);
   const succeeded = results.filter((item) => item.ok).length;
+  const startedAttemptIds = results.filter((item) => item.ok && item.attemptId).map((item) => item.attemptId!);
+  const allSubmitted = startedAttemptIds.length > 0 && startedAttemptIds.every((attemptId) => {
+    const task = progress.find((entry) => entry.attemptId === attemptId);
+    return task && (task.status === "platform_processing" || task.status === "published" || Boolean(task.listingStage));
+  });
   const selectableStoreIds = stores
     .filter((store) => {
       const storeDisconnected = Boolean(store.connectionStatus) && store.connectionStatus !== "connected";
@@ -1151,6 +1168,16 @@ export function PlatformProductPublishDialog({
       <form onSubmit={submit} aria-busy={publishing} className="flex min-h-0 flex-col">
         <div className="min-h-0 overflow-y-auto px-6 py-5">
           {stage === "select" ? <p className="mb-3 text-xs text-[var(--text-secondary)]">SHEIN API 店铺确认后会自动上传并提交审核，无需再次确认。</p> : null}
+          {stage === "select" ? (
+            <StorePublishQuotaBar
+              visible={connectedStoreIds.length > 0}
+              lastUpdatedAt={quotas.lastUpdatedAt}
+              refreshing={quotas.refreshing}
+              loading={quotas.loading}
+              disabled={publishing}
+              onRefresh={quotas.refresh}
+            />
+          ) : null}
           {blocks.failed ? <button type="button" onClick={blocks.retry} className="mb-2 text-sm text-red-700 underline">店铺状态读取失败，点击重试</button> : null}
           <fieldset disabled={publishing} className="overflow-hidden rounded-xl border border-[var(--border-default)]">
             <legend className="sr-only">选择要发布的店铺</legend>
@@ -1252,7 +1279,7 @@ export function PlatformProductPublishDialog({
             </Link>
           ) : null}
           {stage === "done" && !results.some((result) => progress.some((task) => task.attemptId === result.attemptId && task.group === "failed"))
-            ? <PublicationResultBanner succeeded={succeeded} attemptId={results.find((item) => item.ok)?.attemptId} /> : null}
+            ? <PublicationResultBanner succeeded={succeeded} attemptId={results.find((item) => item.ok)?.attemptId} allSubmitted={allSubmitted} /> : null}
           {error ? (
             <p role="alert" className="mt-4 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-3 text-sm text-[var(--status-danger-text)]">
               {error}
