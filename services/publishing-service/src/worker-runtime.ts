@@ -178,7 +178,7 @@ export async function createPublishingWorker(
       );
       if (published || backgroundProgressed || synced || firstListingsProgressed || autoQueued) return true;
       // 采集作业只由 Settings 页显式排队，启动时不会自动生成；它要用店铺浏览器，所以只在发布空闲时运行。
-      if (await processCategoryCollectionJob(database, options.dataDir, adapters, cycleNow)) return true;
+      if (await processCategoryCollectionJob(database, options.dataDir, adapters, cycleNow, storeService)) return true;
       return recovered;
     } finally { running = false; }
   };

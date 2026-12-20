@@ -40,7 +40,14 @@ export function PadLibrary({ draft }: { draft?: string }) {
     finally { setBusy(false); }
   }
   return <div className="mb-3 rounded-lg border p-4 text-sm">
-    <strong>{draft ? "首次上架垫图" : "垫图库文件夹"}</strong>
+    <div className="flex flex-wrap items-baseline justify-between gap-2">
+      <strong>{draft ? "首次上架垫图" : "垫图库文件夹"}</strong>
+      {draft ? (
+        <span className="text-xs text-[var(--text-muted)]">
+          每个颜色固定占用 3 个图位，原图建议保留前 8 张（合计最多 11 张）
+        </span>
+      ) : null}
+    </div>
     {draft ? <div className="mt-2 flex flex-wrap items-center gap-3">
       {state.name ? <>
         {/* eslint-disable-next-line @next/next/no-img-element */}

@@ -12,6 +12,7 @@ vi.mock("@/lib/publishing-service-client", () => ({
 vi.mock("@/lib/collection-service-client", () => ({ loadCollectionProduct }));
 
 import PlatformDraftEditPage from "../../../src/app/publishing/drafts/[draftId]/page.js";
+import { trimSkcImagesToLimit } from "../../../src/components/platform-product-spec-selector.js";
 import { draftSections } from "../../../src/lib/draft-sections.js";
 
 describe("platform draft edit page", () => {
@@ -432,5 +433,74 @@ describe("platform draft edit page", () => {
     expect(html).toContain("minimalist square-toe loafers");
     expect(html).toContain("已忽略 1688 冲突词：");
     expect(html).toContain("发布到店铺");
+  });
+
+  test("flags SKC color groups exceeding 11 images and offers one-click trimming", async () => {
+    const resources = Array.from({ length: 14 }, (_, idx) => ({
+      resourceId: `apricot-${idx + 1}`,
+      kind: "image",
+      role: idx === 0 ? "sku" : "detail",
+      skcId: "apricot",
+      resourceRef: `detail/apricot-${idx + 1}.jpg`,
+    }));
+    loadPlatformProduct.mockResolvedValue({
+      platformProductId: "platform-product-14",
+      sourceProductId: "source-product-14",
+      platform: "shein-us-marketplace",
+      revisionId: "rev-14",
+      version: 1,
+      content: {
+        title: { value: "Women Ballet Flats" },
+        description: { value: "Soft flats" },
+        categoryId: "1881",
+        dynamicFields: { brand: { value: "no-brand" } },
+        skus: [{ sourceSkuId: "sku-36", name: "36", enabled: true, inventory: 10, price: { amount: "29.99", confirmed: true } }],
+        mediaClassification: { status: "ready", colorAxisCode: "color", version: 1 },
+        media: resources.map((item) => ({ sourceResourceId: item.resourceId, colorValueId: "apricot" })),
+      },
+    });
+    loadCollectionProduct.mockResolvedValue({
+      product: {
+        sourceProductId: "source-product-14",
+        source: { platform: "1688", productId: "1067223815999" },
+        title: { text: "杏色芭蕾平底鞋" },
+        attributes: [],
+        resources,
+        variants: {
+          axes: [{ code: "color", name: "颜色", values: [{ valueId: "apricot", label: "杏色" }] }],
+          skus: [{ sourceSkuId: "sku-36", selections: [{ axisCode: "color", valueId: "apricot" }] }],
+        },
+      },
+    });
+
+    const html = renderToStaticMarkup(await PlatformDraftEditPage({
+      params: Promise.resolve({ draftId: "platform-product-14" }),
+    }));
+    expect(html).toContain("共 14 张");
+    expect(html).toContain("超出 11 张上限（多 3 张，无法发布）");
+    expect(html).toContain("保留前 8 张（含 3 垫图）");
+    expect(html).toContain("保留前 11 张");
+    expect(html).toContain("每个颜色固定占用 3 个图位，原图建议保留前 8 张（合计最多 11 张）");
+    expect(html).toContain("每个启用颜色最多保留 11 张图");
+
+    const trimmedTo8 = trimSkcImagesToLimit([
+      {
+        skcId: "apricot",
+        label: "杏色",
+        images: resources.map((item) => ({ sourceResourceId: item.resourceId, src: item.resourceRef })),
+      },
+    ], "apricot", 8);
+    expect(trimmedTo8[0]?.images).toHaveLength(8);
+    expect(trimmedTo8[0]?.images.at(-1)?.sourceResourceId).toBe("apricot-8");
+
+    const trimmedTo11 = trimSkcImagesToLimit([
+      {
+        skcId: "apricot",
+        label: "杏色",
+        images: resources.map((item) => ({ sourceResourceId: item.resourceId, src: item.resourceRef })),
+      },
+    ], "apricot", 11);
+    expect(trimmedTo11[0]?.images).toHaveLength(11);
+    expect(trimmedTo11[0]?.images.at(-1)?.sourceResourceId).toBe("apricot-11");
   });
 });

@@ -88,4 +88,18 @@ test("prepareLibraryMedia 计入 main/gallery 并按 64 位 SHA-256 去重后控
   expect(media.some((m) => "restoreAfterPads" in m)).toBe(false);
   expect(media.some((m) => m.sourceResourceId === "gallery-5")).toBe(false);
   expect(media.some((m) => m.sourceResourceId === "gallery-dup")).toBe(false);
+
+  const fourteenUnique = Array.from({ length: 14 }, (_, i) => ({
+    assetRef: `/root/skc/c1/images/${String(i + 1).padStart(64, "b")}.jpg`,
+    colorValueId: "c1",
+    sourceRole: i === 0 ? "sku" : "detail",
+    sourceResourceId: `u-${i + 1}`,
+  }));
+  const trimmedResult = prepareLibraryMedia({
+    variantAxes: [{ axisCode: "color", platformAttributeId: "27" }],
+    skus: [{ enabled: true, selections: [{ axisCode: "color", valueId: "c1" }] }],
+    media: fourteenUnique,
+  }, { assetRef: "/tmp/pad.png", width: 1200, height: 1200 }, 11);
+  expect(trimmedResult.ids).toHaveLength(3);
+  expect(trimmedResult.media).toHaveLength(11);
 });

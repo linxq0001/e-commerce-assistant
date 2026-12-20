@@ -2869,6 +2869,9 @@ export function mapSheinAttributeTemplateToRuleSet(
       }],
       fields,
       variantAxes: sortedAxes,
+      media: {
+        maximumCount: 11,
+      },
     },
     "shein-openapi-rules-1",
   );

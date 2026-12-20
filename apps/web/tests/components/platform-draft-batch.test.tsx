@@ -10,6 +10,7 @@ import {
   type BatchDraft,
 } from "../../src/components/platform-draft-batch-dialog.js";
 import { PlatformDraftCopyActions } from "../../src/components/platform-draft-copy-actions.js";
+import { publicationFailureLabel } from "../../src/components/publishing-ui-labels.js";
 
 const stores = [
   { storeId: "store-a", name: "女鞋-001", platform: "shein-us-marketplace", connectionStatus: "connected" },
@@ -156,5 +157,11 @@ describe("draft copy states", () => {
     />);
     expect(stale).toContain("没有覆盖当前内容");
     expect(stale).not.toContain("确认 AI 文案");
+  });
+
+  test("preserves exact SKC quota shortfall detail in failure labels", () => {
+    expect(
+      publicationFailureLabel("store_quota_insufficient", "店铺剩余 SKC 可发布额度不足，不可发布（需要 3，剩余 1）。"),
+    ).toBe("店铺剩余 SKC 可发布额度不足，不可发布（需要 3，剩余 1）。");
   });
 });

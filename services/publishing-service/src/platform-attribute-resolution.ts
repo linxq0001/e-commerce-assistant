@@ -9,6 +9,7 @@ import {
 } from "./platform-products.js";
 import { isComplianceField, sheinAiReviewMode } from "./publishing-draft-readiness.js";
 import type { PublishingAdapters } from "./publishing-browser.js";
+import type { StoreOpenApiLookup } from "./target-store.js";
 
 const MAX_FIELDS_PER_REQUEST = 12;
 const MAX_TOTAL_FIELDS = 24;
@@ -34,7 +35,7 @@ export async function fillMissingRequiredFieldsWithAi(
   platformProductId: string,
   now: Date,
   ai: PlatformDraftAiBoundary | undefined,
-  options: { localOnly?: boolean; apiOnly?: boolean; categoryId?: string } = {},
+  options: { localOnly?: boolean; apiOnly?: boolean; categoryId?: string; storeService?: StoreOpenApiLookup } = {},
 ): Promise<{ filledFieldIds: string[]; candidateCount: number; error?: string }> {
   if (!ai) {
     return {

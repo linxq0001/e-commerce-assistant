@@ -15,9 +15,15 @@ import {
 } from "./collection-service-import.js";
 import { hashJson } from "./json-hash.js";
 import { mapSourceParameters } from "./source-parameter-mapping.js";
-import { PublishingRequestError, readTargetStoreRules, withTargetStoreProfile } from "./target-store.js";
+import {
+  isStoreOpenApiReady,
+  PublishingRequestError,
+  readTargetStoreRules,
+  saveTargetStoreRuleVersion,
+  type StoreOpenApiLookup,
+} from "./target-store.js";
 import { deriveVariantAxes } from "./publishing-claims.js";
-import { evaluateComplianceIssues, evaluateDraftIssues, evaluateRequiredAiDraftFields, evaluateSheinAiReviewIssues, evaluateSheinAiAttributes, exceedsColorLimit, isGalleryMediaRole, sheinAiReviewMode } from "./publishing-draft-readiness.js";
+import { countDraftSkcs, evaluateComplianceIssues, evaluateDraftIssues, evaluateRequiredAiDraftFields, evaluateSheinAiReviewIssues, evaluateSheinAiAttributes, exceedsColorLimit, isGalleryMediaRole, sheinAiReviewMode } from "./publishing-draft-readiness.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
 import { evaluateStorePublicationEligibility } from "./publication-history.js";
 import { readFirstListingQuote, type SelectionServiceConnection } from "./selection-service-client.js";
@@ -65,42 +71,57 @@ export interface PlatformDraftPreflightOptions {
   storeService?: StoreServiceClient | undefined;
   firstListingWarehouses?: Map<string, Promise<void>>;
   publishQuotas?: Map<string, Promise<StorePublishQuotaSnapshot | undefined>>;
+  remainingQuotaByStore?: Map<string, number>;
+  openApiReadyByStore?: Map<string, Promise<boolean>>;
 }
 
 export async function prefetchStorePublishQuotas(
-  storeService: StoreServiceClient | undefined,
   storeIds: readonly string[],
-  cache: Map<string, Promise<StorePublishQuotaSnapshot | undefined>>,
-): Promise<void> {
-  if (!storeService?.readPublishQuotas) return;
-  const missing = storeIds.filter((id) => !cache.has(id));
-  if (!missing.length) return;
-  const batchPromise = storeService.readPublishQuotas(missing).catch(() => [] as StorePublishQuotaSnapshot[]);
-  for (const storeId of missing) {
-    cache.set(
-      storeId,
-      batchPromise.then((items) => items.find((item) => item.storeId === storeId)),
-    );
+  storeService?: StoreServiceClient,
+  cache: Map<string, Promise<StorePublishQuotaSnapshot | undefined>> = new Map(),
+): Promise<Map<string, Promise<StorePublishQuotaSnapshot | undefined>>> {
+  const missing = [...new Set(storeIds)].filter((id) => !cache.has(id));
+  if (missing.length && storeService?.readPublishQuotas) {
+    const batchPromise = storeService.readPublishQuotas(missing).catch(() => []);
+    for (const storeId of missing) {
+      cache.set(
+        storeId,
+        batchPromise.then((items) => items.find((item) => item.storeId === storeId)),
+      );
+    }
   }
-  await batchPromise;
+  return cache;
 }
 
-async function assertPublishQuotaAvailable(
-  storeService: StoreServiceClient | undefined,
+export async function assertStorePublishQuota(
   storeId: string,
-  cache?: Map<string, Promise<StorePublishQuotaSnapshot | undefined>>,
+  requiredSkcCount: number,
+  storeService?: StoreServiceClient,
+  publishQuotas?: Map<string, Promise<StorePublishQuotaSnapshot | undefined>>,
+  remainingQuotaByStore?: Map<string, number>,
 ): Promise<void> {
-  if (!storeService?.readPublishQuota && !cache?.has(storeId)) return;
-  let pending = cache?.get(storeId);
-  if (!pending) {
-    pending = storeService?.readPublishQuota?.(storeId).catch(() => undefined) ?? Promise.resolve(undefined);
-    cache?.set(storeId, pending);
+  const cache = await prefetchStorePublishQuotas([storeId], storeService, publishQuotas);
+  let pending = cache.get(storeId);
+  if (!pending && storeService?.readPublishQuota) {
+    pending = storeService.readPublishQuota(storeId).catch(() => undefined);
+    cache.set(storeId, pending);
   }
   const quota = await pending;
-  if (quota?.status === "ok" && quota.isControlled && quota.availableQuota !== null && quota.availableQuota <= 0) {
+  if (!quota || quota.status !== "ok" || !quota.isControlled || quota.availableQuota === null) return;
+  const available = remainingQuotaByStore?.has(storeId)
+    ? remainingQuotaByStore.get(storeId)!
+    : quota.availableQuota;
+  if (quota.availableQuota <= 0) {
     throw new PublishingRequestError(
       "publish_quota_exceeded",
       "该店铺今日可发布额度已用完，请刷新额度或明日再试。",
+      409,
+    );
+  }
+  if (available < requiredSkcCount) {
+    throw new PublishingRequestError(
+      "store_quota_insufficient",
+      `店铺剩余 SKC 可发布额度不足，不可发布（需要 ${requiredSkcCount}，剩余 ${available}）。`,
       409,
     );
   }
@@ -118,25 +139,42 @@ export async function preflightPlatformDraft(
 ) {
   const storeIds = parseStoreIds(body);
   const refreshRules = (body as { refreshRules?: unknown })?.refreshRules === true;
-  const publishQuotas = options.publishQuotas ?? new Map<string, Promise<StorePublishQuotaSnapshot | undefined>>();
+  const publishQuotas = await prefetchStorePublishQuotas(storeIds, options.storeService, options.publishQuotas);
   const effectiveOptions: PlatformDraftPreflightOptions = {
     ...options,
     preferCached: options.preferCached ?? !refreshRules,
     publishQuotas,
+    openApiReadyByStore: options.openApiReadyByStore ?? new Map<string, Promise<boolean>>(),
   };
-  await prefetchStorePublishQuotas(options.storeService, storeIds, publishQuotas);
   const draft = await getPlatformProduct(database, draftId);
+  const requiredSkcCount = countDraftSkcs(draft.content as DraftContent);
   const product = collectionService
     ? await readCollectedProduct(collectionService, draft.sourceProductId)
     : undefined;
+  let openApiRuleReads = Promise.resolve();
+  const readRules = async (storeId: string): Promise<StoreRules> => {
+    const load = () => readRulesOnce(database, dataDir, adapters, storeId, draft.content.categoryId, now, effectiveOptions);
+    if (!effectiveOptions.preferCached || !await isStoreOpenApiReady(
+      effectiveOptions.storeService, storeId, effectiveOptions.openApiReadyByStore,
+    )) return load();
+
+    // The first store fills the shared category cache before other OpenAPI stores read it.
+    const pending = openApiRuleReads.then(load);
+    openApiRuleReads = pending.then(() => undefined, () => undefined);
+    return pending;
+  };
   const items = await mapWithPublicationConcurrency(storeIds, publicationDispatchConcurrency(), async (storeId) => {
     try {
       await validatePlatformDraftStore(database, draft.platform, storeId);
-      await assertPublishQuotaAvailable(options.storeService, storeId, publishQuotas);
       await assertPublicationEligible(database, draft, storeId);
-      const rules = await readRulesOnce(
-        database, dataDir, adapters, storeId, draft.content.categoryId, now, effectiveOptions,
+      await assertStorePublishQuota(
+        storeId,
+        requiredSkcCount,
+        options.storeService,
+        publishQuotas,
+        options.remainingQuotaByStore,
       );
+      const rules = await readRules(storeId);
       const sourceMappedFields = product ? mapSourceParameters(product, rules.fields) : {};
       const effectiveDynamicFields = {
         ...sourceMappedFields,
@@ -148,7 +186,7 @@ export async function preflightPlatformDraft(
       const firstListing = await resolveFirstListing(database, draft, storeId, options.selectionService);
       if (firstListing) {
         validateFirstListingMedia(draft, rules, dataDir);
-        await assertFirstListingWarehouse(database, storeId, now, options.storeService, options.firstListingWarehouses);
+        await assertFirstListingWarehouse(storeId, options.storeService, options.firstListingWarehouses);
         firstListingSkuTargets({
           variantAxes: product && rules.variantAxes?.length
             ? applyPlatformVariantMapping(deriveVariantAxes(product, rules.variantAxes), draft.content.variantAxes) as NonNullable<DraftContent["variantAxes"]>
@@ -197,6 +235,9 @@ async function readRulesOnce(
   options: PlatformDraftPreflightOptions,
 ): Promise<StoreRules> {
   const load = async (): Promise<StoreRules> => {
+    const openApiReady = await isStoreOpenApiReady(
+      options.storeService, storeId, options.openApiReadyByStore,
+    );
     if (options.preferCached) {
       const orderColumn = "ctid";
       const cached = await database.queryOne<{
@@ -219,7 +260,7 @@ async function readRulesOnce(
         && ["shein-women-shoes-ziniao-3", "shein-women-shoes-ziniao-4"].includes(cached.parserVersion);
       const replacedByApi = cached?.platform === "shein-us-marketplace"
         && !cached.parserVersion.startsWith("shein-openapi")
-        && (await options.storeService?.readConnectionRecovery(storeId))?.openApiReady;
+        && openApiReady;
       if (cached && !broken && !replacedByApi) {
         return {
           ruleVersionId: cached.ruleVersionId,
@@ -229,8 +270,36 @@ async function readRulesOnce(
           ...JSON.parse(cached.rulesJson) as PlatformRuleSet,
         };
       }
+      if (openApiReady) {
+        const shared = await database.queryOne<{ rulesJson: string }>(`
+          SELECT rule.rules_json AS "rulesJson"
+          FROM platform_rule_versions rule
+          JOIN target_stores store ON store.store_id = rule.store_id
+          WHERE store.platform = 'shein-us-marketplace'
+            AND rule.category_id = $1
+            AND rule.parser_version LIKE 'shein-openapi%'
+          ORDER BY rule.fetched_at DESC, rule.${orderColumn} DESC
+          LIMIT 1
+        `, [categoryId]);
+        if (shared) {
+          const parsed = JSON.parse(shared.rulesJson) as PlatformRuleSet;
+          const saved = await saveTargetStoreRuleVersion(database, storeId, categoryId, parsed, now);
+          return {
+            ruleVersionId: saved.ruleVersionId,
+            storeId,
+            categoryId,
+            contentHash: saved.contentHash,
+            ...parsed,
+          };
+        }
+      }
     }
-    return await readTargetStoreRules(database, dataDir, adapters, storeId, categoryId, now);
+    return await readTargetStoreRules(database, dataDir, adapters, storeId, categoryId, now, {
+      skipProfileLease: openApiReady,
+      ...(options.storeService ? { storeService: options.storeService } : {}),
+      ...(options.openApiReadyByStore ? { openApiReadyByStore: options.openApiReadyByStore } : {}),
+      ...(!openApiReady ? { waitForLeaseMs: 8_000 } : {}),
+    });
   };
   const cache = options.storeRules;
   if (!cache) return await load();
@@ -256,7 +325,7 @@ export async function preparePlatformDraftFieldSchema(
   categoryId: string | undefined,
   now: Date,
   collectionService?: CollectionServiceConnection,
-  options: { localOnly?: boolean; apiOnly?: boolean } = {},
+  options: { localOnly?: boolean; apiOnly?: boolean; storeService?: StoreOpenApiLookup } = {},
 ) {
   const draft = await getPlatformProduct(database, draftId);
   const selectedCategoryId = categoryId?.trim() || draft.content.categoryId;
@@ -318,7 +387,10 @@ export async function preparePlatformDraftFieldSchema(
       try {
         rules = await readTargetStoreRules(
           database, dataDir, adapters, store.storeId, selectedCategoryId, now,
-          options.apiOnly ? { apiOnly: true } : {},
+          {
+            ...(options.apiOnly ? { apiOnly: true } : {}),
+            ...(options.storeService ? { storeService: options.storeService } : {}),
+          },
         );
         if (rules.parserVersion.startsWith("shein-openapi")) rulesSource = "shein-api";
         break;
@@ -445,8 +517,7 @@ export async function publishPlatformDraft(
   }
   const items = [...partialResponse.items];
   const pendingStoreIds = storeIds.filter((storeId) => !items.some((item) => item.storeId === storeId));
-  const publishQuotas = new Map<string, Promise<StorePublishQuotaSnapshot | undefined>>();
-  await prefetchStorePublishQuotas(storeService, pendingStoreIds, publishQuotas);
+  const publishQuotas = await prefetchStorePublishQuotas(pendingStoreIds, storeService);
   let persistChain = Promise.resolve();
   const recordItem = (item: PublicationItem) => {
     persistChain = persistChain.then(async () => {
@@ -460,7 +531,7 @@ export async function publishPlatformDraft(
     try {
       item = await confirmPlatformDraftStore(
         database, dataDir, collectionService, draftId, expectedRevisionId, storeId, idempotencyKey, now,
-        selectionService, storeService, publishQuotas,
+        selectionService, storeService, { publishQuotas },
       );
     } catch (error) {
       if (error instanceof PublishingRequestError) {
@@ -577,7 +648,10 @@ export async function confirmPlatformDraftStore(
   now: Date,
   selectionService?: SelectionServiceConnection,
   storeService?: StoreServiceClient,
-  publishQuotas?: Map<string, Promise<StorePublishQuotaSnapshot | undefined>>,
+  quotaOptions?: {
+    publishQuotas?: Map<string, Promise<StorePublishQuotaSnapshot | undefined>>;
+    remainingQuotaByStore?: Map<string, number>;
+  },
 ): Promise<PublicationItem> {
   const recoveredAttemptId = await findConfirmedPlatformDraftStore(database, draftId, storeId, idempotencyKey);
   if (recoveredAttemptId) return { storeId, ok: true, attemptId: recoveredAttemptId, issues: [] };
@@ -586,8 +660,15 @@ export async function confirmPlatformDraftStore(
     throw new PublishingRequestError("draft_revision_changed", "The publishing draft changed. Refresh it before opening the editor.", 409);
   }
   await validatePlatformDraftStore(database, draft.platform, storeId);
-  await assertPublishQuotaAvailable(storeService, storeId, publishQuotas);
   await assertPublicationEligible(database, draft, storeId);
+  const requiredSkcCount = countDraftSkcs(draft.content as DraftContent);
+  await assertStorePublishQuota(
+    storeId,
+    requiredSkcCount,
+    storeService,
+    quotaOptions?.publishQuotas,
+    quotaOptions?.remainingQuotaByStore,
+  );
   // 正式提交复用预检缓存的平台规则，首次上架的目标仓库单独复核。
   const orderColumn = "ctid";
   const cachedRules = await database.queryOne<{ rulesJson: string; parserVersion: string }>(`
@@ -613,7 +694,7 @@ export async function confirmPlatformDraftStore(
   const quote = await resolveFirstListing(database, draft, storeId, selectionService);
   if (quote) {
     validateFirstListingMedia(draft, rules, dataDir);
-    await assertFirstListingWarehouse(database, storeId, now, storeService);
+    await assertFirstListingWarehouse(storeId, storeService);
   }
   const queueSnapshot = async (): Promise<PublicationItem> => {
     if (quote) {
@@ -664,7 +745,7 @@ export async function confirmPlatformDraftStore(
     );
     return { storeId, ok: true, attemptId: attempt.attemptId, issues: [] };
   };
-  return quote ? withTargetStoreProfile(database, storeId, now, queueSnapshot) : queueSnapshot();
+  return await queueSnapshot();
 }
 
 async function resolveFirstListing(
@@ -688,7 +769,7 @@ function validateFirstListingMedia(draft: Awaited<ReturnType<typeof getPlatformP
     return;
   }
   const { initial, final } = firstListingMedia(draft.content.media, draft.content.firstListingPadResourceIds ?? []);
-  if (!final.length || (rules.media?.maximumCount !== undefined && initial.length > rules.media.maximumCount)
+  if (!final.length || (rules.media?.maximumCount !== undefined && exceedsColorLimit(initial, rules.media.maximumCount))
     || final.some((photo) => photo.width < (rules.media?.minimumWidth ?? 1)
       || photo.height < (rules.media?.minimumHeight ?? 1))) {
     throw new PublishingRequestError("first_listing_media_invalid", "首次提交和移除垫图后的图库都须符合平台图片规则。", 409);
@@ -696,18 +777,18 @@ function validateFirstListingMedia(draft: Awaited<ReturnType<typeof getPlatformP
 }
 
 async function assertFirstListingWarehouse(
-  database: AsyncServiceDatabase, storeId: string, now: Date, storeService?: StoreServiceClient,
+  storeId: string, storeService?: StoreServiceClient,
   cache?: Map<string, Promise<void>>,
 ) {
   const cached = cache?.get(storeId);
   if (cached) return await cached;
-  const verified = withTargetStoreProfile(database, storeId, now, async () => {
+  const verified = (async () => {
     const check = storeService?.verifyFirstListingWarehouse;
     if (!check) throw new PublishingRequestError("first_listing_warehouse_unverified", "店铺服务暂时无法核验 JFK 仓库。", 409);
     if (!await check(storeId)) {
       throw new PublishingRequestError("first_listing_warehouse_missing", `该店铺缺少可用仓库「${firstListingWarehouse}」。`, 409);
     }
-  });
+  })();
   cache?.set(storeId, verified);
   await verified;
 }
@@ -875,7 +956,7 @@ function evaluateStoreIssues(
     asset.height < (rules.media?.minimumHeight ?? 1))) {
     issues.push("media:dimensions");
   }
-  if (rules.media?.maximumCount !== undefined && (context.library ? exceedsColorLimit(media, rules.media.maximumCount) : media.length > rules.media.maximumCount)) {
+  if (rules.media?.maximumCount !== undefined && exceedsColorLimit(media, rules.media.maximumCount)) {
     issues.push("media:maximum-count");
   }
   return [...new Set(issues)];
@@ -966,7 +1047,7 @@ export function prepareLibraryMedia(snapshot: DraftContent, pad: { assetRef: str
     assetRef: pad.assetRef, width: pad.width, height: pad.height, colorValueId, sourceRole: "detail",
     sourceResourceId: `library:${index}:${slot}`,
   })));
-  const counts = new Map<string, number>();
+  const keptCounts = new Map<string, number>();
   const seenByColor = new Map<string, Set<string>>();
   const media = originals.flatMap((item) => {
     const color = String(item.colorValueId);
@@ -981,12 +1062,12 @@ export function prepareLibraryMedia(snapshot: DraftContent, pad: { assetRef: str
       if (seen.has(key)) return [];
       seen.add(key);
     }
-    const count = (counts.get(color) ?? 0) + 1;
-    counts.set(color, count);
-    if (limit && count > limit - 3) return [];
+    const nextCount = (keptCounts.get(color) ?? 0) + 1;
+    if (limit && nextCount > limit - 3) return [];
+    keptCounts.set(color, nextCount);
     return [item];
   });
-  if (!colors.size || (limit !== undefined && (limit < 4 || [...counts.values()].some(n => n > limit)))) {
+  if (!colors.size || (limit !== undefined && limit < 4) || [...colors].some((color) => (keptCounts.get(color) ?? 0) < 1)) {
     throw new PublishingRequestError("first_listing_media_invalid", "颜色或图片数量无法满足首次上架要求。", 409);
   }
   return { media: [...pads, ...media], ids: pads.map(m => m.sourceResourceId) };

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { close, listen } from "../../../tests/support/http-service.js";
 import { createPng } from "../../../tests/support/media-fixtures.js";
 import type { PublishingPlatformAdapter } from "../src/publishing-browser.js";
+import { exceedsColorLimit } from "../src/publishing-draft-readiness.js";
 import { createPublishingService } from "../src/service.js";
 import { PublishingRequestError } from "../src/target-store.js";
 import { startCollectionFixture } from "./collection-fixture.js";
@@ -1284,9 +1285,162 @@ describe("claim and draft revisions", () => {
       items: [expect.objectContaining({ status: "drafting", draftId: expect.any(String) })],
     });
   });
+
+  test("blocks preflight, direct publish, and batch quota exhaustion when store SKC quota is insufficient", async () => {
+    const storeQuotas = new Map<string, {
+      storeId: string; status: "ok"; isControlled: boolean;
+      totalQuota: number; availableQuota: number; usedCount: number;
+    }>();
+    const baseUrl = await startService({
+      readPublishQuotas: async (storeIds) => storeIds.map((storeId) => storeQuotas.get(storeId) ?? {
+        storeId, status: "unsupported" as const,
+      }),
+    });
+    const lowStoreId = await createReadyStore(baseUrl, "shein-us-marketplace", "quota-low");
+    const highStoreId = await createReadyStore(baseUrl, "shein-us-marketplace", "quota-high");
+    storeQuotas.set(lowStoreId, {
+      storeId: lowStoreId, status: "ok", isControlled: true, totalQuota: 29, availableQuota: 1, usedCount: 28,
+    });
+    storeQuotas.set(highStoreId, {
+      storeId: highStoreId, status: "ok", isControlled: true, totalQuota: 232, availableQuota: 2, usedCount: 230,
+    });
+
+    const claimed1 = await request(baseUrl, "/v1/platform-drafts/claims", {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "quota-draft-1-claim" },
+      body: JSON.stringify({ sourceProductIds: ["classification-product"], platform: "shein-us-marketplace" }),
+    });
+    const orig1 = (await claimed1.json() as { items: Array<{ draftId: string; content: { skus: Array<Record<string, unknown>> } }> }).items[0]!;
+    const saved1 = await (await request(baseUrl, `/v1/platform-drafts/${orig1.draftId}/revisions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: { value: "Two SKC shoe 1" },
+        description: { value: "Ready shared description" },
+        categoryId: "necklaces",
+        dynamicFields: {
+          brand: { value: "no-brand", source: "platform_rule" },
+          material: { value: "alloy", source: "manual" },
+          occasion: { value: "casual", source: "manual" },
+        },
+        skus: orig1.content.skus.map((sku) => ({
+          ...sku,
+          enabled: true,
+          inventory: 100,
+          price: { amount: "29.99", confirmed: true },
+        })),
+      }),
+    })).json() as { draftId: string; revisionId: string };
+
+    const preflight = await request(baseUrl, `/v1/platform-drafts/${saved1.draftId}/preflight`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ storeIds: [lowStoreId, highStoreId] }),
+    });
+    expect(preflight.status).toBe(200);
+    expect(await preflight.json()).toMatchObject({
+      items: [
+        { storeId: lowStoreId, ok: false, code: "store_quota_insufficient" },
+        { storeId: highStoreId, ok: true },
+      ],
+    });
+
+    const directPublish = await request(baseUrl, `/v1/platform-drafts/${saved1.draftId}/publish`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "idempotency-key": "quota-direct-publish-blocked",
+      },
+      body: JSON.stringify({
+        storeIds: [lowStoreId],
+        revisionId: saved1.revisionId,
+        confirmed: true,
+      }),
+    });
+    expect(directPublish.status).toBe(202);
+    expect(await directPublish.json()).toMatchObject({
+      items: [{ storeId: lowStoreId, ok: false, code: "store_quota_insufficient" }],
+    });
+
+    // 批量预检会按草稿累计扣减同一店铺的剩余 SKC 额度（highStoreId 仅剩 2，第 1 件 2-SKC 通过后第 2 件 1-SKC 被拦下）。
+    const saved2 = await createReadyPlatformDraft(baseUrl, "quota-draft-2");
+
+    const batchPreflight = await request(baseUrl, "/v1/platform-drafts/batch-preflight", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        platform: "shein-us-marketplace",
+        drafts: [
+          { draftId: saved1.draftId, revisionId: saved1.revisionId },
+          { draftId: saved2.draftId, revisionId: saved2.revisionId },
+        ],
+        storeIds: [highStoreId],
+      }),
+    });
+    expect(batchPreflight.status).toBe(200);
+    expect(await batchPreflight.json()).toMatchObject({
+      items: [
+        { draftId: saved1.draftId, storeId: highStoreId, ok: true },
+        { draftId: saved2.draftId, storeId: highStoreId, ok: false, code: "store_quota_insufficient" },
+      ],
+    });
+  });
+
+  test("enforces the 11-image limit per SKC color group instead of across all colors combined", async () => {
+    const multiColorWithinLimit = [
+      ...Array.from({ length: 8 }, (_, idx) => ({ colorValueId: "apricot", sourceRole: "detail", sourceResourceId: `a-${idx}` })),
+      ...Array.from({ length: 8 }, (_, idx) => ({ colorValueId: "black", sourceRole: "detail", sourceResourceId: `b-${idx}` })),
+      { colorValueId: "apricot", sourceRole: "square", sourceResourceId: "a-sq" },
+      { colorValueId: "apricot", sourceRole: "swatch", sourceResourceId: "a-sw" },
+    ];
+    expect(exceedsColorLimit(multiColorWithinLimit, 11)).toBe(false);
+
+    const singleColorOverLimit = Array.from({ length: 12 }, (_, idx) => ({
+      colorValueId: "apricot", sourceRole: "detail", sourceResourceId: `a-${idx}`,
+    }));
+    expect(exceedsColorLimit(singleColorOverLimit, 11)).toBe(true);
+
+    const baseUrl = await startService();
+    const storeId = await createReadyStore(baseUrl, "shein-us-marketplace", "media-max-store");
+    const draft = await createReadyPlatformDraft(baseUrl, "media-max-draft");
+    const uploadedIds: string[] = [];
+    for (let index = 0; index < 12; index += 1) {
+      const uploaded = await request(baseUrl, `/v1/platform-drafts/${draft.draftId}/media?colorValueId=apricot`, {
+        method: "POST",
+        headers: { "content-type": "image/png" },
+        body: createPng(1000 + index, 1000),
+      });
+      expect(uploaded.status).toBe(201);
+      const uploadedBody = await uploaded.json() as { media: { sourceResourceId: string } };
+      uploadedIds.push(uploadedBody.media.sourceResourceId);
+    }
+
+    const overSaved = await request(baseUrl, `/v1/platform-drafts/${draft.draftId}/revisions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        media: uploadedIds.map((id) => ({ sourceResourceId: id, colorValueId: "apricot" })),
+      }),
+    });
+    expect(overSaved.status).toBe(201);
+    expect(await overSaved.json()).toMatchObject({
+      status: "needs_input",
+      validationIssues: expect.arrayContaining(["media:maximum-count"]),
+    });
+
+    const preflightOver = await request(baseUrl, `/v1/platform-drafts/${draft.draftId}/preflight`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ storeIds: [storeId] }),
+    });
+    expect(preflightOver.status).toBe(200);
+    expect(await preflightOver.json()).toMatchObject({
+      items: [{ storeId, ok: false, issues: expect.arrayContaining(["media:maximum-count"]) }],
+    });
+  });
 });
 
-async function startService() {
+async function startService(storeServiceOverrides?: Partial<NonNullable<Parameters<typeof createPublishingService>[0]["storeService"]>>) {
   const dataDir = await mkdtemp(join(tmpdir(), "publishing-claims-"));
   const collection = await startCollectionFixture((resource) => resources.push(resource));
   const adapter = (platform: PublishingPlatformAdapter["platform"]): PublishingPlatformAdapter => {
@@ -1350,7 +1504,7 @@ async function startService() {
               ? [{ id: "occasion", required: true, options: ["casual"] }]
               : []),
           ],
-          media: { minimumWidth: 1000, minimumHeight: 1000 },
+          media: { minimumWidth: 1000, minimumHeight: 1000, maximumCount: 11 },
         };
       }),
       fillAndVerify: vi.fn(async () => ({ verified: true })),
@@ -1366,6 +1520,27 @@ async function startService() {
       "shein-us-marketplace": adapter("shein-us-marketplace"),
     },
     collectionService: { baseUrl: collection.baseUrl, token: "collection-secret" },
+    ...(storeServiceOverrides ? {
+      storeService: {
+        createStore: async (_body, _key, storeId) => ({ storeId, idempotent: false }),
+        deleteStore: async () => undefined,
+        setConnectionStatus: async () => undefined,
+        startConnectionRecovery: async (storeId) => ({
+          recoveryId: `rec-${storeId}`,
+          storeId,
+          status: "connected",
+          detailCode: null,
+          attempts: 0,
+          lastCheckedAt: null,
+          nextCheckAt: null,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          endedAt: new Date().toISOString(),
+        }),
+        readConnectionRecovery: async () => ({ connectionStatus: "connected", recovery: null }),
+        ...storeServiceOverrides,
+      },
+    } : {}),
   });
   const baseUrl = await listen(service.server);
   resources.push({ close: async () => {

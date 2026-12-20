@@ -12,6 +12,7 @@ import {
 import { PlatformDraftCopyActions, type DraftCopyGeneration } from "./platform-draft-copy-actions";
 import { PlatformDraftReferenceDrawer, type DraftChecklistItem } from "./platform-draft-reference-panel";
 import { PlatformProductPublishDialog } from "./platform-product-pool";
+import { countDraftSkcs } from "./store-publish-quotas";
 
 type CategoryResolution = {
   resolvedAt?: string;
@@ -242,6 +243,19 @@ export function removeSkcImage(
   return next;
 }
 
+export function trimSkcImagesToLimit(
+  groups: SkcImageGroup[],
+  skcId: string,
+  maxCount: number,
+): SkcImageGroup[] {
+  const groupIndex = groups.findIndex((group) => group.skcId === skcId);
+  const group = groups[groupIndex];
+  if (!group || maxCount < 1 || group.images.length <= maxCount) return groups;
+  const next = [...groups];
+  next[groupIndex] = { ...group, images: group.images.slice(0, maxCount) };
+  return next;
+}
+
 export type AxisValueSelection = Record<string, Set<string>>;
 
 export function buildAxisValueSelection(
@@ -382,6 +396,7 @@ function candidateLabel(resolution: CategoryResolution, categoryId: string): str
 }
 
 const maxTitleLength = 150;
+const sheinMaxSkcGalleryMedia = 11;
 
 export function PlatformProductSpecSelector({
   platformProduct,
@@ -455,6 +470,8 @@ export function PlatformProductSpecSelector({
   const [selectedImageGroups, setSelectedImageGroups] = useState(imageGroups);
   const [padResourceIds, setPadResourceIds] = useState(platformProduct.content.firstListingPadResourceIds ?? []);
   const allowPads = platformProduct.platform === "shein-us-marketplace";
+  const usesPadLibrary = allowPads && !platformProduct.content.firstListingPadResourceIds?.length;
+  const maxImagesPerSkc = platformProduct.platform === "shein-us-marketplace" ? sheinMaxSkcGalleryMedia : undefined;
   const [variantMapping, setVariantMapping] = useState<VariantMappingState>(
     () => variantMappingFromAxes(platformProduct.content.variantAxes),
   );
@@ -782,6 +799,8 @@ export function PlatformProductSpecSelector({
       !skus.length || !colorAxis || selectedAxisValues[colorAxis.code]?.has(group.skcId) === true);
     if (activeGroups.some((group) => group.images.length === 0) || (selectedImageGroups.length === 0)) {
       items.push({ id: "media-req", label: "启用颜色各保留至少 1 张图", sectionId: "media" });
+    } else if (maxImagesPerSkc !== undefined && activeGroups.some((group) => group.images.length > maxImagesPerSkc)) {
+      items.push({ id: "media-max", label: `每个启用颜色最多保留 ${maxImagesPerSkc} 张图`, sectionId: "media" });
     }
     const parsedPrice = Number(priceValue);
     if (!priceValue.trim() || !Number.isFinite(parsedPrice) || parsedPrice <= 0) {
@@ -809,6 +828,7 @@ export function PlatformProductSpecSelector({
     priceValue,
     dimensionsOrderValid,
     weightNumber,
+    maxImagesPerSkc,
   ]);
 
   const sectionIssueCount = (sectionId: string) =>
@@ -1363,6 +1383,8 @@ export function PlatformProductSpecSelector({
                 groups={selectedImageGroups}
                 initialAiCandidates={platformProduct.aiGeneratedMedia ?? []}
                 isGroupEnabled={isSkcEnabled}
+                maxImagesPerSkc={maxImagesPerSkc}
+                usesPadLibrary={usesPadLibrary}
                 {...(allowPads && platformProduct.content.firstListingPadResourceIds?.length ? {
                   padResourceIds,
                   onTogglePad: (id: string) => {
@@ -1380,6 +1402,15 @@ export function PlatformProductSpecSelector({
                   setIsDirty(true);
                   setPadResourceIds((current) => current.filter((id) => id !== sourceResourceId));
                   setSelectedImageGroups((current) => removeSkcImage(current, skcId, sourceResourceId));
+                }}
+                onTrimGroup={(skcId, maxCount) => {
+                  setIsDirty(true);
+                  setSelectedImageGroups((current) => {
+                    const updated = trimSkcImagesToLimit(current, skcId, maxCount);
+                    const keptIds = new Set(updated.flatMap((group) => group.images.map((image) => image.sourceResourceId)));
+                    setPadResourceIds((ids) => ids.filter((id) => keptIds.has(id)));
+                    return updated;
+                  });
                 }}
                 onUploaded={(skcId, image, replaceId) => {
                   setIsDirty(true);
@@ -1575,6 +1606,7 @@ export function PlatformProductSpecSelector({
           platformDraftId={platformProduct.platformProductId}
           revisionId={platformProduct.revisionId}
           title={titleValue.trim() || platformProduct.sourceProductId}
+          requiredSkcCount={countDraftSkcs(platformProduct.content, variants.axes)}
           stores={stores}
           onClose={() => setShowPublishDialog(false)}
         />
@@ -1588,20 +1620,26 @@ function SkcImageEditor({
   groups,
   initialAiCandidates,
   isGroupEnabled,
+  maxImagesPerSkc,
+  usesPadLibrary = false,
   padResourceIds = [],
   onTogglePad,
   onMove,
   onRemove,
+  onTrimGroup,
   onUploaded,
 }: {
   draftId: string;
   groups: SkcImageGroup[];
   initialAiCandidates: AiGeneratedMediaCandidate[];
   isGroupEnabled: (skcId: string) => boolean;
+  maxImagesPerSkc?: number | undefined;
+  usesPadLibrary?: boolean;
   padResourceIds?: string[];
   onTogglePad?: (id: string) => void;
   onMove: (skcId: string, fromIndex: number, toIndex: number) => void;
   onRemove: (skcId: string, sourceResourceId: string) => void;
+  onTrimGroup?: (skcId: string, maxCount: number) => void;
   onUploaded: (skcId: string, image: SkcImageGroup["images"][number], replaceId?: string) => void;
 }) {
   const [dragging, setDragging] = useState<{ skcId: string; index: number } | null>(null);
@@ -1743,8 +1781,17 @@ function SkcImageEditor({
     if (!files?.length || uploadingSkcId) return;
     setUploadingSkcId(skcId);
     setUploadErrors((current) => ({ ...current, [skcId]: "" }));
+    const initialCount = groups.find((group) => group.skcId === skcId)?.images.length ?? 0;
+    let uploadedCount = 0;
     try {
       for (const file of Array.from(files)) {
+        if (!replaceId && maxImagesPerSkc !== undefined && initialCount + uploadedCount >= maxImagesPerSkc) {
+          setUploadErrors((current) => ({
+            ...current,
+            [skcId]: `每个颜色最多保留 ${maxImagesPerSkc} 张主/细节图，请先移除多余图片或使用「替换」。`,
+          }));
+          break;
+        }
         const body = new FormData();
         body.set("file", file);
         body.set("colorValueId", skcId);
@@ -1764,6 +1811,7 @@ function SkcImageEditor({
           }));
           break;
         }
+        uploadedCount += 1;
         onUploaded(skcId, {
           sourceResourceId: payload.media.sourceResourceId,
           src: payload.media.src,
@@ -1780,15 +1828,52 @@ function SkcImageEditor({
     }
   }
 
-  const renderGroupBody = (group: SkcImageGroup) => (
+  const renderGroupBody = (group: SkcImageGroup) => {
+    const overLimitCount = maxImagesPerSkc !== undefined && group.images.length > maxImagesPerSkc
+      ? group.images.length - maxImagesPerSkc
+      : 0;
+    const padOriginalLimit = usesPadLibrary && maxImagesPerSkc !== undefined
+      ? Math.max(1, maxImagesPerSkc - 3)
+      : undefined;
+    const overPadLimitCount = padOriginalLimit !== undefined && group.images.length > padOriginalLimit
+      ? group.images.length - padOriginalLimit
+      : 0;
+    return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-cell)] pb-3">
         <div className="flex flex-wrap items-center gap-2">
           <h4 className="text-sm font-semibold text-[var(--text-primary)]">{group.label}</h4>
           <span className="text-xs tabular-nums text-[var(--text-muted)]">共 {group.images.length} 张</span>
+          {overLimitCount > 0 ? (
+            <StatusBadge tone="danger" className="text-[11px]">
+              超出 {maxImagesPerSkc} 张上限（多 {overLimitCount} 张，无法发布）
+            </StatusBadge>
+          ) : overPadLimitCount > 0 && padOriginalLimit !== undefined ? (
+            <StatusBadge tone="warning" className="text-[11px]">
+              含 3 张垫图后超出 {maxImagesPerSkc} 张（首次上架会裁掉后 {overPadLimitCount} 张，建议保留前 {padOriginalLimit} 张）
+            </StatusBadge>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {overPadLimitCount > 0 && padOriginalLimit !== undefined && onTrimGroup ? (
+            <button
+              type="button"
+              onClick={() => onTrimGroup(group.skcId, padOriginalLimit)}
+              className="inline-flex items-center rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--status-warning-text)] transition-colors hover:opacity-90"
+            >
+              保留前 {padOriginalLimit} 张（含 3 垫图）
+            </button>
+          ) : null}
+          {overLimitCount > 0 && maxImagesPerSkc !== undefined && onTrimGroup ? (
+            <button
+              type="button"
+              onClick={() => onTrimGroup(group.skcId, maxImagesPerSkc)}
+              className="inline-flex items-center rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--status-danger-text)] transition-colors hover:opacity-90"
+            >
+              保留前 {maxImagesPerSkc} 张
+            </button>
+          ) : null}
           {group.generatedSquareSrc || group.generatedSwatchSrc ? (
             <div className="flex items-center gap-2.5 text-xs text-[var(--text-muted)]">
               {group.generatedSquareSrc ? (
@@ -2021,7 +2106,8 @@ function SkcImageEditor({
         );
       })()}
     </>
-  );
+    );
+  };
 
   return (
     <div className="space-y-3.5">

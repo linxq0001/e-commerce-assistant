@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { addAsyncColumnIfMissing, type AsyncDatabaseQueryable, type AsyncServiceDatabase } from "@commerce/service-runtime";
 import type { FirstListingAction, FirstListingObservation, FirstListingTarget } from "@commerce/publishing-contracts";
 import { firstListingWarehouse, type FirstListingQuote, type FirstListingSku } from "./first-listing-rules.js";
-import { PublishingRequestError, withTargetStoreProfile } from "./target-store.js";
+import { PublishingRequestError, withStoreTableLease } from "./target-store.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
 import { nextFirstListingCheckAt } from "./first-listing-schedule.js";
 
@@ -88,7 +88,9 @@ export async function migrateFirstListing(database: AsyncServiceDatabase): Promi
     CREATE TABLE IF NOT EXISTS first_listing_stores (
       store_id TEXT PRIMARY KEY REFERENCES target_stores(store_id) ON DELETE CASCADE,
       enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-      next_scan_at TEXT NOT NULL
+      next_scan_at TEXT NOT NULL,
+      scan_lease_owner TEXT,
+      scan_lease_expires_at TEXT
     );
     CREATE TABLE IF NOT EXISTS first_listing_runs (
       attempt_id TEXT PRIMARY KEY REFERENCES publication_attempts(attempt_id) ON DELETE CASCADE,
@@ -106,6 +108,8 @@ export async function migrateFirstListing(database: AsyncServiceDatabase): Promi
     );
     CREATE INDEX IF NOT EXISTS first_listing_runs_store_stage_idx ON first_listing_runs(store_id, stage);
   `);
+  await addAsyncColumnIfMissing(database, "first_listing_stores", "scan_lease_owner", "TEXT");
+  await addAsyncColumnIfMissing(database, "first_listing_stores", "scan_lease_expires_at", "TEXT");
   await addAsyncColumnIfMissing(database, "first_listing_runs", "pending_quote_ticket", "TEXT");
   await addAsyncColumnIfMissing(database, "first_listing_runs", "can_list", "INTEGER NOT NULL DEFAULT 0");
   for (const column of ["stage_entered_at", "next_check_at", "alerted_at"]) {
@@ -153,15 +157,40 @@ export async function enrollFirstListing(
   `, [attemptId, storeId, JSON.stringify(plan)]);
 }
 
+/**
+ * 首次上架扫描只序列化同一店铺的巡检/回读/改价/上架动作，不抢占 target_stores.lease_owner，
+ * 避免与发布预检、OpenAPI 规则读取等无冲突操作互相阻塞。
+ */
+async function withFirstListingScanLease<T>(
+  database: AsyncServiceDatabase,
+  storeId: string,
+  now: Date,
+  action: () => Promise<T>,
+): Promise<T> {
+  return withStoreTableLease(
+    database,
+    "first_listing_stores",
+    "scan_lease_owner",
+    "scan_lease_expires_at",
+    storeId,
+    now,
+    action,
+  );
+}
+
 export async function setFirstListingEnabled(database: AsyncServiceDatabase, storeId: string, enabled: boolean, now: Date) {
   const store = await database.queryOne<{ platform: string }>("SELECT platform FROM target_stores WHERE store_id = $1", [storeId]);
   if (!store || store.platform !== "shein-us-marketplace") {
     throw new PublishingRequestError("first_listing_store_invalid", "首次上架流程仅适用于 SHEIN 美国站店铺。", 409);
   }
-  await withTargetStoreProfile(database, storeId, now, async () => {
+  await database.execute(`
+    INSERT INTO first_listing_stores (store_id, enabled, next_scan_at) VALUES ($1, $2, $3)
+    ON CONFLICT (store_id) DO NOTHING
+  `, [storeId, Number(enabled), now.toISOString()]);
+  await withFirstListingScanLease(database, storeId, now, async () => {
     await database.execute(`
-      INSERT INTO first_listing_stores (store_id, enabled, next_scan_at) VALUES ($1, $2, $3)
-      ON CONFLICT (store_id) DO UPDATE SET enabled = excluded.enabled, next_scan_at = excluded.next_scan_at
+      UPDATE first_listing_stores SET enabled = $2, next_scan_at = $3
+      WHERE store_id = $1
     `, [storeId, Number(enabled), now.toISOString()]);
   });
   return { enabled };
@@ -203,7 +232,12 @@ export async function scanFirstListingStore(
   database: AsyncServiceDatabase, browser: FirstListingBrowser, storeId: string, now: Date,
   options: { scheduled?: boolean; recheckAttemptId?: string; listAttemptId?: string } = {},
 ): Promise<{ checked: number }> {
-  return withTargetStoreProfile(database, storeId, now, async () => {
+  const registered = await database.queryOne("SELECT 1 FROM first_listing_stores WHERE store_id = $1", [storeId]);
+  if (!registered) {
+    if (options.scheduled) return { checked: 0 };
+    throw new PublishingRequestError("first_listing_disabled", "店铺尚未启用首次上架流程。", 409);
+  }
+  return withFirstListingScanLease(database, storeId, now, async () => {
     if (!await isFirstListingEnabled(database, storeId)) {
       if (options.scheduled) return { checked: 0 };
       throw new PublishingRequestError("first_listing_disabled", "店铺尚未启用首次上架流程。", 409);
@@ -383,7 +417,7 @@ export async function refreshFirstListingQuote(
       AND a.binding_external_store_id = 'openapi' AND a.binding_target_id IS NOT NULL
   `, [attemptId, storeId]);
   if (!row?.spu) return;
-  return withTargetStoreProfile(database, storeId, now, async () => {
+  return withFirstListingScanLease(database, storeId, now, async () => {
     const { target } = firstListingTarget(row);
     const view = await observe(storeId, target);
     if (view?.spu !== row.spu || view.quoteStatus !== "actionable"

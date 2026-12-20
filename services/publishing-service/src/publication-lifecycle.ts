@@ -508,7 +508,10 @@ export async function syncPublicationAttempt(
   await setCurrentStep(database, attemptId, "status_sync");
   const adapter = adapters[context.platform];
   const productCode = publicationProductCode(context.content) ?? "";
-  const underLease = <T>(run: () => Promise<T>) => leasedBatch ? run() : withPublicationProfile(database, context.storeId, attemptId, now, run);
+  const underLease = <T>(run: () => Promise<T>) =>
+    leasedBatch || context.bindingExternalStoreId === "openapi"
+      ? run()
+      : withPublicationProfile(database, context.storeId, attemptId, now, run);
   const stepResult = adapter.runPublicationStep
     ? await underLease(() => adapter.runPublicationStep!({
       attemptId,
@@ -865,15 +868,23 @@ export async function processPublicationBatch(
 }
 
 async function withPublicationProfile<T>(
-  database: AsyncServiceDatabase, storeId: string, attemptId: string, now: Date, run: () => Promise<T>,
+  database: AsyncServiceDatabase,
+  storeId: string,
+  attemptId: string,
+  now: Date,
+  run: () => Promise<T>,
+  options: { skipProfileLease?: boolean } = {},
 ): Promise<T> {
-  return withTargetStoreProfile(database, storeId, now, async () => {
+  const execute = async () => {
     const active = await database.queryOne(
       "SELECT 1 FROM publication_attempts WHERE attempt_id = $1 AND history_removed_at IS NULL", [attemptId],
     );
     if (!active) throw new PublishingRequestError("not_found", "Publication removed.", 404);
     return run();
-  });
+  };
+  return options.skipProfileLease
+    ? execute()
+    : withTargetStoreProfile(database, storeId, now, execute);
 }
 
 /**
@@ -982,7 +993,7 @@ async function runDurableBrowserStep(
       submissionMode: context.submissionMode === "automatic" ? "automatic" : "manual",
       revisionId: context.revisionId,
       productCode,
-    }));
+    }), { skipProfileLease: context.bindingExternalStoreId === "openapi" });
   if (step === "media_upload" && result.verified !== true) await saveFirstListingUploadProgress(database, attemptId, result, now);
   if (result.state === "upload_busy") {
     onRelease(defer(now, "waiting_for_upload_dialog"));
@@ -1381,7 +1392,7 @@ async function runSubmissionStep(
       productCode,
       submissionMode: "automatic",
       maxPages: 2,
-    }))
+    }), { skipProfileLease: context.bindingExternalStoreId === "openapi" })
     : undefined;
   if (stepResult && !isPublicationObservationStep(stepResult)) {
     if (stepResult.state === "connection_required") {

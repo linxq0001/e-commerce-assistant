@@ -119,6 +119,7 @@ const publicationFailureLabels: Record<string, string> = {
   platform_mismatch: "店铺平台与草稿平台不一致，无法发布。",
   publication_already_active: "该店铺已有进行中的发布，请到发布管理确认结果后再重试。",
   store_connection_required: "店铺登录态已失效，请到店铺管理重新连接。",
+  store_profile_busy: "店铺通道正在执行其他任务，请稍后重试。",
   store_proxy_unavailable: "店铺代理不可用，请检查设备绑定后重试。",
   invalid_connection_status: "店铺连接状态异常，请到店铺管理重新连接。",
   browser_binding_required: "该店铺还没有绑定紫鸟店铺，请先完成绑定。",
@@ -144,6 +145,9 @@ const publicationFailureLabels: Record<string, string> = {
 
 /** 未覆盖的错误码退回服务原文，避免把没见过的失败原因隐藏掉。 */
 export function publicationFailureLabel(code?: string, detail?: string) {
+  if (code === "store_quota_insufficient") {
+    return detail || "店铺剩余可发布 SKC 额度不足，不可发布。";
+  }
   return (code ? publicationFailureLabels[code] : undefined) || detail || code || "该店铺未通过检查";
 }
 

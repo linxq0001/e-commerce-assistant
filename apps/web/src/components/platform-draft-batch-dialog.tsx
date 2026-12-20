@@ -3,7 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePublicationBlocks } from "./publication-blocks";
-import { useStorePublishQuotas } from "./store-publish-quotas";
+import { isStoreQuotaInsufficient, useStorePublishQuotas } from "./store-publish-quotas";
 import { StorePublishQuotaBar } from "./store-publish-quota-bar";
 import { PublicationProgress, usePublicationProgress } from "./publication-progress";
 import { StatusBadge } from "@/components/ui/badge";
@@ -19,6 +19,7 @@ export type BatchDraft = {
   revisionId: string;
   productCode: string;
   title: string;
+  skcCount?: number;
   status: "ready" | "needs_input";
   validationIssues: string[];
 };
@@ -70,9 +71,13 @@ export function PlatformDraftBatchDialog({
   const quotas = useStorePublishQuotas(stage === "review" ? connectedStoreIds : []);
   const choices = stores.map((store) => {
     const disconnected = !!store.connectionStatus && store.connectionStatus !== "connected";
-    const skipped = drafts.filter((draft) => blocks.reason(draft.draftId, store.storeId)).length;
-    const disabled = !blocks.ready || disconnected || skipped === drafts.length;
-    return { store, disabled, disconnected, skipped };
+    const activeDrafts = drafts.filter((draft) => !blocks.reason(draft.draftId, store.storeId));
+    const skipped = drafts.length - activeDrafts.length;
+    const neededSkcCount = activeDrafts.reduce((sum, draft) => sum + Math.max(1, draft.skcCount ?? 1), 0);
+    const quotaItem = !disconnected ? quotas.get(store.storeId) : undefined;
+    const insufficientQuota = !disconnected && activeDrafts.length > 0 && isStoreQuotaInsufficient(quotaItem, neededSkcCount);
+    const disabled = !blocks.ready || disconnected || skipped === drafts.length || (!disconnected && quotas.loading) || insufficientQuota;
+    return { store, disabled, disconnected, skipped, neededSkcCount, insufficientQuota };
   });
   const available = choices.filter((choice) => !choice.disabled).map(({ store }) => store.storeId);
   const selectedStoreIds = checkedIds.filter((id) => available.includes(id));
@@ -233,7 +238,7 @@ export function PlatformDraftBatchDialog({
               <span className="ml-auto text-xs tabular-nums text-[var(--text-muted)]">{available.length} 家</span>
             </label>
             <div className="max-h-[32dvh] overflow-y-auto md:max-h-[45dvh]">
-            {choices.map(({ store, disabled, disconnected, skipped }) => {
+            {choices.map(({ store, disabled, disconnected, skipped, neededSkcCount, insufficientQuota }) => {
               return <label key={store.storeId} className={`flex min-h-11 items-center gap-2 border-t border-[var(--border-cell)] px-3 py-2 ${disabled ? "cursor-not-allowed bg-[var(--bg-subtle)] text-[var(--text-muted)]" : "cursor-pointer hover:bg-[var(--bg-subtle)]"}`}>
                 <input
                   type="checkbox"
@@ -250,7 +255,7 @@ export function PlatformDraftBatchDialog({
                   {disconnected ? <span className="mt-0.5 block text-xs text-[var(--status-warning-text)]">
                     店铺未连接：<Link href="/stores" className="font-medium underline underline-offset-2 hover:text-[var(--accent-brand)]">前往店铺管理</Link>
                   </span> : (() => {
-                    const quota = quotas.label(store.storeId);
+                    const quota = quotas.label(store.storeId, Math.max(1, neededSkcCount));
                     if (!quota) return null;
                     return (
                       <span className={`mt-0.5 block text-xs tabular-nums ${
@@ -265,8 +270,9 @@ export function PlatformDraftBatchDialog({
                     );
                   })()}
                 </span>
-                {!disconnected ? <span className="text-xs tabular-nums text-[var(--text-muted)]">
-                  {drafts.length > batchPublishLimits.maxDrafts ? "请减少商品" : !drafts.length ? "未选商品" : !blocks.ready ? (blocks.failed ? "状态未知" : "正在查询…") : skipped && disabled ? (drafts.length === 1 ? blocks.reason(drafts[0]!.draftId, store.storeId) : "全部已发布或处理中")
+                {!disconnected ? <span className={`text-xs tabular-nums ${insufficientQuota ? "font-medium text-[var(--status-danger-text)]" : "text-[var(--text-muted)]"}`}>
+                  {drafts.length > batchPublishLimits.maxDrafts ? "请减少商品" : !drafts.length ? "未选商品" : !blocks.ready || quotas.loading ? (blocks.failed ? "状态未知" : "正在查询…") : skipped === drafts.length ? (drafts.length === 1 ? blocks.reason(drafts[0]!.draftId, store.storeId) : "全部已发布或处理中")
+                    : insufficientQuota ? `额度不满足发布 SKC 额度（需 ${neededSkcCount}），不可发布`
                     : `可选 ${drafts.length - skipped} 件${skipped ? " · 跳过 " + skipped + " 件" : ""}`}
                 </span> : null}
               </label>;
