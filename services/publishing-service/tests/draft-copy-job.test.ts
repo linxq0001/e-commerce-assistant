@@ -1,3 +1,5 @@
+import { openAsyncServiceDatabase } from "@commerce/service-runtime";
+import { publishingServiceDefinition } from "../src/definition.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   closePublicationFixtures,
@@ -16,6 +18,111 @@ import {
 afterEach(closePublicationFixtures);
 
 describe("platform draft copy generation", () => {
+  const generatedCopy = {
+    title: "Women Slip On Loafers",
+    description: "Easy slip-on loafers for daily wear.",
+    searchKeywords: ["women slip on loafers"],
+    provider: "test-provider",
+    model: "copy-test",
+    promptVersion: "draft-copy-v4",
+  };
+
+  test("keeps claiming and refilling free copy slots while an image job and one copy job are blocked", async () => {
+    const slowCopy = Promise.withResolvers<typeof generatedCopy>();
+    const slowImage = Promise.withResolvers<never>();
+    const generateCopy = vi.fn(async () => generatedCopy).mockImplementationOnce(() => slowCopy.promise);
+    const generateImage = vi.fn(() => slowImage.promise);
+    const { baseUrl, worker } = await startHarness(recordingAdapter(), {
+      draftCopyAi: { generateCopy },
+      imageGenAi: { generateImage },
+    });
+    const first = await claimSheinDraft(baseUrl, "slow-draft", "slow-copy-slot");
+    const queuedImage = await request(baseUrl, `/v1/platform-drafts/${first}/ai-images`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ template: "studio_cleanup", targetSlot: "square" }),
+    });
+    expect(queuedImage.status).toBe(202);
+    const initialTick = worker.runOnce();
+    try {
+      await vi.waitFor(() => {
+        expect(generateCopy).toHaveBeenCalledTimes(1);
+        expect(generateImage).toHaveBeenCalledTimes(1);
+      });
+      const second = await claimSheinDraft(baseUrl, "fast-draft-2", "fast-slot-2");
+      const third = await claimSheinDraft(baseUrl, "fast-draft-3", "fast-slot-3");
+      await worker.runOnce();
+      expect((await draft(baseUrl, second)).copyGeneration?.status).toBe("pending_confirmation");
+      expect((await draft(baseUrl, third)).copyGeneration?.status).toBe("pending_confirmation");
+      expect((await draft(baseUrl, first)).copyGeneration?.status).toBe("running");
+      const late = await claimSheinDraft(baseUrl, "late-draft", "fast-slot-late");
+      await worker.runOnce();
+      expect((await draft(baseUrl, late)).copyGeneration?.status).toBe("pending_confirmation");
+    } finally {
+      slowCopy.resolve(generatedCopy);
+      slowImage.reject(new Error("end test image job"));
+      await initialTick;
+    }
+  });
+
+  test.each([["timeout", 4_000], ["provider_rate_limited", 30_000]])(
+    "retries %s after %i ms from failure",
+    async (code, delay) => {
+      let clock = new Date("2026-12-19T08:00:00Z");
+      const generateCopy = vi.fn(async () => generatedCopy).mockImplementationOnce(async () => {
+        clock = new Date(clock.getTime() + 10_000);
+        throw new DraftCopyAiError("temporary failure", true, code);
+      });
+      const { baseUrl, worker, dataDir } = await startHarness(recordingAdapter(), {
+        now: () => clock, draftCopyAi: { generateCopy },
+      });
+      // HTTP 认领使用真实时钟，给本测试作业设置确定的可运行时间。
+      const draftId = await claimSheinDraft(baseUrl, "transient-copy", `transient-${code}`);
+      const db = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir });
+      try {
+        await db.execute(`
+          UPDATE persisted_jobs SET payload_json = jsonb_set(payload_json::jsonb,
+            '{nextAttemptAt}', to_jsonb($1::text))::text WHERE kind = 'platform_draft_copy'
+        `, [clock.toISOString()]);
+        await worker.runOnce();
+        expect(generateCopy).toHaveBeenCalledTimes(1);
+        expect((await draft(baseUrl, draftId)).copyGeneration?.status).toBe("queued");
+        clock = new Date(clock.getTime() + delay - 1);
+        await worker.runOnce();
+        expect(generateCopy).toHaveBeenCalledTimes(1);
+        clock = new Date(clock.getTime() + 1);
+        await worker.runOnce();
+        expect(generateCopy).toHaveBeenCalledTimes(2);
+      } finally {
+        await db.close();
+      }
+    },
+  );
+
+  test("backfills recoverable drafts only on the periodic scan after worker startup", async () => {
+    let clock = new Date(Date.now() + 1_000);
+    const generateCopy = vi.fn(async () => generatedCopy);
+    const { baseUrl, worker, dataDir } = await startHarness(recordingAdapter(), {
+      now: () => clock, draftCopyAi: { generateCopy },
+    });
+    const draftId = await claimSheinDraft(baseUrl, "legacy-copy", "legacy-scan");
+    const db = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir });
+    try {
+      await db.execute("UPDATE persisted_jobs SET status = 'completed' WHERE kind = 'platform_draft_copy'");
+      await db.execute("UPDATE platform_products SET copy_generation_json = NULL WHERE platform_product_id = $1",
+        [draftId]);
+      clock = new Date(clock.getTime() + 299_999);
+      await worker.runUntilIdle();
+      expect(generateCopy).not.toHaveBeenCalled();
+      clock = new Date(clock.getTime() + 1);
+      await worker.runUntilIdle();
+      expect(generateCopy).toHaveBeenCalledTimes(1);
+      expect((await draft(baseUrl, draftId)).copyGeneration?.status).toBe("pending_confirmation");
+    } finally {
+      await db.close();
+    }
+  });
+
   test("claims the draft immediately and applies generated copy when the worker catches up", async () => {
     const calls: DraftCopyEvidence[] = [];
     const ai: DraftCopyAiBoundary = {

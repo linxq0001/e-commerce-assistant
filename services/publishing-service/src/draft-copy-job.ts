@@ -8,9 +8,7 @@ import {
   applyGeneratedPlatformCopy,
   canApplyGeneratedPlatformCopy,
   getPlatformProduct,
-  readCopyGeneration,
   setPlatformCopyGeneration,
-  type PlatformCopyGeneration,
   type PlatformProductContent,
 } from "./platform-products.js";
 import {
@@ -21,7 +19,6 @@ import {
 import { draftCopyVisualBriefVersion, type DraftCopyVisionBoundary, type VisualStyleTagsResult } from "./draft-copy-vision.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
 import {
-  claimPersistedJob,
   completePersistedJob,
   retryPersistedJob,
 } from "./persisted-job.js";
@@ -68,66 +65,61 @@ export async function enqueueDraftCopyJob(
   await setPlatformCopyGeneration(database, platformProductId, { status: "queued" }, now);
 }
 
-/**
- * 处理排队中的文案作业。每轮受 limit 限制，作业用条件更新领取，
- * 多个 worker 同时看到同一个作业时只有一个能真正执行它。
- */
+/** 单个并发槽位执行完当前作业后立即补领下一条。 */
 export async function processDraftCopyJobs(
   database: AsyncServiceDatabase,
   ai: DraftCopyAiBoundary | undefined,
   collectionService: CollectionServiceConnection | undefined,
-  now: Date,
-  limit = 3,
+  now: () => Date,
   maxAttempts = defaultDraftCopyMaxAttempts,
   vision?: DraftCopyVisionBoundary,
+  canClaim = () => true,
 ): Promise<boolean> {
-  await recoverStaleDraftCopyJobs(database, now);
-  const claimed: Array<DraftCopyJobPayload & { jobId: string }> = [];
-  for (let index = 0; index < limit; index += 1) {
-    const job = await claimNextDraftCopyJob(database, now);
+  let progressed = false;
+  while (canClaim()) {
+    const job = await claimNextDraftCopyJob(database, now());
     if (!job) break;
-    claimed.push(job);
-  }
-  if (!claimed.length) return false;
-  await Promise.all(claimed.map(async (job) => {
+    progressed = true;
     if (!ai) {
-      await failDraftCopyJob(database, job.jobId, job.platformProductId, "draft_copy_ai_unavailable", now);
-      return;
+      await failDraftCopyJob(database, job.jobId, job.platformProductId, "draft_copy_ai_unavailable", now());
+      continue;
     }
     try {
       await setPlatformCopyGeneration(database, job.platformProductId, {
         status: "running",
         baseRevisionId: job.baseRevisionId,
-      }, now);
-      await runDraftCopyJob(database, ai, collectionService, job, now, vision);
-      await completeJob(database, job.jobId, now);
+      }, now());
+      await runDraftCopyJob(database, ai, collectionService, job, now(), vision);
+      await completeJob(database, job.jobId, now());
     } catch (error) {
-      if (error instanceof DraftCopyAiError && !error.retryable) {
-        await failDraftCopyJob(database, job.jobId, job.platformProductId, error.code, now);
-        return;
-      }
       const code = error instanceof DraftCopyAiError ? error.code : "draft_copy_ai_failed";
-      const attempts = job.attempts + 1;
-      if (attempts >= maxAttempts) {
-        await failDraftCopyJob(database, job.jobId, job.platformProductId, code, now);
-        return;
+      if ((error instanceof DraftCopyAiError && !error.retryable) || job.attempts + 1 >= maxAttempts) {
+        await failDraftCopyJob(database, job.jobId, job.platformProductId, code, now());
+        continue;
       }
-      await retryPersistedJob(database, { jobId: job.jobId, payload: job }, now, maxAttempts);
+      const failedAt = now();
+      await retryPersistedJob(database, { jobId: job.jobId, payload: job }, failedAt, maxAttempts,
+        { baseDelayMs: code === "provider_rate_limited" ? 30_000 : 4_000 });
+      await setPlatformCopyGeneration(database, job.platformProductId, {
+        status: "queued",
+        baseRevisionId: job.baseRevisionId,
+      }, failedAt);
     }
-  }));
-  return true;
+  }
+  return progressed;
 }
 
 /**
  * 服务重启或 worker 崩溃后，停在 running 的作业没有任何进程会推进它。
  * 超过租约就放回队列，草稿的文案生成不会永久卡在“生成中”。
  */
-export async function recoverStaleDraftCopyJobs(database: AsyncServiceDatabase, now: Date): Promise<void> {
+export async function recoverStaleDraftCopyJobs(database: AsyncServiceDatabase, now: Date): Promise<boolean> {
   const staleBefore = new Date(now.getTime() - runningLeaseMs).toISOString();
-  await database.execute(`
+  const recovered = await database.execute(`
     UPDATE persisted_jobs SET status = 'queued', updated_at = $1
     WHERE kind = $2 AND status = 'running' AND updated_at <= $3
   `, [now.toISOString(), DRAFT_COPY_JOB_KIND, staleBefore]);
+  return recovered.rowCount > 0;
 }
 
 async function runDraftCopyJob(
@@ -251,16 +243,19 @@ async function claimNextDraftCopyJob(
   database: AsyncServiceDatabase,
   now: Date,
 ): Promise<(DraftCopyJobPayload & { jobId: string }) | undefined> {
-  const rows = await database.query<{ jobId: string; payloadJson: string }>(`
-    SELECT job_id AS "jobId", payload_json AS "payloadJson" FROM persisted_jobs
-    WHERE kind = $1 AND status = 'queued' ORDER BY created_at, job_id
-  `, [DRAFT_COPY_JOB_KIND]);
-  for (const row of rows) {
-    const payload = JSON.parse(row.payloadJson) as DraftCopyJobPayload;
-    if (Date.parse(payload.nextAttemptAt) > now.getTime()) continue;
-    if (await claimPersistedJob(database, row.jobId, now)) return { jobId: row.jobId, ...payload };
-  }
-  return undefined;
+  const timestamp = now.toISOString();
+  const row = await database.queryOne<{ jobId: string; payloadJson: string }>(`
+    WITH next_job AS (
+      SELECT job_id FROM persisted_jobs
+      WHERE kind = $1 AND status = 'queued' AND (payload_json::jsonb ->> 'nextAttemptAt') <= $2
+      ORDER BY created_at, job_id
+      FOR UPDATE SKIP LOCKED LIMIT 1
+    )
+    UPDATE persisted_jobs AS job SET status = 'running', updated_at = $2
+    FROM next_job WHERE job.job_id = next_job.job_id
+    RETURNING job.job_id AS "jobId", job.payload_json AS "payloadJson"
+  `, [DRAFT_COPY_JOB_KIND, timestamp]);
+  return row ? { ...JSON.parse(row.payloadJson) as DraftCopyJobPayload, jobId: row.jobId } : undefined;
 }
 
 async function failDraftCopyJob(
@@ -289,52 +284,36 @@ export async function enqueueMissingDraftCopyJobs(
   database: AsyncServiceDatabase,
   ai: DraftCopyAiBoundary | undefined,
   now: Date,
-): Promise<void> {
-  if (!ai) return;
-  const activeJobs = await database.query<{ payloadJson: string }>(`
-    SELECT payload_json AS "payloadJson" FROM persisted_jobs
-    WHERE kind = $1 AND status IN ('queued', 'running')
-  `, [DRAFT_COPY_JOB_KIND]);
-  const activeProductIds = new Set<string>();
-  for (const row of activeJobs) {
-    try {
-      const payload = JSON.parse(String(row.payloadJson)) as Partial<DraftCopyJobPayload>;
-      if (typeof payload.platformProductId === "string" && payload.platformProductId) {
-        activeProductIds.add(payload.platformProductId);
-      }
-    } catch {
-      // ignore malformed legacy payload
-    }
-  }
-  const rows = await database.query<{
-    platformProductId: string;
-    revisionId: string;
-    contentJson: string;
-    copyGenerationJson: string | null;
-  }>(`
-    SELECT p.platform_product_id AS "platformProductId", p.current_revision_id AS "revisionId",
-      r.content_json AS "contentJson", p.copy_generation_json AS "copyGenerationJson"
+): Promise<boolean> {
+  if (!ai) return false;
+  let enqueued = false;
+  const rows = await database.query<{ platformProductId: string; revisionId: string }>(`
+    SELECT p.platform_product_id AS "platformProductId", p.current_revision_id AS "revisionId"
     FROM platform_products p
     JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
+    CROSS JOIN LATERAL (
+      SELECT CASE WHEN pg_input_is_valid(p.copy_generation_json, 'jsonb')
+        THEN NULLIF(p.copy_generation_json::jsonb, 'null'::jsonb) END AS state
+    ) AS generation
     WHERE p.platform = 'shein-us-marketplace'
-  `);
+      AND (generation.state IS NULL
+        OR generation.state @> '{"status":"failed","reason":"draft_copy_ai_unavailable"}'
+        OR generation.state @> '{"status":"stale","reason":"draft_revision_changed"}')
+      AND COALESCE(r.content_json::jsonb #>> '{title,source}', 'collected_product') = 'collected_product'
+      AND (r.content_json::jsonb #>> '{description,source}') IS DISTINCT FROM 'manual'
+      AND (generation.state IS NOT NULL OR COALESCE(
+        NULLIF(r.content_json::jsonb -> 'copyGeneration', 'null'::jsonb) IS NULL
+        OR (r.content_json::jsonb -> 'copyGeneration') @> '{"status":"failed","reason":"draft_copy_ai_unavailable"}'
+        OR (r.content_json::jsonb -> 'copyGeneration') @> '{"status":"stale","reason":"draft_revision_changed"}', false
+      ))
+      AND NOT EXISTS (
+        SELECT 1 FROM persisted_jobs job
+        WHERE job.kind = $1 AND job.status IN ('queued', 'running')
+          AND (CASE WHEN pg_input_is_valid(job.payload_json, 'jsonb')
+            THEN job.payload_json::jsonb ->> 'platformProductId' END) = p.platform_product_id
+      )
+  `, [DRAFT_COPY_JOB_KIND]);
   for (const row of rows) {
-    if (activeProductIds.has(row.platformProductId)) continue;
-    let content: PlatformProductContent;
-    try {
-      content = JSON.parse(String(row.contentJson)) as PlatformProductContent;
-    } catch {
-      continue;
-    }
-    const titleSource = content.title?.source ?? "collected_product";
-    const descriptionSource = content.description?.source ?? "collected_product";
-    if (titleSource !== "collected_product" || descriptionSource === "manual") continue;
-    const generation: PlatformCopyGeneration | undefined = readCopyGeneration(row.copyGenerationJson)
-      ?? content.copyGeneration;
-    const shouldBackfill = !generation
-      || (generation.status === "failed" && generation.reason === "draft_copy_ai_unavailable")
-      || (generation.status === "stale" && generation.reason === "draft_revision_changed");
-    if (!shouldBackfill) continue;
     const jobId = `${DRAFT_COPY_JOB_KIND}:backfill:${row.platformProductId}:${row.revisionId}`;
     const payload: DraftCopyJobPayload = {
       attempts: 0,
@@ -348,10 +327,11 @@ export async function enqueueMissingDraftCopyJobs(
       jobId, DRAFT_COPY_JOB_KIND, JSON.stringify(payload), now.toISOString(), now.toISOString(),
     ]);
     if (inserted.rowCount > 0) {
-      activeProductIds.add(row.platformProductId);
       await setPlatformCopyGeneration(database, row.platformProductId, { status: "queued" }, now);
+      enqueued = true;
     }
   }
+  return enqueued;
 }
 
 /** 显式重新生成：以一个全新的作业身份排队，即使当前已是人工编辑值也允许生成新的 AI 候选。 */

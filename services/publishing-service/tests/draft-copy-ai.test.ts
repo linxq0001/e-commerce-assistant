@@ -190,27 +190,32 @@ describe("draft copy AI boundary", () => {
     await expect(notJson.generateCopy(evidence)).rejects.toMatchObject({ code: "invalid_json" });
   });
 
-  test("fails fast on authentication errors and retries rate limits and server errors", async () => {
+  test("fails fast on authentication errors and leaves rate-limit retry to the queue", async () => {
     const unauthorized = createDraftCopyAi(config(), vi.fn(async () => completion({}, 401)))!;
     await expect(unauthorized.generateCopy(evidence)).rejects.toMatchObject({
       code: "provider_unauthorized",
       retryable: false,
     });
 
-    const rateLimited = createDraftCopyAi(
+    const rateLimitedFetch = vi.fn(async () => completion({}, 429));
+    const rateLimited = createDraftCopyAi(config({ fallbackModels: ["fallback-model"] }), rateLimitedFetch)!;
+    await expect(rateLimited.generateCopy(evidence)).rejects.toMatchObject({
+      code: "provider_rate_limited",
+      retryable: true,
+    });
+    expect(rateLimitedFetch).toHaveBeenCalledTimes(1);
+
+    const unavailable = createDraftCopyAi(
       config({ fallbackModels: ["fallback-model"] }),
       vi.fn()
-        .mockResolvedValueOnce(completion({}, 429))
+        .mockResolvedValueOnce(completion({}, 503))
         .mockResolvedValueOnce(content({
           title: "Fallback title",
           description: "Fallback description.",
           searchKeywords: ["women shoes"],
         })),
     )!;
-    expect(await rateLimited.generateCopy(evidence)).toMatchObject({
-      model: "fallback-model",
-      title: "Fallback title",
-    });
+    expect(await unavailable.generateCopy(evidence)).toMatchObject({ model: "fallback-model" });
 
     const serverError = createDraftCopyAi(config(), vi.fn(async () => completion({}, 500)))!;
     await expect(serverError.generateCopy(evidence)).rejects.toMatchObject({
@@ -291,7 +296,7 @@ describe("draft copy AI boundary", () => {
 
     expect(fetchRewrite).toHaveBeenCalledTimes(2);
     expect(prompts[1]).toContain("Summer / Beach / Pool / Shower");
-    expect(prompts[1]).toContain("冗余的泛词 Shoes");
+    expect(prompts[1]).not.toContain("冗余的泛词 Shoes");
     expect(prompts[1]).toContain("移除无证据的 Plus Size");
     expect(prompts[1]).toContain("无标点平铺堆砌");
     expect(result.title).toBe("Women's Fluffy Faux Fur Platform Wedge Slides, Open-Toe Cozy Slip-On House Slippers");
@@ -361,38 +366,37 @@ describe("draft copy AI boundary", () => {
     );
   });
 
-  test("allows up to 2 commas for 3-segment shoe titles and rewrites titles with 3+ commas", async () => {
-    const prompts: string[] = [];
-    const fetchRewrite = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { messages?: Array<{ content?: string }> };
-      prompts.push(body.messages?.[0]?.content ?? "");
-      if (prompts.length === 1) {
+  test("repairs extra title commas, spacing and the redundant Shoes suffix without a rewrite", async () => {
+    const fetchCopy = vi.fn(async () => content({
+      title: "Women's Black Loafers, Slip - On Flat Loafers, Round Toe, Soft Upper Shoes",
+      description: "Soft  slip - on loafers.",
+      searchKeywords: ["black loafers"],
+    }));
+    const ai = createDraftCopyAi(config(), fetchCopy)!;
+    expect(await ai.generateCopy(evidence)).toMatchObject({
+      title: "Women's Black Loafers, Slip-On Flat Loafers Round Toe, Soft Upper",
+      description: "Soft slip-on loafers.",
+    });
+    expect(fetchCopy).toHaveBeenCalledTimes(1);
+  });
+
+  test("keeps noncritical style warnings after one rewrite and can disable thinking for compatible providers", async () => {
+    vi.stubEnv("DRAFT_COPY_AI_THINKING", "disabled");
+    try {
+      const fetchCopy = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        expect(JSON.parse(String(init?.body))).toMatchObject({ thinking: { type: "disabled" } });
         return content({
-          title: "Women's Black Riding Boots, Round Toe, Low Block Heel, Side Zip, Tall Boots",
-          description: "Knee-high riding boots with a side zipper.",
-          searchKeywords: ["riding boots", "black tall boots"],
+          title: "Women's Stylish Ballet Flats",
+          description: "Soft ballet flats.",
+          searchKeywords: ["ballet flats"],
         });
-      }
-      return content({
-        title: "Women's Black Buckle Strap Riding Boots, Round-Toe Side-Zip Low Block Heel Tall Boots, Fall & Winter Daily Wear",
-        description: "Knee-high riding boots with buckle straps and a side zipper.",
-        searchKeywords: ["riding boots", "black tall boots"],
       });
-    });
-
-    const ai = createDraftCopyAi(config(), fetchRewrite)!;
-    const result = await ai.generateCopy({
-      ...evidence,
-      standardCategoryId: "women-shoes.knee-high-boots",
-      sourceCategoryPath: ["女鞋", "靴子", "及膝靴"],
-      sourceTitle: "黑色圆头搭扣侧拉链骑士靴",
-    });
-
-    expect(fetchRewrite).toHaveBeenCalledTimes(2);
-    expect(prompts[1]).toContain("标题最多使用 2 个自然逗号");
-    expect(result.title).toBe(
-      "Women's Black Buckle Strap Riding Boots, Round-Toe Side-Zip Low Block Heel Tall Boots, Fall & Winter Daily Wear",
-    );
+      const ai = createDraftCopyAi(config({ fallbackModels: ["fallback-model"] }), fetchCopy)!;
+      expect(await ai.generateCopy(evidence)).toMatchObject({ title: "Women's Stylish Ballet Flats" });
+      expect(fetchCopy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   test("rewrites empty lead-in adjectives, awkward surface/closure jargon, and noun-less 2nd segments across shoe types", async () => {
@@ -450,18 +454,17 @@ describe("draft copy AI boundary", () => {
     expect(fetchRewrite).toHaveBeenCalledTimes(2);
     expect(rewritten.title).toContain("House Slippers");
 
-    const alwaysCalque = createDraftCopyAi(
-      config({ fallbackModels: [] }),
-      vi.fn(async () => content({
-        title: "Women's Fluffy Home Shoes 2026 New",
-        description: "Soft home shoes.",
-        searchKeywords: ["home shoes"],
-      })),
-    )!;
+    const calqueFetch = vi.fn(async () => content({
+      title: "Women's Fluffy Home Shoes 2026 New",
+      description: "Soft home shoes.",
+      searchKeywords: ["home shoes"],
+    }));
+    const alwaysCalque = createDraftCopyAi(config({ fallbackModels: ["fallback-model"] }), calqueFetch)!;
     await expect(alwaysCalque.generateCopy(evidence)).rejects.toMatchObject({
       code: "unnatural_translation_copy",
-      retryable: true,
+      retryable: false,
     });
+    expect(calqueFetch).toHaveBeenCalledTimes(2);
   });
 
   test("stays disabled until a key is configured, falls back to shared AI keys, and pins the model by default", () => {
