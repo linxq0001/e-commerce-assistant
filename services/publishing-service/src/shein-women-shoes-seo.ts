@@ -22,7 +22,7 @@ const subCategoryProfiles: Record<WomenShoesSubcategory, WomenShoesSeoProfile> =
     subcategory: "fluffy_slippers",
     label: "毛绒拖鞋 / 居家厚底拖",
     titleFormula:
-      "Women's + [主色/毛绒外观与最强卖点] + [Platform Slides/House Slippers], [鞋头/厚底构造 + 同义大词], [可选：Fall & Winter / Indoor & Outdoor]",
+      "Women's + [主色/毛绒外观与最强卖点] + [Platform Slides/House Slippers], [鞋头/厚底构造 + 同义大词], [可选：前两段完整时直接 2 段收尾；或选 Indoor & Outdoor / Cozy Home Lounging / Y2K；仅加绒/雪地靴/保暖款可选 Fall & Winter]",
     popularSearchTerms: [
       "slippers",
       "slippers women",
@@ -143,7 +143,7 @@ const subCategoryProfiles: Record<WomenShoesSubcategory, WomenShoesSeoProfile> =
     subcategory: "boots",
     label: "靴子（及膝靴/短靴/骑士靴/毛绒靴/西部靴）",
     titleFormula:
-      "Women's + [主色/材质/最强卖点] + [Riding Boots/Chelsea Boots/Combat Boots/Western Boots], [鞋头/跟型/筒高/闭合 + 同义大词], [可选：按鞋款气质选风格或场景，如 Goth Punk Streetwear / Party & Date Night / Country Concert / Fall & Winter]",
+      "Women's + [主色/材质/最强卖点] + [Riding Boots/Chelsea Boots/Combat Boots/Western Boots], [鞋头/跟型/筒高/闭合 + 同义大词], [可选：前两段已完整时直接 2 段收尾；或按鞋款气质选 Goth Punk Streetwear / Date Night & Office Wear / Country Concert；仅加绒/雪地靴/保暖款可选 Fall & Winter]",
     popularSearchTerms: [
       "boots",
       "boots for women",
@@ -167,9 +167,12 @@ const subCategoryProfiles: Record<WomenShoesSubcategory, WomenShoesSeoProfile> =
     fewShotExample: [
       "【SHEIN US 爆款对照示例（靴子）】",
       "❌ 切勿写成 1688 机翻堆词：\"Women's Autumn Winter Martin Boots Thick Bottom Short Boots Side Zipper Height Increasing Shoes\"",
-      "✅ 请写成地道美区爆款：",
-      "title: \"Women's Black Buckle Strap Riding Boots, Round-Toe Side-Zip Low Block Heel Tall Boots, Fall & Winter Daily Wear\"",
+      "✅ 普通骑士靴（2 段式直接以同义大词收尾，不硬加季节）：",
+      "title: \"Women's Black Buckle Strap Riding Boots, Round-Toe Side-Zip Low Block Heel Tall Boots\"",
       "description: \"Two buckle straps accent these knee-high riding boots.\\n• Round toe and dual antique-tone buckle straps\\n• Full-length inside zipper and low block heel\\n• Available in black across confirmed women's sizes\"",
+      "✅ 风格化短靴 / 西部靴对照示例（按鞋款气质匹配差异化尾标）：",
+      "• 细跟短靴 title: \"Women's Black Pointed-Toe Stiletto Ankle Boots, Side-Zip Low-Calf Dress Booties, Date Night & Office Wear\"",
+      "• 西部靴 title: \"Women's Brown Embroidered Western Cowgirl Boots, Almond-Toe Pull-On Mid-Calf Boots, Country Concert\"",
     ].join("\n"),
   },
   sneakers_clogs: {
@@ -294,6 +297,9 @@ const prohibitedSearchRankAndCalqueCheckers: Array<{ pattern: RegExp; reason: st
 ];
 
 const snowBootPattern = /\b(?:snow\s+boots?|fleece[- ]lined\s+boots?)\b|雪地靴|加绒靴/i;
+const titleSeasonalWinterPattern = /\b(?:fall\s*(?:&|and|\/)\s*winter|autumn\s*(?:&|and|\/)\s*winter|winter)\b/i;
+const thermalWarmthFeaturePattern = /\b(?:fleece|faux[- ]fur|fur[- ]lined|fluffy|fuzzy|plush|thermal|shearling|sherpa|wool[- ]lined|warm[- ]lined)\b|加绒|毛绒|绒毛|毛毛|羊羔毛|人造毛|短毛绒|雪地靴|棉靴|棉拖|保暖/i;
+const negatedThermalValuePattern = /(?:不加绒|无加绒|非加绒|不带绒|无绒|单里|薄款)/i;
 const summerMeshConflictPattern = /\b(?:summer|beach|breathable\s+mesh|sandals?)\b/i;
 const eveningStilettoPattern = /\b(?:stiletto|rhinestone.*heels?|evening\s+pumps?)\b|细高跟|晚宴高跟/i;
 const casualSportConflictPattern = /\b(?:walking|running|hiking|beach|home\s+slippers?)\b/i;
@@ -396,6 +402,14 @@ export function inspectWomenShoesSeoIssues(
   if (openToeSandalPattern.test(productContext) && winterSnowPattern.test(combined)) {
     issues.push("露趾或细带凉鞋严禁使用 Winter / Snow 等冲突场景词");
   }
+  if (titleSeasonalWinterPattern.test(copy.title)) {
+    const hasThermalEvidence = evidence
+      ? hasConfirmedThermalWarmthEvidence(evidence, visualEvidence)
+      : snowBootPattern.test(copy.title) || thermalWarmthFeaturePattern.test(copy.title);
+    if (!hasThermalEvidence) {
+      issues.push("实拍视觉与已核验参数未体现加绒、毛绒或雪地靴等保暖特征，请移除标题中的 Fall & Winter / Winter 季节尾标，前两段已完整时直接 2 段式收尾，或替换为贴合鞋款气质的场景/风格词（如 Date Night & Office Wear / Country Concert / Goth Punk Streetwear）");
+    }
+  }
 
   if (evidence) {
     const confirmedParams = [
@@ -426,4 +440,25 @@ export function inspectWomenShoesSeoIssues(
   }
 
   return issues;
+}
+
+function hasConfirmedThermalWarmthEvidence(
+  evidence: DraftCopyEvidence,
+  visualEvidence: string,
+): boolean {
+  if (snowBootPattern.test(visualEvidence) || thermalWarmthFeaturePattern.test(visualEvidence)) {
+    return true;
+  }
+  if (evidence.variantValues.some((value) => snowBootPattern.test(value) || thermalWarmthFeaturePattern.test(value))) {
+    return true;
+  }
+  return evidence.sourceParameters.some(({ name, value }) => {
+    const trimmedValue = value.trim();
+    if (!trimmedValue || negatedThermalValuePattern.test(trimmedValue)) return false;
+    if (snowBootPattern.test(trimmedValue) || thermalWarmthFeaturePattern.test(trimmedValue)) {
+      return true;
+    }
+    return (snowBootPattern.test(name) || thermalWarmthFeaturePattern.test(name))
+      && /^(?:yes|true|是|有|支持|加绒)$/i.test(trimmedValue);
+  });
 }
