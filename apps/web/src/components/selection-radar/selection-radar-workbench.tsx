@@ -222,7 +222,9 @@ export function SelectionRadarWorkbench() {
 
   const activePack = packs.find((p) => p.id === packId);
 
-  useEffect(() => {
+  const [previousPack, setPreviousPack] = useState(activePack);
+  if (previousPack !== activePack) {
+    setPreviousPack(activePack);
     const scope = activePack?.config.categoryScope;
     setScopeAnchor(scope?.searchAnchorTerm ?? "");
     setScopeIncludeText((scope?.includeTerms ?? []).join(", "));
@@ -239,7 +241,7 @@ export function SelectionRadarWorkbench() {
     setAutoDispatchMaxNiches(String(auto?.autoDispatchMaxNichesPerCycle ?? 3));
     setWatchlistAutoCheckEnabled(Boolean(auto?.watchlistAutoCheckEnabled));
     setWatchlistCheckIntervalHours(String(auto?.watchlistCheckIntervalHours ?? 168));
-  }, [activePack]);
+  }
 
   const clearNiches = useMemo(
     () => niches.filter((n) => !n.riskStatus.startsWith("blocked")),
