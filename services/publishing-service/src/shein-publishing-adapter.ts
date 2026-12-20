@@ -173,6 +173,7 @@ export function createStoreServicePublishingAdapter(
             attemptId: input.attemptId,
             openApiTarget: input.openApiTarget,
             mediaReceipts: input.mediaReceipts,
+            ...(input.mediaBatchSize !== undefined ? { mediaBatchSize: input.mediaBatchSize } : {}),
             reviewBatch: input.reviewBatch,
             categoryId: input.categoryId,
             content: input.content,

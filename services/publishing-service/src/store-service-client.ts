@@ -45,8 +45,29 @@ export interface StoreConnectionRecoveryBoundary {
   readConnectionRecovery(storeId: string): Promise<StoreConnectionStateView | undefined>;
 }
 
+export type StorePublishQuotaSnapshot =
+  | {
+      storeId: string;
+      status: "ok";
+      isControlled: boolean;
+      totalQuota: number | null;
+      availableQuota: number | null;
+      limitCount?: number | null;
+      usedCount: number | null;
+      remainingCount?: number | null;
+      quotaDate?: string;
+      fetchedAt?: string;
+      cached?: boolean;
+    }
+  | { storeId: string; status: "unsupported" }
+  | { storeId: string; status: "error"; detail?: string };
+
 export interface StoreServiceClient extends Partial<FirstListingBrowser> {
   verifyFirstListingWarehouse?(storeId: string): Promise<boolean>;
+  readPublishQuotas?(storeIds: string[], options?: { refresh?: boolean }): Promise<StorePublishQuotaSnapshot[]>;
+  readPublishQuota?(storeId: string, options?: { refresh?: boolean }): Promise<StorePublishQuotaSnapshot | undefined>;
+  refreshPublishQuota?(storeId: string): Promise<StorePublishQuotaSnapshot | undefined>;
+  consumePublishQuota?(storeId: string): Promise<void>;
   createStore(body: unknown, idempotencyKey: string, storeId: string): Promise<{ storeId: string; idempotent: boolean }>;
   deleteStore(storeId: string): Promise<void>;
   setConnectionStatus(storeId: string, status: string): Promise<void>;
@@ -107,6 +128,44 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
       });
       if (!response.ok) await throwStoreProblem(response, "first_listing_warehouse_unverified", "未能验证店铺的 JFK 仓库。", 409);
       return (await response.json() as { exists?: boolean }).exists === true;
+    },
+    async readPublishQuotas(storeIds, options = {}) {
+      if (!storeIds.length) return [];
+      const params = new URLSearchParams(storeIds.map((id): [string, string] => ["storeId", id]));
+      if (options.refresh) params.set("refresh", "1");
+      const response = await request(`/v1/stores/publish-quotas?${params.toString()}`, {
+        method: "GET",
+        signal: AbortSignal.timeout(stateReadTimeoutMs),
+      });
+      if (!response.ok) return [];
+      const body = await response.json().catch(() => ({})) as { items?: unknown };
+      return Array.isArray(body.items) ? body.items as StorePublishQuotaSnapshot[] : [];
+    },
+    async readPublishQuota(storeId, options = {}) {
+      const params = new URLSearchParams({ storeId });
+      if (options.refresh) params.set("refresh", "1");
+      const response = await request(`/v1/stores/publish-quotas?${params.toString()}`, {
+        method: "GET",
+        signal: AbortSignal.timeout(stateReadTimeoutMs),
+      });
+      if (!response.ok) return undefined;
+      const body = await response.json().catch(() => ({})) as { items?: unknown };
+      if (!Array.isArray(body.items)) return undefined;
+      return (body.items as StorePublishQuotaSnapshot[]).find((item) => item.storeId === storeId);
+    },
+    async refreshPublishQuota(storeId) {
+      const response = await request(`/v1/stores/${encodeURIComponent(storeId)}/publish-quota/refresh`, {
+        method: "POST",
+        signal: AbortSignal.timeout(stateReadTimeoutMs),
+      });
+      if (!response.ok) return undefined;
+      return await response.json().catch(() => undefined) as StorePublishQuotaSnapshot | undefined;
+    },
+    async consumePublishQuota(storeId) {
+      await request(`/v1/stores/${encodeURIComponent(storeId)}/publish-quota/consume`, {
+        method: "POST",
+        signal: AbortSignal.timeout(stateReadTimeoutMs),
+      }).catch(() => undefined);
     },
     observeFirstListing: async (storeId, target) => await firstListing(storeId, target) as FirstListingObservation | null,
     applyFirstListing: async (storeId, target, action, quoteCents) => {

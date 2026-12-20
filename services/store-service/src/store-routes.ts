@@ -10,7 +10,26 @@ import type {
 } from "./store-browser.js";
 import { requireBrowserAction, runStorePublicationStep } from "./store-browser-actions.js";
 import { createStoreLaneQueue } from "./store-lanes.js";
-import type { SheinOpenApiClient } from "./shein-openapi.js";
+import {
+  collectPublicationMediaTasks,
+  mediaUploadKey,
+  receiptId,
+  type SheinOpenApiClient,
+} from "./shein-openapi.js";
+import {
+  computeTaskImageHash,
+  imageCacheBucketForType,
+  lookupStoreImageUrls,
+  migrateStoreImageCache,
+  saveStoreImageUrls,
+} from "./store-image-cache.js";
+import {
+  consumeStorePublishQuota,
+  isSheinQuotaExceededError,
+  migrateStorePublishQuotas,
+  resolveStorePublishQuota,
+  syncStaleStorePublishQuotas,
+} from "./store-publish-quotas.js";
 import {
   createStore, deleteStore, deleteStoreOpenApiCredentials, getActiveBrowserProvider,
   getBrowserSettings, getStore, getStoreBrowserBinding, getStoreOpenApiCredentials,
@@ -45,6 +64,8 @@ interface Dependencies {
 export interface StoreServiceExtension extends AsyncLocalServiceExtension {
   /** 后台连接恢复调度；服务进程按固定间隔调用它，测试可以直接驱动。 */
   tickRecoveries: () => Promise<boolean>;
+  /** 后台发布额度静默巡检；每 15 分钟同步一次失效或未缓存的店铺额度。 */
+  tickPublishQuotas: () => Promise<number>;
 }
 
 export function createStoreServiceExtension(dependencies: Dependencies): StoreServiceExtension {
@@ -86,15 +107,28 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
   });
   return {
     tickRecoveries: recoveries.tick,
+    tickPublishQuotas: async () => {
+      if (!recoveryDatabase || !dependencies.sheinOpenApi) return 0;
+      const db = recoveryDatabase;
+      return syncStaleStorePublishQuotas(db, async (storeId) => {
+        const api = await storeApi(dependencies, db, storeId);
+        if (!api) return null;
+        return api.client.queryPublishQuota(api.credentials);
+      }, dependencies.now());
+    },
     migrateDatabase: async (database) => {
       await migrateStores(database);
       await migrateStoreRecoveries(database);
+      await migrateStorePublishQuotas(database);
+      await migrateStoreImageCache(database);
       recoveryDatabase = database;
     },
     extendOpenApi: (document) => {
       const paths = document.paths as Record<string, unknown>;
       paths["/v1/stores"] = { get: { operationId: "listStores", responses: { "200": { description: "Stores" } } }, post: { operationId: "createStore", responses: { "201": { description: "Created" } } } };
       paths["/v1/stores/publish-quotas"] = { get: { operationId: "listStorePublishQuotas", responses: { "200": { description: "Store publish quotas" } } } };
+      paths["/v1/stores/{storeId}/publish-quota/consume"] = { post: { operationId: "consumeStorePublishQuota", responses: { "200": { description: "Consumed store publish quota" } } } };
+      paths["/v1/stores/{storeId}/publish-quota/refresh"] = { post: { operationId: "refreshStorePublishQuota", responses: { "200": { description: "Refreshed store publish quota" } } } };
       paths["/v1/stores/{storeId}/connect"] = { post: { operationId: "connectStore", responses: { "200": { description: "Connected" } } } };
       paths["/v1/stores/{storeId}/connection-recoveries"] = { post: { operationId: "startStoreConnectionRecovery", responses: { "202": { description: "Connection recovery started or reused" } } } };
       paths["/v1/stores/{storeId}/connection-recovery"] = {
@@ -155,17 +189,25 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         }
         if (request.method === "GET" && url.pathname === "/v1/stores/publish-quotas") {
           const requestedIds = [...new Set(url.searchParams.getAll("storeId").map((id) => id.trim()).filter(Boolean))];
+          const forceRefresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("forceRefresh") === "1";
           const allStores = await listStores(database);
           const storesById = new Map(allStores.map((store) => [store.storeId, store]));
           const targetStores = requestedIds.length > 0
             ? requestedIds.map((id) => storesById.get(id)).filter((store): store is NonNullable<typeof store> => Boolean(store))
             : allStores;
+          const now = dependencies.now();
           const items = await Promise.all(targetStores.map(async (store) => {
             try {
               const api = await storeApi(dependencies, database, store.storeId);
               if (!api) return { storeId: store.storeId, status: "unsupported" as const };
-              const quota = await api.client.queryPublishQuota(api.credentials);
-              return { storeId: store.storeId, status: "ok" as const, ...quota };
+              const quota = await resolveStorePublishQuota(
+                database,
+                store.storeId,
+                () => api.client.queryPublishQuota(api.credentials),
+                now,
+                { forceRefresh },
+              );
+              return { status: "ok" as const, ...quota };
             } catch (error) {
               return {
                 storeId: store.storeId,
@@ -175,6 +217,31 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             }
           }));
           sendJson(response, 200, { items });
+          return true;
+        }
+        const consumeQuota = /^\/v1\/stores\/([^/]+)\/publish-quota\/consume$/.exec(url.pathname);
+        if (request.method === "POST" && consumeQuota) {
+          const store = await getStore(database, decodeURIComponent(consumeQuota[1]!));
+          const quota = await consumeStorePublishQuota(database, store.storeId, dependencies.now());
+          sendJson(response, 200, { storeId: store.storeId, quota });
+          return true;
+        }
+        const refreshQuota = /^\/v1\/stores\/([^/]+)\/publish-quota\/refresh$/.exec(url.pathname);
+        if (request.method === "POST" && refreshQuota) {
+          const store = await getStore(database, decodeURIComponent(refreshQuota[1]!));
+          const api = await storeApi(dependencies, database, store.storeId);
+          if (!api) {
+            sendJson(response, 200, { storeId: store.storeId, status: "unsupported" as const });
+            return true;
+          }
+          const quota = await resolveStorePublishQuota(
+            database,
+            store.storeId,
+            () => api.client.queryPublishQuota(api.credentials),
+            dependencies.now(),
+            { forceRefresh: true },
+          );
+          sendJson(response, 200, { status: "ok" as const, ...quota });
           return true;
         }
         if (request.method === "GET" && url.pathname === "/v1/browser-settings") {
@@ -722,10 +789,44 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
               productCode: body.productCode,
             };
             try {
+              let effectiveReceipts = body.mediaReceipts && body.openApiTarget ? { ...body.mediaReceipts } : undefined;
+              let imageHashByKey: Record<string, string> | undefined;
+              let taskEntries: Array<{ key: string; receiptKey: string; imageHash: string; imageType: number }> = [];
+              if (step === "media_upload") {
+                const tasks = collectPublicationMediaTasks(body.content);
+                const computed = await Promise.all(tasks.map(async (task) => {
+                  const imageHash = await computeTaskImageHash(task.assetRef);
+                  if (!imageHash) return null;
+                  const key = mediaUploadKey(task);
+                  return { key, receiptKey: receiptId(key), imageHash, imageType: task.imageType };
+                }));
+                taskEntries = computed.filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
+                if (taskEntries.length) {
+                  imageHashByKey = Object.fromEntries(
+                    taskEntries.map((entry) => [entry.key, `${imageCacheBucketForType(entry.imageType)}:${entry.imageHash}`]),
+                  );
+                  const cachedUrls = await lookupStoreImageUrls(database, store.storeId, taskEntries);
+                  if (cachedUrls.size > 0) {
+                    const merged = { ...(effectiveReceipts ?? {}) };
+                    for (const entry of taskEntries) {
+                      if (merged[entry.receiptKey]) continue;
+                      const url = cachedUrls.get(`${imageCacheBucketForType(entry.imageType)}:${entry.imageHash}`);
+                      if (url) merged[entry.receiptKey] = url;
+                    }
+                    effectiveReceipts = merged;
+                  }
+                }
+              }
+              const envMediaBatch = Number(process.env.SHEIN_OPENAPI_MEDIA_BATCH_SIZE);
+              const mediaBatchSize = Number.isFinite(envMediaBatch) && envMediaBatch >= 1
+                ? Math.min(8, Math.trunc(envMediaBatch))
+                : 4;
               const openApiResult = await client.runPublicationStep(credentials, {
                 ...(body.openApiTarget && typeof body.reviewBatch?.id === "string" && Array.isArray(body.reviewBatch.spus)
                   && body.reviewBatch.spus.every(spu => typeof spu === "string") ? { reviewBatch: body.reviewBatch } : {}),
-                ...(body.mediaReceipts && body.openApiTarget ? { mediaReceipts: body.mediaReceipts } : {}),
+                ...(effectiveReceipts ? { mediaReceipts: effectiveReceipts } : {}),
+                ...(step === "media_upload" ? { mediaBatchSize } : {}),
+                ...(imageHashByKey ? { imageHashByKey } : {}),
                 storeId: store.storeId,
                 platformStoreId: store.platformStoreId,
                 attemptId: body.attemptId,
@@ -738,9 +839,32 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
                 ...(typeof body.platformProductId === "string" ? { platformProductId: body.platformProductId } : {}),
                 ...(typeof body.submittedAt === "string" ? { submittedAt: body.submittedAt } : {}),
               });
+              if (step === "media_upload" && openApiResult.mediaUpload?.receipts && taskEntries.length) {
+                const receipts = openApiResult.mediaUpload.receipts;
+                const toPersist = taskEntries
+                  .filter((entry) => typeof receipts[entry.receiptKey] === "string" && receipts[entry.receiptKey]!.length > 0)
+                  .map((entry) => ({
+                    imageHash: entry.imageHash,
+                    imageType: entry.imageType,
+                    imageUrl: receipts[entry.receiptKey]!,
+                  }));
+                await saveStoreImageUrls(database, store.storeId, toPersist, dependencies.now());
+              }
+              if (step === "automatic_submission" && (openApiResult.state === "platform_processing" || openApiResult.state === "published")) {
+                await consumeStorePublishQuota(database, store.storeId, dependencies.now());
+              }
               sendJson(response, 200, openApiResult);
               return true;
             } catch (error) {
+              if (step === "automatic_submission" && isSheinQuotaExceededError(error)) {
+                await resolveStorePublishQuota(
+                  database,
+                  store.storeId,
+                  () => api.client.queryPublishQuota(api.credentials),
+                  dependencies.now(),
+                  { forceRefresh: true },
+                ).catch(() => undefined);
+              }
               if (!(error instanceof StoreRequestError)) throw error;
               sendProblem(response, problem(
                 error.code,
@@ -847,10 +971,27 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           const api = await storeApi(dependencies, database, store.storeId);
           if (api) {
             const { client, credentials } = api;
-            sendJson(response, 200, await client.submitStagedPublication(credentials, {
-              attemptId: body.attemptId,
-            }));
-            return true;
+            try {
+              const result = await client.submitStagedPublication(credentials, {
+                attemptId: body.attemptId,
+              });
+              if (result.state === "platform_processing" || result.state === "published") {
+                await consumeStorePublishQuota(database, store.storeId, dependencies.now());
+              }
+              sendJson(response, 200, result);
+              return true;
+            } catch (error) {
+              if (isSheinQuotaExceededError(error)) {
+                await resolveStorePublishQuota(
+                  database,
+                  store.storeId,
+                  () => api.client.queryPublishQuota(api.credentials),
+                  dependencies.now(),
+                  { forceRefresh: true },
+                ).catch(() => undefined);
+              }
+              throw error;
+            }
           }
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           requireBrowserAction(adapter, "submit");

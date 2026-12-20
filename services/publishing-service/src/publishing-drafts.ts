@@ -245,9 +245,14 @@ async function persistDraftRevision(
   }
   const parsedRules = JSON.parse(rules.rulesJson) as Parameters<typeof evaluateDraftStatus>[3];
   const status = await evaluateDraftStatus(database, draftId, content, parsedRules);
-  const version = Number(current.revision.version) + 1;
   const revisionId = randomUUID();
   await database.transaction(async (tx) => {
+    await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`draft-revision:${draftId}`]);
+    const latest = await tx.queryOne<{ maxVersion: number | string | null }>(
+      "SELECT MAX(version) AS \"maxVersion\" FROM draft_revisions WHERE draft_id = $1",
+      [draftId],
+    );
+    const version = Number(latest?.maxVersion ?? current.revision.version) + 1;
     await tx.execute(`
       INSERT INTO draft_revisions (
         revision_id, draft_id, version, rule_version_id,

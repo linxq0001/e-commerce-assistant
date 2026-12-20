@@ -4,6 +4,37 @@ const nextSteps: Record<string, string> = {
   ready_to_list: "确认上架结果", rejected: "流程结束", listed: "流程结束",
 };
 
+const DEFAULT_FIRST_LISTING_CHECK_INTERVAL_MS = 15 * 60_000;
+
+/**
+ * 计算下一次首次上架巡检时间：
+ * - `awaiting_quote`（待核价）采用阶梯退避：前 2 分钟每 30s、2~10 分钟每 2 分钟、之后每 5 分钟，失败时再按指数退避；
+ * - 其余阶段维持 15 分钟基础间隔与失败退避。
+ */
+export function nextFirstListingCheckAt(
+  stage: string,
+  enteredAt: string | null | undefined,
+  now: Date,
+  failures = 0,
+): string {
+  const safeFailures = Math.max(0, Math.trunc(failures));
+  if (stage === "awaiting_quote") {
+    const enteredMs = enteredAt ? Date.parse(enteredAt) : NaN;
+    const elapsedMs = Number.isFinite(enteredMs) ? Math.max(0, now.getTime() - enteredMs) : 0;
+    const baseMs = elapsedMs < 2 * 60_000
+      ? 30_000
+      : elapsedMs < 10 * 60_000
+        ? 2 * 60_000
+        : 5 * 60_000;
+    const intervalMs = safeFailures > 0
+      ? Math.min(DEFAULT_FIRST_LISTING_CHECK_INTERVAL_MS, baseMs * 2 ** Math.min(safeFailures, 3))
+      : baseMs;
+    return new Date(now.getTime() + intervalMs).toISOString();
+  }
+  const intervalMs = DEFAULT_FIRST_LISTING_CHECK_INTERVAL_MS * (safeFailures > 0 ? 2 ** Math.min(safeFailures, 2) : 1);
+  return new Date(now.getTime() + intervalMs).toISOString();
+}
+
 export function listingSchedule(row: Record<string, unknown>, stage: string, pending: unknown) {
   const enteredAt = String(row.enteredAt ?? row.submittedAt ?? row.createdAt);
   const waitingMinutes = Math.max(0, Math.floor((Date.now() - Date.parse(enteredAt)) / 60000));

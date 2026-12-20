@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 export type StorePublishQuotaItem =
   | {
@@ -7,10 +7,27 @@ export type StorePublishQuotaItem =
       isControlled: boolean;
       totalQuota: number | null;
       availableQuota: number | null;
+      limitCount?: number | null;
       usedCount: number | null;
+      remainingCount?: number | null;
+      quotaDate?: string;
+      fetchedAt?: string;
+      cached?: boolean;
     }
   | { storeId: string; status: "unsupported" }
   | { storeId: string; status: "error"; detail?: string };
+
+export function formatQuotaUpdatedAt(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  return new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(ms));
+}
 
 export type StorePublishQuotaLabel = {
   text: string;
@@ -43,6 +60,7 @@ export function formatStorePublishQuota(
 export function useStorePublishQuotas(storeIds: string[]) {
   const query = new URLSearchParams(storeIds.map((id) => ["storeId", id])).toString();
   const [data, setData] = useState<{ query: string; items: StorePublishQuotaItem[] | null }>();
+  const [refreshing, setRefreshing] = useState(false);
 
   useEffect(() => {
     if (!query) return;
@@ -60,13 +78,43 @@ export function useStorePublishQuotas(storeIds: string[]) {
     return () => controller.abort();
   }, [query]);
 
+  const refresh = useCallback(async () => {
+    if (!query) return;
+    setRefreshing(true);
+    try {
+      const response = await fetch(`/api/stores/publish-quotas?${query}&refresh=1`, {
+        cache: "no-store",
+      });
+      const body = await response.json();
+      if (!response.ok || !Array.isArray(body.items)) throw new Error();
+      setData({ query, items: body.items as StorePublishQuotaItem[] });
+    } catch {
+      // 保留当前已加载的缓存快照，避免刷新失败导致额度展示闪断。
+    } finally {
+      setRefreshing(false);
+    }
+  }, [query]);
+
   const current = data?.query === query ? data.items : undefined;
   const loading = Boolean(query) && current === undefined;
   const map = new Map(current?.map((item) => [item.storeId, item]));
   const failed = current === null;
+  const lastUpdatedAt = useMemo(() => {
+    if (!current) return null;
+    let latest: string | null = null;
+    for (const item of current) {
+      if (item.status === "ok" && item.fetchedAt && (!latest || item.fetchedAt > latest)) {
+        latest = item.fetchedAt;
+      }
+    }
+    return latest;
+  }, [current]);
 
   return {
     loading,
+    refreshing,
+    lastUpdatedAt,
+    refresh: () => void refresh(),
     get: (storeId: string) => map.get(storeId),
     label: (storeId: string) => {
       const item = map.get(storeId);

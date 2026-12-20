@@ -6,6 +6,7 @@ import type { FirstListingAction, FirstListingObservation, FirstListingTarget } 
 import { firstListingWarehouse, type FirstListingQuote, type FirstListingSku } from "./first-listing-rules.js";
 import { PublishingRequestError, withTargetStoreProfile } from "./target-store.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
+import { nextFirstListingCheckAt } from "./first-listing-schedule.js";
 
 export type FirstListingStage = "awaiting_quote" | "awaiting_review" | "checking_recolor" | "awaiting_recolor" | "recolor_review"
   | "pricing" | "stock" | "ready_to_list" | "listed" | "rejected";
@@ -198,8 +199,6 @@ const activeRun = `a.history_removed_at IS NULL AND COALESCE(a.control_state, 'a
   AND a.locked_by IS NULL AND a.status IN ('published','platform_processing','result_unknown')
   AND r.stage NOT IN ('listed','rejected')`;
 
-const checkInterval = 15 * 60_000;
-
 export async function scanFirstListingStore(
   database: AsyncServiceDatabase, browser: FirstListingBrowser, storeId: string, now: Date,
   options: { scheduled?: boolean; recheckAttemptId?: string; listAttemptId?: string } = {},
@@ -223,7 +222,7 @@ export async function scanFirstListingStore(
         AND ($2 = '' OR r.attempt_id = $2)
         AND ($3 = 0 OR (r.manual_required = 0 AND (r.next_check_at IS NULL OR r.next_check_at <= $4)))
         AND ($5 = 1 OR (a.status <> 'result_unknown' AND r.stage <> 'awaiting_review'))
-      ORDER BY r.next_check_at, a.submitted_at, a.attempt_id
+      ORDER BY CASE WHEN r.stage = 'awaiting_quote' THEN 0 ELSE 1 END, r.next_check_at, a.submitted_at, a.attempt_id
     `, [storeId, selected ?? "", Number(!!options.scheduled), now.toISOString(), Number(!!browser.review)]);
     if (options.recheckAttemptId && !rows.length) {
       throw new PublishingRequestError("first_listing_inactive", "商品已结束或当前不可复核。", 409);
@@ -232,14 +231,18 @@ export async function scanFirstListingStore(
       throw new PublishingRequestError("first_listing_not_ready", "复色、改价和库存确认全部完成后才能上架。", 409);
     }
     const batch = { id: randomUUID(), manual: !options.scheduled, spus: rows.flatMap(row =>
-      row.openApiTarget !== null && row.spu && row.status === "platform_processing" && row.stage === "awaiting_review" ? [row.spu] : []) };
+      row.openApiTarget !== null && row.spu && row.status === "platform_processing"
+      && (row.stage === "awaiting_review" || row.stage === "awaiting_quote")
+        ? [row.spu]
+        : []) };
     for (const row of rows) {
       now = browser.now?.() ?? now;
       row.batch = batch;
       row.mode = options.scheduled ? "自动" : "手动";
+      const enteredAt = row.stageEnteredAt ?? row.submittedAt;
       await database.execute(`UPDATE first_listing_runs SET manual_required = 0,
         stage_entered_at = COALESCE(stage_entered_at, $1), next_check_at = $2, checked_at = $3
-        WHERE attempt_id = $4`, [row.submittedAt, new Date(now.getTime() + checkInterval).toISOString(), now.toISOString(), row.attemptId]);
+        WHERE attempt_id = $4`, [row.submittedAt, nextFirstListingCheckAt(row.stage, enteredAt, now, row.failures), now.toISOString(), row.attemptId]);
       try {
         await processFirstListing(database, browser, storeId, row, now, !!options.listAttemptId);
         if (row.failures) await database.execute("UPDATE first_listing_runs SET failures = 0 WHERE attempt_id = $1", [row.attemptId]);
@@ -249,16 +252,19 @@ export async function scanFirstListingStore(
         const reason = error instanceof PublishingRequestError ? error.message : "平台请求异常，稍后重新核实。";
         await database.execute(`UPDATE first_listing_runs SET reason = $1, manual_required = $2, failures = failures + 1,
           next_check_at = $3, can_list = 0 WHERE attempt_id = $4`,
-        [reason, Number(manual), manual ? null : new Date(now.getTime() + checkInterval * 2 ** Math.min(row.failures, 2)).toISOString(), row.attemptId]);
+        [reason, Number(manual), manual ? null : nextFirstListingCheckAt(row.stage, enteredAt, now, row.failures + 1), row.attemptId]);
         if (options.listAttemptId) throw error;
       } finally {
         now = browser.now?.() ?? now;
+        const result = await database.queryOne<{ stage: string; reason: string | null; manual: number; entered: string; failures: number }>(
+          `SELECT stage, reason, manual_required AS manual, stage_entered_at AS entered, failures FROM first_listing_runs WHERE attempt_id = $1`, [row.attemptId]);
+        const nextCheckAt = result && !result.manual && !["listed", "rejected"].includes(result.stage)
+          ? nextFirstListingCheckAt(result.stage, result.entered, now, result.failures)
+          : null;
         await database.execute(`UPDATE first_listing_runs SET checked_at = $1,
           next_check_at = CASE WHEN failures = 0 AND manual_required = 0 AND stage NOT IN ('listed','rejected')
             THEN $2 ELSE next_check_at END WHERE attempt_id = $3`,
-          [now.toISOString(), new Date(now.getTime() + checkInterval).toISOString(), row.attemptId]);
-        const result = await database.queryOne<{ stage: string; reason: string | null; manual: number; entered: string }>(
-          `SELECT stage, reason, manual_required AS manual, stage_entered_at AS entered FROM first_listing_runs WHERE attempt_id = $1`, [row.attemptId]);
+          [now.toISOString(), nextCheckAt, row.attemptId]);
         if (result && !["listed","rejected"].includes(result.stage)) {
           if (!result.manual && now.getTime() - Date.parse(result.entered) >= 86400000) {
             await database.execute("UPDATE first_listing_runs SET alerted_at = COALESCE(alerted_at, $1) WHERE attempt_id = $2",
