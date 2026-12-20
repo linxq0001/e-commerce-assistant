@@ -148,6 +148,7 @@ export function publicationFailureLabel(code?: string, detail?: string) {
 
 // 平台动态字段的缺失原因，与字段中文名拼成「品牌：为必填项」。
 const dynamicFieldReasonLabels: Record<string, string> = {
+  "ai-review": "需要人工确认 AI 候选值",
   required: "为必填项",
   option: "不在平台可选范围内",
   "min-length": "内容过短",
@@ -179,6 +180,7 @@ const draftIssueLabels: Record<string, string> = {
   "media:classification-pending": "商品图片分类未完成",
   "title:too-long": "英文标题超过 150 个字符",
   "copy:ai-pending": "AI 文案待确认，确认或改写后才能发布",
+  "category:ai-review": "末级类目置信度低，需要复核",
 };
 
 /** 草稿未通过预检的原因；未知代码原样透出，避免隐藏没见过的失败原因。 */
@@ -385,6 +387,8 @@ export function sourceLabel(source?: string) {
     store_default: "店铺默认",
     platform_rule: "平台规则",
     ai_suggestion: "AI 建议",
+    auto_confirmed: "系统已自动确认",
+    manual_confirmed: "人工已确认",
     manual: "人工编辑",
     generated: "系统生成",
     unconfirmed: "待确认",

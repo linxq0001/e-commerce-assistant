@@ -365,12 +365,12 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
     return true;
   }
   const platformDraftCategoryResolution = /^\/v1\/platform-drafts\/([^/]+)\/category-resolution$/.exec(url.pathname);
-  const platformDraftCopyConfirm = /^\/v1\/platform-drafts\/([^/]+)\/copy\/confirm$/.exec(url.pathname);
+  const platformDraftCopyConfirm = /^\/v1\/platform-drafts\/([^/]+)\/copy\/(confirm|adopt-all)$/.exec(url.pathname);
   if (request.method === "POST" && platformDraftCopyConfirm) {
     try {
       const draftId = decodeURIComponent(platformDraftCopyConfirm[1]!);
-      const result = await confirmPlatformDraftCopy(database, draftId, dependencies.now());
-      await recordPublishingOperation(database, "platform_draft_copy_confirmed", "platform_draft", draftId, {}, dependencies.now());
+      const result = await confirmPlatformDraftCopy(database, draftId, dependencies.now(), platformDraftCopyConfirm[2] === "adopt-all");
+      await recordPublishingOperation(database, platformDraftCopyConfirm[2] === "adopt-all" ? "platform_draft_ai_manually_adopted" : "platform_draft_copy_confirmed", "platform_draft", draftId, {}, dependencies.now());
       sendJson(response, 200, result);
     } catch (error) { sendPublishingError(response, error); }
     return true;

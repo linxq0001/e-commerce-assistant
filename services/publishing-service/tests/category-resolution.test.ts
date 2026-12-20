@@ -646,11 +646,11 @@ describe("category resolution HTTP workflow", () => {
       content: { dynamicFields: Record<string, { value: unknown; source: string; confidence?: string; reason?: string }> };
     };
     expect(draft.content.dynamicFields["101"]).toMatchObject({ value: "formal", source: "manual" });
-    expect(draft.content.dynamicFields["25"]).toMatchObject({ value: "zip", source: "ai_suggestion" });
+    expect(draft.content.dynamicFields["25"]).toMatchObject({ value: "zip", source: "auto_confirmed" });
     expect(draft.content.dynamicFields["1002357"]).toBeUndefined();
     expect(draft.content.dynamicFields["128"]).toEqual({
       value: "casual",
-      source: "ai_suggestion",
+      source: "auto_confirmed",
       confidence: "high",
       reason: "标题与来源参数指向休闲场景",
     });

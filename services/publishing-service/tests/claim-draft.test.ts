@@ -12,6 +12,7 @@ import { startCollectionFixture } from "./collection-fixture.js";
 
 const resources: Array<{ close: () => Promise<void> }> = [];
 afterEach(async () => Promise.all(resources.splice(0).map((item) => item.close())));
+afterEach(() => vi.unstubAllEnvs());
 
 describe("claim and draft revisions", () => {
   test("claims an editable publishing draft without selecting a store", async () => {
@@ -196,6 +197,7 @@ describe("claim and draft revisions", () => {
   test("blocks unconfirmed AI compliance fields during preflight and queues after field confirmation", async () => {
     const baseUrl = await startService();
     const storeId = await createReadyStore(baseUrl, "shein-us-marketplace", "compliance-preflight");
+    vi.stubEnv("SHEIN_MANUAL_REVIEW_STORE_IDS", storeId);
     const draft = await createReadyPlatformDraft(baseUrl, "compliance-preflight");
     const original = await (await request(baseUrl, `/v1/platform-drafts/${draft.draftId}`)).json() as {
       content: { dynamicFields: Record<string, unknown> };
@@ -215,7 +217,7 @@ describe("claim and draft revisions", () => {
     });
     expect(await preflight.json()).toMatchObject({ items: [{
       storeId, ok: false, code: "draft_not_ready",
-      issues: ["field:certification:compliance-source"],
+      issues: ["field:certification:ai-review", "field:certification:compliance-source"],
       fieldLabels: { certification: "认证" },
     }] });
     expect((await (await request(baseUrl, "/v1/placement-tasks")).json() as { items: unknown[] }).items).toHaveLength(0);

@@ -39,7 +39,7 @@ import { enqueueDraftCopyJob } from "./draft-copy-job.js";
 import type { VisualStyleTagsResult } from "./draft-copy-vision.js";
 import { enqueueCategoryResolutionJob } from "./category-resolution-job.js";
 import { getDraft, saveStoreSnapshotRevision } from "./publishing-drafts.js";
-import type { DraftContent } from "./publishing-draft-readiness.js";
+import { evaluateRequiredAiDraftFields, evaluateSheinAiAttributes, evaluateSheinAiReviewIssues, sheinAiReviewMode, type DraftContent, type RuleContent } from "./publishing-draft-readiness.js";
 import { PublishingRequestError } from "./target-store.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
 
@@ -159,7 +159,7 @@ export type PlatformProductContent = {
 };
 
 export interface PlatformCopyGeneration {
-  status: "queued" | "running" | "pending_confirmation" | "confirmed" | "failed" | "stale";
+  status: "queued" | "running" | "pending_confirmation" | "confirmed" | "auto_confirmed" | "manual_confirmed" | "failed" | "stale";
   provider?: string;
   model?: string;
   promptVersion?: string;
@@ -167,6 +167,7 @@ export interface PlatformCopyGeneration {
   baseRevisionId?: string;
   reason?: string;
   confirmedAt?: string;
+  qualityPassed?: boolean;
   updatedAt?: string;
 }
 
@@ -298,6 +299,14 @@ export async function claimPlatformProducts(
   });
 }
 
+const platformDraftReadinessRules = `(
+  SELECT rule.rules_json FROM platform_rule_versions rule
+  JOIN target_stores store ON store.store_id = rule.store_id
+  WHERE p.platform = 'shein-us-marketplace' AND store.platform = p.platform
+    AND rule.category_id = (r.content_json::jsonb ->> 'categoryId')
+  ORDER BY rule.fetched_at DESC, rule.ctid DESC LIMIT 1
+) AS "readinessRulesJson"`;
+
 export async function listPlatformProducts(
   database: AsyncServiceDatabase,
   platform?: string | null,
@@ -305,24 +314,25 @@ export async function listPlatformProducts(
   const orderColumn = "ctid";
   const rows = await database.query<
     Omit<PlatformDraftRecord, "draftId" | "content" | "status" | "validationIssues">
-    & { contentJson: string; copyGenerationJson: string | null; aiGeneratedMediaJson: string | null }
+    & { contentJson: string; copyGenerationJson: string | null; aiGeneratedMediaJson: string | null; readinessRulesJson: string | null }
   >(`
     SELECT p.platform_product_id AS "platformProductId", p.source_product_id AS "sourceProductId",
       p.platform, p.created_at AS "createdAt", r.revision_id AS "revisionId", r.version,
       r.content_hash AS "contentHash", r.content_json AS "contentJson", r.created_at AS "revisionCreatedAt",
       p.copy_generation_json AS "copyGenerationJson",
-      p.ai_generated_media_json AS "aiGeneratedMediaJson"
+      p.ai_generated_media_json AS "aiGeneratedMediaJson",
+      ${platformDraftReadinessRules}
     FROM platform_products p
     JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
     ${platform ? "WHERE p.platform = $1" : ""}
     ORDER BY p.created_at DESC, p.${orderColumn} DESC
   `, platform ? [platform] : []);
-  return rows.map(({ contentJson, copyGenerationJson, aiGeneratedMediaJson, ...row }) => presentPlatformDraft({
+  return rows.map(({ contentJson, copyGenerationJson, aiGeneratedMediaJson, readinessRulesJson, ...row }) => presentPlatformDraft({
     ...row,
     ...optionalCopyGeneration(copyGenerationJson),
     ...optionalAiGeneratedMedia(aiGeneratedMediaJson),
     content: normalizeStoredContent(JSON.parse(String(contentJson))),
-  }));
+  }, readinessRulesJson));
 }
 
 export async function getPlatformProduct(
@@ -331,13 +341,13 @@ export async function getPlatformProduct(
 ): Promise<PlatformDraftRecord> {
   const [product] = await listPlatformProductsById(database, platformProductId);
   if (!product) throw new PublishingRequestError("not_found", "The platform product does not exist.", 404);
-  const { copyGenerationJson, aiGeneratedMediaJson, ...rest } = product;
+  const { copyGenerationJson, aiGeneratedMediaJson, readinessRulesJson, ...rest } = product;
   return presentPlatformDraft({
     ...rest,
     content: normalizeStoredContent(product.content as PlatformProductContent),
     ...optionalCopyGeneration(copyGenerationJson),
     ...optionalAiGeneratedMedia(aiGeneratedMediaJson),
-  });
+  }, readinessRulesJson);
 }
 
 /** exactOptionalPropertyTypes 下不能用 undefined 占位，所以只在该有值时才带上字段。 */
@@ -510,6 +520,7 @@ export async function writePlatformProductRevision(
   content: PlatformProductContent,
   version: number,
   now: Date,
+  copyGeneration?: PlatformCopyGeneration,
 ): Promise<string> {
   const revisionId = randomUUID();
   await database.transaction(async (tx) => {
@@ -522,6 +533,7 @@ export async function writePlatformProductRevision(
       "UPDATE platform_products SET current_revision_id = $1 WHERE platform_product_id = $2",
       [revisionId, platformProductId],
     );
+    if (copyGeneration) await setPlatformCopyGeneration(tx, platformProductId, copyGeneration, now);
   });
   return revisionId;
 }
@@ -597,6 +609,7 @@ export async function applyGeneratedPlatformCopy(
   options: {
     force?: boolean;
     visualStyleTags?: PlatformProductContent["visualStyleTags"];
+    qualityIssues?: string[];
   } = {},
 ): Promise<{ applied: boolean; revisionId?: string; reason?: string }> {
   const current = await getPlatformProduct(database, platformProductId);
@@ -620,30 +633,29 @@ export async function applyGeneratedPlatformCopy(
     : normalizedKeywords.length
       ? { value: normalizedKeywords, source: "ai_suggestion" }
       : current.content.searchKeywords;
+  const generation: PlatformCopyGeneration = {
+    status: options.qualityIssues?.length === 0 && sheinAiReviewMode() === "auto"
+      ? "auto_confirmed" : "pending_confirmation",
+    provider: copy.provider,
+    model: copy.model,
+    promptVersion: copy.promptVersion,
+    generatedAt,
+    baseRevisionId,
+    ...(options.qualityIssues?.length ? { reason: options.qualityIssues.join("；") } : {}),
+    ...(options.qualityIssues?.length === 0 ? { qualityPassed: true } : {}),
+    ...(options.qualityIssues?.length === 0 && sheinAiReviewMode() === "auto" ? { confirmedAt: generatedAt } : {}),
+  };
   const content: PlatformProductContent = {
     ...current.content,
     title: { value: copy.title, source: "ai_suggestion" },
     description: { value: copy.description, source: "ai_suggestion" },
     ...(nextSearchKeywords ? { searchKeywords: nextSearchKeywords } : {}),
     ...(options.visualStyleTags ? { visualStyleTags: options.visualStyleTags } : {}),
-    copyGeneration: {
-      status: "pending_confirmation",
-      provider: copy.provider,
-      model: copy.model,
-      promptVersion: copy.promptVersion,
-      generatedAt,
-      baseRevisionId,
-    },
+    copyGeneration: generation,
   };
-  const revisionId = await writePlatformProductRevision(database, platformProductId, content, Number(current.version) + 1, now);
-  await setPlatformCopyGeneration(database, platformProductId, {
-    status: "pending_confirmation",
-    provider: copy.provider,
-    model: copy.model,
-    promptVersion: copy.promptVersion,
-    generatedAt,
-    baseRevisionId,
-  }, now);
+  const revisionId = await writePlatformProductRevision(
+    database, platformProductId, content, Number(current.version) + 1, now, generation,
+  );
   return { applied: true, revisionId };
 }
 
@@ -652,26 +664,36 @@ export async function confirmPlatformDraftCopy(
   database: AsyncServiceDatabase,
   platformProductId: string,
   now: Date,
+  includeAttributes = false,
 ) {
   const current = await getPlatformProduct(database, platformProductId);
   const generation = current.content.copyGeneration;
-  if (!generation || generation.status !== "pending_confirmation") {
-    throw new PublishingRequestError(
-      "draft_copy_not_pending",
-      "There is no pending AI copy to confirm.",
-      409,
-    );
+  const confirmCopy = generation?.status === "pending_confirmation"
+    || (includeAttributes && generation?.status === "auto_confirmed");
+  const hasAttributes = includeAttributes && Object.values(current.content.dynamicFields)
+    .some((field) => field.source === "ai_suggestion" || field.source === "auto_confirmed");
+  if (!confirmCopy && !hasAttributes) {
+    if (includeAttributes && (generation?.status === "manual_confirmed" || generation?.status === "confirmed")) return current;
+    throw new PublishingRequestError("draft_copy_not_pending", "没有待采纳的 AI 建议。", 409);
   }
+  if (confirmCopy && (!current.content.title.value.trim() || !current.content.description.value.trim()
+    || draftCopyTitleLength(current.content.title.value) > maxDraftCopyTitleLength)) {
+    throw new PublishingRequestError("draft_copy_invalid", "请先补齐英文标题和描述，并将标题控制在 150 字符内。", 422);
+  }
+  const confirmed: PlatformCopyGeneration | undefined = confirmCopy
+    ? { ...generation, status: "manual_confirmed", confirmedAt: now.toISOString() }
+    : undefined;
   const content: PlatformProductContent = {
     ...current.content,
-    copyGeneration: { ...generation, status: "confirmed", confirmedAt: now.toISOString() },
+    ...(confirmed ? { copyGeneration: confirmed } : {}),
+    dynamicFields: hasAttributes
+      ? Object.fromEntries(Object.entries(current.content.dynamicFields).map(([id, field]) => [
+        id, field.source === "ai_suggestion" || field.source === "auto_confirmed"
+          ? { ...field, source: "manual_confirmed" } : field,
+      ]))
+      : current.content.dynamicFields,
   };
-  await writePlatformProductRevision(database, platformProductId, content, Number(current.version) + 1, now);
-  await setPlatformCopyGeneration(database, platformProductId, {
-    ...generation,
-    status: "confirmed",
-    confirmedAt: now.toISOString(),
-  }, now);
+  await writePlatformProductRevision(database, platformProductId, content, Number(current.version) + 1, now, confirmed);
   return getPlatformProduct(database, platformProductId);
 }
 
@@ -684,7 +706,7 @@ export async function batchConfirmPlatformDraftCopy(
   items: Array<{ draftId: string; ok: boolean; code?: string; detail?: string }>;
   summary: { confirmed: number; skipped: number; total: number };
 }> {
-  const input = (body && typeof body === "object" ? body : {}) as { draftIds?: unknown };
+  const input = (body && typeof body === "object" ? body : {}) as { draftIds?: unknown; includeAttributes?: unknown };
   if (!Array.isArray(input.draftIds) || !input.draftIds.length || input.draftIds.length > 100) {
     throw new PublishingRequestError("invalid_request", "Choose between one and 100 publishing drafts.", 400);
   }
@@ -707,11 +729,11 @@ export async function batchConfirmPlatformDraftCopy(
         continue;
       }
       const status = current.copyGeneration?.status ?? current.content.copyGeneration?.status;
-      if (status === "confirmed") {
+      if (input.includeAttributes !== true && (status === "confirmed" || status === "manual_confirmed" || status === "auto_confirmed")) {
         items.push({ draftId, ok: true });
         continue;
       }
-      await confirmPlatformDraftCopy(database, draftId, now);
+      await confirmPlatformDraftCopy(database, draftId, now, input.includeAttributes === true);
       items.push({ draftId, ok: true });
     } catch (error) {
       if (error instanceof PublishingRequestError) {
@@ -745,10 +767,10 @@ export async function savePlatformProductRevision(
   content.dynamicFields = { ...content.dynamicFields, ...merchantDeclarations(current.platform) };
   // 商家已经改写了全部 AI 文案：待确认状态随之解除，列表不再显示「AI 文案待确认」。
   let confirmedGeneration: PlatformCopyGeneration | undefined;
-  const pendingGeneration = content.copyGeneration;
-  if (pendingGeneration?.status === "pending_confirmation" &&
-    content.title.source !== "ai_suggestion" && content.description.source !== "ai_suggestion") {
-    confirmedGeneration = { ...pendingGeneration, status: "confirmed", confirmedAt: now.toISOString() };
+  const pendingGeneration = current.copyGeneration ?? content.copyGeneration;
+  if ((pendingGeneration?.status === "pending_confirmation" || pendingGeneration?.status === "auto_confirmed") &&
+    content.title.source === "manual" && content.description.source === "manual") {
+    confirmedGeneration = { ...pendingGeneration, status: "manual_confirmed", confirmedAt: now.toISOString() };
     content.copyGeneration = confirmedGeneration;
   }
   const revisionId = randomUUID();
@@ -1008,14 +1030,15 @@ async function listPlatformProductsById(
   platformProductId: string,
 ): Promise<Array<
   Omit<PlatformDraftRecord, "draftId" | "status" | "validationIssues">
-  & { copyGenerationJson: string | null; aiGeneratedMediaJson: string | null }
+  & { copyGenerationJson: string | null; aiGeneratedMediaJson: string | null; readinessRulesJson: string | null }
 >> {
   const rows = await database.query<Record<string, unknown>>(`
     SELECT p.platform_product_id AS "platformProductId", p.source_product_id AS "sourceProductId",
       p.platform, p.created_at AS "createdAt", r.revision_id AS "revisionId", r.version,
       r.content_hash AS "contentHash", r.content_json AS "contentJson", r.created_at AS "revisionCreatedAt",
       p.copy_generation_json AS "copyGenerationJson",
-      p.ai_generated_media_json AS "aiGeneratedMediaJson"
+      p.ai_generated_media_json AS "aiGeneratedMediaJson",
+      ${platformDraftReadinessRules}
     FROM platform_products p JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
     WHERE p.platform_product_id = $1
   `, [platformProductId]);
@@ -1027,7 +1050,7 @@ async function listPlatformProductsById(
       copyGenerationJson: (copyGenerationJson ?? null) as string | null,
       aiGeneratedMediaJson: (aiGeneratedMediaJson ?? null) as string | null,
     } as Omit<PlatformDraftRecord, "draftId" | "status" | "validationIssues">
-      & { copyGenerationJson: string | null; aiGeneratedMediaJson: string | null };
+      & { copyGenerationJson: string | null; aiGeneratedMediaJson: string | null; readinessRulesJson: string | null };
   });
 }
 
@@ -1115,10 +1138,26 @@ function agreedSkuValue<T>(values: Array<T | undefined>): T | undefined {
   return values.some((value) => value !== first) ? undefined : first;
 }
 
-function presentPlatformDraft<T extends { platformProductId?: unknown; content: PlatformProductContent }>(draft: T) {
+function presentPlatformDraft<T extends { platformProductId?: unknown; platform?: string; content: PlatformProductContent }>(draft: T, readinessRulesJson: string | null) {
   const copyGeneration = (draft as { copyGeneration?: PlatformCopyGeneration }).copyGeneration
     ?? draft.content.copyGeneration;
-  const validationIssues = evaluatePlatformDraftIssues(draft.content, copyGeneration);
+  const validationIssues = evaluatePlatformDraftIssues(draft.content);
+  if (draft.platform === "shein-us-marketplace") {
+    const mode = sheinAiReviewMode();
+    validationIssues.push(...evaluateSheinAiReviewIssues(draft.content, copyGeneration, mode));
+    if (readinessRulesJson) {
+      const rules = JSON.parse(readinessRulesJson) as RuleContent;
+      const review = evaluateSheinAiAttributes(draft.content.dynamicFields, rules, mode);
+      validationIssues.push(...review.issues);
+      if (draft.content.categoryResolution) {
+        validationIssues.push(...evaluateRequiredAiDraftFields(review.fields, rules));
+      }
+    } else if (mode === "manual") {
+      for (const [id, field] of Object.entries(draft.content.dynamicFields)) {
+        if (field.source === "ai_suggestion" || field.source === "auto_confirmed") validationIssues.push(`field:${id}:ai-review`);
+      }
+    }
+  }
   return {
     ...draft,
     draftId: String(draft.platformProductId ?? ""),
@@ -1129,7 +1168,6 @@ function presentPlatformDraft<T extends { platformProductId?: unknown; content: 
 
 function evaluatePlatformDraftIssues(
   content: PlatformProductContent,
-  copyGeneration?: PlatformCopyGeneration,
 ): string[] {
   const issues: string[] = [];
   if (!content.productCode?.value) issues.push("product-code:required");
@@ -1147,16 +1185,6 @@ function evaluatePlatformDraftIssues(
   }
   if (!content.media.length) issues.push("media:required");
   if (content.mediaClassification?.status === "pending") issues.push("media:classification-pending");
-  // 生成中和生成失败只是可见状态（copyGeneration），不算待完善：外部模型变慢或
-  // 不可用不能挡住发布业务。只有已经落地的 AI 文案等待确认时才阻断发布。
-  const copyStatus = copyGeneration?.status ?? content.copyGeneration?.status;
-  if (
-    (content.title.source === "ai_suggestion" || content.description.source === "ai_suggestion") &&
-    copyStatus !== "confirmed"
-  ) {
-    // AI 文案是待确认内容，不是事实来源：确认或改完才能发布。
-    issues.push("copy:ai-pending");
-  }
   return issues;
 }
 

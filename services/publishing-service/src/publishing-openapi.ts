@@ -407,7 +407,7 @@ function platformDraftCopySchema() {
         properties: {
           status: {
             type: "string",
-            enum: ["queued", "running", "pending_confirmation", "confirmed", "failed", "stale"],
+            enum: ["queued", "running", "pending_confirmation", "confirmed", "auto_confirmed", "manual_confirmed", "failed", "stale"],
           },
           provider: { type: "string" },
           model: { type: "string" },
