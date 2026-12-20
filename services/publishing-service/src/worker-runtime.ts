@@ -34,7 +34,7 @@ import {
 } from "./platform-category-resolution.js";
 import { processCategoryCollectionJob } from "./platform-rule-prefetch.js";
 import type { PlatformDraftAiBoundary } from "./platform-draft-ai.js";
-import { enqueueMissingDraftCopyJobs, processDraftCopyJobs } from "./draft-copy-job.js";
+import { enqueueMissingDraftCopyJobs, processDraftCopyJobs, recoverStaleDraftCopyJobs } from "./draft-copy-job.js";
 import { createDraftCopyAi, type DraftCopyAiBoundary } from "./draft-copy-ai.js";
 import { createDraftCopyVision, type DraftCopyVisionBoundary } from "./draft-copy-vision.js";
 import { readDraftCopyAiConfig } from "./draft-copy-ai-config.js";
@@ -102,74 +102,81 @@ export async function createPublishingWorker(
   // 每个 worker 进程一个稳定的 claim owner，便于区分存活工作与被遗弃的工作。
   const claimOwner = `worker-${randomUUID()}`;
   let closed = false;
-  let running = false;
+  const active = new Map<string, Promise<boolean>>();
+  const backfillIntervalMs = 5 * 60_000;
+  const initialCopyScanAt = now();
+  let nextCopyBackfillAt = initialCopyScanAt.getTime() + backfillIntervalMs;
   if (firstListingBrowser) await resumeBlockedInitialStock(database, now());
   await enqueueMissingMediaColorJobs(database, now());
   await enqueueMissingMediaColorVisionJobs(database, now());
   await enqueueMissingCategoryResolutionJobs(database, now());
-  const runOnce = async () => {
-    if (closed || running) return false;
-    running = true;
-    try {
-      const cycleNow = now();
-      // 连接恢复是业务关键路径：先让店铺服务确认登录并把原任务放回队列，
-      // 同一周期里的领取才能立刻从保留的当前步骤继续。
+  await recoverStaleDraftCopyJobs(database, initialCopyScanAt);
+  await enqueueMissingDraftCopyJobs(database, draftCopyAi, initialCopyScanAt);
+
+  const lanes: Record<string, (cycleNow: Date) => Promise<boolean>> = {
+    publication: async (cycleNow) => {
       const recovered = storeService
-        ? await recoverAwaitingConnectionPublications({
-          database, boundary: storeService, now: cycleNow,
-        })
+        ? await recoverAwaitingConnectionPublications({ database, boundary: storeService, now: cycleNow })
         : false;
       if (storeService) {
-        await syncTargetStoreConnections(database, storeService, { onlyDisconnected: true })
-          .catch(() => 0);
+        await syncTargetStoreConnections(database, storeService, { onlyDisconnected: true }).catch(() => 0);
       }
-      // 发布批次是长浏览器步骤；类目识别、文案、生图和图片分色互相独立且不占用店铺浏览器，
-      // 全部并行推进，避免慢文案作业阻塞快速的类目识别与属性自动填充。
-      const publication = processPublicationBatch(
-        database, options.dataDir, adapters, cycleNow, claimOwner,
-      );
-      const categoryTask = processCategoryResolution(
-        database, options.dataDir, adapters, options.collectionService, cycleNow, options.categoryAi,
-      );
-      const copyTask = (async () => {
-        await enqueueMissingDraftCopyJobs(database, draftCopyAi, cycleNow);
-        return processDraftCopyJobs(
-          database, draftCopyAi, options.collectionService, cycleNow,
-          draftCopyConcurrency, draftCopyMaxAttempts, draftCopyVision,
-        );
-      })();
-      const imageGenTask = processImageGenJobs(
-        database, imageGenAi, options.dataDir, cycleNow,
-        imageGenConcurrency, imageGenMaxAttempts,
-      );
-      const mediaBackfillTask = (async () => {
-        if (await processMediaColorVisionBackfill(
-          database, options.collectionService, options.dataDir, cycleNow,
-        )) return true;
-        return processMediaColorBackfill(database, options.collectionService, options.dataDir, cycleNow);
-      })();
-      const syncTask = syncDueApiPublications(database, options.dataDir, adapters, cycleNow, firstListingBrowser?.observeFirstListing);
-      const firstListingsTask = firstListingBrowser
-        ? processScheduledFirstListings(database, {
-          now, observeFirstListing: firstListingBrowser.observeFirstListing, applyFirstListing: firstListingBrowser.applyFirstListing,
-          review: listingReviewer(database, options.dataDir, adapters),
-        }, cycleNow)
-        : Promise.resolve(false);
-      const [published, categoryProgressed, copyProgressed, imageGenProgressed, mediaProgressed, synced, firstListingsProgressed] = await Promise.all([
-        publication,
-        categoryTask,
-        copyTask,
-        imageGenTask,
-        mediaBackfillTask,
-        syncTask,
-        firstListingsTask,
-      ]);
-      const backgroundProgressed = categoryProgressed || copyProgressed || imageGenProgressed || mediaProgressed;
-      if (published || backgroundProgressed || synced || firstListingsProgressed) return true;
-      // 采集作业只由 Settings 页显式排队，启动时不会自动生成；它要用店铺浏览器，所以只在发布空闲时运行。
-      if (await processCategoryCollectionJob(database, options.dataDir, adapters, cycleNow)) return true;
-      return recovered;
-    } finally { running = false; }
+      if (await processPublicationBatch(database, options.dataDir, adapters, cycleNow, claimOwner)) return true;
+      // 类目采集也占用店铺浏览器，在同一通道内等待发布批次空闲。
+      return await processCategoryCollectionJob(database, options.dataDir, adapters, cycleNow) || recovered;
+    },
+    category: (cycleNow) => processCategoryResolution(
+      database, options.dataDir, adapters, options.collectionService, cycleNow, options.categoryAi,
+    ),
+    copyMaintenance: async (cycleNow) => {
+      if (cycleNow.getTime() < nextCopyBackfillAt) return false;
+      const recovered = await recoverStaleDraftCopyJobs(database, cycleNow);
+      const enqueued = await enqueueMissingDraftCopyJobs(database, draftCopyAi, cycleNow);
+      nextCopyBackfillAt = cycleNow.getTime() + backfillIntervalMs;
+      return recovered || enqueued;
+    },
+    images: (cycleNow) => processImageGenJobs(
+      database, imageGenAi, options.dataDir, cycleNow, imageGenConcurrency, imageGenMaxAttempts,
+    ),
+    media: async (cycleNow) => {
+      if (await processMediaColorVisionBackfill(
+        database, options.collectionService, options.dataDir, cycleNow,
+      )) return true;
+      return processMediaColorBackfill(database, options.collectionService, options.dataDir, cycleNow);
+    },
+    sync: (cycleNow) => syncDueApiPublications(
+      database, options.dataDir, adapters, cycleNow, firstListingBrowser?.observeFirstListing,
+    ),
+    firstListings: (cycleNow) => firstListingBrowser
+      ? processScheduledFirstListings(database, {
+        now, observeFirstListing: firstListingBrowser.observeFirstListing, applyFirstListing: firstListingBrowser.applyFirstListing,
+        review: listingReviewer(database, options.dataDir, adapters),
+      }, cycleNow)
+      : Promise.resolve(false),
+  };
+
+  for (let index = 0; index < draftCopyConcurrency; index += 1) {
+    lanes[`copy-${index}`] = () => processDraftCopyJobs(
+      database, draftCopyAi, options.collectionService, now,
+      draftCopyMaxAttempts, draftCopyVision, () => !closed,
+    );
+  }
+
+  const runOnce = async () => {
+    if (closed) return false;
+    const cycleNow = now();
+    const started: Promise<boolean>[] = [];
+    for (const [name, run] of Object.entries(lanes)) {
+      if (active.has(name)) continue;
+      const task = run(cycleNow).finally(() => { active.delete(name); });
+      active.set(name, task);
+      started.push(task);
+    }
+    const results = await Promise.allSettled(started);
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
+    return results.some((result) => result.status === "fulfilled" && result.value);
   };
   const polling = options.pollIntervalMs
     ? setInterval(() => void runOnce().catch(() => undefined), options.pollIntervalMs)
@@ -181,6 +188,7 @@ export async function createPublishingWorker(
       if (closed) return;
       closed = true;
       if (polling) clearInterval(polling);
+      await Promise.allSettled(active.values());
       await heartbeat.close();
       await database.close();
     },

@@ -92,14 +92,14 @@ export async function retryPersistedJob<T extends PersistedJobPayload>(
   job: { jobId: string; payload: T },
   now: Date,
   maxAttempts = 10,
-  options: { maxDelayMs?: number } = {},
+  options: { maxDelayMs?: number; baseDelayMs?: number } = {},
 ): Promise<void> {
   const attempts = job.payload.attempts + 1;
   if (attempts > maxAttempts) {
     await completePersistedJob(database, job.jobId, "failed", now);
     return;
   }
-  const delay = Math.min(options.maxDelayMs ?? 600_000, 30_000 * 4 ** Math.min(attempts - 1, 3));
+  const delay = Math.min(options.maxDelayMs ?? 600_000, (options.baseDelayMs ?? 30_000) * 4 ** Math.min(attempts - 1, 3));
   await database.execute(
     "UPDATE persisted_jobs SET status = 'queued', payload_json = $1, updated_at = $2 WHERE job_id = $3",
     [

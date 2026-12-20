@@ -74,6 +74,7 @@ export function createDraftCopyAi(
   fetchImpl: typeof fetch = fetch,
 ): DraftCopyAiBoundary | undefined {
   if (!config) return undefined;
+  const disableThinking = process.env.DRAFT_COPY_AI_THINKING?.trim().toLowerCase() === "disabled";
   return {
     async generateCopy(evidence) {
       const occasion = detectCopyCategoryScope(evidence) === "women_shoes"
@@ -83,7 +84,7 @@ export function createDraftCopyAi(
       let lastError: DraftCopyAiError | undefined;
       for (const model of models) {
         try {
-          const thinkingOpt = (config.provider === "zhipu" || /bigmodel\.cn/i.test(config.baseUrl)) && !/thinking/i.test(model)
+          const thinkingOpt = disableThinking || ((config.provider === "zhipu" || /bigmodel\.cn/i.test(config.baseUrl)) && !/thinking/i.test(model))
             ? { thinking: { type: "disabled" } }
             : {};
           const payload = await postChatCompletion(config, fetchImpl, {
@@ -102,11 +103,12 @@ export function createDraftCopyAi(
               messages: [{ role: "user", content: draftCopyPrompt(evidence, issues.join("；")) }],
             });
             copy = parseDraftCopy(rewritePayload);
-            const remainingIssues = inspectDraftCopyNaturalness(copy, evidence);
+            const remainingIssues = inspectDraftCopyNaturalness(copy, evidence)
+              .filter((issue) => !softStyleWarning.test(issue));
             if (remainingIssues.length) {
               throw new DraftCopyAiError(
                 `The generated copy contained unnatural literal translation phrasing: ${remainingIssues.join(", ")}.`,
-                true,
+                false,
                 "unnatural_translation_copy",
               );
             }
@@ -120,11 +122,30 @@ export function createDraftCopyAi(
           if (!(error instanceof DraftCopyAiError)) throw error;
           lastError = error;
           // 鉴权或配额类失败换模型也没用，直接失败让运营人员看到原因。
-          if (!error.retryable) throw error;
+          if (!error.retryable || !fallbackErrorCodes.has(error.code)) throw error;
         }
       }
       throw lastError ?? new DraftCopyAiError("The draft copy provider returned nothing.", true, "empty_response");
     },
+  };
+}
+
+const fallbackErrorCodes = new Set(["timeout", "unreachable", "provider_error", "invalid_json"]);
+const softStyleWarning = /^(?:标题最多使用|标题无标点平铺|标题或关键词含泛化场景词|标题开头 Women's 后|标题第二段缺少)/;
+
+function repairDraftCopyFormatting(copy: Pick<DraftCopyResult, "title" | "description" | "searchKeywords">) {
+  const fixSpacing = (value: string) => value.replace(/[^\S\r\n]+/g, " ").replace(/\b(slip) +- +(on)\b/gi, "$1-$2");
+  let title = fixSpacing(copy.title);
+  if (specificFootwearTermPattern.test(title)) title = title.replace(/[ ,]+shoes[.!]?$/i, "");
+  const segments = title.split(",").map((segment) => segment.trim()).filter(Boolean);
+  const last = segments.at(-1);
+  if (segments.length > 3 && last) {
+    title = [segments[0], segments.slice(1, -1).join(" "), last].join(", ");
+  }
+  return {
+    title,
+    description: fixSpacing(copy.description),
+    searchKeywords: normalizeSearchKeywords(copy.searchKeywords.map(fixSpacing)),
   };
 }
 
@@ -341,23 +362,24 @@ function parseDraftCopy(payload: unknown): { title: string; description: string;
   if (!description) {
     throw new DraftCopyAiError("The generated description was empty.", true, "empty_description");
   }
-  // 超长视为不合格并重试，绝不静默截断。
-  if (draftCopyTitleLength(title) > maxDraftCopyTitleLength) {
+  const searchKeywords = normalizeSearchKeywords(parsed.searchKeywords);
+  const copy = repairDraftCopyFormatting({ title, description, searchKeywords });
+  // 清理空格等格式后依然超长则重试，绝不截断。
+  if (draftCopyTitleLength(copy.title) > maxDraftCopyTitleLength) {
     throw new DraftCopyAiError(
       `The generated title is longer than ${maxDraftCopyTitleLength} characters.`,
       true,
       "title_too_long",
     );
   }
-  const searchKeywords = normalizeSearchKeywords(parsed.searchKeywords);
-  if (!searchKeywords.length) {
+  if (!copy.searchKeywords.length) {
     throw new DraftCopyAiError(
       "The draft copy response is missing valid search keywords.",
       true,
       "invalid_keywords",
     );
   }
-  return { title, description, searchKeywords };
+  return copy;
 }
 
 export function normalizeSearchKeywords(value: unknown): string[] {
@@ -405,19 +427,24 @@ async function postChatCompletion(
       controller.signal.aborted ? "timeout" : "unreachable",
     );
   }
-  clearTimeout(timer);
   if (!response.ok) {
+    clearTimeout(timer);
     // 401/403 是配置问题，重试和换模型都不会成功。
-    const retryable = response.status !== 401 && response.status !== 403;
+    const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
     throw new DraftCopyAiError(
       `The draft copy provider rejected the request with ${response.status}.`,
       retryable,
-      retryable ? "provider_error" : "provider_unauthorized",
+      response.status === 429 ? "provider_rate_limited"
+        : response.status === 401 || response.status === 403 ? "provider_unauthorized"
+          : retryable ? "provider_error" : "provider_invalid_request",
     );
   }
   try {
     return await response.json();
   } catch {
+    if (controller.signal.aborted) throw new DraftCopyAiError("The draft copy provider timed out.", true, "timeout");
     throw new DraftCopyAiError("The draft copy response body could not be read.", true, "invalid_json");
+  } finally {
+    clearTimeout(timer);
   }
 }
