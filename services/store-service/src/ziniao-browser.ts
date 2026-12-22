@@ -163,15 +163,63 @@ export function createZiniaoStoreAdapter(
     options.commandTimeoutMs ?? Number(process.env.STORE_COMMAND_TIMEOUT_MS),
     commandTimeoutDefaultMs,
   );
+  // 长脚本（如市场分析榜单、全量在线商品列表）向 CLI 传 --timeout 180000，适配器层必须给足余量，
+  // 同时仍严格小于 CLI runner 的 210000ms 硬超时。
+  const longCommandTimeoutMs = options.commandTimeoutMs !== undefined
+    ? commandTimeoutMs
+    : Math.max(commandTimeoutMs, 190_000);
   const maxFilesPerStep = Math.max(1, Math.trunc(positiveMilliseconds(
     options.maxFilesPerStep ?? Number(process.env.ZINIAO_MEDIA_FILES_PER_STEP),
     5,
   )));
   /** 所有会等待平台页面的命令都套一层硬时限，超时由调用方映射成等待或差异。 */
-  const runPageAction = async <T>(action: () => Promise<T>, label: string): Promise<T> =>
-    await withCommandTimeout(action(), commandTimeoutMs, label);
+  const runPageAction = async <T>(
+    action: () => Promise<T>,
+    label: string,
+    timeoutMs: number = commandTimeoutMs,
+  ): Promise<T> => await withCommandTimeout(action(), timeoutMs, label);
   const openSession = (input: StoreBrowserInput, url: string) =>
     openManagedSession(runner, ownedSessions, input, url, identityWaitMs, pollIntervalMs);
+  const readMarketPage = async (
+    input: StoreBrowserInput,
+    url: string,
+    script: string,
+    label: string,
+  ) => {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const externalStoreId = await openMaintenancePage(
+          runner, ownedSessions, input, url, identityWaitMs, pollIntervalMs,
+        );
+        return readJsonResult(await runPageAction(() => runner.run([
+          "page", "exec", "--store-id", externalStoreId,
+          "--script", script, "--timeout", "180000",
+        ]), label, longCommandTimeoutMs));
+      } catch (error) {
+        if (error instanceof StoreRequestError && error.code === "store_connection_required" &&
+          error.message === "The SHEIN store session needs login.") {
+          throw new StoreRequestError(
+            error.code,
+            "请在紫鸟的 SHEIN 市场分析页面完成登录，再刷新市场数据。",
+            error.status,
+          );
+        }
+        if (!(error instanceof StoreRequestError) || error.code !== "ziniao_cli_failed" ||
+          !/\[CDP_ERROR\]\s*:\s*Inspected target navigated or closed\b/i.test(error.message)) {
+          throw error;
+        }
+        // 重试只用于市场数据读取。重新打开读取页时会先复核店铺身份。
+        runner.forgetTarget(requireExternalStoreId(input));
+        if (attempt > 0) {
+          throw new StoreRequestError(
+            error.code,
+            "紫鸟市场分析页面再次切换或关闭。请保持该页面打开，然后刷新市场数据。",
+            error.status,
+          );
+        }
+      }
+    }
+  };
   const readCommerce = async <T extends StoreOrderLine | StoreReturnCase>(
     input: StoreBrowserInput & StoreCommerceQuery,
     kind: "orders" | "returns",
@@ -198,7 +246,7 @@ export function createZiniaoStoreAdapter(
       const response = await runPageAction(() => runner.run([
         "page", "exec", "--store-id", externalStoreId,
         "--script", sheinCommerceTableScript(kind, input), "--timeout", "180000",
-      ]), `read-${kind}`);
+      ]), `read-${kind}`, longCommandTimeoutMs);
       const page = parseSheinCommercePage<T>(readJsonResult(response));
       if (kind === "returns" && !page.nextCursor) await release().catch(() => undefined);
       return page;
@@ -1091,18 +1139,7 @@ export function createZiniaoStoreAdapter(
     readReturns: (input) => readCommerce<StoreReturnCase>(input, "returns"),
     fetchSheinMarketKeywords: async (input) => {
       try {
-        const externalStoreId = await openMaintenancePage(
-          runner,
-          ownedSessions,
-          input,
-          sheinMarketAnalysisUrl,
-          identityWaitMs,
-          pollIntervalMs,
-        );
-        const parsed = readJsonResult(await runPageAction(() => runner.run([
-          "page", "exec", "--store-id", externalStoreId,
-          "--script", sheinMarketAnalysisScript(input), "--timeout", "180000",
-        ]), "fetch-shein-market-keywords"));
+        const parsed = await readMarketPage(input, sheinMarketAnalysisUrl, sheinMarketAnalysisScript(input), "fetch-shein-market-keywords");
         return parseSheinMarketKeywordsPayload(parsed, {
           ...(input.limit !== undefined ? { limit: input.limit } : {}),
           now,
@@ -1118,18 +1155,7 @@ export function createZiniaoStoreAdapter(
     },
     fetchSheinTrendingProducts: async (input) => {
       try {
-        const externalStoreId = await openMaintenancePage(
-          runner,
-          ownedSessions,
-          input,
-          sheinTrendingProductsUrl,
-          identityWaitMs,
-          pollIntervalMs,
-        );
-        const parsed = readJsonResult(await runPageAction(() => runner.run([
-          "page", "exec", "--store-id", externalStoreId,
-          "--script", sheinTrendingProductsScript(input), "--timeout", "180000",
-        ]), "fetch-shein-trending-products"));
+        const parsed = await readMarketPage(input, sheinTrendingProductsUrl, sheinTrendingProductsScript(input), "fetch-shein-trending-products");
         return parseSheinTrendingProductsPayload(parsed, {
           ...(input.limit !== undefined ? { limit: input.limit } : {}),
           now,
@@ -1150,7 +1176,7 @@ export function createZiniaoStoreAdapter(
       const parsed = readJsonResult(await runPageAction(() => runner.run([
         "page", "exec", "--store-id", externalStoreId,
         "--script", listOnlineProductsScript(), "--timeout", "180000",
-      ]), "list-online-products"));
+      ]), "list-online-products", longCommandTimeoutMs));
       if (!parsed || parsed.ok !== true || !Array.isArray(parsed.items) ||
         typeof parsed.expectedCount !== "number" || typeof parsed.scannedAt !== "string") {
         throw new StoreRequestError(
@@ -1168,7 +1194,7 @@ export function createZiniaoStoreAdapter(
       const parsed = readJsonResult(await runPageAction(() => runner.run([
         "page", "exec", "--store-id", externalStoreId,
         "--script", readOnlineProductScript(input.spu, input.itemCode), "--timeout", "180000",
-      ]), "read-online-product"));
+      ]), "read-online-product", longCommandTimeoutMs));
       if (!parsed || parsed.ok !== true || !Array.isArray(parsed.sizes) || !Array.isArray(parsed.colors)) {
         throw new StoreRequestError(
           "platform_product_unrecognized",
@@ -1185,7 +1211,7 @@ export function createZiniaoStoreAdapter(
       const source = readJsonResult(await runPageAction(() => runner.run([
         "page", "exec", "--store-id", externalStoreId,
         "--script", readOnlineProductScript(input.plan.spu, input.plan.itemCode), "--timeout", "180000",
-      ]), "recheck-cn46-source"));
+      ]), "recheck-cn46-source", longCommandTimeoutMs));
       if (!source || source.ok !== true || !Array.isArray(source.sizes) || !Array.isArray(source.colors)) {
         return maintenanceFailure(source, "提交前无法重新读取全部 CN32 源数据。");
       }
@@ -1420,7 +1446,7 @@ export function createZiniaoStoreAdapter(
       const prepared = readJsonResult(await runPageAction(() => runner.run([
         "page", "exec", "--store-id", externalStoreId,
         "--script", prepareCn46BackfillScript(input.plan), "--timeout", "180000",
-      ]), "prepare-cn46-backfill"));
+      ]), "prepare-cn46-backfill", longCommandTimeoutMs));
       if (!prepared || prepared.ok !== true) {
         return maintenanceFailure(prepared, "CN46 包装数据未完整填写。");
       }

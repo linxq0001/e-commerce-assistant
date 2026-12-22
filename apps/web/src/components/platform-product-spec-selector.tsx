@@ -161,6 +161,7 @@ type PublishingStoreOption = {
 
 type FieldSchema = {
   categoryId: string;
+  revisionId?: string;
   ruleVersionId: string;
   rulesSource?: "local-cache" | "platform-page" | "shein-api";
   fields: Array<Partial<RuleDrivenFieldRule> & { id: string; required: boolean }>;
@@ -468,6 +469,47 @@ export function PlatformProductSpecSelector({
     : new Set(skus.filter((sku) => sku.enabled !== false).map((sku) => sku.sourceSkuId));
   const selectedAxisValues = editedAxes ?? buildAxisValueSelection(variants, enabledSkuIds);
   const [selectedImageGroups, setSelectedImageGroups] = useState(imageGroups);
+  const [classifying, setClassifying] = useState(false);
+  const [classificationError, setClassificationError] = useState("");
+  const classificationUrl = `/api/publishing/platform-drafts/${encodeURIComponent(platformProduct.platformProductId)}/media-classification`;
+  const classificationRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => classificationRequest.current?.abort(), [classificationUrl]);
+
+  async function reclassifyImages() {
+    if (!window.confirm("重新识别整款商品的图片颜色？将从采集原图重新分组和排序，之前移除的原图可能重新出现。手动上传和已采用的 AI 图片会保留。")) return;
+    setClassificationError("");
+    setClassifying(true);
+    const controller = new AbortController();
+    classificationRequest.current = controller;
+    try {
+      const response = await fetch(classificationUrl, {
+        method: "POST", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+      });
+      if (!response.ok) throw new Error();
+      const deadline = Date.now() + 120_000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const progress = await fetch(classificationUrl, {
+          cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+        });
+        if (!progress.ok) throw new Error();
+        const job = await progress.json() as { status: string; result?: string };
+        if (controller.signal.aborted) return;
+        if (job.status !== "completed") continue;
+        if (job.result === "ready") {
+          window.location.reload();
+          return;
+        }
+        setClassificationError(job.result === "unsupported" ? "缺少可识别的颜色规格或参考图片。" : "分色失败，请稍后重新识别。");
+        return;
+      }
+      setClassificationError("后台仍在分色，请稍后刷新页面查看结果。");
+    } catch {
+      if (!controller.signal.aborted) setClassificationError("暂时无法获取分色结果，请刷新页面后重试。");
+    } finally {
+      setClassifying(false);
+    }
+  }
   const [padResourceIds, setPadResourceIds] = useState(platformProduct.content.firstListingPadResourceIds ?? []);
   const allowPads = platformProduct.platform === "shein-us-marketplace";
   const usesPadLibrary = allowPads && !platformProduct.content.firstListingPadResourceIds?.length;
@@ -541,12 +583,21 @@ export function PlatformProductSpecSelector({
 
   const [fillingAttributes, setFillingAttributes] = useState(false);
   const [schemaRenderSeq, setSchemaRenderSeq] = useState(0);
+  const [revisionOverride, setRevisionOverride] = useState<{ base: string; next: string } | null>(null);
+  const currentRevisionId = revisionOverride && revisionOverride.base === (platformProduct.revisionId ?? "")
+    ? revisionOverride.next
+    : (platformProduct.revisionId ?? "");
   const autoAiFilledCategories = useRef(new Set<string>());
+  const fieldSchemaRequest = useRef<AbortController | null>(null);
 
   const requestFieldSchema = useCallback(async (
     requestedCategoryId: string,
     options: { fillWithAi?: boolean; allowAutoFill?: boolean } = {},
   ) => {
+    fieldSchemaRequest.current?.abort();
+    const controller = new AbortController();
+    fieldSchemaRequest.current = controller;
+    setFieldSchema((current) => current?.categoryId === requestedCategoryId ? current : null);
     async function fetchSchema(
       targetCategoryId: string,
       fetchOptions: { fillWithAi?: boolean; allowAutoFill?: boolean },
@@ -554,7 +605,7 @@ export function PlatformProductSpecSelector({
       const fillWithAi = fetchOptions.fillWithAi === true;
       const allowAutoFill = fetchOptions.allowAutoFill === true;
       setLoadingSchema(true);
-      if (fillWithAi) setFillingAttributes(true);
+      setFillingAttributes(fillWithAi);
       setSchemaError("");
       setSchemaNotice("");
       let shouldAutoFillAfterLoad = false;
@@ -567,11 +618,11 @@ export function PlatformProductSpecSelector({
             localOnly: platformProduct.platform !== "shein-us-marketplace",
             ...(fillWithAi ? { fillWithAi: true } : {}),
           }),
-          signal: AbortSignal.timeout(fillWithAi ? 90_000 : 30_000),
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(fillWithAi ? 90_000 : 30_000)]),
         });
         const body = await response.json().catch(() => null) as (FieldSchema & { code?: string; detail?: string }) | null;
+        if (controller.signal.aborted) return;
         if (!response.ok || !body?.fields || !body.dynamicFields) {
-          setFieldSchema((current) => current?.categoryId === targetCategoryId ? current : null);
           setSchemaError(body?.code === "platform_rules_not_cached"
             ? "本地暂无该类目的字段，请先同步类目数据。"
             : body?.code === "store_connection_required" || body?.code === "shein_openapi_authorization_required"
@@ -580,6 +631,7 @@ export function PlatformProductSpecSelector({
           return;
         }
         setFieldSchema(body);
+        if (body.revisionId) setRevisionOverride({ base: platformProduct.revisionId ?? "", next: body.revisionId });
         if (fillWithAi && body.aiFill?.filledFieldIds.length) setSchemaRenderSeq((seq) => seq + 1);
         if (body.variantAxisMapping) setVariantMapping(variantMappingFromAxes(body.variantAxisMapping));
         if (fillWithAi && body.aiFill) {
@@ -620,18 +672,21 @@ export function PlatformProductSpecSelector({
           }
         }
       } catch {
-        setFieldSchema((current) => current?.categoryId === targetCategoryId ? current : null);
-        setSchemaError(fillWithAi ? "AI 补齐属性超时，请重试。" : "读取类目字段超时，请重试。");
+        if (!controller.signal.aborted) {
+          setSchemaError(fillWithAi ? "AI 补齐属性超时，可手动填写或重试。" : "读取类目字段超时，请重试。");
+        }
       } finally {
-        setLoadingSchema(false);
-        if (fillWithAi) setFillingAttributes(false);
+        if (!controller.signal.aborted) {
+          setLoadingSchema(false);
+          setFillingAttributes(false);
+        }
       }
-      if (shouldAutoFillAfterLoad) {
+      if (shouldAutoFillAfterLoad && !controller.signal.aborted) {
         await fetchSchema(targetCategoryId, { fillWithAi: true });
       }
     }
     await fetchSchema(requestedCategoryId, options);
-  }, [platformProduct.platformProductId, platformProduct.platform]);
+  }, [platformProduct.platformProductId, platformProduct.platform, platformProduct.revisionId]);
 
   useEffect(() => {
     const savedCategoryId = platformProduct.content.categoryId?.trim();
@@ -655,13 +710,14 @@ export function PlatformProductSpecSelector({
     if (resolving) return;
     setResolving(true);
     setResolutionError("");
+    const requestAtStart = fieldSchemaRequest.current;
     try {
       const response = await fetch(
         `/api/publishing/platform-drafts/${encodeURIComponent(platformProduct.platformProductId)}/category-resolution`,
         {
           method: "POST",
           headers: { "content-type": "application/json", accept: "application/json" },
-          body: JSON.stringify({ refreshCatalog, localOnly: !refreshCatalog, rerun: true, force }),
+          body: JSON.stringify({ refreshCatalog, localOnly: !refreshCatalog, rerun: refreshCatalog || force, force }),
           signal: AbortSignal.timeout(120_000),
         },
       );
@@ -678,14 +734,14 @@ export function PlatformProductSpecSelector({
           : body?.detail ?? "自动识别失败，请重试。");
         return;
       }
+      if (requestAtStart !== fieldSchemaRequest.current || requestAtStart?.signal.aborted) return;
       setResolution(body.resolution);
       if (typeof body.localCategoryCount === "number") setLocalCategoryCount(body.localCategoryCount);
       setCatalogSyncedAt(body.catalogSyncedAt ?? "");
       const identified = body.resolution.selectedCategoryId?.trim();
       if (identified) {
         setCategoryId(identified);
-        setIsDirty(true);
-        await requestFieldSchema(identified, { allowAutoFill: true });
+        await requestFieldSchema(identified);
       } else {
         setResolutionError("没有足够证据识别末级类目，请从候选类目中选择或手工填写。");
       }
@@ -775,6 +831,9 @@ export function PlatformProductSpecSelector({
     else if (platformProduct.validationIssues?.includes("category:ai-review")) {
       items.push({ id: "cat-ai", label: "复核低置信度的末级类目", sectionId: "basic" });
     }
+    if (categoryId.trim() && !fieldSchema) {
+      items.push({ id: "attr-schema", label: loadingSchema ? "正在读取类目字段" : "读取类目字段", sectionId: "attributes" });
+    }
     if (fieldSchema) {
       const missingRequired = fieldSchema.fields.filter((rule) => {
         if (!rule.required || !(rule.conditions ?? []).every(({ fieldId, equals }) =>
@@ -820,6 +879,7 @@ export function PlatformProductSpecSelector({
     platformProduct.content.description?.source,
     categoryId,
     fieldSchema,
+    loadingSchema,
     skus.length,
     enabledSkuIds.size,
     selectedImageGroups,
@@ -834,7 +894,7 @@ export function PlatformProductSpecSelector({
   const sectionIssueCount = (sectionId: string) =>
     checklist.filter((item) => item.sectionId === sectionId).length;
 
-  const canOpenPublish = !isDirty && Boolean(platformProduct.revisionId);
+  const canOpenPublish = !isDirty && Boolean(currentRevisionId);
   const trimmedCategoryId = categoryId.trim();
   const matchedCategoryLabel = trimmedCategoryId
     ? (resolution?.candidates?.some((item) => item.categoryId === trimmedCategoryId)
@@ -927,6 +987,7 @@ export function PlatformProductSpecSelector({
         {/* 右侧聚焦编辑区 */}
         <form
           id="platform-draft-form"
+          inert={classifying}
           action={`/api/publishing/platform-products/${encodeURIComponent(platformProduct.platformProductId)}/revisions`}
           method="post"
           noValidate
@@ -1024,7 +1085,17 @@ export function PlatformProductSpecSelector({
                         name="categoryId"
                         aria-label="SHEIN 末级类目 ID"
                         value={categoryId}
-                        onChange={(event) => { setCategoryId(event.target.value); setFieldSchema(null); setIsDirty(true); }}
+                        onChange={(event) => {
+                          fieldSchemaRequest.current?.abort();
+                          fieldSchemaRequest.current = new AbortController();
+                          setCategoryId(event.target.value);
+                          setFieldSchema(null);
+                          setLoadingSchema(false);
+                          setFillingAttributes(false);
+                          setSchemaError("");
+                          setSchemaNotice("");
+                          setIsDirty(true);
+                        }}
                         required
                         placeholder="类目 ID"
                         className="h-7 w-24 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
@@ -1216,7 +1287,11 @@ export function PlatformProductSpecSelector({
                 <RuleDrivenDynamicFields fields={fieldSchema.dynamicFields} rules={fieldRules} />
               </div>
             ) : (
-              <p className="text-xs text-[var(--text-muted)]">选定末级类目后将自动加载属性字段，已有属性值会继续保留。</p>
+              <p role="status" className="text-xs text-[var(--text-muted)]">
+                {loadingSchema ? "正在读取类目字段…"
+                  : categoryId.trim() ? "类目字段尚未加载，请点击「读取 SHEIN 类目字段」。"
+                  : "选定末级类目后将自动加载属性字段。"}
+              </p>
             )}
           </DraftSection>
 
@@ -1358,8 +1433,20 @@ export function PlatformProductSpecSelector({
             id="media"
             index="04"
             title="媒体信息"
+            action={
+              <button
+                type="button"
+                className={ghostButtonClass}
+                onClick={() => void reclassifyImages()}
+                disabled={isDirty || classifying}
+                title={isDirty ? "请先保存草稿修改" : "重新识别整款商品的图片颜色"}
+              >
+                {classifying ? "正在重新分色…" : "重新识别分色"}
+              </button>
+            }
             description="SKC 对应图片按颜色分组：首张为主规格图，其余为细节图；按住图片拖到目标位置即可排序，或移除不需要的图片。"
           >
+            {classificationError ? <p role="alert" className="text-sm text-[var(--status-danger-text)]">{classificationError}</p> : null}
             {allowPads && !platformProduct.content.firstListingPadResourceIds?.length
               ? <PadLibrary draft={platformProduct.platformProductId} />
               : allowPads ? <div className="mb-3">
@@ -1418,6 +1505,17 @@ export function PlatformProductSpecSelector({
                   setSelectedImageGroups((current) => replaceId ? current.map((group) =>
                     group.skcId !== skcId ? group : { ...group, images: group.images.map((item) =>
                       item.sourceResourceId === replaceId ? image : item) }) : appendSkcImage(current, skcId, image));
+                }}
+                onSwatchUpdated={(skcId, color, revisionId) => {
+                  if (revisionId) {
+                    setRevisionOverride({ base: platformProduct.revisionId ?? "", next: revisionId });
+                  }
+                  setSelectedImageGroups((current) => current.map((group) =>
+                    group.skcId !== skcId ? group : {
+                      ...group,
+                      ...(color ? { generatedSwatchColor: color } : {}),
+                      generatedSwatchSrc: `/api/publishing/platform-drafts/${encodeURIComponent(platformProduct.platformProductId)}/generated-media?colorValueId=${encodeURIComponent(skcId)}&slot=swatch&v=${encodeURIComponent(`${color ?? ""}-${Date.now()}`)}`,
+                    }));
                 }}
               />
             ) : (
@@ -1579,7 +1677,7 @@ export function PlatformProductSpecSelector({
                 <button
                   type="button"
                   disabled={!canOpenPublish}
-                  title={isDirty ? "请先保存发布草稿后再发布" : !platformProduct.revisionId ? "请先保存形成草稿版本" : undefined}
+                  title={isDirty ? "请先保存发布草稿后再发布" : !currentRevisionId ? "请先保存形成草稿版本" : undefined}
                   onClick={() => setShowPublishDialog(true)}
                   className={secondaryButtonClass}
                 >
@@ -1601,10 +1699,10 @@ export function PlatformProductSpecSelector({
         />
       ) : null}
 
-      {showPublishDialog && platformProduct.revisionId ? (
+      {showPublishDialog && currentRevisionId ? (
         <PlatformProductPublishDialog
           platformDraftId={platformProduct.platformProductId}
-          revisionId={platformProduct.revisionId}
+          revisionId={currentRevisionId}
           title={titleValue.trim() || platformProduct.sourceProductId}
           requiredSkcCount={countDraftSkcs(platformProduct.content, variants.axes)}
           stores={stores}
@@ -1628,6 +1726,7 @@ function SkcImageEditor({
   onRemove,
   onTrimGroup,
   onUploaded,
+  onSwatchUpdated,
 }: {
   draftId: string;
   groups: SkcImageGroup[];
@@ -1641,6 +1740,7 @@ function SkcImageEditor({
   onRemove: (skcId: string, sourceResourceId: string) => void;
   onTrimGroup?: (skcId: string, maxCount: number) => void;
   onUploaded: (skcId: string, image: SkcImageGroup["images"][number], replaceId?: string) => void;
+  onSwatchUpdated?: (skcId: string, color?: string, revisionId?: string) => void;
 }) {
   const [dragging, setDragging] = useState<{ skcId: string; index: number } | null>(null);
   const [dropTarget, setDropTarget] = useState<{ skcId: string; index: number } | null>(null);
@@ -1648,6 +1748,43 @@ function SkcImageEditor({
   const [uploadErrors, setUploadErrors] = useState<Record<string, string>>({});
   const [aiCandidates, setAiCandidates] = useState<AiGeneratedMediaCandidate[]>(initialAiCandidates);
   const [aiBusyKey, setAiBusyKey] = useState<string | null>(null);
+  const [swatchBusySkcId, setSwatchBusySkcId] = useState<string | null>(null);
+
+  async function saveSwatchColor(skcId: string, payload: { color?: string; regenerate?: boolean }) {
+    setSwatchBusySkcId(skcId);
+    setUploadErrors((current) => ({ ...current, [skcId]: "" }));
+    try {
+      const response = await fetch(
+        `/api/publishing/platform-drafts/${encodeURIComponent(draftId)}/generated-media`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({ colorValueId: skcId, ...payload }),
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      const body = await response.json().catch(() => null) as {
+        detail?: string;
+        swatch?: { color?: string };
+        draft?: { revisionId?: string };
+      } | null;
+      if (!response.ok) {
+        setUploadErrors((current) => ({
+          ...current,
+          [skcId]: body?.detail ?? "色块更新失败，请稍后重试。",
+        }));
+        return;
+      }
+      onSwatchUpdated?.(skcId, body?.swatch?.color ?? payload.color, body?.draft?.revisionId);
+    } catch {
+      setUploadErrors((current) => ({
+        ...current,
+        [skcId]: "色块更新请求中断，请重试。",
+      }));
+    } finally {
+      setSwatchBusySkcId(null);
+    }
+  }
 
   const hasActiveAiJob = aiCandidates.some((item) => item.status === "queued" || item.status === "running");
   useEffect(() => {
@@ -1885,9 +2022,27 @@ function SkcImageEditor({
               ) : null}
               {group.generatedSwatchSrc ? (
                 <span className="inline-flex items-center gap-1.5">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={group.generatedSwatchSrc} alt={`${group.label} 自动色块图`} className="size-7 rounded border border-[var(--border-default)] object-cover" />
-                  <span>色块{group.generatedSwatchColor ? ` (${group.generatedSwatchColor})` : ""}</span>
+                  <label className="relative inline-flex cursor-pointer items-center gap-1.5" title="点击修改色块颜色">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={group.generatedSwatchSrc} alt={`${group.label} 自动色块图`} className="size-7 rounded border border-[var(--border-default)] object-cover" />
+                    <input
+                      type="color"
+                      aria-label={`调整 ${group.label} 色块颜色`}
+                      disabled={swatchBusySkcId === group.skcId}
+                      value={group.generatedSwatchColor && /^#[0-9a-fA-F]{6}$/.test(group.generatedSwatchColor) ? group.generatedSwatchColor : "#000000"}
+                      onChange={(event) => void saveSwatchColor(group.skcId, { color: event.target.value })}
+                      className="sr-only"
+                    />
+                    <span>色块{group.generatedSwatchColor ? ` (${group.generatedSwatchColor})` : ""}</span>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={swatchBusySkcId === group.skcId}
+                    onClick={() => void saveSwatchColor(group.skcId, { regenerate: true })}
+                    className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-45"
+                  >
+                    {swatchBusySkcId === group.skcId ? "取色中…" : "重取"}
+                  </button>
                 </span>
               ) : null}
             </div>

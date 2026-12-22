@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { close, listen } from "../../../tests/support/http-service.js";
-import type { CollectionServiceClient } from "../src/collection-service-client.js";
+import { createCollectionServiceClient, type CollectionServiceClient } from "../src/collection-service-client.js";
 import type { StoreServiceClient } from "../src/store-service-client.js";
 import { createSelectionService } from "../src/service.js";
 import { SelectionRequestError } from "../src/selection-errors.js";
@@ -390,6 +390,8 @@ describe("auto selection HTTP routes", () => {
     expect(csvCandidates.items[0]).toMatchObject({
       competitorProductId: "30002",
       supplierProductId: "777001",
+      sourcingError: null,
+      recommended: false,
     });
 
     // Unified run endpoint supports combining includeMarketRanking + dynamic channels without filtering high-review ranking items
@@ -685,6 +687,25 @@ describe("auto selection HTTP routes", () => {
     expect(await manualRes.json()).toMatchObject({
       item: { supplierProductId: "77665544", sourcingError: null },
     });
+  });
+
+  test("createCollectionServiceClient preserves upstream error detail for 1688 image search failures", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      code: "collection_discovery_failed",
+      detail: "fileInput.waitFor: Timeout 15000ms exceeded.",
+    }), {
+      status: 502,
+      headers: { "content-type": "application/problem+json" },
+    }));
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    try {
+      const client = createCollectionServiceClient({ baseUrl: "http://127.0.0.1:4101", token: "tok" });
+      await expect(client.search1688ByImage!({ imageUrl: "https://img.example.com/a.jpg" }))
+        .rejects.toThrow("fileInput.waitFor: Timeout 15000ms exceeded.");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
 

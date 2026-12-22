@@ -26,6 +26,7 @@ import type { CollectionServiceConnection } from "./collection-service-import.js
 import {
   enqueueMissingMediaColorJobs,
   enqueueMissingMediaColorVisionJobs,
+  processGeneratedSwatchRefresh,
   processMediaColorBackfill,
   processMediaColorVisionBackfill,
 } from "./media-color-backfill.js";
@@ -91,7 +92,7 @@ export async function createPublishingWorker(
   const draftCopyVision = options.draftCopyVision ?? createDraftCopyVision();
   const draftCopyConfig = readDraftCopyAiConfig();
   const draftCopyMaxAttempts = draftCopyConfig?.maxAttempts;
-  const draftCopyConcurrency = draftCopyConfig?.concurrency ?? 2;
+  const draftCopyConcurrency = draftCopyConfig?.concurrency ?? 5;
   const imageGenAi = options.imageGenAi ?? createImageGenAi();
   const imageGenConfig = readImageGenAiConfig();
   const imageGenMaxAttempts = imageGenConfig?.maxAttempts;
@@ -111,6 +112,7 @@ export async function createPublishingWorker(
   await enqueueMissingMediaColorJobs(database, now());
   await enqueueMissingMediaColorVisionJobs(database, now());
   await enqueueMissingCategoryResolutionJobs(database, now());
+  await enqueueMissingDraftCopyJobs(database, draftCopyAi, now());
   const runOnce = async () => {
     if (closed || running) return false;
     running = true;
@@ -135,19 +137,19 @@ export async function createPublishingWorker(
       const categoryTask = processCategoryResolution(
         database, options.dataDir, adapters, options.collectionService, cycleNow, options.categoryAi,
       );
-      const copyTask = (async () => {
-        await enqueueMissingDraftCopyJobs(database, draftCopyAi, cycleNow);
-        return processDraftCopyJobs(
-          database, draftCopyAi, options.collectionService, cycleNow,
-          draftCopyConcurrency, draftCopyMaxAttempts, draftCopyVision,
-        );
-      })();
+      const copyTask = processDraftCopyJobs(
+        database, draftCopyAi, options.collectionService, cycleNow,
+        draftCopyConcurrency, draftCopyMaxAttempts, draftCopyVision,
+      );
       const imageGenTask = processImageGenJobs(
         database, imageGenAi, options.dataDir, cycleNow,
         imageGenConcurrency, imageGenMaxAttempts,
       );
       const mediaBackfillTask = (async () => {
         if (await processMediaColorVisionBackfill(
+          database, options.collectionService, options.dataDir, cycleNow,
+        )) return true;
+        if (await processGeneratedSwatchRefresh(
           database, options.collectionService, options.dataDir, cycleNow,
         )) return true;
         return processMediaColorBackfill(database, options.collectionService, options.dataDir, cycleNow);

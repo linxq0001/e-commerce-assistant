@@ -162,6 +162,16 @@ describe("shein market analysis keywords", () => {
       items: [{ productId: "55112233", priceUsd: 24.9 }],
     });
 
+    const bagsResponse = await request(baseUrl, `/v1/stores/${storeId}/market-analysis/trending-products`, {
+      method: "POST",
+      body: JSON.stringify({ category: "women_bags", site: "US", limit: 30 }),
+    });
+    expect(bagsResponse.status).toBe(200);
+    expect(fetchSheinTrendingProducts).toHaveBeenLastCalledWith(
+      expect.objectContaining({ category: "women_bags" }),
+    );
+    expect(sheinTrendingProductsScript({ category: "women_bags" })).toContain("女士包袋");
+
     // Parses real Seller Center React Fiber payload (skc, imgUrl, cateInfo, relatedSearchWordList, no price)
     const fiberParsed = parseMarketAnalysisTrendingProducts([
       {

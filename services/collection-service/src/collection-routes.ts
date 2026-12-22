@@ -11,7 +11,9 @@ import {
   applyCached1688Detail,
   enrich1688SuppliersDetails,
   read1688DetailCacheBatch,
+  read1688ImageSearchCache,
   search1688ByImage,
+  CompetitorImageUnavailableError,
   type AlibabaSupplierCandidate,
   type CoreSizeConfig,
 } from "./alibaba-image-search.js";
@@ -483,7 +485,21 @@ export function createCollectionServiceExtension(
             });
             return true;
           }
-          sendCollectionError(response, error);
+          if (error instanceof CollectionRequestError) {
+            sendCollectionError(response, error);
+          } else {
+            const detail = error instanceof Error && error.message.trim()
+              ? error.message.trim()
+              : "Collection discovery failed.";
+            sendProblem(response, {
+              type: "urn:commerce-assistant:problem:collection-discovery-failed",
+              title: "Collection Discovery Failed",
+              status: 502,
+              code: "collection_discovery_failed",
+              detail,
+              retryable: true,
+            });
+          }
         }
         return true;
       }
@@ -511,6 +527,14 @@ export function createCollectionServiceExtension(
           const maxDetailEnrich = body.maxDetailEnrich === undefined
             ? undefined
             : Math.max(0, Math.min(5, Math.trunc(Number(body.maxDetailEnrich))));
+          const now = dependencies.now();
+          if (body.bypassCache !== true && enrichDetails === false) {
+            const cached = await read1688ImageSearchCache(database, imageUrl, now, sizeConfig, rawLimit);
+            if (cached) {
+              sendJson(response, 200, { items: cached, warnings: [], cached: true });
+              return true;
+            }
+          }
           const lease = await withCollectionProfile(
             database,
             "1688",
@@ -527,7 +551,7 @@ export function createCollectionServiceExtension(
                 ...(sizeConfig ? { sizeConfig } : {}),
                 ...(body.bypassCache === true ? { bypassCache: true } : {}),
               },
-              { database, now: dependencies.now() },
+              { database, now },
             ),
           );
           if (!lease.acquired) {
@@ -551,7 +575,32 @@ export function createCollectionServiceExtension(
             });
             return true;
           }
-          sendCollectionError(response, error);
+          if (error instanceof CompetitorImageUnavailableError) {
+            sendProblem(response, {
+              type: "urn:commerce-assistant:problem:competitor-image-unavailable",
+              title: "Competitor Image Unavailable",
+              status: 422,
+              code: "competitor_image_unavailable",
+              detail: error.message,
+              retryable: true,
+            });
+            return true;
+          }
+          if (error instanceof CollectionRequestError) {
+            sendCollectionError(response, error);
+          } else {
+            const detail = error instanceof Error && error.message.trim()
+              ? error.message.trim()
+              : "Collection discovery failed.";
+            sendProblem(response, {
+              type: "urn:commerce-assistant:problem:collection-discovery-failed",
+              title: "Collection Discovery Failed",
+              status: 502,
+              code: "collection_discovery_failed",
+              detail,
+              retryable: true,
+            });
+          }
         }
         return true;
       }
@@ -622,7 +671,21 @@ export function createCollectionServiceExtension(
             });
             return true;
           }
-          sendCollectionError(response, error);
+          if (error instanceof CollectionRequestError) {
+            sendCollectionError(response, error);
+          } else {
+            const detail = error instanceof Error && error.message.trim()
+              ? error.message.trim()
+              : "Collection discovery failed.";
+            sendProblem(response, {
+              type: "urn:commerce-assistant:problem:collection-discovery-failed",
+              title: "Collection Discovery Failed",
+              status: 502,
+              code: "collection_discovery_failed",
+              detail,
+              retryable: true,
+            });
+          }
         }
         return true;
       }

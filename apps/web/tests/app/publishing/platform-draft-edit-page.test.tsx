@@ -96,6 +96,7 @@ describe("platform draft edit page", () => {
     expect(html).toContain("相同末级类目共用同一套属性");
     expect(html).toContain("读取 SHEIN 类目字段");
     expect(html).toContain("SKC 对应图片");
+    expect(html).toContain("重新识别分色");
     expect(html).toContain("主规格图");
     expect(html).toContain("细节图");
     expect(html).toContain("移除不需要的图片");

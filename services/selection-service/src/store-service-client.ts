@@ -40,7 +40,16 @@ export interface StoreTrendingProductsResult {
   items: StoreTrendingProductEntry[];
 }
 
+export interface StoreSummary {
+  storeId: string;
+  name: string;
+  platform: string;
+  platformStoreId: string;
+  connectionStatus: string;
+}
+
 export interface StoreServiceClient {
+  listStores?(): Promise<StoreSummary[]>;
   fetchSheinMarketKeywords(
     storeId: string,
     options?: { category?: string; site?: "US"; limit?: number },
@@ -59,6 +68,34 @@ export interface StoreServiceConnection {
 export function createStoreServiceClient(connection: StoreServiceConnection): StoreServiceClient {
   const baseUrl = connection.baseUrl.replace(/\/$/, "");
   return {
+    async listStores() {
+      let response: Response;
+      try {
+        response = await fetch(`${baseUrl}/v1/stores`, {
+          headers: { authorization: `Bearer ${connection.token}` },
+          cache: "no-store",
+        });
+      } catch {
+        throw new SelectionRequestError(
+          "store_service_unavailable",
+          "The configured store service could not be reached.",
+          409,
+        );
+      }
+      if (!response.ok) {
+        const body = await response.json().catch(() => null) as { detail?: unknown } | null;
+        throw new SelectionRequestError(
+          "store_service_unavailable",
+          typeof body?.detail === "string"
+            ? body.detail
+            : `Store service returned ${response.status} when listing stores.`,
+          409,
+        );
+      }
+      const body = await response.json() as { items?: StoreSummary[] };
+      return Array.isArray(body.items) ? body.items : [];
+    },
+
     async fetchSheinMarketKeywords(storeId, options = {}) {
       let response: Response;
       try {

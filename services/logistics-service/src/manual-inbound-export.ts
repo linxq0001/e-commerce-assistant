@@ -172,7 +172,7 @@ export async function createManualInboundExport(
   }
 
   const existingExports = await Promise.all([...updatesByExportId].map(async ([exportId, orders]) => ({
-    existing: await getInboundExport(database, exportId), incomingByOrder: orders,
+    exportId, existing: await getInboundExport(database, exportId), incomingByOrder: orders,
   })));
   if (input.updateOnly) {
     const missingOrderNos = newRows.map(({ orderNo }) => orderNo);
@@ -185,6 +185,17 @@ export async function createManualInboundExport(
       ok: false, status: 409, code: "inbound_orders_not_found",
       detail: `以下订单没有可更新的入库单任务记录：${missingOrderNos.join("、")}。本次没有修改记录。`,
     };
+  }
+
+  for (const { exportId, existing, incomingByOrder } of existingExports) {
+    if (!existing && await database.queryOne(`
+      SELECT 1 FROM logistics_inbound_exports WHERE export_id = $1 AND deleted_at IS NOT NULL
+    `, [exportId])) {
+      return {
+        ok: false, status: 409, code: "inbound_export_deleted",
+        detail: `以下订单的入库单任务记录已删除：${[...incomingByOrder.keys()].join("、")}。`,
+      };
+    }
   }
 
   const updatedExports: LogisticsInboundExport[] = [];

@@ -457,3 +457,11 @@ export function exceedsColorLimit(media: NonNullable<DraftContent["media"]>, lim
   }
   return false;
 }
+
+/** 预检问题里的动态字段中文名来自店铺规则，回传界面后不必再显示原始字段 ID。 */
+export function issueFieldLabels(rules: RuleContent, issues: string[]) {
+  return Object.fromEntries((rules.fields ?? []).flatMap((field) =>
+    field.label && issues.some((issue) => issue.startsWith(`field:${field.id}:`))
+      ? [[field.id, field.label] as const]
+      : []));
+}

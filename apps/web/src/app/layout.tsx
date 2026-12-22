@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { AppNavigation } from "@/components/app-navigation";
+import { ImageLightbox } from "@/components/image-lightbox";
 import "./globals.css";
 
 const geist = Geist({
@@ -23,6 +24,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
     <html lang="zh-CN" suppressHydrationWarning>
       <body className={`${geist.variable} ${geistMono.variable}`}>
         <AppNavigation />
+        <ImageLightbox />
         <div
           id="main-content"
           tabIndex={-1}

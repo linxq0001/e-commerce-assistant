@@ -39,7 +39,7 @@ describe("platform product publication route", () => {
     const [path, init] = publishingServiceFetch.mock.calls[0] as [string, RequestInit];
     expect(path).toBe("/v1/platform-drafts/draft-1/publish");
     expect(init.headers).toEqual(expect.objectContaining({ "idempotency-key": "publish-key-1" }));
-    expect(JSON.parse(String(init.body))).toEqual({ storeIds: ["store-1"], revisionId: "revision-1", confirmed: true });
+    expect(JSON.parse(String(init.body))).toEqual({ storeIds: ["store-1"], revisionId: "revision-1", confirmed: true, preflightIfNeeded: true });
   });
 
   test("confirms every selected draft through the bulk publication endpoint", async () => {

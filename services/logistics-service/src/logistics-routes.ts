@@ -10,6 +10,7 @@ import {
 import {
   createBindRun,
   createSyncRun,
+  deleteInboundExport,
   finishBindRun,
   getBindRun,
   getInboundExport,
@@ -381,6 +382,7 @@ export function createLogisticsServiceExtension(
         get: { operationId: "listInboundExports", responses: { "200": { description: "Inbound exports" } } },
         post: { operationId: "createManualInboundExport", responses: { "201": { description: "Manual inbound export created" } } },
       };
+      paths["/v1/inbound-exports/{exportId}"] = { delete: { operationId: "deleteInboundExport", responses: { "204": { description: "Deleted" } } } };
       paths["/v1/inbound-exports/{exportId}/download"] = { get: { operationId: "downloadInboundExport", responses: { "200": { description: "Workbook" } } } };
       paths["/v1/inbound-exports/{exportId}/import"] = { post: { operationId: "importInboundExport", responses: { "200": { description: "Imported" } } } };
       paths["/v1/inbound-exports/{exportId}/bind"] = { post: { operationId: "bindInboundExportProducts", responses: { "202": { description: "Bind queued" } } } };
@@ -632,6 +634,18 @@ export function createLogisticsServiceExtension(
           ...created,
           run: await getBindRun(opened, created.bindId),
         });
+        return true;
+      }
+      const deleteMatch = /^\/v1\/inbound-exports\/([^/]+)$/.exec(url.pathname);
+      if (request.method === "DELETE" && deleteMatch) {
+        const result = await deleteInboundExport(opened, decodeURIComponent(deleteMatch[1]!), now());
+        if (result === "busy") {
+          sendProblemResponse(response, 409, "inbound_export_busy", "入库单正在处理，请等待任务结束后再删除。", true);
+        } else if (result === "not_found") {
+          sendProblemResponse(response, 404, "not_found", "找不到对应的入库单任务记录。");
+        } else {
+          response.writeHead(204).end();
+        }
         return true;
       }
       const downloadMatch = /^\/v1\/inbound-exports\/([^/]+)\/download$/.exec(url.pathname);

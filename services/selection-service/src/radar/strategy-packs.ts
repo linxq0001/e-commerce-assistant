@@ -544,9 +544,37 @@ export const SHEIN_US_WOMEN_APPAREL_PACK: CategoryStrategyPack = {
   },
 };
 
+export const SHEIN_US_WOMEN_BAGS_PACK: CategoryStrategyPack = {
+  ...buildCustomStrategyPack({
+    id: "shein-us-women-bags",
+    displayName: "SHEIN US 女包",
+    categoryCode: "women_bags",
+    returnBufferRate: 0.15,
+  }),
+  defaultIpBlocklist: ["chanel", "dior", "gucci", "hermes", "prada", "louis vuitton", "coach", "fendi", "loewe", "bottega veneta"],
+  weightRules: [
+    { type: "backpack", weightKg: 0.9, pattern: "\\b(backpacks?|rucksacks?)\\b|双肩包|背包" },
+    { type: "commuter_bag", weightKg: 0.65, pattern: "\\b(tote bags?|work bags?|laptop bags?|commuter bags?)\\b|托特包|通勤包|电脑包" },
+    { type: "fashion_bag", weightKg: 0.35, pattern: "\\b(handbags?|purses?|crossbody|shoulder bags?|bucket bags?|hobo bags?|satchels?)\\b|手提包|斜挎包|单肩包|水桶包|腋下包" },
+  ],
+  categoryScope: {
+    searchAnchorTerm: "women bags",
+    includeTerms: [
+      "handbag", "handbags", "purse", "purses", "tote", "crossbody", "shoulder bag", "bucket bag", "fashion bag",
+      "hobo bag", "satchel", "backpack", "backpacks", "rucksack", "laptop bag", "work bag",
+      "女包", "手提包", "托特包", "斜挎包", "单肩包", "水桶包", "腋下包", "通勤包", "双肩包", "背包", "电脑包",
+    ],
+    excludeTerms: [
+      "bag charm", "replacement strap", "bag organizer", "card holder", "wallet", "luggage", "suitcase",
+      "makeup bag", "duffel", "shoe bag", "kids", "男包", "童包", "卡包", "钱包", "行李箱", "包挂", "替换肩带", "化妆包",
+    ],
+  },
+};
+
 export const BUILTIN_STRATEGY_PACKS: readonly CategoryStrategyPack[] = [
   SHEIN_US_WOMEN_SHOES_PACK,
   SHEIN_US_WOMEN_APPAREL_PACK,
+  SHEIN_US_WOMEN_BAGS_PACK,
 ];
 
 export function getBuiltinStrategyPack(id: string): CategoryStrategyPack | undefined {

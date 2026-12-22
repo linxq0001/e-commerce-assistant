@@ -1,10 +1,10 @@
-import type { AsyncServiceDatabase } from "@commerce/service-runtime";
+import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
 import {
   applyCategorySearchAnchor,
   computeCandidateRankScore,
   evaluateCandidateHardGates,
-  hasStrategySizeGate,
   rankSupplierMatches,
+  supplierPreferenceScore,
   resolveSupplierEffectiveCostInputs,
   type VlmComparisonResult,
 } from "./auto-selection-rules.js";
@@ -19,10 +19,11 @@ import {
   getAutoSelectionRun,
   hydrateSkcPricesFromHistory,
   ingestCompetitorSeeds,
-  loadHistoricallyBlockedSupplierIds,
+  loadHistoricalSupplierRisk,
   loadStrategyPackForCategory,
   mapCandidateRow,
   readSupplierDetailCacheBatch,
+  readUsedAutoSelectionSupplierIds,
   readValidSearchCache,
   SEARCH_CACHE_TTL_MS,
   selectBestForwarderForCandidate,
@@ -42,21 +43,34 @@ import {
   type SelectionVlmReviewer,
 } from "./auto-selection-vlm.js";
 import {
+  CollectionCompetitorImageUnavailableError,
   CollectionDiscoveryAuthError,
   CollectionProfileBusyError,
   type AlibabaSupplierMatch,
   type CollectionServiceClient,
   type SheinSearchCompetitorItem,
 } from "./collection-service-client.js";
-import { evaluateWithForwarder } from "./product-selection.js";
+import { autoSelectionStressedMargin, evaluateAutoSelectionWithForwarder } from "./product-selection.js";
 import { resolveStrategyCoreSizes, type CategoryStrategyPack } from "./radar/strategy-packs.js";
 import { SelectionRequestError } from "./selection-errors.js";
 
 export interface AutoSelectionRunnerOptions {
   throttleMs?: number;
   keywordThrottleMs?: number;
+  sourcingThrottleMs?: number;
+  maxConsecutiveSourcingErrors?: number;
   candidateBatchSize?: number;
   vlmReviewer?: SelectionVlmReviewer | null;
+}
+
+const DEFAULT_CONSECUTIVE_SOURCING_ERROR_LIMIT = 3;
+
+function resolveSourcingThrottleMs(options: AutoSelectionRunnerOptions): number {
+  if (options.sourcingThrottleMs !== undefined) return options.sourcingThrottleMs;
+  if (options.throttleMs !== undefined) return options.throttleMs;
+  const configured = process.env.AUTO_SELECTION_SOURCING_THROTTLE_MS?.trim();
+  const envMs = configured ? Number(configured) : NaN;
+  return Number.isFinite(envMs) && envMs >= 0 ? envMs : 5000;
 }
 
 function computeJitteredWaitMs(baseMinMs: number, baseMaxMs: number): number {
@@ -108,6 +122,7 @@ async function runDiscoveryForKeywordEntry(
   let totalFilteredOut = isResumingCheckpoint ? existingLog.filteredOutCount : 0;
   let totalPassed = isResumingCheckpoint ? existingLog.passedCount : 0;
   let totalAlreadyKnown = isResumingCheckpoint ? (existingLog.alreadyKnownCount ?? 0) : 0;
+  let totalInRunDuplicates = isResumingCheckpoint ? (existingLog.inRunDuplicateCount ?? 0) : 0;
   const totalFilterBreakdown: Record<string, number> = isResumingCheckpoint
     ? { ...(existingLog.filterBreakdown ?? {}) }
     : {};
@@ -128,6 +143,7 @@ async function runDiscoveryForKeywordEntry(
       passedCount: totalPassed,
       filteredOutCount: totalFilteredOut,
       alreadyKnownCount: totalAlreadyKnown,
+      inRunDuplicateCount: totalInRunDuplicates,
       ...(Object.keys(totalFilterBreakdown).length > 0 ? { filterBreakdown: totalFilterBreakdown } : {}),
       status: "running",
       updatedAt: timestamp,
@@ -230,6 +246,7 @@ async function runDiscoveryForKeywordEntry(
         filteredOutCount,
         passedCount,
         alreadyKnownCount,
+        inRunDuplicateCount,
         filterBreakdown,
       } = await ingestCompetitorSeeds(
         database,
@@ -249,6 +266,7 @@ async function runDiscoveryForKeywordEntry(
       totalFilteredOut += filteredOutCount;
       totalPassed += passedCount;
       totalAlreadyKnown += alreadyKnownCount;
+      totalInRunDuplicates += inRunDuplicateCount;
       deltaDiscovered += discoveredCount;
       deltaFilteredOut += filteredOutCount;
       deltaPassed += passedCount;
@@ -304,6 +322,7 @@ async function runDiscoveryForKeywordEntry(
         passedCount: totalPassed,
         filteredOutCount: totalFilteredOut,
         alreadyKnownCount: totalAlreadyKnown,
+        inRunDuplicateCount: totalInRunDuplicates,
         ...(Object.keys(totalFilterBreakdown).length > 0 ? { filterBreakdown: totalFilterBreakdown } : {}),
         status: rawFetchedCount === 0 ? "empty" : "ok",
         updatedAt: doneTs,
@@ -349,6 +368,7 @@ async function runDiscoveryForKeywordEntry(
             passedCount: totalPassed,
             filteredOutCount: totalFilteredOut,
             alreadyKnownCount: totalAlreadyKnown,
+            inRunDuplicateCount: totalInRunDuplicates,
             ...(Object.keys(totalFilterBreakdown).length > 0 ? { filterBreakdown: totalFilterBreakdown } : {}),
             status: "paused",
             errorMessage: error.message.slice(0, 300),
@@ -383,6 +403,7 @@ async function runDiscoveryForKeywordEntry(
           passedCount: totalPassed,
           filteredOutCount: totalFilteredOut,
           alreadyKnownCount: totalAlreadyKnown,
+          inRunDuplicateCount: totalInRunDuplicates,
           ...(Object.keys(totalFilterBreakdown).length > 0 ? { filterBreakdown: totalFilterBreakdown } : {}),
           status: "running",
           updatedAt: errTs,
@@ -422,6 +443,7 @@ async function runDiscoveryForKeywordEntry(
         passedCount: totalPassed,
         filteredOutCount: totalFilteredOut,
         alreadyKnownCount: totalAlreadyKnown,
+        inRunDuplicateCount: totalInRunDuplicates,
         ...(Object.keys(totalFilterBreakdown).length > 0 ? { filterBreakdown: totalFilterBreakdown } : {}),
         status: "error",
         errorMessage: message.slice(0, 300),
@@ -476,7 +498,6 @@ export async function processAutoSelectionRuns(
     );
   }
 
-  const throttleMs = options.throttleMs ?? 1000;
   const strategyPack = await loadStrategyPackForCategory(
     database,
     run.category,
@@ -566,7 +587,7 @@ export async function processAutoSelectionRuns(
   );
 
   if (pendingRows.length > 0) {
-    const blockedSupplierIds = await loadHistoricallyBlockedSupplierIds(database);
+    const supplierRisk = await loadHistoricalSupplierRisk(database);
     const resolvedVlmReviewer = options.vlmReviewer !== undefined
       ? options.vlmReviewer
       : (() => {
@@ -575,10 +596,12 @@ export async function processAutoSelectionRuns(
         })();
 
     let anyAdvanced = false;
+    const maxConsecutiveErrors = Math.max(1, options.maxConsecutiveSourcingErrors ?? DEFAULT_CONSECUTIVE_SOURCING_ERROR_LIMIT);
     for (const pendingCandidateRow of pendingRows) {
       const candidate = mapCandidateRow(pendingCandidateRow);
-      if (throttleMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, throttleMs));
+      const sourcingDelayMs = resolveSourcingThrottleMs(options);
+      if (sourcingDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, sourcingDelayMs));
       }
       const result = await sourceAndEvaluateCandidate(
         database,
@@ -587,9 +610,10 @@ export async function processAutoSelectionRuns(
         now,
         collectionService,
         {
-          blockedSupplierIds,
+          supplierRisk,
           strategyPack,
           vlmReviewer: resolvedVlmReviewer,
+          maxConsecutiveSourcingErrors: maxConsecutiveErrors,
         },
       );
       if (result.kind === "busy") {
@@ -605,23 +629,46 @@ export async function processAutoSelectionRuns(
             ...run.progress,
             matchedCandidates: run.progress.matchedCandidates + 1,
             recommendedCount: run.progress.recommendedCount + (result.recommended ? 1 : 0),
+            consecutiveSourcingErrors: 0,
+            sourcingFailureSource: "",
+            consecutiveSourcingErrorCandidateIds: [],
           },
           "running",
           now.toISOString(),
           { currentStage: "evaluate" },
         );
-      } else {
+      } else if (result.kind === "failed_sourcing") {
+        const previousStreak = result.failureSource === (run.progress.sourcingFailureSource ?? "");
+        const nextConsecutive = result.retryableError !== undefined
+          ? (previousStreak ? run.progress.consecutiveSourcingErrors ?? 0 : 0) + 1
+          : 0;
         run.progress = syncAutoSelectionProgressTelemetry(
           {
             ...run.progress,
             failedSourcingCount: run.progress.failedSourcingCount + 1,
+            consecutiveSourcingErrors: nextConsecutive,
+            sourcingFailureSource: result.failureSource ?? "",
+            consecutiveSourcingErrorCandidateIds: result.retryableError !== undefined
+              ? [...(previousStreak ? run.progress.consecutiveSourcingErrorCandidateIds ?? [] : []), candidate.candidateId]
+              : [],
           },
           "running",
           now.toISOString(),
           { currentStage: "source_1688" },
         );
       }
-      await updateRunProgress(database, run.runId, run.progress, now);
+      if (result.kind === "failed_sourcing" && result.retryableError !== undefined) {
+        const message = result.retryableError;
+        await database.transaction(async (tx) => {
+          await tx.execute(
+            `UPDATE auto_selection_candidates SET sourcing_error = $1, updated_at = $2 WHERE candidate_id = $3`,
+            [message.slice(0, 500), now.toISOString(), candidate.candidateId],
+          );
+          await updateRunProgress(tx, run.runId, run.progress, now);
+        });
+      } else {
+        await updateRunProgress(database, run.runId, run.progress, now);
+      }
     }
     return true;
   }
@@ -674,9 +721,9 @@ export async function reSourceAutoSelectionCandidate(
   if (!run) {
     throw new SelectionRequestError("not_found", "The parent auto selection run does not exist.", 404);
   }
-  const [strategyPack, blockedSupplierIds] = await Promise.all([
+  const [strategyPack, supplierRisk] = await Promise.all([
     loadStrategyPackForCategory(database, candidate.category, run.config.strategyId, run.config.categoryScope),
-    loadHistoricallyBlockedSupplierIds(database),
+    loadHistoricalSupplierRisk(database),
   ]);
   const resolvedVlmReviewer = vlmReviewer !== undefined
     ? vlmReviewer
@@ -692,7 +739,7 @@ export async function reSourceAutoSelectionCandidate(
     now,
     collectionService,
     {
-      blockedSupplierIds,
+      supplierRisk,
       strategyPack,
       vlmReviewer: resolvedVlmReviewer,
       skipRunPauseOnAuth: true,
@@ -719,19 +766,21 @@ async function sourceAndEvaluateCandidate(
   now: Date,
   collectionService: CollectionServiceClient,
   context: {
-    blockedSupplierIds: Set<string>;
+    supplierRisk: Awaited<ReturnType<typeof loadHistoricalSupplierRisk>>;
     strategyPack: CategoryStrategyPack;
     vlmReviewer: SelectionVlmReviewer | null;
     skipRunPauseOnAuth?: boolean;
+    maxConsecutiveSourcingErrors?: number;
   },
 ): Promise<
   | { kind: "matched"; recommended: boolean }
-  | { kind: "failed_sourcing" }
+  | { kind: "failed_sourcing"; retryableError?: string; failureSource?: string }
   | { kind: "paused" }
   | { kind: "busy" }
   | { kind: "auth_error"; error: CollectionDiscoveryAuthError }
   | { kind: "busy_error"; error: CollectionProfileBusyError }
 > {
+  let searching1688 = false;
   try {
     let competitorPriceUsd = candidate.competitorPriceUsd;
     let competitorReviewCount = candidate.competitorReviewCount;
@@ -794,6 +843,7 @@ async function sourceAndEvaluateCandidate(
         ? { sizePattern: context.strategyPack.coreSizeTemplate.pattern }
         : {}),
     };
+    searching1688 = true;
     const matches = await collectionService.search1688ByImage!({
       imageUrl: candidate.competitorImageUrl,
       limit: run.config.imageSearchLimit,
@@ -801,6 +851,8 @@ async function sourceAndEvaluateCandidate(
       sizeConfig,
       ...(run.config.bypassCache ? { bypassCache: true } : {}),
     });
+
+    searching1688 = false;
 
     // 检查搜图直出场景中可能已带的 1688 详情风控告警
     const searchAuthBlocked = matches.find((m) => m.detailAuthBlocked);
@@ -814,35 +866,7 @@ async function sourceAndEvaluateCandidate(
       );
     }
 
-    const rankedIndices = rankSupplierMatches(
-      matches,
-      run.config.maxMoq,
-      run.config.minCoreSizesCovered,
-      context.blockedSupplierIds,
-    );
-    if (rankedIndices.length === 0) {
-      await database.execute(
-        `
-          UPDATE auto_selection_candidates
-          SET supplier_matches_json = '[]', sourcing_error = 'no_1688_matches',
-              competitor_price_usd = $1, price_estimated = $2,
-              competitor_review_count = $3, competitor_product_url = $4,
-              product_relation_id = $5, updated_at = $6
-          WHERE candidate_id = $7
-        `,
-        [
-          competitorPriceUsd,
-          priceEstimated ? 1 : 0,
-          competitorReviewCount,
-          competitorProductUrl,
-          productRelationId,
-          now.toISOString(),
-          candidate.candidateId,
-        ],
-      );
-      return { kind: "failed_sourcing" };
-    }
-
+    const usedSuppliers = await readUsedAutoSelectionSupplierIds(database, candidate.candidateId, matches.map(({ productId }) => productId));
     // 命中本地/数据库按 supplierProductId 缓存的 1688 详情（避免重复打开详情页）
     if (!run.config.bypassCache) {
       const cachedDetails = await readSupplierDetailCacheBatch(
@@ -862,6 +886,8 @@ async function sourceAndEvaluateCandidate(
           ...m,
           shippingCostCny: cached.shippingCostCny !== null ? cached.shippingCostCny : m.shippingCostCny,
           weightKg: m.weightKg ?? cached.weightKg,
+          ...(cached.packageDimensionsCm && !m.packageDimensionsCm
+            ? { packageDimensionsCm: cached.packageDimensionsCm } : {}),
           moq: m.moq ?? cached.moq,
           availableSizes,
           coreSizeCoverage: {
@@ -873,25 +899,63 @@ async function sourceAndEvaluateCandidate(
       }
     }
 
+    const rankedIndices = rankSupplierMatches(
+      matches,
+      run.config.maxMoq,
+      context.supplierRisk.deprioritized,
+    ).filter((index) => {
+      const { productId } = matches[index]!;
+      return !usedSuppliers.has(productId) && !context.supplierRisk.blocked.has(productId);
+    });
+    if (rankedIndices.length === 0) {
+      await database.execute(
+        `
+          UPDATE auto_selection_candidates
+          SET supplier_matches_json = CASE WHEN supplier_product_id IS NULL THEN '[]' ELSE supplier_matches_json END,
+              sourcing_error = $8, recommended = CASE WHEN $8 = 'no_1688_matches' THEN recommended ELSE 0 END,
+              competitor_price_usd = $1, price_estimated = $2,
+              competitor_review_count = $3, competitor_product_url = $4,
+              product_relation_id = $5, updated_at = $6
+          WHERE candidate_id = $7
+        `,
+        [
+          competitorPriceUsd,
+          priceEstimated ? 1 : 0,
+          competitorReviewCount,
+          competitorProductUrl,
+          productRelationId,
+          now.toISOString(),
+          candidate.candidateId,
+          usedSuppliers.size > 0 ? "匹配货源已用于其他候选或已入选商品"
+            : matches.length > 0 ? "匹配货源已被禁用" : "no_1688_matches",
+        ],
+      );
+      return { kind: "failed_sourcing" };
+    }
+
     const competitorItem: SheinSearchCompetitorItem = {
       productId: candidate.competitorProductId,
       canonicalUrl: competitorProductUrl,
       title: candidate.competitorTitle,
       priceUsd: competitorPriceUsd,
       reviewCount: competitorReviewCount,
+      salesCount: candidate.competitorSalesCount,
+      salesText: candidate.competitorSalesText,
+      listedAt: candidate.competitorListedAt,
+      ...(candidate.sourceKeyword === "channel:bestsellers" ? { channel: "bestsellers" } : {}),
       mainImageUrl: candidate.competitorImageUrl,
-      isNewArrival: false,
+      isNewArrival: candidate.competitorIsNewArrival,
     };
 
     // 先做本地硬门槛预检 + VLM 视觉初筛（仅对通过视觉匹配的 Top 1~2 供货商抓取 1688 详情页）
-    const maxSupplierAttempts = Math.min(3, rankedIndices.length);
+    let visualChecks = 0;
     const vlmBySupplierIdx = new Map<number, VlmComparisonResult>();
     const preMatchedIndices: number[] = [];
     const mismatchFallbackIndices: number[] = [];
+    const unverifiedIndices: number[] = [];
     const hardGateFallbackIndices: number[] = [];
 
-    for (let attempt = 0; attempt < maxSupplierAttempts; attempt += 1) {
-      const candidateIdx = rankedIndices[attempt]!;
+    for (const candidateIdx of rankedIndices) {
       const supplierMatch = matches[candidateIdx]!;
       const supplierCost = resolveSupplierEffectiveCostInputs(
         supplierMatch,
@@ -906,7 +970,7 @@ async function sourceAndEvaluateCandidate(
         weightKg: supplierCost.weightKg,
         lockedForwarderId: run.config.forwarderId ?? null,
       });
-      const candidateEval = evaluateWithForwarder({
+      const candidateEval = evaluateAutoSelectionWithForwarder({
         category: candidate.category,
         productCode: supplierMatch.productId,
         supplierProductUrl: supplierMatch.canonicalUrl,
@@ -918,37 +982,23 @@ async function sourceAndEvaluateCandidate(
         ...(selectedForwarder?.forwarderId ? { forwarderId: selectedForwarder.forwarderId } : {}),
       }, selectedForwarder);
 
-      let stressedMargin = candidateEval.calculations.competitorMargin;
-      try {
-        const stressedEval = evaluateWithForwarder({
-          category: candidate.category,
-          productCode: supplierMatch.productId,
-          supplierProductUrl: supplierMatch.canonicalUrl,
-          supplierPriceCny: supplierCost.supplierPriceCny,
-          shippingCostCny: supplierCost.shippingCostCny,
-          weightKg: supplierCost.weightKg,
-          competitorProductUrl: toSupportedSheinDetailUrl(competitorProductUrl),
-          competitorPriceUsd: Math.max(1, Number((competitorPriceUsd * 0.9).toFixed(2))),
-          ...(selectedForwarder?.forwarderId ? { forwarderId: selectedForwarder.forwarderId } : {}),
-        }, selectedForwarder);
-        stressedMargin = stressedEval.calculations.competitorMargin;
-      } catch {
-        stressedMargin = candidateEval.calculations.competitorMargin - 0.1;
-      }
-
+      const stressedMargin = autoSelectionStressedMargin(candidateEval);
       const preGate = evaluateCandidateHardGates({
         evaluation: candidateEval,
         stressedMargin10Pct: stressedMargin,
         competitorTitle: candidate.competitorTitle,
         supplier: supplierMatch,
         maxMoq: run.config.maxMoq,
-        minCoreSizesCovered: run.config.minCoreSizesCovered,
         strategyPack: context.strategyPack,
         enableSeasonGate: run.config.enableSeasonGate !== false,
         now,
       });
 
-      if (!preGate.passed) {
+      const canVerifyCost = collectionService.enrich1688Suppliers &&
+        (supplierCost.weightEstimated || supplierCost.shippingEstimated) &&
+        preGate.failures.every((failure) => failure === "GATE_MARGIN" || failure === "GATE_PRICE_RESILIENCE") &&
+        !candidateEval.recommendation.failedChecks.includes("purchase_price");
+      if (!preGate.passed && !canVerifyCost) {
         vlmBySupplierIdx.set(candidateIdx, { status: "skipped_hard_gate" });
         hardGateFallbackIndices.push(candidateIdx);
         continue;
@@ -966,7 +1016,10 @@ async function sourceAndEvaluateCandidate(
         continue;
       }
 
+      if (visualChecks >= 3) break;
+      visualChecks += 1;
       const vlmResult = await context.vlmReviewer.compare({
+        category: candidate.category,
         competitorTitle: competitorItem.title,
         competitorPriceUsd: competitorItem.priceUsd,
         competitorImageUrl: competitorItem.mainImageUrl,
@@ -974,28 +1027,32 @@ async function sourceAndEvaluateCandidate(
         supplierImageUrl: supplierMatch.mainImageUrl,
       });
       vlmBySupplierIdx.set(candidateIdx, vlmResult);
-      if (vlmResult.status === "completed" && vlmResult.matchLevel === "mismatch") {
+      if (vlmResult.status !== "completed") {
+        unverifiedIndices.push(candidateIdx);
+        continue;
+      }
+      if (vlmResult.matchLevel === "mismatch" || vlmResult.ipRisk === "high" || vlmResult.visualQuality === "poor") {
         mismatchFallbackIndices.push(candidateIdx);
         continue;
       }
       preMatchedIndices.push(candidateIdx);
-      if (vlmResult.matchLevel === "exact" || vlmResult.matchLevel === undefined || preMatchedIndices.length >= 2) {
+      if (preMatchedIndices.length >= 2) {
         break;
       }
     }
 
-    const candidatesToEvaluate = preMatchedIndices.length > 0
-      ? preMatchedIndices.slice(0, 2)
-      : mismatchFallbackIndices.length > 0
-        ? [mismatchFallbackIndices[mismatchFallbackIndices.length - 1]!]
-        : [hardGateFallbackIndices[0] ?? rankedIndices[0]!];
+    const reviewableIndices = preMatchedIndices.length > 0 ? preMatchedIndices : unverifiedIndices;
+    const candidatesToEvaluate = reviewableIndices.length > 0
+      ? reviewableIndices.slice(0, 2)
+      : [mismatchFallbackIndices.at(-1) ?? hardGateFallbackIndices[0] ?? rankedIndices[0]!];
 
     // 仅对通过视觉初筛的 Top 1~2 供货商补采 1688 详情页（跳过硬门槛已失败款与视觉错款）
-    if (preMatchedIndices.length > 0 && collectionService.enrich1688Suppliers) {
-      const sizeGateEnabled = hasStrategySizeGate(run.config.minCoreSizesCovered, context.strategyPack);
+    if (reviewableIndices.length > 0 && collectionService.enrich1688Suppliers) {
       const indicesNeedingDetail = candidatesToEvaluate.filter((idx) => {
         const m = matches[idx]!;
-        return m.weightKg === null || m.shippingCostCny === null || (sizeGateEnabled && m.availableSizes.length === 0);
+        return m.weightKg === null || m.shippingCostCny === null || m.moq === null ||
+          (coreSizes.length > 0 && m.availableSizes.length === 0) ||
+          (candidate.category === "women_bags" && !m.packageDimensionsCm);
       });
       if (indicesNeedingDetail.length > 0) {
         const enrichRes = await collectionService.enrich1688Suppliers({
@@ -1031,7 +1088,7 @@ async function sourceAndEvaluateCandidate(
       match: AlibabaSupplierMatch;
       resolved: ReturnType<typeof resolveSupplierEffectiveCostInputs>;
       forwarder: Awaited<ReturnType<typeof selectBestForwarderForCandidate>>;
-      evaluation: ReturnType<typeof evaluateWithForwarder>;
+      evaluation: ReturnType<typeof evaluateAutoSelectionWithForwarder>;
       funnel: Awaited<ReturnType<typeof evaluateCandidateFunnel>>;
       rankScore: number;
     } | null = null;
@@ -1051,7 +1108,7 @@ async function sourceAndEvaluateCandidate(
         weightKg: supplierCost.weightKg,
         lockedForwarderId: run.config.forwarderId ?? null,
       });
-      const candidateEval = evaluateWithForwarder({
+      const candidateEval = evaluateAutoSelectionWithForwarder({
         category: candidate.category,
         productCode: supplierMatch.productId,
         supplierProductUrl: supplierMatch.canonicalUrl,
@@ -1065,8 +1122,6 @@ async function sourceAndEvaluateCandidate(
       const candidateFunnel = await evaluateCandidateFunnel(database, {
         category: candidate.category,
         strategyPack: context.strategyPack,
-        productCode: supplierMatch.productId,
-        supplierProductUrl: supplierMatch.canonicalUrl,
         supplierPriceCny: supplierCost.supplierPriceCny,
         shippingCostCny: supplierCost.shippingCostCny,
         weightKg: supplierCost.weightKg,
@@ -1076,9 +1131,11 @@ async function sourceAndEvaluateCandidate(
         competitor: competitorItem,
         supplier: supplierMatch,
         maxMoq: run.config.maxMoq,
-        minCoreSizesCovered: run.config.minCoreSizesCovered,
         keywordRankingType: candidate.keywordRankingType,
         rankSignal: candidate.rankSignal,
+        riskReviewRequired: candidate.riskReviewRequired,
+        imageDuplicateReviewRequired: candidate.imageDuplicateReviewRequired,
+        priceEstimated,
         enableVlmReview: run.config.enableVlmReview !== false,
         enableSeasonGate: run.config.enableSeasonGate !== false,
         vlmReviewer: context.vlmReviewer,
@@ -1090,7 +1147,6 @@ async function sourceAndEvaluateCandidate(
         competitor: competitorItem,
         supplier: supplierMatch,
         maxMoq: run.config.maxMoq,
-        minCoreSizesCovered: run.config.minCoreSizesCovered,
         keywordRankingType: candidate.keywordRankingType,
       });
 
@@ -1103,14 +1159,18 @@ async function sourceAndEvaluateCandidate(
         funnel: candidateFunnel,
         rankScore,
       };
-      if (
-        !bestResult ||
-        (current.funnel.recommended && !bestResult.funnel.recommended) ||
-        (current.funnel.recommended === bestResult.funnel.recommended &&
-          (current.funnel.breakdown.totalScore > bestResult.funnel.breakdown.totalScore ||
-            (current.funnel.breakdown.totalScore === bestResult.funnel.breakdown.totalScore &&
-              current.rankScore > bestResult.rankScore)))
-      ) {
+      if (!bestResult || (current.funnel.recommended && !bestResult.funnel.recommended)) {
+        bestResult = current;
+        continue;
+      }
+      if (current.funnel.recommended !== bestResult.funnel.recommended) continue;
+
+      const cost = current.evaluation.calculations.totalCostCny;
+      const bestCost = bestResult.evaluation.calculations.totalCostCny;
+      const lowestCost = Math.min(cost, bestCost);
+      const score = supplierPreferenceScore(cost, lowestCost, current.funnel.breakdown.totalScore);
+      const bestScore = supplierPreferenceScore(bestCost, lowestCost, bestResult.funnel.breakdown.totalScore);
+      if (score > bestScore || (score === bestScore && current.rankScore > bestResult.rankScore)) {
         bestResult = current;
       }
     }
@@ -1118,50 +1178,75 @@ async function sourceAndEvaluateCandidate(
     const winner = bestResult!;
     const recommended = winner.funnel.recommended;
 
-    await database.execute(
-      `
-        UPDATE auto_selection_candidates
-        SET supplier_matches_json = $1, selected_supplier_index = $2,
-            supplier_product_id = $3, supplier_product_url = $4,
-            supplier_price_cny = $5, shipping_cost_cny = $6, shipping_estimated = $7,
-            weight_kg = $8, weight_estimated = $9, moq = $10,
-            core_size_coverage_json = $11, shoe_type = $12,
-            product_code = $13, forwarder_id = $14, evaluation_json = $15,
-            recommended = $16, rank_score = $17, ai_score = $18, ai_score_detail_json = $19,
-            competitor_price_usd = $20, price_estimated = $21,
-            competitor_review_count = $22, competitor_product_url = $23,
-            product_relation_id = $24, sourcing_error = NULL, updated_at = $25
-        WHERE candidate_id = $26
-      `,
-      [
-        JSON.stringify(matches),
-        winner.index,
-        winner.match.productId,
-        winner.match.canonicalUrl,
-        winner.resolved.supplierPriceCny,
-        winner.resolved.shippingCostCny,
-        winner.resolved.shippingEstimated ? 1 : 0,
-        winner.resolved.weightKg,
-        winner.resolved.weightEstimated ? 1 : 0,
-        winner.match.moq,
-        JSON.stringify(winner.match.coreSizeCoverage),
-        winner.resolved.shoeType,
-        winner.match.productId,
-        winner.forwarder?.forwarderId ?? null,
-        JSON.stringify(winner.evaluation),
-        recommended ? 1 : 0,
-        winner.rankScore,
-        winner.funnel.breakdown.totalScore,
-        JSON.stringify(winner.funnel.breakdown),
-        competitorPriceUsd,
-        priceEstimated ? 1 : 0,
-        competitorReviewCount,
-        competitorProductUrl,
-        productRelationId,
-        now.toISOString(),
-        candidate.candidateId,
-      ],
-    );
+    const persisted = await database.transaction(async (tx) => {
+      if (recommended) {
+        await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`auto-selection-supplier:${winner.match.productId}`]);
+        const used = await readUsedAutoSelectionSupplierIds(tx, candidate.candidateId, [winner.match.productId]);
+        if (used.size) {
+          await tx.execute(`
+            UPDATE auto_selection_candidates
+            SET sourcing_error = $1, recommended = 0, updated_at = $2 WHERE candidate_id = $3
+          `, ["匹配货源已用于其他候选或已入选商品", now.toISOString(), candidate.candidateId]);
+          return false;
+        }
+      }
+      await tx.execute(
+        `
+          UPDATE auto_selection_candidates
+          SET supplier_matches_json = $1, selected_supplier_index = $2,
+              supplier_product_id = $3, supplier_product_url = $4,
+              supplier_price_cny = $5, shipping_cost_cny = $6, shipping_estimated = $7,
+              weight_kg = $8, weight_estimated = $9, moq = $10,
+              core_size_coverage_json = $11, shoe_type = $12,
+              product_code = $13, forwarder_id = $14, evaluation_json = $15,
+              recommended = $16, rank_score = $17, ai_score = $18, ai_score_detail_json = $19,
+              first_evaluation_json = CASE WHEN ai_score IS NULL THEN COALESCE(first_evaluation_json, $27) ELSE first_evaluation_json END,
+              competitor_price_usd = $20, price_estimated = $21,
+              competitor_review_count = $22, competitor_product_url = $23,
+              product_relation_id = $24, sourcing_error = NULL, updated_at = $25
+          WHERE candidate_id = $26
+        `,
+        [
+          JSON.stringify(matches),
+          winner.index,
+          winner.match.productId,
+          winner.match.canonicalUrl,
+          winner.resolved.supplierPriceCny,
+          winner.resolved.shippingCostCny,
+          winner.resolved.shippingEstimated ? 1 : 0,
+          winner.resolved.weightKg,
+          winner.resolved.weightEstimated ? 1 : 0,
+          winner.match.moq,
+          JSON.stringify(winner.match.coreSizeCoverage),
+          winner.resolved.shoeType,
+          winner.match.productId,
+          winner.forwarder?.forwarderId ?? null,
+          JSON.stringify(winner.evaluation),
+          recommended ? 1 : 0,
+          winner.rankScore,
+          winner.funnel.breakdown.totalScore,
+          JSON.stringify(winner.funnel.breakdown),
+          competitorPriceUsd,
+          priceEstimated ? 1 : 0,
+          competitorReviewCount,
+          competitorProductUrl,
+          productRelationId,
+          now.toISOString(),
+          candidate.candidateId,
+          JSON.stringify({
+            evaluatedAt: now.toISOString(),
+            strategyId: context.strategyPack.id,
+            maxMoq: run.config.maxMoq,
+            supplierProductId: winner.match.productId,
+            recommended,
+            evaluation: winner.evaluation,
+            score: winner.funnel.breakdown,
+          }),
+        ],
+      );
+      return true;
+    });
+    if (!persisted) return { kind: "failed_sourcing" };
     return { kind: "matched", recommended };
   } catch (error) {
     if (error instanceof CollectionDiscoveryAuthError) {
@@ -1177,8 +1262,7 @@ async function sourceAndEvaluateCandidate(
         now.toISOString(),
         { currentStage: "source_1688", pausePlatform: error.platform },
       );
-      await updateRunProgress(database, run.runId, pausedProgress, now);
-      await pauseRunForAuth(database, run.runId, error, now);
+      await pauseRunForAuth(database, run.runId, error, now, pausedProgress);
       return { kind: "paused" };
     }
     if (error instanceof CollectionProfileBusyError) {
@@ -1187,7 +1271,42 @@ async function sourceAndEvaluateCandidate(
       }
       return { kind: "busy" };
     }
+    const imageUnavailable = error instanceof CollectionCompetitorImageUnavailableError;
+    const failureSource = imageUnavailable ? candidate.sourceKeyword : "";
     const message = error instanceof Error ? error.message : "1688 image search failed.";
+    const limit = context.maxConsecutiveSourcingErrors ?? DEFAULT_CONSECUTIVE_SOURCING_ERROR_LIMIT;
+    const retryable = (searching1688 || imageUnavailable) && !context.skipRunPauseOnAuth;
+    const previousStreak = failureSource === (run.progress.sourcingFailureSource ?? "");
+    const nextConsecutive = (previousStreak ? run.progress.consecutiveSourcingErrors ?? 0 : 0) + 1;
+    if (retryable && nextConsecutive >= limit) {
+      const failure = imageUnavailable ? "同一来源的竞品图片无法下载" : "1688 以图寻源接口异常";
+      const pauseReason = `${failure}连续发生 ${nextConsecutive} 次，已熔断暂停。最近异常：${message.slice(0, 500)}。请排查后恢复运行。`;
+      const nextRuntimeWarnings = Array.from(
+        new Set([...(run.progress.runtimeWarnings ?? []), pauseReason]),
+      );
+      const pausedProgress = syncAutoSelectionProgressTelemetry(
+        {
+          ...run.progress,
+          consecutiveSourcingErrors: nextConsecutive,
+          sourcingFailureSource: failureSource,
+          runtimeWarnings: nextRuntimeWarnings,
+        },
+        "paused_auth",
+        now.toISOString(),
+        { currentStage: "source_1688", pausePlatform: "1688" },
+      );
+      await pauseRunForAuth(
+        database,
+        run.runId,
+        new CollectionDiscoveryAuthError("1688", null, pauseReason),
+        now,
+        pausedProgress,
+      );
+      return { kind: "paused" };
+    }
+    if (retryable) {
+      return { kind: "failed_sourcing", retryableError: message, failureSource };
+    }
     await database.execute(
       `UPDATE auto_selection_candidates SET sourcing_error = $1, updated_at = $2 WHERE candidate_id = $3`,
       [message.slice(0, 500), now.toISOString(), candidate.candidateId],
@@ -1197,7 +1316,7 @@ async function sourceAndEvaluateCandidate(
 }
 
 async function updateRunProgress(
-  database: AsyncServiceDatabase,
+  database: AsyncDatabaseQueryable,
   runId: string,
   progress: AutoSelectionRunProgress,
   now: Date,
@@ -1213,15 +1332,16 @@ async function pauseRunForAuth(
   runId: string,
   error: CollectionDiscoveryAuthError,
   now: Date,
+  progress?: AutoSelectionRunProgress,
 ): Promise<void> {
   await database.execute(
     `
       UPDATE auto_selection_runs
       SET status = 'paused_auth', pause_platform = $1, pause_reason = $2,
-          pause_recovery_url = $3, updated_at = $4
+          pause_recovery_url = $3, updated_at = $4, progress_json = COALESCE($6, progress_json)
       WHERE run_id = $5
     `,
-    [error.platform, error.message, error.recoveryUrl, now.toISOString(), runId],
+    [error.platform, error.message, error.recoveryUrl, now.toISOString(), runId, progress ? JSON.stringify(progress) : null],
   );
 }
 

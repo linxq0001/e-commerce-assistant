@@ -89,6 +89,13 @@ export async function migrateCollectionStore(database: AsyncServiceDatabase): Pr
       fetched_at TEXT NOT NULL,
       expires_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS collection_1688_image_search_cache (
+      image_url TEXT PRIMARY KEY,
+      candidates_json TEXT NOT NULL,
+      fetched_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
   `);
   await database.exec(`
     UPDATE collection_items

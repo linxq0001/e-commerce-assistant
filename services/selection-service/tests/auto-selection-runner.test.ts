@@ -10,6 +10,8 @@ import {
   formatSourceFilterBreakdown,
   getAutoSelectionRun,
   listAutoSelectionCandidates,
+  loadHistoricalSupplierRisk,
+  loadStrategyPackForCategory,
   matchesCronExpression,
   resumeAutoSelectionRun,
   retryAutoSelectionRunSources,
@@ -18,10 +20,12 @@ import {
   updateAutoSelectionCandidate,
 } from "../src/auto-selection-store.js";
 import {
+  CollectionCompetitorImageUnavailableError,
   CollectionDiscoveryAuthError,
   CollectionProfileBusyError,
   type CollectionServiceClient,
 } from "../src/collection-service-client.js";
+import { createForwarder } from "../src/forwarders.js";
 import { selectionServiceDefinition } from "../src/definition.js";
 import { migrateProductSelections } from "../src/product-selection.js";
 import { hasBootKeyword, pickRadarKeywordsForNiche } from "../src/radar/radar-automation.js";
@@ -55,7 +59,7 @@ describe("auto selection runner", () => {
         title: "Women Mesh Ballet Flats",
         priceUsd: 26,
         reviewCount: 8,
-        mainImageUrl: "https://img.ltwebstatic.com/10001.jpg",
+        mainImageUrl: "https://img.ltwebstatic.com/10001_thumbnail_405x552.jpg",
         imageDhash: "1122334455667788",
         isNewArrival: true,
       },
@@ -100,9 +104,19 @@ describe("auto selection runner", () => {
       search1688ByImage,
     };
 
+    const yuntu = await createForwarder(database, {
+      name: "云途",
+      internationalFreightCnyPerKg: 80,
+      packingFeeCny: 2,
+      operationFeeCny: 4,
+      lastMileFeeCny: 42,
+    }, now);
     const run = await createAutoSelectionRun(database, {
       keywords: [{ keyword: "mesh ballet flats", rankingType: "fast_growing" }],
     }, now);
+
+    expect(run.config.maxCompetitors).toBe(20);
+    expect(run.config.forwarderId).toBe(yuntu.forwarderId);
 
     // Step 1: Discovery for keyword 1 (Stage-1 cuts shein-2, saves shein-1)
     expect(await processAutoSelectionRuns(database, now, collectionService, { throttleMs: 0 })).toBe(true);
@@ -131,7 +145,7 @@ describe("auto selection runner", () => {
     current = (await getAutoSelectionRun(database, run.runId))!;
     expect(current.status).toBe("completed");
     expect(current.progress.matchedCandidates).toBe(1);
-    expect(current.progress.recommendedCount).toBe(1);
+    expect(current.progress.recommendedCount).toBe(0);
     expect(current.progress.stages?.map((s) => [s.stage, s.status])).toEqual([
       ["discover", "completed"],
       ["filter", "completed"],
@@ -159,16 +173,45 @@ describe("auto selection runner", () => {
       weightKg: 0.55,
       shippingEstimated: true,
       shippingCostCny: 5,
-      recommended: true,
+      recommended: false,
+      competitorIsNewArrival: true,
+      forwarderId: yuntu.forwarderId,
+      evaluation: {
+        calculations: { competitorShippingSubsidyCny: 0, totalCostCny: 123 },
+      },
+      aiScoreDetail: {
+        gateFailures: ["GATE_VISUAL_REVIEW_REQUIRED"],
+        dimensions: { vlm: 0 },
+        profitSandbox: { bestForwarderName: "云途", forwarderCount: 1 },
+      },
     });
 
     // Second run with the same keyword within 48 hours reuses cached SHEIN search results without hitting us.shein.com again
     const callsBefore = searchSheinCompetitors.mock.calls.length;
-    await createAutoSelectionRun(database, {
+    const repeated = await createAutoSelectionRun(database, {
       keywords: [{ keyword: "mesh ballet flats", rankingType: "fast_growing" }],
     }, new Date(now.getTime() + 2 * 60 * 60 * 1000));
     expect(await processAutoSelectionRuns(database, new Date(now.getTime() + 2 * 60 * 60 * 1000), collectionService, { throttleMs: 0 })).toBe(true);
     expect(searchSheinCompetitors).toHaveBeenCalledTimes(callsBefore);
+    expect((await getAutoSelectionRun(database, repeated.runId))?.progress.passedCompetitors).toBe(0);
+
+    await processAutoSelectionRuns(database, now, collectionService, { throttleMs: 0 });
+    searchSheinCompetitors.mockResolvedValueOnce([{
+      productId: "shein-3",
+      canonicalUrl: "https://us.shein.com/Other-Ballet-Flats-p-10003.html",
+      title: "Women Mesh Ballet Flats",
+      priceUsd: 26,
+      reviewCount: 8,
+      mainImageUrl: "https://img.ltwebstatic.com/10001.jpg",
+      imageDhash: "",
+      isNewArrival: true,
+    }]);
+    const samePhoto = await createAutoSelectionRun(database, {
+      keywords: [{ keyword: "mesh flats", rankingType: "manual" }],
+    }, now);
+    await processAutoSelectionRuns(database, now, collectionService, { throttleMs: 0 });
+    expect((await getAutoSelectionRun(database, samePhoto.runId))?.progress.sourceLogs?.[0]?.filterBreakdown)
+      .toMatchObject({ duplicate_image_url: 1 });
   });
 
   test("handles pdsearch trending URLs without detail URL errors and retries on profile busy", async () => {
@@ -261,7 +304,7 @@ describe("auto selection runner", () => {
       sourcingError: null,
       supplierProductId: "979537901734",
       priceEstimated: true,
-      recommended: true,
+      recommended: false,
     });
   });
 
@@ -409,7 +452,7 @@ describe("auto selection runner", () => {
             {
               productId: "na-1-beige",
               productRelationId: "spu-na-1",
-              canonicalUrl: "https://us.shein.com/New-Flat-Beige-p-401b.html",
+              canonicalUrl: "https://us.shein.com/New-Flat-Beige-p-491.html",
               title: "Women New Ballet Flats Beige",
               priceUsd: 24,
               reviewCount: 2,
@@ -738,6 +781,19 @@ describe("auto selection runner", () => {
           coreSizeCoverage: { covered: 5, total: 5, missingSizes: [] },
         },
         {
+          productId: "9007003",
+          canonicalUrl: "https://detail.1688.com/offer/9007003.html",
+          title: "同款工厂低销量尖头酒红高跟鞋",
+          mainImageUrl: "https://cbu01.alicdn.com/7003.jpg",
+          supplierPriceCny: 27.8,
+          shippingCostCny: 0,
+          weightKg: 0.45,
+          moq: 1,
+          salesHint: "已售1双",
+          availableSizes: ["36", "37", "38", "39", "40"],
+          coreSizeCoverage: { covered: 5, total: 5, missingSizes: [] },
+        },
+        {
           productId: "9007001",
           canonicalUrl: "https://detail.1688.com/offer/9007001.html",
           title: "同款工厂尖头酒红高跟鞋",
@@ -747,8 +803,8 @@ describe("auto selection runner", () => {
           weightKg: 0.45,
           moq: 1,
           salesHint: "已售300",
-          availableSizes: ["36", "37", "38", "39", "40", "41", "42"],
-          coreSizeCoverage: { covered: 5, total: 5, missingSizes: [] },
+          availableSizes: ["36"],
+          coreSizeCoverage: { covered: 1, total: 5, missingSizes: ["37", "38", "39", "40"] },
         },
       ]),
     };
@@ -788,7 +844,8 @@ describe("auto selection runner", () => {
 
     const { items } = await listAutoSelectionCandidates(database, { runId: run.runId });
     expect(items).toHaveLength(1);
-    expect(compare).toHaveBeenCalledTimes(2);
+    expect(collectionService.search1688ByImage).toHaveBeenCalledWith(expect.objectContaining({ limit: 20 }));
+    expect(compare).toHaveBeenCalledTimes(3);
     expect(items[0]).toMatchObject({
       supplierProductId: "9007001",
       nicheId: "niche-burgundy-1",
@@ -968,6 +1025,50 @@ describe("auto selection runner", () => {
       }),
     ).toBe("规则/去重淘汰 8 条（同款SPU去重 5、价格超范围 3）");
 
+    // Do not double-count items that were both seen in recent 14-day history and filtered out by rules
+    expect(
+      formatSourceFilterBreakdown({
+        rawFetchedCount: 20,
+        discoveredCount: 20,
+        alreadyKnownCount: 20,
+        inRunDuplicateCount: 0,
+        filteredOutCount: 20,
+        filterBreakdown: {
+          already_selected_competitor: 13,
+          review_count_exceeded: 7,
+        },
+      }),
+    ).toBe("规则/去重淘汰 20 条（已选竞品去重 13、评论超上限 7）");
+
+    // Legacy logs without inRunDuplicateCount cap prior-batch duplicates by rawFetchedCount - discoveredCount
+    expect(
+      formatSourceFilterBreakdown({
+        rawFetchedCount: 20,
+        discoveredCount: 20,
+        alreadyKnownCount: 20,
+        filteredOutCount: 20,
+        filterBreakdown: {
+          already_selected_competitor: 13,
+          review_count_exceeded: 7,
+        },
+      }),
+    ).toBe("规则/去重淘汰 20 条（已选竞品去重 13、评论超上限 7）");
+
+    // True in-run duplicates are still reported cleanly alongside rule rejections
+    expect(
+      formatSourceFilterBreakdown({
+        rawFetchedCount: 20,
+        discoveredCount: 17,
+        alreadyKnownCount: 20,
+        inRunDuplicateCount: 3,
+        filteredOutCount: 17,
+        filterBreakdown: {
+          already_selected_competitor: 10,
+          review_count_exceeded: 7,
+        },
+      }),
+    ).toBe("同批前词重复 3 条；规则/去重淘汰 17 条（已选竞品去重 10、评论超上限 7）");
+
     const telemetry = syncAutoSelectionProgressTelemetry(
       {
         keywordIndex: 1,
@@ -1016,7 +1117,7 @@ describe("auto selection runner", () => {
     expect(hasBootKeyword([{ keyword: "women loafers" }])).toBe(false);
   });
 
-  test("runs VLM visual screening before selective 1688 detail enrichment, caches detail, and exposes 1688 detail captcha pause", async () => {
+  test("runs VLM before detail enrichment, pauses for captcha, and does not reuse another candidate’s recommended supplier", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "auto-selection-vlm-enrich-"));
     const now = new Date("2026-12-19T09:00:00.000Z");
     const database = await openAsyncServiceDatabase(
@@ -1156,7 +1257,7 @@ describe("auto selection runner", () => {
     expect(enrich1688Suppliers).toHaveBeenCalledTimes(1);
     expect(enrich1688Suppliers.mock.calls[0]?.[0]?.candidates.map((c: { productId: string }) => c.productId)).toEqual(["100002"]);
 
-    // Resume after passing captcha -> candidate 1 enriches & caches 100002; candidate 2 hits cache without calling enrich1688Suppliers again!
+    // After resume, only the first candidate may use the recommended supplier.
     triggerCaptcha = false;
     await resumeAutoSelectionRun(database, run.runId, now);
     await processAutoSelectionRuns(database, now, collectionService, {
@@ -1167,14 +1268,13 @@ describe("auto selection runner", () => {
     expect(enrich1688Suppliers).toHaveBeenCalledTimes(2);
     const { items } = await listAutoSelectionCandidates(database, { runId: run.runId });
     expect(items).toHaveLength(2);
-    for (const item of items) {
-      expect(item).toMatchObject({
-        sourcingError: null,
-        supplierProductId: "100002",
-        weightEstimated: false,
-        weightKg: 0.42,
-      });
-    }
+    expect(items.find((item) => item.supplierProductId === "100002")).toMatchObject({
+      sourcingError: null,
+      recommended: true,
+      weightEstimated: false,
+      weightKg: 0.42,
+    });
+    expect(items.find((item) => item.supplierProductId === "100001")).toMatchObject({ recommended: false });
   });
 
   test("preserves page checkpoint on ProfileBusy, marks skipped on early quota closure, and supports single-source & single-candidate recovery", async () => {
@@ -1230,7 +1330,7 @@ describe("auto selection runner", () => {
           },
           {
             productId: "chk-2b",
-            canonicalUrl: "https://us.shein.com/Flats-p-9202b.html",
+            canonicalUrl: "https://us.shein.com/Flats-p-9292.html",
             title: "Women Ballet Flats 2B",
             priceUsd: 25,
             reviewCount: 0,
@@ -1250,7 +1350,7 @@ describe("auto selection runner", () => {
           priceUsd: 24,
           reviewCount: 5,
           mainImageUrl: "https://img.ltwebstatic.com/9203.jpg",
-          imageDhash: "3030303030303030",
+          imageDhash: "aaaaaaaaaaaaaaaa",
           isNewArrival: true,
         },
       ];
@@ -1260,15 +1360,16 @@ describe("auto selection runner", () => {
       createBatch: vi.fn(async () => ({ batchId: "b-rec" })),
       getBatch: vi.fn(),
       searchSheinCompetitors,
-      search1688ByImage: vi.fn(async () => {
+      search1688ByImage: vi.fn(async ({ imageUrl }) => {
         if (empty1688Once) {
           empty1688Once = false;
           return [];
         }
+        const productId = imageUrl.includes("9202b") ? "1688003" : imageUrl.includes("9202") ? "1688002" : "1688001";
         return [
           {
-            productId: "1688-rec-1",
-            canonicalUrl: "https://detail.1688.com/offer/1688001.html",
+            productId,
+            canonicalUrl: `https://detail.1688.com/offer/${productId}.html`,
             title: "可恢复芭蕾鞋",
             mainImageUrl: "https://cbu01.alicdn.com/rec.jpg",
             supplierPriceCny: 25,
@@ -1322,7 +1423,7 @@ describe("auto selection runner", () => {
     // 3) Single-candidate recovery via reSourceAutoSelectionCandidate AND manual 1688 URL binding
     const reSourced = await reSourceAutoSelectionCandidate(database, failedCand.candidateId, now, collectionService, null);
     expect(reSourced.sourcingError).toBeNull();
-    expect(reSourced.supplierProductId).toBe("1688-rec-1");
+    expect(reSourced.supplierProductId).toBe("1688001");
 
     const manualBound = await updateAutoSelectionCandidate(database, failedCand.candidateId, {
       supplierProductUrl: "https://detail.1688.com/offer/99887766.html?spm=abc",
@@ -1350,5 +1451,228 @@ describe("auto selection runner", () => {
     const afterRetry = (await getAutoSelectionRun(database, emptyRun.runId))!;
     expect(afterRetry.progress.sourceLogs?.[0]?.status).toBe("ok");
     expect(afterRetry.progress.passedCompetitors).toBe(1);
+  });
+
+  test("fills missing fields in saved apparel strategies and respects explicitly disabled season rules", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "auto-selection-strategy-"));
+    const database = await openAsyncServiceDatabase(selectionServiceDefinition, { dataDir }, migrateProductSelections);
+    resources.push({ close: async () => {
+      await database.close();
+      await rm(dataDir, { recursive: true, force: true });
+    } });
+    await database.execute(`
+      UPDATE radar_strategy_packs
+      SET config_json = (config_json - 'defaultWeightKg' - 'weightRules' - 'coreSizeTemplate')
+        || '{"offSeasonRules": []}'::jsonb
+      WHERE id = 'shein-us-women-apparel'
+    `);
+    const pack = await loadStrategyPackForCategory(database, "women_apparel");
+    expect(pack).toMatchObject({
+      defaultWeightKg: 0.35,
+      coreSizeTemplate: { sizes: ["S", "M", "L", "XL"] },
+      weightRules: expect.arrayContaining([expect.objectContaining({ type: "coat", weightKg: 0.65 })]),
+      offSeasonRules: [],
+    });
+  });
+
+  test("blocks repeated independent infringement rejections and deprioritizes craft rejections", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "auto-selection-supplier-risk-"));
+    const now = new Date("2026-12-20T09:00:00Z");
+    const database = await openAsyncServiceDatabase(selectionServiceDefinition, { dataDir }, migrateProductSelections);
+    resources.push({ close: async () => {
+      await database.close();
+      await rm(dataDir, { recursive: true, force: true });
+    } });
+    const run = await createAutoSelectionRun(database, { keywords: [{ keyword: "shoes", rankingType: "manual" }] }, now);
+    const rejected = [
+      ["1", "shared-spu", "linked", "infringement"],
+      ["2", "shared-spu", "linked", "infringement"],
+      ["3", "first-spu", "counterfeit", "infringement"],
+      ["4", "second-spu", "counterfeit", "infringement"],
+      ["5", "third-spu", "craft", "craft_unsupported"],
+      ["6", "fourth-spu", "craft", "craft_unsupported"],
+    ];
+    for (const [id, spu, supplierId, reason] of rejected) {
+      await database.execute(`
+        INSERT INTO auto_selection_candidates (
+          candidate_id, run_id, category, source_keyword, keyword_ranking_type, competitor_product_id,
+          product_relation_id, competitor_product_url, competitor_title, competitor_price_usd, competitor_review_count,
+          competitor_image_url, filter_status, supplier_product_id, review_status, rejection_reason, created_at, updated_at
+        ) VALUES ($1, $2, 'women_shoes', 'shoes', 'manual', $1, $3, '', 'Shoes', 25, 5,
+          '', 'passed', $4, 'rejected', $5, $6, $6)
+      `, [id, run.runId, spu, supplierId, reason, now.toISOString()]);
+    }
+    const risk = await loadHistoricalSupplierRisk(database);
+    expect([...risk.blocked]).toEqual(["counterfeit"]);
+    expect([...risk.deprioritized]).toEqual(["craft"]);
+  });
+
+  test("keeps same-image bag variants for review and applies YunTu volumetric weight to the verified bag", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "auto-selection-bags-"));
+    const now = new Date("2026-12-20T09:00:00Z");
+    const database = await openAsyncServiceDatabase(selectionServiceDefinition, { dataDir }, migrateProductSelections);
+    resources.push({ close: async () => {
+      await database.close();
+      await rm(dataDir, { recursive: true, force: true });
+    } });
+    const yuntu = await createForwarder(database, {
+      name: "云途", internationalFreightCnyPerKg: 80, packingFeeCny: 2, operationFeeCny: 4, lastMileFeeCny: 42,
+    }, now);
+    const collectionService: CollectionServiceClient = {
+      createBatch: vi.fn(),
+      getBatch: vi.fn(),
+      searchSheinCompetitors: vi.fn(async () => [8001, 8002].map((id) => ({
+        productId: String(id),
+        canonicalUrl: `https://us.shein.com/Backpack-p-${id}.html`,
+        title: "Women Laptop Backpack",
+        mainImageUrl: `https://img.ltwebstatic.com/${id}.jpg`,
+        imageDhash: "1234123412341234",
+        priceUsd: 80,
+        salesCount: 100,
+        reviewCount: 320,
+        isNewArrival: true,
+      }))),
+      search1688ByImage: vi.fn(async ({ imageUrl }) => {
+        const id = imageUrl.endsWith("8001.jpg") ? "9001" : "9002";
+        return [{
+          productId: id, canonicalUrl: `https://detail.1688.com/offer/${id}.html`,
+          title: "女士双肩包", mainImageUrl: `https://img.example.com/${id}.jpg`,
+          supplierPriceCny: 62, shippingCostCny: 5, weightKg: 0.9, moq: 1, salesHint: "已售100",
+          packageDimensionsCm: { length: 40, width: 30, height: 10 },
+          availableSizes: [], coreSizeCoverage: { covered: 0, total: 0, missingSizes: [] },
+        }];
+      }),
+    };
+    const run = await createAutoSelectionRun(database, {
+      category: "women_bags", strategyId: "shein-us-women-bags",
+      keywords: [{ keyword: "women backpack", rankingType: "manual" }],
+    }, now);
+    const compare = vi.fn(async () => ({
+      status: "completed", matchLevel: "exact", ipRisk: "none", visualQuality: "good", diffDirection: "neutral",
+      bagChecks: { shape: "match", closure: "match", straps: "match", interior: "match", dimensions: "match" },
+    } as const));
+    for (let tick = 0; tick < 3; tick++) {
+      await processAutoSelectionRuns(database, now, collectionService, {
+        throttleMs: 0, candidateBatchSize: 2, vlmReviewer: { model: "test-bag-vl", compare },
+      });
+    }
+    expect(compare).toHaveBeenCalledWith(expect.objectContaining({ category: "women_bags" }));
+    const { items } = await listAutoSelectionCandidates(database, { runId: run.runId });
+    expect(items).toHaveLength(2);
+    expect(items.find((item) => item.competitorProductId === "8001")).toMatchObject({
+      recommended: true, shoeType: "backpack", weightKg: 2, forwarderId: yuntu.forwarderId,
+      evaluation: { calculations: { totalCostCny: 275, competitorShippingSubsidyCny: 0 } },
+    });
+    expect(items.find((item) => item.competitorProductId === "8002")).toMatchObject({
+      recommended: false, imageDuplicateReviewRequired: true,
+      aiScoreDetail: { gateFailures: ["GATE_IMAGE_DUPLICATE_REVIEW_REQUIRED"] },
+    });
+    const first = await database.queryOne<{ snapshot: string }>(`
+      SELECT first_evaluation_json AS snapshot FROM auto_selection_candidates
+      WHERE run_id = $1 AND competitor_product_id = '8001'
+    `, [run.runId]);
+    expect(first?.snapshot && JSON.parse(first.snapshot)).toMatchObject({ recommended: true });
+    await updateAutoSelectionCandidate(database, items[0]!.candidateId, { competitorPriceUsd: 30 }, now);
+    const after = await database.queryOne<{ snapshot: string }>(`
+      SELECT first_evaluation_json AS snapshot FROM auto_selection_candidates
+      WHERE run_id = $1 AND competitor_product_id = '8001'
+    `, [run.runId]);
+    expect(after?.snapshot).toBe(first?.snapshot);
+  });
+
+  test.each([
+    { failure: "upstream", ticks: 5, matched: 4, remainingErrors: 2 },
+    { failure: "images", ticks: 3, matched: 6, remainingErrors: 0 },
+  ])("pauses on consecutive $failure failures and retries them on resume", async ({
+    failure, ticks, matched, remainingErrors,
+  }) => {
+    const dataDir = await mkdtemp(join(tmpdir(), "auto-selection-breaker-"));
+    const now = new Date("2026-12-20T09:00:00.000Z");
+    const database = await openAsyncServiceDatabase(
+      selectionServiceDefinition,
+      { dataDir },
+      migrateProductSelections,
+    );
+    resources.push({
+      close: async () => {
+        await database.close();
+        await rm(dataDir, { recursive: true, force: true });
+      },
+    });
+
+    let failUpstream = true;
+    let attempts = 0;
+    const collectionService: CollectionServiceClient = {
+      createBatch: vi.fn(async () => ({ batchId: "b-breaker" })),
+      getBatch: vi.fn(),
+      searchSheinCompetitors: vi.fn(async () => [1, 2, 3, 4, 5, 6].map((idx) => ({
+        productId: `brk-${idx}`,
+        canonicalUrl: `https://us.shein.com/Shoe-p-brk-${idx}.html`,
+        title: `Mary Jane Shoe ${idx}`,
+        priceUsd: 24,
+        reviewCount: 20,
+        mainImageUrl: `https://img.ltwebstatic.com/brk-${idx}.jpg`,
+        imageDhash: `${idx}`.repeat(16),
+        isNewArrival: true,
+      }))),
+      search1688ByImage: vi.fn(async ({ imageUrl }) => {
+        if (failUpstream) {
+          if (++attempts === 2 || failure === "images") {
+            throw new CollectionCompetitorImageUnavailableError("竞品图片无法下载。");
+          }
+          throw new Error("1688 page timeout");
+        }
+        const productId = `168800${/brk-(\d+)/.exec(imageUrl)?.[1]}`;
+        return [{
+          productId,
+          canonicalUrl: `https://detail.1688.com/offer/${productId}.html`,
+          title: "玛丽珍单鞋",
+          mainImageUrl: "https://cbu01.alicdn.com/ok.jpg",
+          supplierPriceCny: 25,
+          shippingCostCny: 0,
+          weightKg: 0.4,
+          moq: 1,
+          salesHint: null,
+          availableSizes: ["36", "37", "38", "39", "40"],
+          coreSizeCoverage: { covered: 5, total: 5, missingSizes: [] },
+        }];
+      }),
+    };
+
+    const run = await createAutoSelectionRun(database, {
+      keywords: [{ keyword: "mary jane", rankingType: "manual" }],
+      maxCompetitors: 6,
+    }, now);
+
+    // Phase A
+    await processAutoSelectionRuns(database, now, collectionService, { throttleMs: 0 });
+
+    // A missing competitor image breaks the upstream failure streak. The three later failures span worker ticks.
+    for (let tick = 0; tick < ticks; tick += 1) {
+      await processAutoSelectionRuns(database, now, collectionService, { throttleMs: 0 });
+    }
+    const paused = (await getAutoSelectionRun(database, run.runId))!;
+    expect(paused.status).toBe("paused_auth");
+    expect(paused.pausePlatform).toBe("1688");
+    expect(paused.pauseReason).toContain("熔断暂停");
+    expect(collectionService.search1688ByImage).toHaveBeenCalledTimes(ticks);
+    if (failure === "images") expect(paused.pauseReason).toContain("图片无法下载");
+    expect(await processAutoSelectionRuns(database, now, collectionService, { throttleMs: 0 })).toBe(false);
+    expect(collectionService.search1688ByImage).toHaveBeenCalledTimes(ticks);
+
+    const beforeResume = await listAutoSelectionCandidates(database, { runId: run.runId });
+    expect(beforeResume.items.filter((c) => c.sourcingError !== null)).toHaveLength(ticks - 1);
+    expect(beforeResume.items.filter((c) => c.sourcingError === null)).toHaveLength(7 - ticks);
+
+    // Resume retries the interrupted streak and processes the remaining candidate.
+    failUpstream = false;
+    await resumeAutoSelectionRun(database, run.runId, now);
+    await processAutoSelectionRuns(database, now, collectionService, { throttleMs: 0, candidateBatchSize: 5 });
+    await processAutoSelectionRuns(database, now, collectionService, { throttleMs: 0, candidateBatchSize: 5 });
+    await processAutoSelectionRuns(database, now, collectionService, { throttleMs: 0 });
+    const completed = (await getAutoSelectionRun(database, run.runId))!;
+    expect(completed.status).toBe("completed");
+    expect(completed.progress.matchedCandidates).toBe(matched);
+    expect(completed.progress.failedSourcingCount).toBe(remainingErrors);
   });
 });

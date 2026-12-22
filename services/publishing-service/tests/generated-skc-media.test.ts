@@ -5,8 +5,10 @@ import { afterEach, describe, expect, test } from "vitest";
 import sharp from "sharp";
 import type { CollectedProduct } from "../src/collection-service-import.js";
 import {
+  GENERATED_SKC_MEDIA_VERSION,
   generateSkcMedia,
   generatedSkcMediaDirectory,
+  writeSolidSwatchImage,
 } from "../src/generated-skc-media.js";
 import type { MediaColorClassificationResult } from "../src/media-color-classifier.js";
 
@@ -51,6 +53,19 @@ describe("generated SKC media", () => {
     expect(black?.square).toMatchObject({ sourceResourceId: "black-main", width: 160, height: 160 });
   });
 
+  test("keeps the applied AI square and manual swatch when reclassifying source images", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "generated-rerun-"));
+    directories.push(directory);
+    await createProductPhoto(join(directory, "red-sku.png"), "#c02020", 200, 160);
+    const swatch = await writeSolidSwatchImage(generatedSkcMediaDirectory(directory, "source-1"), "red", "#123456");
+    const square = { sourceResourceId: "ai-gen:chosen", assetRef: join(directory, "square.jpg"), width: 800, height: 800 };
+    const generated = await generateSkcMedia(fixtureProduct(directory), classification({ assignments: new Map() }), directory, NOW, {
+      version: GENERATED_SKC_MEDIA_VERSION, generatedAt: NOW.toISOString(), colors: [{ colorValueId: "red", square, swatch }],
+    });
+    expect(generated?.colors).toContainEqual({ colorValueId: "red", square, swatch });
+    expect((await sharp(swatch.assetRef).stats()).channels.map((channel) => channel.mean)).toEqual([18, 52, 86]);
+  });
+
   test("records an empty result instead of failing when source images cannot be read", async () => {
     const directory = await mkdtemp(join(tmpdir(), "generated-missing-"));
     directories.push(directory);
@@ -63,7 +78,65 @@ describe("generated SKC media", () => {
     );
 
     // 读不到图片时不写入指向坏文件的路径，但记录一次生成结果，避免重复重试。
-    expect(generated).toMatchObject({ version: 1, colors: [] });
+    expect(generated).toMatchObject({ version: GENERATED_SKC_MEDIA_VERSION, colors: [] });
+  });
+
+  test("extracts swatch color guided by color label when worn background dominates", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "generated-label-guided-"));
+    directories.push(directory);
+    // 模拟人物肤色腿(#edae8d)与背景墙面灰(#b3b2ac)面积大于黑色/酒红色鞋子本身的场景。
+    await sharp(Buffer.from(
+      `<svg width="200" height="200" xmlns="http://www.w3.org/2000/svg">`
+      + `<rect width="200" height="200" fill="#f2efe9"/>`
+      + `<rect x="20" y="20" width="160" height="160" fill="#edae8d"/>`
+      + `<rect x="75" y="120" width="50" height="45" fill="#181818"/>`
+      + `</svg>`,
+    )).png().toFile(join(directory, "black-bow-sku.png"));
+    await sharp(Buffer.from(
+      `<svg width="200" height="200" xmlns="http://www.w3.org/2000/svg">`
+      + `<rect width="200" height="200" fill="#e6e4e0"/>`
+      + `<rect x="25" y="25" width="150" height="150" fill="#b3b2ac"/>`
+      + `<rect x="75" y="120" width="50" height="45" fill="#6b1620"/>`
+      + `</svg>`,
+    )).png().toFile(join(directory, "wine-bow-sku.png"));
+
+    const product: CollectedProduct = {
+      sourceProductId: "source-guided",
+      archived: false,
+      source: { platform: "1688", productId: "1688-guided", canonicalUrl: "https://example.test/guided" },
+      title: { language: "zh-CN", text: "蝴蝶结高跟鞋" },
+      variants: {
+        axes: [{
+          code: "color",
+          name: "颜色",
+          values: [
+            { valueId: "black-bow", label: "黑色（蝴蝶结）" },
+            { valueId: "wine-bow", label: "酒红色（蝴蝶结）" },
+          ],
+        }],
+        skus: [],
+      },
+      resources: [
+        resource("black-bow-sku", join(directory, "black-bow-sku.png"), "sku", "black-bow"),
+        resource("wine-bow-sku", join(directory, "wine-bow-sku.png"), "sku", "wine-bow"),
+      ],
+    };
+
+    const generated = await generateSkcMedia(
+      product,
+      classification({
+        assignments: new Map([["black-bow-sku", "black-bow"], ["wine-bow-sku", "wine-bow"]]),
+      }),
+      directory,
+      NOW,
+    );
+
+    const black = generated?.colors.find((color) => color.colorValueId === "black-bow");
+    const wine = generated?.colors.find((color) => color.colorValueId === "wine-bow");
+    expect(black?.swatch?.color).toBeDefined();
+    expect(channelDistance(black!.swatch!.color!, "#181818")).toBeLessThan(15);
+    expect(wine?.swatch?.color).toBeDefined();
+    expect(channelDistance(wine!.swatch!.color!, "#6b1620")).toBeLessThan(20);
   });
 
   test("drops previously generated files for colors that no longer have images", async () => {

@@ -321,11 +321,15 @@ export async function listStrategyPacks(database: AsyncDatabaseQueryable): Promi
 }
 
 function hydrateStrategyPackDefaults(pack: CategoryStrategyPack): CategoryStrategyPack {
-  if (pack.categoryScope) return pack;
   const builtin = BUILTIN_STRATEGY_PACKS.find((p) => p.id === pack.id);
-  if (!builtin?.categoryScope) return pack;
+  if (!builtin) return pack;
+  const { categoryScope, coreSizeTemplate, weightRules, defaultWeightKg, offSeasonRules } = builtin;
   return {
+    ...(categoryScope ? { categoryScope } : {}),
+    ...(coreSizeTemplate !== undefined ? { coreSizeTemplate } : {}),
+    ...(weightRules ? { weightRules } : {}),
+    ...(defaultWeightKg !== undefined ? { defaultWeightKg } : {}),
+    ...(offSeasonRules ? { offSeasonRules } : {}),
     ...pack,
-    categoryScope: builtin.categoryScope,
   };
 }

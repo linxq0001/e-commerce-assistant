@@ -65,6 +65,7 @@ describe("shein search discovery & dHash", () => {
         title: "Leather Loafers",
         price: "$29.99",
         reviews: "1.2k",
+        goods_img: "data:image/gif;base64,placeholder",
         image: "https://img.ltwebstatic.com/loafer.jpg",
       },
     ], 10);
@@ -81,6 +82,7 @@ describe("shein search discovery & dHash", () => {
       isNewArrival: true,
     });
     expect(items[1]?.reviewCount).toBe(1200);
+    expect(items[1]?.mainImageUrl).toBe("https://img.ltwebstatic.com/loafer.jpg");
     expect(items[1]?.canonicalUrl).toBe("https://us.shein.com/Leather-Loafers-p-99999999.html");
 
     expect(parseSheinSalesCount("200+ sold")).toBe(200);

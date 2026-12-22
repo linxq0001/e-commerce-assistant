@@ -94,6 +94,7 @@ export interface AutoSelectionSourceLog {
   passedCount: number;
   filteredOutCount: number;
   alreadyKnownCount?: number;
+  inRunDuplicateCount?: number;
   filterBreakdown?: Record<string, number>;
   status: "pending" | "running" | "ok" | "empty" | "error" | "paused" | "skipped";
   skipReason?: string;
@@ -135,7 +136,6 @@ export interface AutoSelectionRunRecord {
     perKeywordLimit: number;
     imageSearchLimit: number;
     maxMoq: number;
-    minCoreSizesCovered: number;
     forwarderId?: string;
   };
   progress: {
@@ -178,6 +178,7 @@ export interface AlibabaSupplierMatch {
   supplierPriceCny: number;
   shippingCostCny: number | null;
   weightKg: number | null;
+  packageDimensionsCm?: { length: number; width: number; height: number };
   moq: number | null;
   salesHint: string | null;
   availableSizes: string[];
@@ -212,7 +213,14 @@ export type HardGateCode =
   | "GATE_OFF_SEASON"
   | "GATE_IP_RISK"
   | "GATE_VISUAL_QUALITY"
-  | "GATE_VISUAL_MISMATCH";
+  | "GATE_VISUAL_MISMATCH"
+  | "GATE_VISUAL_REVIEW_REQUIRED"
+  | "GATE_NET_PROFIT"
+  | "GATE_PROFIT_REVIEW_REQUIRED"
+  | "GATE_BAG_SPEC_REVIEW_REQUIRED"
+  | "GATE_RISK_REVIEW_REQUIRED"
+  | "GATE_IMAGE_DUPLICATE_REVIEW_REQUIRED"
+  | "GATE_PRICE_REVIEW_REQUIRED";
 
 export type TrafficLightDecision = "green" | "yellow" | "red";
 

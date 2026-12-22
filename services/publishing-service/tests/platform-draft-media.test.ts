@@ -148,6 +148,27 @@ describe("platform draft local detail media upload", () => {
     );
     expect(invalidGeneratedSlot.status).toBe(400);
 
+    const manualSwatchRes = await request(
+      harness.baseUrl,
+      `/v1/platform-drafts/${draftId}/generated-media/swatch`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ colorValueId: "white", color: "#460809" }),
+      },
+    );
+    expect(manualSwatchRes.status).toBe(200);
+    expect(await manualSwatchRes.json()).toMatchObject({
+      colorValueId: "white",
+      swatch: { color: "#460809", width: 80, height: 80, sourceResourceId: "manual:swatch" },
+    });
+    const updatedSwatchPreview = await request(
+      harness.baseUrl,
+      `/v1/platform-drafts/${draftId}/generated-media?colorValueId=white&slot=swatch`,
+    );
+    expect(updatedSwatchPreview.status).toBe(200);
+    expect(updatedSwatchPreview.headers.get("content-type")).toBe("image/png");
+
     const afterClassify = await (await request(harness.baseUrl, `/v1/platform-drafts/${draftId}`)).json() as {
       content: { media: Array<{ sourceResourceId: string }> };
     };
@@ -171,8 +192,16 @@ describe("platform draft local detail media upload", () => {
       originalFirstId,
     ]);
 
+    const classificationPath = `/v1/platform-drafts/${draftId}/media-classification`;
+    const started = await request(harness.baseUrl, classificationPath, { method: "POST" });
+    expect(started.status).toBe(202);
+    expect(await started.json()).toMatchObject({ status: "queued" });
+    const progress = await request(harness.baseUrl, classificationPath);
+    expect(await progress.json()).toMatchObject({ status: "queued" });
+
     const deleted = await request(harness.baseUrl, `/v1/platform-products/${draftId}`, { method: "DELETE" });
     expect(deleted.status).toBe(200);
+    expect((await request(harness.baseUrl, classificationPath, { method: "POST" })).status).toBe(404);
     expect(existsSync(uploadedBody.media.assetRef)).toBe(false);
     vi.restoreAllMocks();
   });

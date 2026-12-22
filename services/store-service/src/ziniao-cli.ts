@@ -26,6 +26,28 @@ export class CommandTimeoutError extends Error {
   }
 }
 
+export function resolveZiniaoCliTimeoutMs(args: string[], defaultTimeoutMs: number, explicitTimeoutMs?: number): number {
+  if (explicitTimeoutMs !== undefined) return explicitTimeoutMs;
+  const timeoutIndex = args.indexOf("--timeout");
+  const requestedMs = timeoutIndex >= 0 ? Number(args[timeoutIndex + 1]) : NaN;
+  return Number.isFinite(requestedMs) && requestedMs > 0
+    ? Math.max(defaultTimeoutMs, requestedMs + 30_000)
+    : defaultTimeoutMs;
+}
+
+export function resolveZiniaoCliArgs(args: string[]): string[] {
+  if (args.includes("--request-timeout") || args.some((arg) => arg.startsWith("--request-timeout="))) {
+    return args;
+  }
+  const timeoutIndex = args.indexOf("--timeout");
+  const requestedMs = timeoutIndex >= 0 ? Number(args[timeoutIndex + 1]) : NaN;
+  if (!Number.isFinite(requestedMs) || requestedMs <= 60_000) {
+    return args;
+  }
+  const requestTimeoutSec = Math.min(300, Math.ceil(requestedMs / 1000) + 15);
+  return ["--request-timeout", `${requestTimeoutSec}s`, ...args];
+}
+
 export function positiveMilliseconds(value: number, fallback: number): number {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 }
@@ -65,12 +87,14 @@ export function createZiniaoCommandRunner(options: {
   timeoutMs?: number;
 } = {}): ZiniaoCommandRunner {
   const command = options.command ?? process.env.ZINIAO_CLI_PATH ?? "ziniao-cli";
-  const timeout = options.timeoutMs ?? ziniaoCliTimeoutDefaultMs;
+  const defaultTimeout = options.timeoutMs ?? ziniaoCliTimeoutDefaultMs;
   return {
     async run(args) {
       let stdout: string;
+      const resolvedArgs = resolveZiniaoCliArgs(args);
+      const timeout = resolveZiniaoCliTimeoutMs(resolvedArgs, defaultTimeout, options.timeoutMs);
       try {
-        ({ stdout } = await execFileAsync(command, args, {
+        ({ stdout } = await execFileAsync(command, resolvedArgs, {
           timeout,
           maxBuffer: 10 * 1024 * 1024,
           windowsHide: true,

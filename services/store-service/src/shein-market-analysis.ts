@@ -116,12 +116,16 @@ export function parseSheinMarketKeywordsPayload(
   };
 }
 
+const marketCategoryTargets = {
+  women_shoes: ["Women Shoes", "女士鞋子"],
+  women_apparel: ["Women Apparel", "Women Clothing", "女装", "女士服装"],
+  women_bags: ["Women Bags", "Women's Bags", "Women Handbags", "女包", "女士包袋", "女士箱包"],
+};
+
 export function sheinMarketAnalysisScript(options: SheinMarketKeywordsOptions): string {
   const category = options.category ?? "women_shoes";
   const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 200)));
-  const categoryTargets = category === "women_apparel"
-    ? ["Women Apparel", "Women Clothing", "女装", "女士服装"]
-    : ["Women Shoes", "女士鞋子"];
+  const categoryTargets = marketCategoryTargets[category];
 
   return `(async () => {
     const limit = ${JSON.stringify(limit)};
@@ -538,9 +542,7 @@ export function parseSheinTrendingProductsPayload(
 export function sheinTrendingProductsScript(options: SheinMarketKeywordsOptions): string {
   const category = options.category ?? "women_shoes";
   const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 200)));
-  const categoryTargets = category === "women_apparel"
-    ? ["Women Apparel", "Women Clothing", "女装", "女士服装"]
-    : ["Women Shoes", "女士鞋子"];
+  const categoryTargets = marketCategoryTargets[category];
 
   return `(async () => {
     const limit = ${JSON.stringify(limit)};

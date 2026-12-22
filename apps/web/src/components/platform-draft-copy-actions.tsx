@@ -34,11 +34,12 @@ export function PlatformDraftCopyActions({
   const [pending, setPending] = useState<"confirm" | "regenerate" | "adopt-all" | undefined>();
   const [error, setError] = useState("");
   const activeGeneration = overrideGeneration ?? generation;
+  const generating = activeGeneration?.status === "queued" || activeGeneration?.status === "running";
 
   useEffect(() => {
-    const status = activeGeneration?.status;
-    if (status !== "queued" && status !== "running") return;
+    if (adoptAll || !generating) return;
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
     let attempts = 0;
     const poll = async () => {
       if (cancelled || attempts >= 40) return;
@@ -55,18 +56,21 @@ export function PlatformDraftCopyActions({
         };
         const latest = body.copyGeneration ?? body.content?.copyGeneration;
         if (latest && latest.status !== "queued" && latest.status !== "running") {
+          cancelled = true;
           window.location.reload();
         }
       } catch {
         // 忽略单次轮询失败，下个周期继续查。
+      } finally {
+        if (!cancelled && attempts < 40) timer = setTimeout(() => void poll(), 1_500);
       }
     };
-    const interval = setInterval(() => void poll(), 1_500);
+    timer = setTimeout(() => void poll(), 1_500);
     return () => {
       cancelled = true;
-      clearInterval(interval);
+      clearTimeout(timer);
     };
-  }, [activeGeneration?.status, draftId]);
+  }, [adoptAll, generating, draftId]);
 
   if (!activeGeneration && !allowGenerateWhenEmpty && !adoptAll) return null;
 
@@ -132,7 +136,7 @@ export function PlatformDraftCopyActions({
         ) : null}
         <button
           type="button"
-          disabled={Boolean(pending)}
+          disabled={Boolean(pending) || generating}
           onClick={() => void run("regenerate")}
           className="inline-flex h-7 items-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-50"
         >{pending === "regenerate" ? "正在排队…" : activeGeneration ? "重新生成标题和描述" : "生成英文标题和描述"}</button>
@@ -172,7 +176,7 @@ export function PlatformDraftCopyActions({
         ) : null}
         <button
           type="button"
-          disabled={Boolean(pending)}
+          disabled={Boolean(pending) || generating}
           onClick={() => void run("regenerate")}
           className="inline-flex h-8 items-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-50"
         >{pending === "regenerate" ? "正在排队…" : activeGeneration ? "重新生成标题和描述" : "生成英文标题和描述"}</button>

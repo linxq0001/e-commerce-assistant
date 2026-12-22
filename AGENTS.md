@@ -51,3 +51,30 @@
 ### Domain docs
 
 探索领域模型、命名概念或评估架构决策前，按单上下文布局读取 `docs/agents/domain.md`。
+
+
+当用户要求处理 GitHub Issue（例如：“开发 Issue #12”）时，请按以下工作流自主执行：
+
+## 1. 任务读取与环境准备
+- 使用 `github` MCP 工具读取指定 Issue 的描述（严格对应 `.github/ISSUE_TEMPLATE/ai-feature-task.yml` 的 4 个部分）及最新评论。
+- 检查 `git status`，确保工作区干净。从主分支拉取最新代码，创建新分支：
+  - 新功能：`feat/issue-<编号>-<英文简述>`
+  - 修复缺陷：`fix/issue-<编号>-<英文简述>`
+
+## 2. 编码规范
+- 严格按照 Issue 中的 **Target Files** 和 **Technical Specification** 修改代码，不改动无关文件。
+- 保持函数简洁、类型安全（禁止新增 `any` 或跳过静态检查），为新增逻辑补充单元测试。
+
+## 3. 沙盒验证门禁
+在提交代码前，必须在终端工具中依次运行项目检查，失败则自动修复直到通过：
+- Lint 检查（如 `npm run lint` / `ruff check`）
+- 类型检查（如 `npm run typecheck` / `tsc --noEmit`）
+- 单元测试（如 `npm test` / `pytest`）
+
+## 4. 提交与创建 PR
+- 使用 Conventional Commits 格式提交代码（如 `feat(export): add csv report export (#12)`）。
+- 推送分支至远程仓库（注意：Codex 桌面端默认开启网络与推送审批，出现权限弹窗时等待用户点击 Approve）。
+- 调用 `github` MCP 工具创建 Pull Request：
+  - 标题与 Commit 一致。
+  - 正文必须包含 `Closes #<Issue编号>`，并附上改动摘要与测试结果。
+

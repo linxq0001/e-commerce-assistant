@@ -42,6 +42,7 @@ export interface AlibabaSupplierMatch {
   supplierPriceCny: number;
   shippingCostCny: number | null;
   weightKg: number | null;
+  packageDimensionsCm?: { length: number; width: number; height: number };
   moq: number | null;
   salesHint: string | null;
   availableSizes: string[];
@@ -78,6 +79,8 @@ export class CollectionProfileBusyError extends Error {
     super(message);
   }
 }
+
+export class CollectionCompetitorImageUnavailableError extends Error {}
 
 export interface CollectionServiceClient {
   createBatch(urls: string[], idempotencyKey: string): Promise<{ batchId: string }>;
@@ -159,6 +162,13 @@ export function createCollectionServiceClient(
     }
   };
 
+  const readErrorDetail = async (response: Response, fallback: string): Promise<string> => {
+    const body = await response.json().catch(() => null) as { detail?: unknown; message?: unknown } | null;
+    if (typeof body?.detail === "string" && body.detail.trim()) return body.detail.trim();
+    if (typeof body?.message === "string" && body.message.trim()) return body.message.trim();
+    return fallback;
+  };
+
   return {
     async createBatch(urls, idempotencyKey) {
       const response = await request("/v1/collection-batches", {
@@ -232,7 +242,7 @@ export function createCollectionServiceClient(
       if (!response.ok) {
         throw new SelectionRequestError(
           "collection_service_unavailable",
-          "The collection service failed during SHEIN search discovery.",
+          await readErrorDetail(response, "The collection service failed during SHEIN search discovery."),
           409,
         );
       }
@@ -269,10 +279,16 @@ export function createCollectionServiceClient(
           409,
         );
       }
+      if (response.status === 422) {
+        const detail = await response.clone().json().catch(() => null) as { code?: string; detail?: string } | null;
+        if (detail?.code === "competitor_image_unavailable") {
+          throw new CollectionCompetitorImageUnavailableError(detail.detail ?? "竞品图片无法下载。");
+        }
+      }
       if (!response.ok) {
         throw new SelectionRequestError(
           "collection_service_unavailable",
-          "The collection service failed during 1688 image search discovery.",
+          await readErrorDetail(response, "The collection service failed during 1688 image search discovery."),
           409,
         );
       }
@@ -312,7 +328,7 @@ export function createCollectionServiceClient(
       if (!response.ok) {
         throw new SelectionRequestError(
           "collection_service_unavailable",
-          "The collection service failed during 1688 detail enrichment.",
+          await readErrorDetail(response, "The collection service failed during 1688 detail enrichment."),
           409,
         );
       }

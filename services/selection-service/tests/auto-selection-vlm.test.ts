@@ -6,8 +6,22 @@ import {
 } from "../src/auto-selection-vlm.js";
 
 describe("auto selection VLM reviewer", () => {
+  test("rejects partial or invalid verdicts without treating them as low risk", () => {
+    expect(() => parseVlmJson("{}")).toThrow("valid comparison verdict");
+    expect(() => parseVlmJson('{"matchLevel":"exact","ipRisk":"unknown","visualQuality":"good","diffDirection":"neutral"}'))
+      .toThrow("valid comparison verdict");
+  });
+
   test("reads config with SELECTION_VLM_* > VISION_* > ZHIPU_* priority", () => {
     expect(readSelectionVlmConfig({})).toBeUndefined();
+
+    expect(readSelectionVlmConfig({
+      VISION_PROVIDER: "deepseek",
+      VISION_API_KEY: "text-key",
+      VISION_MODEL: "deepseek-flash",
+      ZHIPU_API_KEY: "vision-key",
+    })).toMatchObject({ provider: "zhipu", model: "glm-4.6v-flash" });
+
 
     expect(
       readSelectionVlmConfig({
@@ -55,6 +69,7 @@ describe("auto selection VLM reviewer", () => {
     const parsed = parseVlmJson([
       "```json",
       JSON.stringify({
+        matchLevel: "close_variant",
         ipRisk: "medium",
         ipRiskNote: "鞋扣造型与某轻奢品牌略接近",
         visualQuality: "good",
@@ -102,6 +117,7 @@ describe("auto selection VLM reviewer", () => {
               {
                 message: {
                   content: JSON.stringify({
+                    matchLevel: "close_variant",
                     ipRisk: "none",
                     ipRiskNote: "无明显侵权特征",
                     visualQuality: "acceptable",

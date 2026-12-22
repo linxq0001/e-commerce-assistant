@@ -10,17 +10,23 @@ export async function prepareUploadImage(input: Buffer, type: number) {
   }
   const { width, height } = metadata.autoOrient;
   const limit = 3 * 1024 * 1024;
+  const minEdge = 900;
+  const maxEdge = 2200;
   const portrait = (type === 1 || type === 2) && width === 1340 && height === 1785;
-  const square = Math.max(900, width, height);
+  const longest = Math.max(width, height);
+  const square = Math.max(minEdge, longest);
   if (type === 6 && (width !== 80 || height !== 80)) throw invalid("色块图必须是 80×80 像素。");
-  if (type !== 6 && square > 2200) throw invalid("图片超过 2200 像素，请替换。");
-  const pad = type !== 6 && !portrait && (width !== square || height !== square);
-  if (!pad && input.length <= limit && metadata.format !== "webp" && (metadata.orientation ?? 1) === 1) {
+  if (type !== 6 && square > maxEdge) throw invalid("图片超过 2200 像素，请替换。");
+  const scaleToMin = type !== 6 && !portrait && longest < minEdge;
+  const pad = type !== 6 && !portrait && (scaleToMin ? width !== height : width !== square || height !== square);
+  if (!scaleToMin && !pad && input.length <= limit && metadata.format !== "webp" && (metadata.orientation ?? 1) === 1) {
     await image.stats().catch(() => { throw invalid("图片已损坏，请替换。"); });
     return { data: input, extension: metadata.format === "jpeg" ? "jpg" : "png" };
   }
   image.autoOrient();
-  if (pad) {
+  if (scaleToMin) {
+    image.resize({ width: minEdge, height: minEdge, fit: "contain", background: "white" });
+  } else if (pad) {
     const left = Math.floor((square - width) / 2);
     const top = Math.floor((square - height) / 2);
     image.extend({ top, left, right: square - width - left, bottom: square - height - top, background: "white" });

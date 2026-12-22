@@ -1,6 +1,7 @@
+import { runDraftGeneration } from "./persisted-job.js";
 import type { AsyncServiceDatabase } from "@commerce/service-runtime";
-import { readCollectedProduct, type CollectionServiceConnection } from "./collection-service-import.js";
-import { preparePlatformDraftFieldSchema } from "./platform-draft-publication.js";
+import type { CollectedProduct, CollectionServiceConnection } from "./collection-service-import.js";
+import { loadPlatformDraftFieldSchema } from "./platform-draft-publication.js";
 import type { AiFieldChoice, AiFieldChoiceInput, PlatformDraftAiBoundary } from "./platform-draft-ai.js";
 import {
   getPlatformProduct,
@@ -9,7 +10,7 @@ import {
 } from "./platform-products.js";
 import { isComplianceField, sheinAiReviewMode } from "./publishing-draft-readiness.js";
 import type { PublishingAdapters } from "./publishing-browser.js";
-import type { StoreOpenApiLookup } from "./target-store.js";
+import { PublishingRequestError, type StoreOpenApiLookup } from "./target-store.js";
 
 const MAX_FIELDS_PER_REQUEST = 12;
 const MAX_TOTAL_FIELDS = 24;
@@ -35,8 +36,13 @@ export async function fillMissingRequiredFieldsWithAi(
   platformProductId: string,
   now: Date,
   ai: PlatformDraftAiBoundary | undefined,
-  options: { localOnly?: boolean; apiOnly?: boolean; categoryId?: string; storeService?: StoreOpenApiLookup } = {},
-): Promise<{ filledFieldIds: string[]; candidateCount: number; error?: string }> {
+  options: { localOnly?: boolean; apiOnly?: boolean; categoryId?: string; storeService?: StoreOpenApiLookup; product?: CollectedProduct } = {},
+): Promise<{
+  filledFieldIds: string[];
+  candidateCount: number;
+  error?: string;
+  schema?: ReturnType<Awaited<ReturnType<typeof loadPlatformDraftFieldSchema>>["describe"]>;
+}> {
   if (!ai) {
     return {
       filledFieldIds: [],
@@ -44,13 +50,29 @@ export async function fillMissingRequiredFieldsWithAi(
       error: "未配置 AI 服务，请检查环境变量中的 VISION_API_KEY / CATEGORY_AI_API_KEY。",
     };
   }
+  return await runDraftGeneration(database, platformProductId, "attributes", () => fillAttributes(
+    database, dataDir, adapters, collectionService, platformProductId, now, ai, options,
+  )) ?? { filledFieldIds: [], candidateCount: 0 };
+}
+
+async function fillAttributes(
+  database: AsyncServiceDatabase,
+  dataDir: string,
+  adapters: PublishingAdapters,
+  collectionService: CollectionServiceConnection | undefined,
+  platformProductId: string,
+  now: Date,
+  ai: PlatformDraftAiBoundary,
+  options: NonNullable<Parameters<typeof fillMissingRequiredFieldsWithAi>[7]>,
+) {
   const draft = await getPlatformProduct(database, platformProductId);
   const content = draft.content as PlatformProductContent;
   const targetCategoryId = options.categoryId?.trim() || content.categoryId?.trim();
   if (!targetCategoryId) return { filledFieldIds: [], candidateCount: 0 };
-  const schema = await preparePlatformDraftFieldSchema(
-    database, dataDir, adapters, platformProductId, options.categoryId, now, collectionService, options,
+  const { product, describe } = await loadPlatformDraftFieldSchema(
+    database, dataDir, adapters, draft, options.categoryId, now, collectionService, options,
   );
+  const schema = describe(draft);
   const existingFields = schema.dynamicFields as PlatformProductContent["dynamicFields"];
   const priority = (field: (typeof schema.fields)[number]) => field.required ? 0 : field.requirement === "recommended" ? 1 : 2;
   const candidateFields = schema.fields
@@ -72,9 +94,9 @@ export async function fillMissingRequiredFieldsWithAi(
       }];
     })
     .slice(0, MAX_TOTAL_FIELDS);
-  if (!candidateFields.length) return { filledFieldIds: [], candidateCount: 0 };
+  if (!candidateFields.length) return { filledFieldIds: [], candidateCount: 0, schema };
 
-  const product = await readCollectedProduct(collectionService, draft.sourceProductId);
+  if (!product) throw new PublishingRequestError("collection_service_unavailable", "The collected product could not be read from the collection service.", 409);
   const imagePaths = pickAttributeImagePaths(product);
   const visualBrief = content.visualStyleTags
     ? {
@@ -161,19 +183,20 @@ export async function fillMissingRequiredFieldsWithAi(
     return {
       filledFieldIds,
       candidateCount: candidateFields.length,
+      schema: describe(latest),
       ...(error ? { error } : {}),
     };
   }
   // 只写回类目与合并后的属性，避免覆盖并发写入的英文文案或媒体分组。
-  await savePlatformProductRevision(database, platformProductId, {
+  const saved = await savePlatformProductRevision(database, platformProductId, {
     categoryId: schema.categoryId,
     dynamicFields,
   }, now);
-  return { filledFieldIds, candidateCount: candidateFields.length };
+  return { filledFieldIds, candidateCount: candidateFields.length, schema: describe(saved) };
 }
 
 function pickAttributeImagePaths(
-  product: Awaited<ReturnType<typeof readCollectedProduct>>,
+  product: CollectedProduct,
 ): string[] {
   const rank = (role: string | null): number => {
     if (role === "main") return 0;

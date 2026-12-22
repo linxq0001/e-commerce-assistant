@@ -1316,7 +1316,7 @@ function validHttpUrl(value: unknown, label: string): string {
 }
 
 function parseMarketAnalysisQuery(rawBody: unknown): {
-  category: "women_shoes" | "women_apparel";
+  category: "women_shoes" | "women_apparel" | "women_bags";
   site: "US";
   limit: number;
 } {
@@ -1324,8 +1324,8 @@ function parseMarketAnalysisQuery(rawBody: unknown): {
     ? rawBody
     : {}) as { category?: unknown; site?: unknown; limit?: unknown };
   const category = body.category === undefined ? "women_shoes" : body.category;
-  if (category !== "women_shoes" && category !== "women_apparel") {
-    throw new StoreRequestError("invalid_request", "Category must be women_shoes or women_apparel.", 400);
+  if (category !== "women_shoes" && category !== "women_apparel" && category !== "women_bags") {
+    throw new StoreRequestError("invalid_request", "Category must be women_shoes, women_apparel, or women_bags.", 400);
   }
   const site = body.site === undefined ? "US" : body.site;
   if (site !== "US") {

@@ -8,6 +8,7 @@ import sharp from "sharp";
 import type { CollectedProduct } from "../src/collection-service-import.js";
 import { publishingServiceDefinition } from "../src/definition.js";
 import {
+  draftMediaClassificationJob,
   enqueueMissingMediaColorJobs,
   enqueueMissingMediaColorVisionJobs,
   processMediaColorVisionBackfill,
@@ -93,6 +94,15 @@ describe("vision media color backfill", () => {
       sourceResourceId: "red-main",
       colorValueId: "red",
     }));
+    const draftId = claimed.items[0]!.platformProductId;
+    const rerunAt = new Date("2026-09-09T00:02:00.000Z");
+    expect(await draftMediaClassificationJob(database, draftId, rerunAt)).toMatchObject({ status: "queued" });
+    expect(await processMediaColorVisionBackfill(database, fixture.connection, directory, rerunAt, config, async () => {
+      expect(await draftMediaClassificationJob(database, draftId, rerunAt)).toMatchObject({ status: "running" });
+      return classify();
+    })).toBe(true);
+    expect(await draftMediaClassificationJob(database, draftId)).toEqual({ status: "completed", result: "ready" });
+    expect(await processMediaColorVisionBackfill(database, fixture.connection, directory, rerunAt, config, classify)).toBe(false);
   });
 
   test("generates square and swatch media from the refined vision result", async () => {
@@ -244,6 +254,13 @@ describe("vision media color backfill", () => {
     }, "claim-vision-3", NOW, directory, fixture.connection) as { items: Array<{ platformProductId: string }> };
     const platformProductId = claimed.items[0]!.platformProductId;
 
+    // 旧版只结束作业，草稿继续标记 pending。
+    await database.execute(`
+      UPDATE persisted_jobs SET status = 'completed', payload_json = '{"result":"failed"}'
+      WHERE kind = $1
+    `, [VISION_CLASSIFIER_JOB_KIND]);
+    await enqueueMissingMediaColorVisionJobs(database, NOW, config);
+
     const failing = async (): Promise<MediaColorClassificationResult> => {
       throw new VisionClassifierError("vision_rate_limited", "too many", true);
     };
@@ -259,7 +276,7 @@ describe("vision media color backfill", () => {
     const invalid = async (): Promise<MediaColorClassificationResult> => {
       throw new VisionClassifierError("vision_invalid_key", "bad key", false);
     };
-    // 退避窗口过后再次触发，非重试错误直接结束作业，商品保持 pending。
+    // 退避窗口过后再次触发，非重试错误结束作业，同时更新草稿状态。
     expect(await processMediaColorVisionBackfill(
       database, fixture.connection, directory, new Date("2026-09-09T00:01:00.000Z"), config, invalid,
     )).toBe(true);
@@ -271,7 +288,11 @@ describe("vision media color backfill", () => {
     const product = (await getPlatformProduct(database, platformProductId)) as unknown as {
       content: { mediaClassification: { status: string } };
     };
-    expect(product.content.mediaClassification.status).toBe("pending");
+    expect(product.content.mediaClassification).toMatchObject({ status: "failed", reason: "vision_invalid_key" });
+    await enqueueMissingMediaColorVisionJobs(database, new Date("2026-09-09T00:02:00.000Z"), config);
+    expect(await processMediaColorVisionBackfill(
+      database, fixture.connection, directory, new Date("2026-09-09T00:02:00.000Z"), config, invalid,
+    )).toBe(false);
   });
 
   test("blocks dispatch while vision refinement is pending", async () => {

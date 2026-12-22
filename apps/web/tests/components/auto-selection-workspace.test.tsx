@@ -6,6 +6,7 @@ import {
   filterAutoSelectionCandidates,
   formatReviewStatus,
   formatRunOptionLabel,
+  formatSourceBreakdownText,
   shouldAutoExpandRunProgress,
   summarizeCandidatePool,
 } from "../../src/components/auto-selection-workspace.js";
@@ -31,7 +32,6 @@ function makeRun(overrides: Partial<AutoSelectionRunRecord> = {}): AutoSelection
       perKeywordLimit: 25,
       imageSearchLimit: 5,
       maxMoq: 2,
-      minCoreSizesCovered: 4,
     },
     progress: {
       keywordIndex: 1,
@@ -294,5 +294,116 @@ describe("auto selection workspace helpers & rendering", () => {
 
     expect(runningHtml).toContain("收起执行详情");
     expect(runningHtml).toContain("阶段 1 · 竞品数据抓取");
+  });
+
+  test("scopes AI grade filter counts to the active review status filter", () => {
+    const baseYellow = {
+      ...makeCandidate().aiScoreDetail!,
+      decision: "yellow" as const,
+      totalScore: 66,
+    };
+    const baseRed = {
+      ...makeCandidate().aiScoreDetail!,
+      decision: "red" as const,
+      totalScore: 40,
+    };
+    const candidates = [
+      // 3 pending yellow + 2 pending red = 5 pending
+      makeCandidate({ candidateId: "p-y-1", reviewStatus: "pending", recommended: false, aiScoreDetail: baseYellow }),
+      makeCandidate({ candidateId: "p-y-2", reviewStatus: "pending", recommended: false, aiScoreDetail: baseYellow }),
+      makeCandidate({ candidateId: "p-y-3", reviewStatus: "pending", recommended: false, aiScoreDetail: baseYellow }),
+      makeCandidate({ candidateId: "p-r-1", reviewStatus: "pending", recommended: false, aiScoreDetail: baseRed }),
+      makeCandidate({ candidateId: "p-r-2", reviewStatus: "pending", recommended: false, aiScoreDetail: baseRed }),
+      // 5 promoted yellow
+      makeCandidate({ candidateId: "pr-y-1", reviewStatus: "promoted", recommended: false, aiScoreDetail: baseYellow }),
+      makeCandidate({ candidateId: "pr-y-2", reviewStatus: "promoted", recommended: false, aiScoreDetail: baseYellow }),
+      makeCandidate({ candidateId: "pr-y-3", reviewStatus: "promoted", recommended: false, aiScoreDetail: baseYellow }),
+      makeCandidate({ candidateId: "pr-y-4", reviewStatus: "promoted", recommended: false, aiScoreDetail: baseYellow }),
+      makeCandidate({ candidateId: "pr-y-5", reviewStatus: "promoted", recommended: false, aiScoreDetail: baseYellow }),
+    ];
+
+    const html = renderToStaticMarkup(
+      <AutoSelectionWorkspace
+        initialData={{
+          available: true,
+          keywords: { latestSnapshot: null, localCsvSnapshot: null },
+          runs: [makeRun({ status: "completed" })],
+          candidates,
+        }}
+        forwarders={null}
+        stores={[]}
+      />,
+    );
+
+    expect(html).toContain("入池 10 款");
+    expect(html).toContain("待审核 (5)");
+    expect(html).toContain("已入选 (5)");
+    expect(html).toContain("黄灯复核 (3)");
+    expect(html).toContain("红灯拦截 (2)");
+    expect(html).not.toContain("黄灯复核 (8)");
+    expect(html).toContain("极速 5 秒审图模式 (5)");
+    expect(html).toContain("列表模式 (5)");
+  });
+
+  test("formats source breakdown without double-counting filtered items as in-run duplicates", () => {
+    const exactCase = formatSourceBreakdownText({
+      sourceKey: "channel:new_arrivals",
+      label: "平台新品",
+      sourceType: "platform_channel",
+      status: "ok",
+      rawFetchedCount: 20,
+      discoveredCount: 20,
+      filteredOutCount: 20,
+      passedCount: 0,
+      alreadyKnownCount: 20,
+      inRunDuplicateCount: 0,
+      filterBreakdown: {
+        already_selected_competitor: 13,
+        review_count_exceeded: 7,
+      },
+      updatedAt: "2026-12-20T08:00:00.000Z",
+    });
+    expect(exactCase).not.toContain("重复");
+    expect(exactCase).toBe("淘汰 20 条（已选竞品去重 13、评论超上限 7）");
+
+    const legacyFallback = formatSourceBreakdownText({
+      sourceKey: "channel:new_arrivals",
+      label: "平台新品",
+      sourceType: "platform_channel",
+      status: "ok",
+      rawFetchedCount: 20,
+      discoveredCount: 20,
+      filteredOutCount: 20,
+      passedCount: 0,
+      alreadyKnownCount: 20,
+      filterBreakdown: {
+        already_selected_competitor: 13,
+        review_count_exceeded: 7,
+      },
+      updatedAt: "2026-12-20T08:00:00.000Z",
+    });
+    expect(legacyFallback).not.toContain("重复");
+    expect(legacyFallback).toBe("淘汰 20 条（已选竞品去重 13、评论超上限 7）");
+
+    const withRealInRunDup = formatSourceBreakdownText({
+      sourceKey: "channel:new_arrivals",
+      label: "平台新品",
+      sourceType: "platform_channel",
+      status: "ok",
+      rawFetchedCount: 20,
+      discoveredCount: 17,
+      filteredOutCount: 17,
+      passedCount: 0,
+      alreadyKnownCount: 10,
+      inRunDuplicateCount: 3,
+      filterBreakdown: {
+        already_selected_competitor: 10,
+        review_count_exceeded: 7,
+      },
+      updatedAt: "2026-12-20T08:00:00.000Z",
+    });
+    expect(withRealInRunDup).toBe(
+      "重复 3 条；淘汰 17 条（已选竞品去重 10、评论超上限 7）",
+    );
   });
 });

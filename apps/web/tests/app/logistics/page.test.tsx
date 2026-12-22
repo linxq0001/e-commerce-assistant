@@ -28,6 +28,7 @@ describe("logistics page", () => {
     expect(html).toContain("匹配订单（1 行）");
     expect(html).toContain("共 2 单");
     expect(html).toContain("/api/logistics/inbound-exports/historical/download");
+    expect(html).toContain("删除入库单");
   });
 
   test.each(["pending", "legacy", "verified"])("renders sync progress with %s fulfillment", async (fulfillment) => {

@@ -615,17 +615,15 @@ describe("category resolution HTTP workflow", () => {
   });
 
   test("fills missing required and ordinary shoe option fields with evidence-bound AI candidates", async () => {
-    const harness = await startService({
-      rankCategories: async () => [],
-      chooseFieldValues: async ({ fields }) => {
-        return fields.map((field) => ({
-          fieldId: field.id,
-          optionId: field.options[0]!.optionId,
-          confidence: 0.9,
-          reason: "标题与来源参数指向休闲场景",
-        }));
-      },
-    });
+    const chooseFieldValues = vi.fn<PlatformDraftAiBoundary["chooseFieldValues"]>(async ({ fields }) =>
+      fields.map((field) => ({
+        fieldId: field.id,
+        optionId: field.options[0]!.optionId,
+        confidence: 0.9,
+        reason: "标题与来源参数指向休闲场景",
+      })),
+    );
+    const harness = await startService({ rankCategories: async () => [], chooseFieldValues });
     const claimed = await request(harness.baseUrl, "/v1/platform-drafts/claims", {
       method: "POST",
       headers: { "content-type": "application/json", "idempotency-key": "ai-fields-claim" },
@@ -638,9 +636,14 @@ describe("category resolution HTTP workflow", () => {
       body: JSON.stringify({ dynamicFields: { "101": { value: "formal", source: "manual" } } }),
     });
     expect(saved.ok).toBe(true);
-    await request(harness.baseUrl, `/v1/platform-drafts/${draftId}/category-resolution`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}),
+    const identify = () => request(harness.baseUrl, `/v1/platform-drafts/${draftId}/category-resolution`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: "{}",
     });
+    const results = await Promise.all([identify(), identify()]);
+    for (const response of results) {
+      expect(await response.json()).toMatchObject({ resolution: { selectedCategoryId: "1881" } });
+    }
+    expect(chooseFieldValues).toHaveBeenCalledTimes(1);
 
     const draft = await (await request(harness.baseUrl, `/v1/platform-drafts/${draftId}`)).json() as {
       content: { dynamicFields: Record<string, { value: unknown; source: string; confidence?: string; reason?: string }> };

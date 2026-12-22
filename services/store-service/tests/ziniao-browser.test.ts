@@ -18,6 +18,7 @@ import {
   type ZiniaoCommandRunner,
 } from "../src/ziniao-browser.js";
 import { browserTargetIdentityScript, createBoundPageRunner } from "../src/ziniao-bound-page-runner.js";
+import { resolveZiniaoCliTimeoutMs } from "../src/ziniao-cli.js";
 import { StoreRequestError } from "../src/stores.js";
 
 const temporaryDirectories: string[] = [];
@@ -3205,6 +3206,93 @@ describe("Ziniao store browser adapter", () => {
     }
   });
 
+  test.each([
+    { kind: "keywords", replacementStore: "GS10001", secondFailure: false },
+    { kind: "trending", replacementStore: "GS10001", secondFailure: false },
+    { kind: "keywords", replacementStore: "GS99999", secondFailure: false },
+    { kind: "keywords", replacementStore: "GS10001", secondFailure: true },
+  ] as const)("handles a navigated CDP target during $kind market reads ($replacementStore, repeat=$secondFailure)", async ({
+    kind, replacementStore, secondFailure,
+  }) => {
+    let activeTarget = "market-before";
+    let readCount = 0;
+    const runs: string[] = [];
+    const error = new StoreRequestError(
+      "ziniao_cli_failed",
+      "紫鸟 CLI 调用失败（type=zclaw，退出码=5）：ZClaw 工具调用失败 [CDP_ERROR]: Inspected target navigated or closed.",
+      409,
+    );
+    const run = vi.fn(async (args: string[]) => {
+      expect(args[0]).toBe("page");
+      const target = args.includes("--target-id") ? args[args.indexOf("--target-id") + 1] : undefined;
+      const script = args[args.indexOf("--script") + 1];
+      if (script === browserTargetIdentityScript()) {
+        return pageEnvelope({
+          url: "https://sso.geiwohuo.com/#/sbn/market-analysis",
+          bodyText: activeTarget === "market-before" ? "GS10001" : replacementStore,
+        }, activeTarget);
+      }
+      expect(target).toBe(activeTarget);
+      if (args[1] === "visit") return pageEnvelope({ navigated: true }, activeTarget);
+      runs.push(target ?? "");
+      if (++readCount === 1 || secondFailure) {
+        activeTarget = "market-after";
+        throw error;
+      }
+      return pageEnvelope({
+        ok: true,
+        popularRows: [{ rank: 1, keyword: "women loafers" }],
+        fastGrowingRows: [{ rank: 1, keyword: "ballet flats" }],
+        items: [{ rank: 1, productId: "12345678", title: "Women loafers", mainImageUrl: "https://img.example.com/1.jpg" }],
+      }, activeTarget);
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { identityWaitMs: 0, loginWaitMs: 0 });
+    const input = { ...connectInput, visible: false };
+    const result = kind === "keywords"
+      ? adapter.fetchSheinMarketKeywords!(input)
+      : adapter.fetchSheinTrendingProducts!(input);
+
+    if (replacementStore !== "GS10001") {
+      await expect(result).rejects.toMatchObject({ code: "store_connection_required" });
+      expect(runs).toEqual(["market-before"]);
+    } else if (secondFailure) {
+      await expect(result).rejects.toMatchObject({
+        code: "ziniao_cli_failed",
+        message: expect.stringContaining("紫鸟市场分析页面再次切换或关闭"),
+      });
+      expect(runs).toEqual(["market-before", "market-after"]);
+    } else {
+      await expect(result).resolves.toMatchObject(kind === "keywords"
+        ? { popular: [expect.objectContaining({ keyword: "women loafers" })] }
+        : { items: [expect.objectContaining({ productId: "12345678" })] });
+      expect(runs).toEqual(["market-before", "market-after"]);
+    }
+  });
+
+  test("reports the market analysis login page without executing the market reading script", async () => {
+    let onLoginPage = false;
+    const run = vi.fn(async (args: string[]) => {
+      if (args[1] === "visit") {
+        onLoginPage = true;
+        return pageEnvelope({ navigated: true }, "market");
+      }
+      if (args[args.indexOf("--script") + 1] === browserTargetIdentityScript()) {
+        return pageEnvelope({
+          url: onLoginPage ? "https://sso.geiwohuo.com/#/login/GMPSSO" : "https://sellerhub.shein.com/",
+          bodyText: onLoginPage ? "账号登录 忘记密码" : "GS10001",
+        }, "market");
+      }
+      expect(args[args.indexOf("--script") + 1]).toContain("commerceAssistantAutoLoginAttempted");
+      return pageEnvelope({ ready: false }, "market");
+    });
+    const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+    await expect(adapter.fetchSheinMarketKeywords!(connectInput)).rejects.toMatchObject({
+      code: "store_connection_required",
+      message: "请在紫鸟的 SHEIN 市场分析页面完成登录，再刷新市场数据。",
+    });
+    expect(run.mock.calls.filter(([args]) => args[1] === "visit")).toHaveLength(1);
+  });
+
   test("maps unexpected runner errors in market analysis reads to StoreRequestError instead of 500", async () => {
     const adapter = createZiniaoStoreAdapter({
       run: vi.fn(async () => {
@@ -3587,3 +3675,65 @@ function pageEnvelope(value: unknown, targetId?: string) {
 function pageResult(value: unknown) {
   return { ok: true, data: { result: JSON.stringify(value), targetId: "target-1" } };
 }
+
+describe("long-running page command timeouts", () => {
+  test("resolveZiniaoCliTimeoutMs grants buffer beyond explicit --timeout arg", () => {
+    expect(resolveZiniaoCliTimeoutMs(["page", "exec"], ziniaoCliTimeoutDefaultMs)).toBe(ziniaoCliTimeoutDefaultMs);
+    expect(resolveZiniaoCliTimeoutMs(["page", "exec", "--timeout", "180000"], ziniaoCliTimeoutDefaultMs)).toBe(210_000);
+    expect(resolveZiniaoCliTimeoutMs(["page", "exec", "--timeout", "180000"], ziniaoCliTimeoutDefaultMs, 5_000)).toBe(5_000);
+  });
+
+  test("fetchSheinTrendingProducts allows >60s execution when CLI --timeout 180000 is used", async () => {
+    vi.useFakeTimers();
+    try {
+      const payload = {
+        ok: true,
+        site: "US",
+        categoryLabel: "女鞋",
+        statisticsPeriod: "2026-12-01~2026-12-07",
+        collectedAt: "2026-12-20T00:00:00.000Z",
+        items: [{
+          rank: 1,
+          productId: "spu-1",
+          title: "Mesh Bow Heels",
+          priceUsd: 24.99,
+          imageUrl: "https://img.ltwebstatic.com/a.jpg",
+          detailUrl: "https://us.shein.com/a-p-1.html",
+        }],
+      };
+      const run = vi.fn(async (args: string[]) => {
+        if (args[0] === "store" && args[1] === "list") {
+          return { ok: true, data: { list: [{ browserId: "zn-1", storeName: "紫鸟女鞋一店", state: "running" }] } };
+        }
+        if (args[0] === "store" && args[1] === "open") {
+          return { ok: true, data: { browserId: "zn-1", platformStoreId: "GS10001" } };
+        }
+        if (args[0] === "page" && args[1] === "exec" && args.includes("180000")) {
+          return await new Promise((resolve) => {
+            setTimeout(() => resolve(pageEnvelope(payload, "target-1")), 75_000);
+          });
+        }
+        if (args[0] === "page" && args[1] === "exec") {
+          return pageEnvelope({ url: "https://sellerhub.shein.com/#/spmp/market-analysis", bodyText: "GS10001" }, "target-1");
+        }
+        return { ok: true, data: {} };
+      });
+      const adapter = createZiniaoStoreAdapter({ run }, { loginWaitMs: 0 });
+      const pending = adapter.fetchSheinTrendingProducts!({
+        storeId: "store-1",
+        platformStoreId: "GS10001",
+        profileDirectory: "/unused",
+        visible: false,
+        externalStoreId: "zn-1",
+        externalStoreName: "紫鸟女鞋一店",
+        limit: 50,
+      });
+      await vi.advanceTimersByTimeAsync(75_500);
+      await expect(pending).resolves.toMatchObject({
+        items: [expect.objectContaining({ productId: "spu-1" })],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

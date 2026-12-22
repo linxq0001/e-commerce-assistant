@@ -61,8 +61,12 @@ export function LogisticsSyncPanel({
   const [trackedBindId, setTrackedBindId] = useState<string>();
   const [trackedImportExportId, setTrackedImportExportId] = useState<string>();
   const [manualMode, setManualMode] = useState<"create" | "update">();
-  const mergedExports = mergeInboundExports(inboundExports, runs);
-  const visibleExports = inboundQuery ? inboundSearchResults : mergedExports;
+  const [deletedExportIds, setDeletedExportIds] = useState<string[]>([]);
+  const [deleteFeedback, setDeleteFeedback] = useState<{ tone: "success" | "danger"; text: string }>();
+  const mergedExports = mergeInboundExports(inboundExports, runs).filter(({ exportId }) => !deletedExportIds.includes(exportId));
+  const visibleExports = inboundQuery
+    ? inboundSearchResults.filter(({ exportId }) => !deletedExportIds.includes(exportId))
+    : mergedExports;
   const hasPendingInboundExports = mergedExports.some((item) => item.importStatus !== "imported");
   const activeRun = runs.find((run) => run.status === "queued" || run.status === "running");
   const activeRefreshRun = refreshRuns.find((run) => run.status === "queued" || run.status === "running");
@@ -332,6 +336,30 @@ export function LogisticsSyncPanel({
     }
   }
 
+  async function deleteInbound(record: LogisticsInboundExport) {
+    const orderEffect = record.importStatus === "generated"
+      ? "其中的订单可在下次同步时重新建单。"
+      : "这些订单仍会去重，ShopMell 已建的入库单也会保留。";
+    if (!window.confirm(`确定删除「${record.fileName}」的本地入库单记录吗？删除后将停止自动刷新该记录的采购物流。${orderEffect}`)) return;
+    setBusy(`delete:${record.exportId}`);
+    setDeleteFeedback(undefined);
+    try {
+      const response = await fetch(`/api/logistics/inbound-exports/${encodeURIComponent(record.exportId)}`, { method: "DELETE" });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({})) as { detail?: string };
+        setDeleteFeedback({ tone: "danger", text: body.detail ?? "删除入库单失败。" });
+        return;
+      }
+      setDeletedExportIds((ids) => [...ids, record.exportId]);
+      setDeleteFeedback({ tone: "success", text: "已删除本地入库单记录。" });
+      router.refresh();
+    } catch {
+      setDeleteFeedback({ tone: "danger", text: "无法删除入库单，请检查采购物流服务是否已启动。" });
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
   async function importInbound(exportId: string) {
     setBusy(`import:${exportId}`);
     setTrackedRunId(undefined);
@@ -586,6 +614,7 @@ export function LogisticsSyncPanel({
               {latestRefreshRun.errorDetail ? `（${latestRefreshRun.errorDetail}）` : ""}
             </p>
           ) : null}
+          {deleteFeedback ? <AlertBanner tone={deleteFeedback.tone}>{deleteFeedback.text}</AlertBanner> : null}
           <form action="/logistics" role="search" className="flex flex-wrap items-end gap-2">
             <label className="grid min-w-0 flex-1 gap-1.5 text-sm font-medium sm:max-w-sm">
               搜索入库单
@@ -632,6 +661,9 @@ export function LogisticsSyncPanel({
                   }
                   onBind={(exportId) => void bindExportProducts(exportId)}
                   onImport={(exportId) => void importInbound(exportId)}
+                  onDelete={() => void deleteInbound(record)}
+                  deleteDisabled={hasActiveRefresh || originSyncRun?.status === "running" || originSyncRun?.status === "queued"
+                    || (hasActiveBind && (!activeBindRun?.exportId || activeBindRun.exportId === record.exportId))}
                 />
               );
             })
@@ -715,6 +747,8 @@ function InboundExportRecordCard({
   onRetryOriginNode,
   onBind,
   onImport,
+  onDelete,
+  deleteDisabled,
 }: {
   record: LogisticsInboundExport;
   searchQuery: string;
@@ -727,6 +761,8 @@ function InboundExportRecordCard({
   onRetryOriginNode?: (() => void) | undefined;
   onBind: (exportId: string) => void;
   onImport: (exportId: string) => void;
+  onDelete: () => void;
+  deleteDisabled: boolean;
 }) {
   const importing = busy === `import:${record.exportId}` || record.importStatus === "importing";
   const binding = busy === `bind:${record.exportId}` || activeBindExportId === record.exportId;
@@ -813,6 +849,15 @@ function InboundExportRecordCard({
               : record.importStatus === "imported"
                 ? "重新导入 ShopMell 建立入库单"
                 : "一键导入 ShopMell 建立入库单"}
+          </Button>
+          <Button
+            type="button"
+            variant="danger"
+            size="sm"
+            onClick={onDelete}
+            disabled={busy !== undefined || deleteDisabled || record.importStatus === "importing"}
+          >
+            {busy === `delete:${record.exportId}` ? "删除中…" : "删除入库单"}
           </Button>
         </div>
       </div>

@@ -163,10 +163,13 @@ describe("platform draft copy generation", () => {
     expect(failed.content.title.source).toBe("collected_product");
     expect(failed.validationIssues).not.toContain("copy:ai-failed");
 
-    const retry = await request(harness.baseUrl, `/v1/platform-drafts/${draftId}/copy/regenerate`, {
-      method: "POST",
-    });
-    expect(retry.status).toBe(202);
+    const retries = await Promise.all([1, 2].map(() =>
+      request(harness.baseUrl, `/v1/platform-drafts/${draftId}/copy/regenerate`, { method: "POST" }),
+    ));
+    expect(retries.map((retry) => retry.status)).toEqual([202, 202]);
+    const [first, second] = await Promise.all(retries.map((retry) => retry.json() as Promise<{ jobId: string }>));
+    expect(first?.jobId).toBeTruthy();
+    expect(second?.jobId).toBe(first?.jobId);
     expect((await draft(harness.baseUrl, draftId)).copyGeneration).toMatchObject({ status: "queued" });
   });
 

@@ -32,6 +32,7 @@ type PlatformProduct = {
   revisionCreatedAt?: string;
   status?: "ready" | "needs_input";
   validationIssues?: string[];
+  fieldLabels?: Record<string, string>;
   copyGeneration?: {
     status: "queued" | "running" | "pending_confirmation" | "confirmed" | "auto_confirmed" | "manual_confirmed" | "failed" | "stale";
     provider?: string;
@@ -155,7 +156,7 @@ const draftIssueLabels: Record<string, string> = {
 };
 
 function draftMissingLabels(product: PlatformProduct): string[] {
-  return (product.validationIssues ?? []).map((issue) => draftIssueLabels[issue] ?? draftIssueLabel(issue));
+  return (product.validationIssues ?? []).map((issue) => draftIssueLabels[issue] ?? draftIssueLabel(issue, product.fieldLabels));
 }
 
 function isDraftReady(product: PlatformProduct): boolean {
@@ -1111,50 +1112,7 @@ export function PlatformProductPublishDialog({
         setError(body?.detail || "发布任务创建失败，请重试。");
         return;
       }
-      let finalItems = body.items;
-      const needCheckIds = finalItems
-        .filter((item) => !item.ok && item.code === "preflight_required")
-        .map((item) => item.storeId);
-      if (needCheckIds.length) {
-        const checkedResponse = await fetch(`/api/publishing/platform-drafts/${encodeURIComponent(platformDraftId)}/preflight`, {
-          method: "POST",
-          headers: { "content-type": "application/json", accept: "application/json" },
-          body: JSON.stringify({ storeIds: needCheckIds }),
-          signal: AbortSignal.timeout(180_000),
-        });
-        const checkedBody = await checkedResponse.json().catch(() => null) as {
-          items?: StorePublicationResult[];
-        } | null;
-        if (checkedResponse.ok && checkedBody?.items) {
-          const checkedByStore = new Map(checkedBody.items.map((item) => [item.storeId, item]));
-          const readyIds = checkedBody.items.filter((item) => item.ok).map((item) => item.storeId);
-          const retriedByStore = new Map<string, StorePublicationResult>();
-          if (readyIds.length) {
-            const retriedResponse = await fetch(`/api/publishing/platform-drafts/${encodeURIComponent(platformDraftId)}/publish`, {
-              method: "POST",
-              headers: { "content-type": "application/json", accept: "application/json" },
-              body: JSON.stringify({
-                storeIds: readyIds,
-                confirmed: true,
-                revisionId,
-                idempotencyKey: crypto.randomUUID(),
-              }),
-              signal: AbortSignal.timeout(180_000),
-            });
-            const retriedBody = await retriedResponse.json().catch(() => null) as {
-              items?: StorePublicationResult[];
-            } | null;
-            if (!retriedResponse.ok || !retriedBody?.items) {
-              throw new Error("Publication retry failed");
-            }
-            for (const item of retriedBody.items) retriedByStore.set(item.storeId, item);
-            if (readyIds.some((id) => !retriedByStore.has(id))) throw new Error("Incomplete publication result");
-          }
-          finalItems = finalItems.map((item) =>
-            retriedByStore.get(item.storeId) ?? checkedByStore.get(item.storeId) ?? item);
-        }
-      }
-      setResults(finalItems);
+      setResults(body.items);
       setStage("done");
     } catch {
       setError("请求中断，无法确认发布任务是否创建。请到发布管理查看后再重试。");

@@ -6,6 +6,7 @@ export interface ZiniaoPageCommandRunner {
 
 export interface BoundPageRunner extends ZiniaoPageCommandRunner {
   targetOf(externalStoreId: string): string | undefined;
+  forgetTarget(externalStoreId: string): void;
   setRecoveryIdentity(externalStoreId: string, identity: {
     platformStoreId: string;
     revisionId: string;
@@ -37,6 +38,9 @@ export function createBoundPageRunner(commands: ZiniaoPageCommandRunner): BoundP
   };
   return {
     targetOf: (externalStoreId) => targets.get(externalStoreId),
+    forgetTarget(externalStoreId) {
+      targets.delete(externalStoreId);
+    },
     setRecoveryIdentity: (externalStoreId, identity) => recoveryIdentities.set(externalStoreId, identity),
     async run(args) {
       const externalStoreId = storeIdOf(args);

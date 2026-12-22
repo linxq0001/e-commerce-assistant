@@ -39,7 +39,7 @@ export function readDraftCopyAiConfig(
       fallbackModels: parseModels(env.DRAFT_COPY_AI_FALLBACK_MODELS),
       timeoutMs: parsePositiveNumber(env.DRAFT_COPY_AI_TIMEOUT_MS) ?? 60_000,
       maxAttempts: parsePositiveNumber(env.DRAFT_COPY_AI_MAX_ATTEMPTS) ?? 3,
-      concurrency: parsePositiveNumber(env.DRAFT_COPY_AI_CONCURRENCY) ?? 3,
+      concurrency: parsePositiveNumber(env.DRAFT_COPY_AI_CONCURRENCY) ?? 5,
     };
   }
   const fallback = readPlatformDraftAiConfig(env);
@@ -53,8 +53,8 @@ export function readDraftCopyAiConfig(
       ? parseModels(env.DRAFT_COPY_AI_FALLBACK_MODELS)
       : (fallback.fallbackModels ?? []),
     timeoutMs: parsePositiveNumber(env.DRAFT_COPY_AI_TIMEOUT_MS) ?? fallback.timeoutMs,
-    maxAttempts: parsePositiveNumber(env.DRAFT_COPY_AI_MAX_ATTEMPTS) ?? fallback.maxAttempts,
-    concurrency: parsePositiveNumber(env.DRAFT_COPY_AI_CONCURRENCY) ?? 3,
+    maxAttempts: parsePositiveNumber(env.DRAFT_COPY_AI_MAX_ATTEMPTS) ?? 3,
+    concurrency: parsePositiveNumber(env.DRAFT_COPY_AI_CONCURRENCY) ?? 5,
   };
 }
 

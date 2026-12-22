@@ -16,10 +16,12 @@ import {
   resolveRejectionCooldownDays,
   resolveSupplierEffectiveCostInputs,
   selectBestSupplierIndex,
+  supplierPreferenceScore,
+  supplierSalesScore,
   type AutoSelectionConfig,
 } from "../src/auto-selection-rules.js";
 import { evaluateWithForwarder } from "../src/product-selection.js";
-import { buildCustomStrategyPack, SHEIN_US_WOMEN_APPAREL_PACK } from "../src/radar/strategy-packs.js";
+import { buildCustomStrategyPack, SHEIN_US_WOMEN_APPAREL_PACK, SHEIN_US_WOMEN_BAGS_PACK, SHEIN_US_WOMEN_SHOES_PACK } from "../src/radar/strategy-packs.js";
 
 const baseConfig: AutoSelectionConfig = {
   ...defaultAutoSelectionConfig,
@@ -27,6 +29,45 @@ const baseConfig: AutoSelectionConfig = {
 };
 
 describe("auto selection rules", () => {
+  test("keeps dress shoes in the shoe category and still blocks apparel terms outside the shoe phrase", () => {
+    const scope = SHEIN_US_WOMEN_SHOES_PACK.categoryScope;
+    expect(checkCompetitorCategoryScope({ title: "Women Dress Shoes", platformCategoryId: "1745" }, scope))
+      .toEqual({ passed: true });
+    expect(checkCompetitorCategoryScope({ title: "Floral Dress with Matching Shoes", platformCategoryId: "1745" }, scope))
+      .toMatchObject({ passed: false, reason: "wrong_category:excluded:dress" });
+  });
+
+  test("classifies women's bags by structure and prices bulky packages by their billable weight", () => {
+    const pack = SHEIN_US_WOMEN_BAGS_PACK;
+    expect(estimateProductWeight("Laptop Backpack for Work", pack)).toEqual({ shoeType: "backpack", weightKg: 0.9 });
+    expect(estimateProductWeight("Women's Tote Bag", pack)).toEqual({ shoeType: "commuter_bag", weightKg: 0.65 });
+    expect(estimateProductWeight("Crossbody Shoulder Bag", pack)).toEqual({ shoeType: "fashion_bag", weightKg: 0.35 });
+    const competitor = {
+      productId: "801", title: "Laptop Backpack", priceUsd: 78, reviewCount: 300, salesCount: 1,
+      canonicalUrl: "https://us.shein.com/Laptop-Backpack-p-801.html",
+      mainImageUrl: "https://img.example.com/801.jpg", isNewArrival: false,
+    };
+    const context = {
+      config: { ...baseConfig, category: pack.categoryCode },
+      categoryScope: pack.categoryScope!,
+      existingCompetitorUrls: new Set<string>(),
+      existingCompetitorIds: new Set<string>(),
+      recentImageDhashes: [],
+    };
+    expect(filterCompetitorCandidate(competitor, "laptop backpack", context)).toEqual({ passed: true });
+    expect(filterCompetitorCandidate({ ...competitor, title: "Backpack Replacement Strap" }, "backpack", context))
+      .toMatchObject({ passed: false, reason: "wrong_category:excluded:replacement strap" });
+
+    const supplier = {
+      productId: "81", title: "双肩电脑包", supplierPriceCny: 62, shippingCostCny: 5, weightKg: 0.9,
+      moq: 1, salesHint: null, mainImageUrl: "", canonicalUrl: "https://detail.1688.com/offer/81.html",
+      availableSizes: [], coreSizeCoverage: { covered: 0, total: 0, missingSizes: [] },
+      packageDimensionsCm: { length: 40, width: 30, height: 10 },
+    };
+    expect(resolveSupplierEffectiveCostInputs(supplier, competitor.title, pack))
+      .toMatchObject({ weightKg: 2, weightEstimated: false });
+  });
+
   test("estimates women's shoe weight by shoe type when 1688 package weight is missing", () => {
     expect(estimateWomenShoeWeight("Summer Platform Slippers")).toEqual({ shoeType: "slipper", weightKg: 0.35 });
     expect(estimateWomenShoeWeight("Strappy Wedge Sandals")).toEqual({ shoeType: "sandal", weightKg: 0.45 });
@@ -107,7 +148,18 @@ describe("auto selection rules", () => {
     }, "flats", context)).toMatchObject({ passed: false, reason: "duplicate_or_cooldown_image_dhash" });
   });
 
-  test("prefers suppliers meeting MOQ and core size coverage and flags estimated weight/shipping", () => {
+  test("scores 1688 sales on a capped scale and treats unrelated metrics as unknown", () => {
+    expect(["已售0", "成交10笔", "已售500双", "1,900+件", "月销1.2万+"].map(supplierSalesScore))
+      .toEqual([0, 3, 7, 8, 10]);
+    expect([null, "回头率90%", "成交3万元"].map(supplierSalesScore)).toEqual([5, 5, 5]);
+  });
+
+  test("prioritizes landed domestic cost but allows better quality to win a close comparison", () => {
+    expect(supplierPreferenceScore(30, 30, 75)).toBeGreaterThan(supplierPreferenceScore(40, 30, 90));
+    expect(supplierPreferenceScore(30, 30, 75)).toBeLessThan(supplierPreferenceScore(31, 30, 90));
+  });
+
+  test("prefers suppliers meeting MOQ and flags estimated weight/shipping", () => {
     const matches = [
       {
         productId: "111",
@@ -136,7 +188,11 @@ describe("auto selection rules", () => {
         coreSizeCoverage: { covered: 5, total: 5, missingSizes: [] },
       },
     ];
-    expect(selectBestSupplierIndex(matches, 2, 4)).toBe(1);
+    expect(selectBestSupplierIndex(matches, 2)).toBe(1);
+    const cheaper = { ...matches[1]!, availableSizes: [], coreSizeCoverage: { covered: 0, total: 5, missingSizes: [] } };
+    const known = { ...matches[0]!, moq: 1, supplierPriceCny: 34 };
+    expect(selectBestSupplierIndex([known, cheaper], 2)).toBe(1);
+    expect(selectBestSupplierIndex([known, { ...cheaper, shippingCostCny: 7 }], 2)).toBe(0);
     expect(resolveSupplierEffectiveCostInputs(matches[1]!, "Women Mesh Ballet Flats")).toEqual({
       supplierPriceCny: 28,
       shippingCostCny: 5,
@@ -322,7 +378,7 @@ describe("auto selection rules", () => {
     expect(deltaAnalysis.orderedProductSignals.has("p-1")).toBe(false);
   });
 
-  test("evaluates hard gates (margin, resilience, MOQ, size gap, off-season) and computes 0-100 traffic-light score", () => {
+  test("evaluates hard gates (margin, resilience, MOQ, off-season) and computes 0-100 traffic-light score", () => {
     expect(extractLargeShoeSizes(["36", "38", "CN41", "EU42", "43"])).toEqual(["41", "42", "43"]);
     expect(isOffSeasonShoe("Women Winter Shearling Snow Boots", new Date("2026-05-01T00:00:00Z"))).toBe(true);
     expect(isOffSeasonShoe("Women Beach Flip Flops", new Date("2026-12-15T00:00:00Z"))).toBe(true);
@@ -368,7 +424,6 @@ describe("auto selection rules", () => {
       competitor,
       supplier,
       maxMoq: 2,
-      minCoreSizesCovered: 4,
       keywordRankingType: "fast_growing",
       rankSignal: "new_entry",
       shoeTypePriceBand: { p25: 22, p50: 27, sampleSize: 10 },
@@ -386,6 +441,34 @@ describe("auto selection rules", () => {
     expect(green.decision).toBe("green");
     expect(green.totalScore).toBeGreaterThanOrEqual(80);
     expect(green.gateFailures).toEqual([]);
+    expect(green.dimensions.supply).toBe(17);
+    const scoreFor = (salesHint: string) => computeWeightedSelectionScore({
+      evaluation, stressedMargin10Pct: 0.45, competitor, maxMoq: 2,
+      supplier: { ...supplier, salesHint, availableSizes: [], coreSizeCoverage: { covered: 0, total: 5, missingSizes: [] } },
+      vlm: { status: "skipped_disabled" },
+    });
+    expect(scoreFor("已售500").dimensions.supply).toBe(green.dimensions.supply);
+    expect(scoreFor("已售1万双").totalScore).toBeGreaterThan(scoreFor("已售10双").totalScore);
+    const failedReview = computeWeightedSelectionScore({
+      evaluation, stressedMargin10Pct: 0.45, competitor, maxMoq: 2,
+      supplier: { ...supplier, moq: null },
+      vlm: { status: "error" },
+    });
+    expect(failedReview).toMatchObject({
+      decision: "red",
+      gateFailures: ["GATE_VISUAL_REVIEW_REQUIRED"],
+      dimensions: { supply: 10, vlm: 0 },
+    });
+    const negativeNet = computeWeightedSelectionScore({
+      evaluation, stressedMargin10Pct: 0.45, competitor, supplier, maxMoq: 2,
+      vlm: { status: "completed", matchLevel: "exact", ipRisk: "none", diffDirection: "upgrade", visualQuality: "good" },
+      profitSandbox: {
+        bestForwarderId: "yuntu", bestForwarderName: "云途", returnBufferRate: 0.15,
+        returnAdjustedNetProfitUsd: -0.2, returnAdjustedNetMarginPct: -1,
+        profitableCells3x3: 4, totalCells3x3: 9, forwarderCount: 1,
+      },
+    });
+    expect(negativeNet.gateFailures).toEqual(["GATE_NET_PROFIT"]);
     expect(green.largeSizesCovered).toEqual(["41", "42"]);
 
     // Red light when VLM flags high IP risk even if margin is good
@@ -395,7 +478,6 @@ describe("auto selection rules", () => {
       competitor,
       supplier,
       maxMoq: 2,
-      minCoreSizesCovered: 4,
       vlm: {
         status: "completed",
         model: "test-vl",
@@ -409,7 +491,7 @@ describe("auto selection rules", () => {
     expect(ipRed.decision).toBe("red");
     expect(ipRed.gateFailures).toContain("GATE_IP_RISK");
 
-    // Local hard gate flags low resilience + MOQ + size gap
+    // Local hard gate flags low resilience + MOQ only
     const gateCheck = evaluateCandidateHardGates({
       evaluation,
       stressedMargin10Pct: 0.1,
@@ -420,12 +502,12 @@ describe("auto selection rules", () => {
         coreSizeCoverage: { covered: 2, total: 5, missingSizes: ["CN38", "CN39", "CN40"] },
       },
       maxMoq: 2,
-      minCoreSizesCovered: 4,
       now: new Date("2026-04-01T00:00:00Z"),
     });
     expect(gateCheck.passed).toBe(false);
+    expect(gateCheck.failures).not.toContain("GATE_SIZE_GAP");
     expect(gateCheck.failures).toEqual(
-      expect.arrayContaining(["GATE_PRICE_RESILIENCE", "GATE_MOQ", "GATE_SIZE_GAP"]),
+      expect.arrayContaining(["GATE_PRICE_RESILIENCE", "GATE_MOQ"]),
     );
 
     // Visual mismatch triggers GATE_VISUAL_MISMATCH red light
@@ -435,7 +517,6 @@ describe("auto selection rules", () => {
       competitor,
       supplier,
       maxMoq: 2,
-      minCoreSizesCovered: 4,
       vlm: {
         status: "completed",
         model: "test-vl",
@@ -517,7 +598,7 @@ describe("auto selection rules", () => {
         coreSizeCoverage: { covered: 5, total: 5, missingSizes: [] },
       },
     ];
-    const ranked = rankSupplierMatches(matches, 2, 4, new Set(["111"]));
+    const ranked = rankSupplierMatches(matches, 2, new Set(["111"]));
     expect(ranked).toEqual([1, 0]);
   });
 
@@ -678,7 +759,6 @@ describe("auto selection rules", () => {
         coreSizeCoverage: { covered: 0, total: 0, missingSizes: [] },
       },
       maxMoq: 2,
-      minCoreSizesCovered: 4,
       strategyPack: bagsPack,
       now,
     });
@@ -711,7 +791,6 @@ describe("auto selection rules", () => {
         coreSizeCoverage: { covered: 0, total: 0, missingSizes: [] },
       },
       maxMoq: 2,
-      minCoreSizesCovered: 0,
       strategyPack: bagsPack,
       vlm: { status: "skipped_unconfigured" },
       now,

@@ -127,7 +127,7 @@ export async function processDraftCopyJobs(
         await failDraftCopyJob(database, job.jobId, job.platformProductId, code, now, reviewReason);
         return;
       }
-      await retryPersistedJob(database, { jobId: job.jobId, payload: job }, now, maxAttempts);
+      await retryPersistedJob(database, { jobId: job.jobId, payload: job }, now, maxAttempts, { maxDelayMs: 60_000 });
     }
   }));
   return true;
@@ -411,21 +411,32 @@ export async function requestDraftCopyRegeneration(
   database: AsyncServiceDatabase,
   platformProductId: string,
   now: Date,
-): Promise<{ jobId: string }> {
-  const product = await getPlatformProduct(database, platformProductId);
-  const jobId = `${DRAFT_COPY_JOB_KIND}:${platformProductId}:${product.revisionId}:${randomUUID()}`;
-  const payload: DraftCopyJobPayload = {
-    attempts: 0,
-    nextAttemptAt: now.toISOString(),
-    platformProductId,
-    baseRevisionId: product.revisionId,
-    force: true,
-  };
-  await database.execute(`INSERT INTO persisted_jobs (
-    job_id, kind, status, payload_json, created_at, updated_at
-  ) VALUES ($1, $2, 'queued', $3, $4, $5)`, [
-    jobId, DRAFT_COPY_JOB_KIND, JSON.stringify(payload), now.toISOString(), now.toISOString(),
-  ]);
-  await setPlatformCopyGeneration(database, platformProductId, { status: "queued" }, now);
-  return { jobId };
+): Promise<{ jobId: string; reused: boolean }> {
+  return database.transaction(async (tx) => {
+    await tx.query("SELECT platform_product_id FROM platform_products WHERE platform_product_id = $1 FOR UPDATE", [platformProductId]);
+    const product = await getPlatformProduct(tx, platformProductId);
+    const active = await tx.queryOne<{ jobId: string }>(`
+      SELECT job_id AS "jobId" FROM persisted_jobs
+      WHERE kind = $1 AND status IN ('queued', 'running')
+        AND payload_json::jsonb ->> 'platformProductId' = $2
+      ORDER BY created_at, job_id LIMIT 1
+    `, [DRAFT_COPY_JOB_KIND, platformProductId]);
+    if (active) return { jobId: active.jobId, reused: true };
+
+    const jobId = `${DRAFT_COPY_JOB_KIND}:${platformProductId}:${product.revisionId}:${randomUUID()}`;
+    const payload: DraftCopyJobPayload = {
+      attempts: 0,
+      nextAttemptAt: now.toISOString(),
+      platformProductId,
+      baseRevisionId: product.revisionId,
+      force: true,
+    };
+    await tx.execute(`INSERT INTO persisted_jobs (
+      job_id, kind, status, payload_json, created_at, updated_at
+    ) VALUES ($1, $2, 'queued', $3, $4, $5)`, [
+      jobId, DRAFT_COPY_JOB_KIND, JSON.stringify(payload), now.toISOString(), now.toISOString(),
+    ]);
+    await setPlatformCopyGeneration(tx, platformProductId, { status: "queued" }, now);
+    return { jobId, reused: false };
+  });
 }

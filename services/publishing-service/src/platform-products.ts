@@ -18,6 +18,8 @@ import {
 } from "./selection-service-client.js";
 import {
   classifyProductMediaByColor,
+  isColorAxis,
+  MEDIA_COLOR_CLASSIFIER_VERSION,
   type MediaClassification,
   type MediaColorClassificationResult,
 } from "./media-color-classifier.js";
@@ -29,8 +31,12 @@ import {
 } from "./vision-media-color-classifier.js";
 import { readVisionClassifierConfig } from "./vision-classifier-config.js";
 import {
+  extractSwatchesForProduct,
+  GENERATED_SKC_MEDIA_VERSION,
   generateSkcMedia,
   generatedSkcMediaDirectory,
+  writeSolidSwatchImage,
+  type GeneratedSkcImage,
   type GeneratedSkcMedia,
 } from "./generated-skc-media.js";
 import { claimCollectedProducts } from "./publishing-claims.js";
@@ -39,7 +45,7 @@ import { enqueueDraftCopyJob } from "./draft-copy-job.js";
 import type { VisualStyleTagsResult } from "./draft-copy-vision.js";
 import { enqueueCategoryResolutionJob } from "./category-resolution-job.js";
 import { getDraft, saveStoreSnapshotRevision } from "./publishing-drafts.js";
-import { exceedsColorLimit, isGalleryMediaRole, evaluateRequiredAiDraftFields, evaluateSheinAiAttributes, evaluateSheinAiReviewIssues, sheinAiReviewMode, type DraftContent, type RuleContent } from "./publishing-draft-readiness.js";
+import { evaluateRequiredAiDraftFields, evaluateSheinAiAttributes, evaluateSheinAiReviewIssues, exceedsColorLimit, isGalleryMediaRole, issueFieldLabels, sheinAiReviewMode, type DraftContent, type RuleContent } from "./publishing-draft-readiness.js";
 import { PublishingRequestError } from "./target-store.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
 
@@ -235,7 +241,7 @@ export async function claimPlatformProducts(
     return { ...JSON.parse(replay.responseJson), idempotent: true };
   }
   const visionConfig = readVisionClassifierConfig();
-  const products = await mapWithConcurrency(sourceProductIds, 2, async (sourceProductId) => {
+  const products = await mapWithConcurrency(sourceProductIds, 6, async (sourceProductId) => {
     const product = await readCollectedProduct(collectionService, sourceProductId);
     const selectionPrefill = await readSelectionPrefill(selectionService, product);
     // 云端模式认领不猜色：写入 pending，由 worker 用视觉模型精修后再派发。
@@ -497,6 +503,177 @@ export async function applyAiGeneratedMediaCandidate(
     updatedAt: now.toISOString(),
   });
   return getPlatformProduct(database, platformProductId);
+}
+
+export async function updatePlatformDraftSwatch(
+  database: AsyncServiceDatabase,
+  dataDir: string,
+  platformProductId: string,
+  body: unknown,
+  now: Date,
+  collectionService?: CollectionServiceConnection,
+) {
+  const input = (body && typeof body === "object" ? body : {}) as {
+    colorValueId?: unknown;
+    color?: unknown;
+    regenerate?: unknown;
+  };
+  const colorValueId = typeof input.colorValueId === "string" ? input.colorValueId.trim() : "";
+  if (!colorValueId) {
+    throw new PublishingRequestError("invalid_request", "Choose a color variant first.", 400);
+  }
+  const current = await getPlatformProduct(database, platformProductId);
+  const directory = generatedSkcMediaDirectory(dataDir, current.sourceProductId);
+  let swatch: GeneratedSkcImage | undefined;
+  if (typeof input.color === "string" && input.color.trim()) {
+    const rawColor = input.color.trim();
+    if (!/^#[0-9a-fA-F]{6}$/.test(rawColor)) {
+      throw new PublishingRequestError("invalid_request", "Color must be a 6-digit hex value like #1a1716.", 400);
+    }
+    swatch = await writeSolidSwatchImage(directory, colorValueId, rawColor.toLowerCase(), "manual:swatch");
+  } else {
+    const product = await resolveSwatchSourceProduct(current, collectionService);
+    const result = buildClassificationResultFromProduct(current.content, product);
+    const extracted = await extractSwatchesForProduct(product, result, dataDir);
+    swatch = extracted.get(colorValueId);
+    if (!swatch) {
+      throw new PublishingRequestError("swatch_source_missing", "该颜色没有可用于取色的商品图片。", 409);
+    }
+  }
+  const existingColors = current.content.generatedSkcMedia?.colors ?? [];
+  const nextColors = existingColors.some((entry) => entry.colorValueId === colorValueId)
+    ? existingColors.map((entry) =>
+      entry.colorValueId === colorValueId ? { ...entry, swatch } : entry)
+    : [...existingColors, { colorValueId, swatch }];
+  const nextContent: PlatformProductContent = {
+    ...current.content,
+    generatedSkcMedia: {
+      version: GENERATED_SKC_MEDIA_VERSION,
+      generatedAt: now.toISOString(),
+      colors: nextColors,
+    },
+  };
+  await writePlatformProductRevision(database, platformProductId, nextContent, Number(current.version) + 1, now);
+  return {
+    draft: await getPlatformProduct(database, platformProductId),
+    colorValueId,
+    swatch,
+  };
+}
+
+export async function refreshStalePlatformProductSwatches(
+  database: AsyncServiceDatabase,
+  dataDir: string,
+  platformProductId: string,
+  now: Date,
+  collectionService?: CollectionServiceConnection,
+): Promise<boolean> {
+  const current = await getPlatformProduct(database, platformProductId);
+  if (current.content.mediaClassification?.status !== "ready") return false;
+  if ((current.content.generatedSkcMedia?.version ?? 0) >= GENERATED_SKC_MEDIA_VERSION) return false;
+  const product = await resolveSwatchSourceProduct(current, collectionService);
+  const result = buildClassificationResultFromProduct(current.content, product);
+  const extracted = await extractSwatchesForProduct(product, result, dataDir);
+  const existingColors = current.content.generatedSkcMedia?.colors ?? [];
+  const existingByColor = new Map(existingColors.map((entry) => [entry.colorValueId, entry]));
+  const colorAxis = product.variants.axes.find(isColorAxis);
+  const orderedIds = colorAxis
+    ? colorAxis.values.map((value) => value.valueId)
+    : [...new Set([...existingByColor.keys(), ...extracted.keys()])];
+  const nextColors = orderedIds.flatMap((colorValueId) => {
+    const previous = existingByColor.get(colorValueId);
+    const keepManual = previous?.swatch?.sourceResourceId === "manual:swatch";
+    const swatch = keepManual ? previous.swatch : (extracted.get(colorValueId) ?? previous?.swatch);
+    if (!previous?.square && !swatch) return [];
+    return [{
+      colorValueId,
+      ...(previous?.square ? { square: previous.square } : {}),
+      ...(swatch ? { swatch } : {}),
+    }];
+  });
+  const nextContent: PlatformProductContent = {
+    ...current.content,
+    generatedSkcMedia: {
+      version: GENERATED_SKC_MEDIA_VERSION,
+      generatedAt: now.toISOString(),
+      colors: nextColors,
+    },
+  };
+  await writePlatformProductRevision(database, platformProductId, nextContent, Number(current.version) + 1, now);
+  return true;
+}
+
+async function resolveSwatchSourceProduct(
+  current: Awaited<ReturnType<typeof getPlatformProduct>>,
+  collectionService?: CollectionServiceConnection,
+): Promise<CollectedProduct> {
+  if (collectionService) {
+    try {
+      return await readCollectedProduct(collectionService, current.sourceProductId);
+    } catch {
+      // 来源商品暂时不可达时退回到当前草稿已保存的本地媒体。
+    }
+  }
+  const colorAxis = (current.content.variantAxes ?? []).find((axis) =>
+    /color|colour|颜色/i.test(`${axis.sourceName ?? ""} ${axis.axisCode ?? ""}`));
+  return {
+    sourceProductId: current.sourceProductId,
+    archived: false,
+    source: { platform: "1688", productId: current.sourceProductId, canonicalUrl: "" },
+    title: { language: "zh-CN", text: current.content.sourceTitle || current.content.title.value },
+    variants: {
+      axes: colorAxis ? [{
+        code: colorAxis.axisCode,
+        ...(colorAxis.sourceName ? { name: colorAxis.sourceName } : {}),
+        values: (colorAxis.values ?? []).map((value) => ({
+          valueId: value.valueId,
+          label: value.sourceLabel,
+        })),
+      }] : [],
+      skus: [],
+    },
+    resources: current.content.media
+      .filter((item) => Boolean(item.assetRef && item.sourceResourceId))
+      .map((item) => ({
+        resourceId: item.sourceResourceId,
+        kind: "image",
+        role: item.sourceRole ?? "detail",
+        skcId: item.colorValueId ?? null,
+        sourceUrl: "",
+        resourceRef: item.sourceAssetRef,
+        localPath: item.assetRef,
+        mimeType: "image/jpeg",
+        sha256: item.sourceResourceId,
+        byteSize: 1,
+        width: item.width,
+        height: item.height,
+      })),
+  };
+}
+
+function buildClassificationResultFromProduct(
+  content: PlatformProductContent,
+  product: CollectedProduct,
+): MediaColorClassificationResult {
+  const assignments = new Map<string, string>();
+  for (const media of content.media) {
+    if (media.sourceResourceId && media.colorValueId) {
+      assignments.set(media.sourceResourceId, media.colorValueId);
+    }
+  }
+  for (const resource of product.resources) {
+    if (!assignments.has(resource.resourceId) && resource.role === "sku" && resource.skcId) {
+      assignments.set(resource.resourceId, resource.skcId);
+    }
+  }
+  return {
+    assignments,
+    classification: content.mediaClassification ?? {
+      version: MEDIA_COLOR_CLASSIFIER_VERSION,
+      status: "ready",
+      completedAt: new Date().toISOString(),
+    },
+  };
 }
 
 export async function discardAiGeneratedMediaCandidate(
@@ -1144,6 +1321,7 @@ function presentPlatformDraft<T extends { platformProductId?: unknown; platform?
   const copyGeneration = (draft as { copyGeneration?: PlatformCopyGeneration }).copyGeneration
     ?? draft.content.copyGeneration;
   const validationIssues = evaluatePlatformDraftIssues(draft.content, draft.platform);
+  let fieldLabels: Record<string, string> | undefined;
   if (draft.platform === "shein-us-marketplace") {
     const mode = sheinAiReviewMode();
     validationIssues.push(...evaluateSheinAiReviewIssues(draft.content, copyGeneration, mode));
@@ -1152,8 +1330,10 @@ function presentPlatformDraft<T extends { platformProductId?: unknown; platform?
       const review = evaluateSheinAiAttributes(draft.content.dynamicFields, rules, mode);
       validationIssues.push(...review.issues);
       if (draft.content.categoryResolution) {
-        validationIssues.push(...evaluateRequiredAiDraftFields(review.fields, rules));
+        validationIssues.push(...evaluateRequiredAiDraftFields(review.fields, rules).filter((issue) =>
+          !issue.endsWith(":required") || !review.issues.includes(issue.replace(/:required$/, ":ai-review"))));
       }
+      fieldLabels = issueFieldLabels(rules, validationIssues);
     } else if (mode === "manual") {
       for (const [id, field] of Object.entries(draft.content.dynamicFields)) {
         if (field.source === "ai_suggestion" || field.source === "auto_confirmed") validationIssues.push(`field:${id}:ai-review`);
@@ -1165,6 +1345,7 @@ function presentPlatformDraft<T extends { platformProductId?: unknown; platform?
     draftId: String(draft.platformProductId ?? ""),
     status: validationIssues.length ? "needs_input" as const : "ready" as const,
     validationIssues,
+    ...(fieldLabels && Object.keys(fieldLabels).length ? { fieldLabels } : {}),
   };
 }
 
@@ -1523,11 +1704,12 @@ export async function savePlatformProductMediaClassification(
 ) {
   await database.transaction(async (tx) => {
     const current = await getPlatformProduct(tx, platformProductId);
-    const manualMedia = current.content.media.filter((item) =>
-      item.sourceResourceId.startsWith(MANUAL_DETAIL_MEDIA_PREFIX));
+    const retainedMedia = current.content.media.filter((item) =>
+      item.sourceResourceId.startsWith(MANUAL_DETAIL_MEDIA_PREFIX)
+      || item.sourceResourceId.startsWith(AI_GENERATED_MEDIA_PREFIX));
     const content: PlatformProductContent = {
       ...current.content,
-      media: [...classifiedMedia(product, result), ...manualMedia],
+      media: [...classifiedMedia(product, result), ...retainedMedia],
       mediaClassification: result.classification,
     };
     // 生成图必须跟着当前颜色归属走：新一轮分类没有产出时清掉旧图，避免上传出错色方块图。

@@ -347,4 +347,66 @@ describe("radar core engines", () => {
     expect(result.status).not.toBe("failed");
     expect(result.items.length).toBeGreaterThan(0);
   });
+
+  test("auto-resolves connected store in live_store mode when storeId is omitted and fails clearly without stores", async () => {
+    const resolvedStoreIds: string[] = [];
+    const connectorWithStores = createSheinMarketConnector({
+      storeService: {
+        async listStores() {
+          return [
+            { storeId: "s-offline", name: "Offline", platform: "shein-us-marketplace", platformStoreId: "1", connectionStatus: "needs_login" },
+            { storeId: "s-live", name: "Live", platform: "shein-us-marketplace", platformStoreId: "2", connectionStatus: "connected" },
+          ];
+        },
+        async fetchSheinMarketKeywords(storeId) {
+          resolvedStoreIds.push(storeId);
+          return {
+            site: "US",
+            categoryLabel: "Women Shoes",
+            statisticsPeriod: "2026-12-11 ~ 2026-12-17",
+            collectedAt: "2026-12-18T00:00:00Z",
+            popular: [
+              {
+                rank: 1,
+                keyword: "kitten heels",
+                translation: "kitten heels",
+                category: "Women Shoes",
+                searchPopularity: "10000",
+                searchGrowthRate: "15%",
+                rankingType: "popular",
+              },
+            ],
+            fastGrowing: [],
+          };
+        },
+      },
+    });
+
+    const liveResult = await connectorWithStores.fetchSignals({
+      strategyPack: SHEIN_US_WOMEN_SHOES_PACK,
+      now: new Date("2026-12-18T00:00:00Z"),
+      options: { mode: "live_store" },
+    });
+    expect(liveResult.status).toBe("completed");
+    expect(resolvedStoreIds).toEqual(["s-live"]);
+    expect(liveResult.items).toHaveLength(1);
+
+    const connectorEmpty = createSheinMarketConnector({
+      storeService: {
+        async listStores() {
+          return [];
+        },
+        async fetchSheinMarketKeywords() {
+          throw new Error("should not be called");
+        },
+      },
+    });
+    const emptyResult = await connectorEmpty.fetchSignals({
+      strategyPack: SHEIN_US_WOMEN_SHOES_PACK,
+      now: new Date("2026-12-18T00:00:00Z"),
+      options: { mode: "live_store" },
+    });
+    expect(emptyResult.status).toBe("failed");
+    expect(emptyResult.errorMessage).toContain("未找到可用的已绑定紫鸟店铺");
+  });
 });

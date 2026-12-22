@@ -1,4 +1,4 @@
-import type { VlmComparisonResult } from "./auto-selection-rules.js";
+import { bagChecks, type BagCheck, type BagCheckResult, type VlmComparisonResult } from "./auto-selection-rules.js";
 
 export interface SelectionVlmConfig {
   provider: string;
@@ -10,6 +10,7 @@ export interface SelectionVlmConfig {
 }
 
 export interface SelectionVlmCompareInput {
+  category?: string;
   competitorTitle: string;
   competitorPriceUsd: number;
   competitorImageUrl: string;
@@ -24,7 +25,7 @@ export interface SelectionVlmReviewer {
 
 /**
  * 读取自动选品视觉对比配置：优先 SELECTION_VLM_*，其次复用仓库共享的 VISION_* 与 ZHIPU_*。
- * 未配置密钥时返回 undefined（系统优雅降级为纯规则评分）。
+ * 未配置视觉连接时返回 undefined，候选保留给人工复核。
  */
 export function readSelectionVlmConfig(
   env: NodeJS.ProcessEnv = process.env,
@@ -42,9 +43,10 @@ export function readSelectionVlmConfig(
   }
 
   const visionKey = env.VISION_API_KEY?.trim();
-  if (visionKey) {
+  const visionProvider = env.VISION_PROVIDER?.trim() || "modelscope";
+  if (visionKey && visionProvider.toLowerCase() !== "deepseek" && env.VISION_MODEL?.trim() !== "deepseek-flash") {
     return {
-      provider: env.VISION_PROVIDER?.trim() || "modelscope",
+      provider: visionProvider,
       apiKey: visionKey,
       baseUrl: (env.VISION_BASE_URL?.trim() || "https://api-inference.modelscope.cn/v1").replace(/\/$/, ""),
       model: env.VISION_MODEL?.trim() || "Qwen/Qwen3-VL-8B-Instruct",
@@ -109,7 +111,7 @@ async function callModelOnce(
   timer.unref?.();
 
   const prompt = [
-    "你是资深跨境女鞋/女装（SHEIN 美国站）选品买手。请对比图 1（SHEIN 对标竞品）和图 2（1688 候选货源），只输出严格 JSON，不要包含 Markdown 代码块之外的多余文字：",
+    "你是 SHEIN 美国站女鞋、女装和女包选品买手。女包需比对轮廓、开合、五金、背带及可见内部结构，不得从图片断定容量、尺寸或材质成分。请对比图 1（SHEIN 对标竞品）和图 2（1688 候选货源），只输出严格 JSON，不要包含 Markdown 代码块之外的多余文字：",
     `SHEIN 标题: ${input.competitorTitle}（售价 $${input.competitorPriceUsd.toFixed(2)}）`,
     `1688 标题: ${input.supplierTitle}`,
     "",
@@ -122,8 +124,14 @@ async function callModelOnce(
     '  "visualQuality": "good" | "acceptable" | "poor",',
     '  "diffDirection": "upgrade" | "neutral" | "downgrade",',
     '  "diffPoints": ["具体视觉/版型/材质/跟高差异1", "差异2"],',
-    '  "summary": "一句话买手结论（<=40字）"',
+    ...(input.category === "women_bags" ? [
+      '  "bagChecks": {"shape":"unknown","closure":"unknown","straps":"unknown","interior":"unknown","dimensions":"unknown"},',
+      '  "summary": "一句话买手结论（<=40字）"',
+    ] : ['  "summary": "一句话买手结论（<=40字）"']),
     '}',
+    ...(input.category === "women_bags" ? [
+      "bagChecks 的每一项用 match、minor_difference、mismatch 或 unknown。尺寸只能依据明确规格。缺少背面、内部或尺寸证据时保留 unknown。",
+    ] : []),
   ].join("\n");
 
   try {
@@ -136,7 +144,7 @@ async function callModelOnce(
       body: JSON.stringify({
         model,
         temperature: 0.1,
-        max_tokens: 450,
+        max_tokens: 900,
         messages: [
           {
             role: "user",
@@ -154,9 +162,11 @@ async function callModelOnce(
       throw new Error(`HTTP ${response.status}`);
     }
     const payload = await response.json() as {
-      choices?: Array<{ message?: { content?: unknown } }>;
+      choices?: Array<{ message?: { content?: unknown }; finish_reason?: string }>;
     };
-    const rawContent = payload.choices?.[0]?.message?.content;
+    const choice = payload.choices?.[0];
+    if (choice?.finish_reason === "length") throw new Error("VLM comparison output was truncated.");
+    const rawContent = choice?.message?.content;
     const text = typeof rawContent === "string"
       ? rawContent
       : Array.isArray(rawContent)
@@ -181,6 +191,7 @@ export function parseVlmJson(rawText: string): {
   visualQuality: "good" | "acceptable" | "poor";
   diffDirection: "upgrade" | "neutral" | "downgrade";
   diffPoints: string[];
+  bagChecks?: Record<BagCheck, BagCheckResult>;
   summary: string;
 } {
   const cleaned = rawText
@@ -193,22 +204,28 @@ export function parseVlmJson(rawText: string): {
     throw new Error("VLM output did not contain a JSON object.");
   }
   const obj = JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
-  const matchLevel = obj.matchLevel === "exact" || obj.matchLevel === "mismatch"
-    ? obj.matchLevel
-    : "close_variant";
+  const { matchLevel, ipRisk, visualQuality, diffDirection } = obj;
+  if (
+    (matchLevel !== "exact" && matchLevel !== "close_variant" && matchLevel !== "mismatch") ||
+    (ipRisk !== "none" && ipRisk !== "medium" && ipRisk !== "high") ||
+    (visualQuality !== "good" && visualQuality !== "acceptable" && visualQuality !== "poor") ||
+    (diffDirection !== "upgrade" && diffDirection !== "neutral" && diffDirection !== "downgrade")
+  ) {
+    throw new Error("VLM output is missing a valid comparison verdict.");
+  }
   const matchNote = typeof obj.matchNote === "string" ? obj.matchNote.trim() : "";
-  const ipRisk = obj.ipRisk === "high" || obj.ipRisk === "medium" ? obj.ipRisk : "none";
-  const visualQuality = obj.visualQuality === "good" || obj.visualQuality === "poor"
-    ? obj.visualQuality
-    : "acceptable";
-  const diffDirection = obj.diffDirection === "upgrade" || obj.diffDirection === "downgrade"
-    ? obj.diffDirection
-    : "neutral";
   const diffPoints = Array.isArray(obj.diffPoints)
     ? obj.diffPoints.map((p) => String(p ?? "").trim()).filter(Boolean).slice(0, 4)
     : [];
   const ipRiskNote = typeof obj.ipRiskNote === "string" ? obj.ipRiskNote.trim() : "";
   const summary = typeof obj.summary === "string" ? obj.summary.trim() : "";
+  const rawChecks = obj.bagChecks && typeof obj.bagChecks === "object"
+    ? obj.bagChecks as Record<string, unknown>
+    : null;
+  const comparisonChecks = rawChecks ? Object.fromEntries(bagChecks.map((key) => {
+    const value = rawChecks[key];
+    return [key, value === "match" || value === "minor_difference" || value === "mismatch" ? value : "unknown"];
+  })) as Record<BagCheck, BagCheckResult> : undefined;
   return {
     matchLevel,
     matchNote,
@@ -217,6 +234,7 @@ export function parseVlmJson(rawText: string): {
     visualQuality,
     diffDirection,
     diffPoints,
+    ...(comparisonChecks ? { bagChecks: comparisonChecks } : {}),
     summary,
   };
 }

@@ -209,7 +209,7 @@ export async function saveDraftRevision(
   );
   if (packageSnapshot) content.package = packageSnapshot;
   await enforceSubmittedSkuLock(database, draftId, current.revision.content, content);
-  return persistDraftRevision(database, draftId, current, content, now);
+  return (await persistDraftRevision(database, draftId, current, content, now)).draft;
 }
 
 export async function saveStoreSnapshotRevision(
@@ -244,7 +244,8 @@ async function persistDraftRevision(
     throw new PublishingRequestError("not_found", "The platform rules for this draft do not exist.", 404);
   }
   const parsedRules = JSON.parse(rules.rulesJson) as Parameters<typeof evaluateDraftStatus>[3];
-  const status = await evaluateDraftStatus(database, draftId, content, parsedRules);
+  const validationIssues = await evaluateDraftIssues(database, draftId, content, parsedRules);
+  const status = validationIssues.length ? "needs_input" : "ready";
   const revisionId = randomUUID();
   await database.transaction(async (tx) => {
     await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`draft-revision:${draftId}`]);
@@ -270,7 +271,7 @@ async function persistDraftRevision(
       WHERE task_id = (SELECT task_id FROM publishing_drafts WHERE draft_id = $2)
     `, [rules.ruleVersionId, draftId]);
   });
-  return getDraft(database, draftId);
+  return { draft: await getDraft(database, draftId), validationIssues };
 }
 
 /**

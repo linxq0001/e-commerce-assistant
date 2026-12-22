@@ -299,7 +299,7 @@ export interface SheinMarketKeywordEntry {
 }
 
 export interface SheinMarketKeywordsOptions {
-  category?: "women_shoes" | "women_apparel";
+  category?: "women_shoes" | "women_apparel" | "women_bags";
   site?: "US";
   limit?: number;
 }

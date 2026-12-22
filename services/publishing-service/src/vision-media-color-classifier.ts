@@ -69,7 +69,7 @@ export function visionClassificationRequired(
 ): boolean {
   if (!config) return false;
   if ((classification?.version ?? 0) < VISION_MEDIA_COLOR_CLASSIFIER_VERSION) return true;
-  if (classification?.status === "pending") return true;
+  if (classification?.status === "pending" || classification?.status === "failed") return true;
   return classification?.configurationId !== visionClassifierConfigurationId(config);
 }
 

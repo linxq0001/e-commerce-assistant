@@ -28,6 +28,7 @@ export interface PublishingDraftReferences {
     version: number;
     status?: "ready" | "needs_input";
     validationIssues?: string[];
+    fieldLabels?: Record<string, string>;
     createdAt?: string;
     revisionCreatedAt?: string;
     copyGeneration?: {

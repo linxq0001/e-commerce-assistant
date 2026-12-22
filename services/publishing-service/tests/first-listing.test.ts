@@ -251,8 +251,10 @@ describe("SHEIN 首次上架", () => {
   ])("首次上架锁价并生成零库存快照，普通店铺沿用原图，使用图库 $automatic，已关联草稿 $linked", async ({ automatic, linked }) => {
     let selectedDraftId = "";
     let quoteUsd = 25.01;
+    let quoteLookups = 0;
     const selection = createServer((req, response) => {
       const url = new URL(req.url!, "http://selection.test");
+      quoteLookups += 1;
       const selected = selectedDraftId && (linked
         ? url.searchParams.get("publishingDraftId") === selectedDraftId
         : url.searchParams.get("productCode") === "SHOE-42");
@@ -333,7 +335,14 @@ describe("SHEIN 首次上架", () => {
     const preflight = await post(`${path}/preflight`, { storeIds });
     const preflightResult = await preflight.json();
     expect(preflightResult, JSON.stringify(preflightResult)).toMatchObject({ items: [{ storeId: shop, ok: true }, { storeId: ordinaryShop, ok: true }] });
-    const body = { storeIds, revisionId, confirmed: true };
+    const rulesDb = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: harness.dataDir });
+    try {
+      await rulesDb.execute("DELETE FROM platform_rule_versions WHERE store_id = $1", [shop]);
+    } finally {
+      await rulesDb.close();
+    }
+    quoteLookups = 0;
+    const body = { storeIds, revisionId, confirmed: true, preflightIfNeeded: true };
     const published = await post(`${path}/publish`, body, "first-listing-confirm");
     expect(published.status).toBe(202);
     const result = await published.json();
@@ -343,15 +352,17 @@ describe("SHEIN 首次上架", () => {
     expect(replay.status).toBe(200);
     expect(await replay.json()).toEqual(result);
     expect(verifyFirstListingWarehouse.mock.calls).toEqual([[shop], [shop], [shop]]);
+    expect(quoteLookups).toBe(linked ? 1 : 2);
     const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: harness.dataDir });
     try {
-      const snapshots = await database.query<{ storeId: string; contentJson: string; planJson: string | null }>(`
-        SELECT a.store_id AS "storeId", d.content_json AS "contentJson", f.plan_json AS "planJson"
+      const snapshots = await database.query<{ storeId: string; contentJson: string; planJson: string | null; version: number }>(`
+        SELECT a.store_id AS "storeId", d.content_json AS "contentJson", f.plan_json AS "planJson", d.version
         FROM publication_attempts a JOIN draft_revisions d ON d.revision_id = a.revision_id
         LEFT JOIN first_listing_runs f ON f.attempt_id = a.attempt_id
       `);
       expect(snapshots).toHaveLength(2);
       const configured = snapshots.find(({ storeId }) => storeId === shop)!;
+      expect(configured.version).toBe(3);
       const content = JSON.parse(configured.contentJson);
       expect(content.defaults.warehouse).toBe("零界限-美东JFK");
       expect(content.media.map((image: { sourceResourceId: string }) => image.sourceResourceId)).toEqual([...padIds, "image-1"]);

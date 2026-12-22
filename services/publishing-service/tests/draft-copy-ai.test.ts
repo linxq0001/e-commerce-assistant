@@ -583,7 +583,7 @@ describe("draft copy AI boundary", () => {
       provider: "commandcode",
       model: "commandcode/deepseek-v4.1-flash",
       maxAttempts: 3,
-      concurrency: 3,
+      concurrency: 5,
     });
     expect(readDraftCopyAiConfig({
       ZHIPU_API_KEY: "zhipu-key",
