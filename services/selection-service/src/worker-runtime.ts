@@ -97,7 +97,14 @@ export async function createSelectionWorker(options: SelectionWorkerOptions): Pr
       }
     };
     const [cloudAdvanced, publishingAdvanced, radarAdvanced, autoSelectionAdvanced] = await Promise.all([
-      processCloudSelectionJobs(database, { now: currentNow }),
+      processCloudSelectionJobs(database, {
+        now: currentNow,
+        radarDeps: {
+          now: () => currentNow,
+          collectionService: options.collectionService,
+          ...(options.storeService ? { storeService: options.storeService } : {}),
+        },
+      }),
       runPublishing(),
       runRadar(),
       runAutoSelection(),

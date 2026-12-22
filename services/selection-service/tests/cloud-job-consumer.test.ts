@@ -51,6 +51,11 @@ function createJobDb(requiredCapabilities: string[]) {
         row.errorMessage = values[2];
         return { rowCount: 1 };
       }
+      if (sql.includes("SET status = 'failed'")) {
+        row.status = "failed";
+        row.errorMessage = values[1];
+        return { rowCount: 1 };
+      }
       return { rowCount: 0 };
     },
     async exec() {},
@@ -112,5 +117,22 @@ describe("processCloudSelectionJobs", () => {
     expect(ran).toBe(true);
     expect(row.status).toBe("paused_auth");
     expect(row.errorMessage).toBe("请重新打开紫鸟客户端");
+  });
+
+  test("executes radar route in-process without needing local HTTP port 4103", async () => {
+    const { db, row } = createJobDb(["ziniao"]);
+    const ran = await processCloudSelectionJobs(db, {
+      now: new Date("2026-12-22T02:00:00.000Z"),
+      workerId: "local-mac-selection-01",
+      capabilities: ["ziniao"],
+      radarDeps: {
+        now: () => new Date("2026-12-22T02:00:00.000Z"),
+        collectionService: {} as never,
+      },
+    });
+
+    expect(ran).toBe(true);
+    expect(row.status).toBe("failed");
+    expect(String(row.errorMessage)).toContain("Unknown strategy pack");
   });
 });

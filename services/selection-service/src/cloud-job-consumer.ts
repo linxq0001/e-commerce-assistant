@@ -1,3 +1,5 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { Readable } from "node:stream";
 import {
   claimNextPersistedJob,
   completePersistedJob,
@@ -6,6 +8,10 @@ import {
   resolveWorkerIdentity,
   type AsyncServiceDatabase,
 } from "@commerce/service-runtime";
+import {
+  handleRadarRequest,
+  type RadarRouteDependencies,
+} from "./radar/radar-routes.js";
 
 export const CLOUD_SELECTION_RADAR_JOB_KIND = "selection.radar_command";
 
@@ -24,6 +30,7 @@ export interface ProcessCloudSelectionJobsOptions {
   now: Date;
   workerId?: string;
   capabilities?: string[];
+  radarDeps?: RadarRouteDependencies;
   executeRadarCommand?: (
     payload: CloudSelectionRadarPayload,
   ) => Promise<RadarCommandExecutionResult>;
@@ -44,7 +51,12 @@ export async function processCloudSelectionJobs(
     return false;
   }
 
-  const executor = options.executeRadarCommand ?? createDefaultLocalRadarExecutor();
+  const executor =
+    options.executeRadarCommand
+    ?? (options.radarDeps
+      ? createInProcessRadarExecutor(database, options.radarDeps)
+      : createDefaultLocalRadarExecutor());
+
   try {
     const result = await executor(job.payload);
     if (result.status === 401 || result.status === 409 || isPausedAuthPayload(result.body)) {
@@ -86,6 +98,90 @@ export async function processCloudSelectionJobs(
     await failPersistedJob(database, job.jobId, message, options.now);
     return true;
   }
+}
+
+export function createInProcessRadarExecutor(
+  database: AsyncServiceDatabase,
+  radarDeps: RadarRouteDependencies,
+): (payload: CloudSelectionRadarPayload) => Promise<RadarCommandExecutionResult> {
+  return async (payload) => {
+    const normalizedPath = payload.path.startsWith("/") ? payload.path : `/${payload.path}`;
+    const method = (payload.method || "POST").toUpperCase();
+    const rawBody =
+      payload.body === undefined
+        ? ""
+        : typeof payload.body === "string"
+          ? payload.body
+          : JSON.stringify(payload.body);
+
+    const stream = Readable.from(rawBody ? [Buffer.from(rawBody, "utf8")] : []);
+    const fakeRequest = Object.assign(stream, {
+      method,
+      url: normalizedPath,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+      },
+    }) as unknown as IncomingMessage;
+
+    let statusCode = 200;
+    const chunks: Buffer[] = [];
+    const headers: Record<string, string | number | readonly string[]> = {};
+    const fakeResponse = {
+      get statusCode() {
+        return statusCode;
+      },
+      set statusCode(code: number) {
+        statusCode = code;
+      },
+      setHeader(name: string, value: string | number | readonly string[]) {
+        headers[name.toLowerCase()] = value;
+        return fakeResponse;
+      },
+      getHeader(name: string) {
+        return headers[name.toLowerCase()];
+      },
+      writeHead(code: number, responseHeaders?: Record<string, string | number | readonly string[]>) {
+        statusCode = code;
+        if (responseHeaders) {
+          for (const [k, v] of Object.entries(responseHeaders)) {
+            headers[k.toLowerCase()] = v;
+          }
+        }
+        return fakeResponse;
+      },
+      write(chunk: string | Buffer) {
+        chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+        return true;
+      },
+      end(chunk?: string | Buffer) {
+        if (chunk !== undefined) {
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+        }
+        return fakeResponse;
+      },
+    } as unknown as ServerResponse;
+
+    const url = new URL(normalizedPath, "http://in-process.local");
+    const handled = await handleRadarRequest(fakeRequest, fakeResponse, database, url, radarDeps);
+    if (!handled) {
+      return {
+        status: 404,
+        body: {
+          code: "not_found",
+          detail: `Unsupported radar route: ${method} ${normalizedPath}`,
+        },
+      };
+    }
+
+    const text = Buffer.concat(chunks).toString("utf8");
+    let body: unknown = text;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      body = text;
+    }
+    return { status: statusCode, body };
+  };
 }
 
 function createDefaultLocalRadarExecutor(): (
