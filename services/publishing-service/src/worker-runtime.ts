@@ -21,10 +21,12 @@ import {
 } from "./publishing-browser.js";
 import { migratePublishingAi } from "./publishing-ai.js";
 import { migratePublishingOperationLog } from "./publishing-operation-log.js";
+import type { SelectionServiceConnection } from "./selection-service-client.js";
 import type { CollectionServiceConnection } from "./collection-service-import.js";
 import {
   enqueueMissingMediaColorJobs,
   enqueueMissingMediaColorVisionJobs,
+  processGeneratedSwatchRefresh,
   processMediaColorBackfill,
   processMediaColorVisionBackfill,
 } from "./media-color-backfill.js";
@@ -34,6 +36,7 @@ import {
 } from "./platform-category-resolution.js";
 import { processCategoryCollectionJob } from "./platform-rule-prefetch.js";
 import type { PlatformDraftAiBoundary } from "./platform-draft-ai.js";
+import { queueAutoReviewedSheinDrafts } from "./platform-draft-publication.js";
 import { enqueueMissingDraftCopyJobs, processDraftCopyJobs } from "./draft-copy-job.js";
 import { createDraftCopyAi, type DraftCopyAiBoundary } from "./draft-copy-ai.js";
 import { createDraftCopyVision, type DraftCopyVisionBoundary } from "./draft-copy-vision.js";
@@ -47,12 +50,14 @@ import type { FirstListingBrowser } from "./first-listing-workflow.js";
 import {
   createStoreServiceClient,
   type StoreConnectionRecoveryBoundary,
+  type StoreServiceClient,
   type StoreServiceConnection,
 } from "./store-service-client.js";
 
 export interface PublishingWorkerOptions extends LocalWorkerOptions {
   adapters?: PublishingAdapters;
   collectionService?: CollectionServiceConnection;
+  selectionService?: SelectionServiceConnection;
   /** 店铺连接恢复的权威来源；没配置时等待连接的任务不会被自动恢复。 */
   storeService?: StoreServiceConnection | StoreConnectionRecoveryBoundary;
   now?: () => Date;
@@ -87,7 +92,7 @@ export async function createPublishingWorker(
   const draftCopyVision = options.draftCopyVision ?? createDraftCopyVision();
   const draftCopyConfig = readDraftCopyAiConfig();
   const draftCopyMaxAttempts = draftCopyConfig?.maxAttempts;
-  const draftCopyConcurrency = draftCopyConfig?.concurrency ?? 2;
+  const draftCopyConcurrency = draftCopyConfig?.concurrency ?? 5;
   const imageGenAi = options.imageGenAi ?? createImageGenAi();
   const imageGenConfig = readImageGenAiConfig();
   const imageGenMaxAttempts = imageGenConfig?.maxAttempts;
@@ -107,6 +112,7 @@ export async function createPublishingWorker(
   await enqueueMissingMediaColorJobs(database, now());
   await enqueueMissingMediaColorVisionJobs(database, now());
   await enqueueMissingCategoryResolutionJobs(database, now());
+  await enqueueMissingDraftCopyJobs(database, draftCopyAi, now());
   const runOnce = async () => {
     if (closed || running) return false;
     running = true;
@@ -131,19 +137,19 @@ export async function createPublishingWorker(
       const categoryTask = processCategoryResolution(
         database, options.dataDir, adapters, options.collectionService, cycleNow, options.categoryAi,
       );
-      const copyTask = (async () => {
-        await enqueueMissingDraftCopyJobs(database, draftCopyAi, cycleNow);
-        return processDraftCopyJobs(
-          database, draftCopyAi, options.collectionService, cycleNow,
-          draftCopyConcurrency, draftCopyMaxAttempts, draftCopyVision,
-        );
-      })();
+      const copyTask = processDraftCopyJobs(
+        database, draftCopyAi, options.collectionService, cycleNow,
+        draftCopyConcurrency, draftCopyMaxAttempts, draftCopyVision,
+      );
       const imageGenTask = processImageGenJobs(
         database, imageGenAi, options.dataDir, cycleNow,
         imageGenConcurrency, imageGenMaxAttempts,
       );
       const mediaBackfillTask = (async () => {
         if (await processMediaColorVisionBackfill(
+          database, options.collectionService, options.dataDir, cycleNow,
+        )) return true;
+        if (await processGeneratedSwatchRefresh(
           database, options.collectionService, options.dataDir, cycleNow,
         )) return true;
         return processMediaColorBackfill(database, options.collectionService, options.dataDir, cycleNow);
@@ -165,9 +171,16 @@ export async function createPublishingWorker(
         firstListingsTask,
       ]);
       const backgroundProgressed = categoryProgressed || copyProgressed || imageGenProgressed || mediaProgressed;
-      if (published || backgroundProgressed || synced || firstListingsProgressed) return true;
+      const autoQueued = await queueAutoReviewedSheinDrafts(
+        database, options.dataDir, adapters, options.collectionService, cycleNow,
+        {
+          selectionService: options.selectionService,
+          storeService: storeService && "createStore" in storeService ? storeService as StoreServiceClient : undefined,
+        },
+      );
+      if (published || backgroundProgressed || synced || firstListingsProgressed || autoQueued) return true;
       // 采集作业只由 Settings 页显式排队，启动时不会自动生成；它要用店铺浏览器，所以只在发布空闲时运行。
-      if (await processCategoryCollectionJob(database, options.dataDir, adapters, cycleNow)) return true;
+      if (await processCategoryCollectionJob(database, options.dataDir, adapters, cycleNow, storeService)) return true;
       return recovered;
     } finally { running = false; }
   };

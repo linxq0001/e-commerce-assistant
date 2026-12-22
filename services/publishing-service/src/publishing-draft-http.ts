@@ -23,9 +23,11 @@ import {
   getPlatformProduct,
   listPlatformProducts,
   savePlatformProductRevision,
+  updatePlatformDraftSwatch,
   confirmPlatformDraftCopy,
 } from "./platform-products.js";
 import { requestDraftCopyRegeneration } from "./draft-copy-job.js";
+import { draftMediaClassificationJob } from "./media-color-backfill.js";
 import {
   batchRequestDraftImageGeneration,
   requestDraftImageGeneration,
@@ -197,6 +199,37 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
     } catch (error) { sendPublishingError(response, error); }
     return true;
   }
+  const mediaClassification = /^\/v1\/platform-drafts\/([^/]+)\/media-classification$/.exec(url.pathname);
+  if (mediaClassification && (request.method === "POST" || request.method === "GET")) {
+    try {
+      const start = request.method === "POST";
+      const job = await draftMediaClassificationJob(
+        database, decodeURIComponent(mediaClassification[1]!), start ? dependencies.now() : undefined,
+      );
+      sendJson(response, start ? 202 : 200, job);
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  const platformDraftGeneratedMediaSwatch = /^\/v1\/platform-drafts\/([^/]+)\/generated-media\/swatch$/.exec(url.pathname);
+  if (request.method === "POST" && platformDraftGeneratedMediaSwatch) {
+    try {
+      const draftId = decodeURIComponent(platformDraftGeneratedMediaSwatch[1]!);
+      const updated = await updatePlatformDraftSwatch(
+        database,
+        dependencies.dataDir,
+        draftId,
+        await readRequestJson(request),
+        dependencies.now(),
+        dependencies.collectionService,
+      );
+      await recordPublishingOperation(database, "platform_draft_swatch_updated", "platform_draft", draftId, {
+        colorValueId: updated.colorValueId,
+        color: updated.swatch.color ?? null,
+      }, dependencies.now());
+      sendJson(response, 200, updated);
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
   const platformDraftGeneratedMedia = /^\/v1\/platform-drafts\/([^/]+)\/generated-media$/.exec(url.pathname);
   if (request.method === "GET" && platformDraftGeneratedMedia) {
     try {
@@ -333,10 +366,14 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
     try {
       const draftId = decodeURIComponent(platformDraftFieldSchema[1]!);
       const requestedCategoryId = typeof body.categoryId === "string" ? body.categoryId : undefined;
-      const schemaOptions = { localOnly: body.localOnly === true, apiOnly: body.apiOnly === true };
-      let aiFill: { filledFieldIds: string[]; candidateCount: number; error?: string } | undefined;
+      const schemaOptions = {
+        localOnly: body.localOnly === true,
+        apiOnly: body.apiOnly === true,
+        ...(dependencies.storeService ? { storeService: dependencies.storeService } : {}),
+      };
+      let fillResult: Awaited<ReturnType<typeof fillMissingRequiredFieldsWithAi>> | undefined;
       if (body.fillWithAi === true) {
-        aiFill = await fillMissingRequiredFieldsWithAi(
+        fillResult = await fillMissingRequiredFieldsWithAi(
           database,
           dependencies.dataDir,
           dependencies.adapters,
@@ -350,7 +387,8 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
           },
         );
       }
-      const schema = await preparePlatformDraftFieldSchema(
+      const { schema: filledSchema, ...aiFill } = fillResult ?? {};
+      const schema = filledSchema ?? await preparePlatformDraftFieldSchema(
         database,
         dependencies.dataDir,
         dependencies.adapters,
@@ -360,17 +398,17 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
         dependencies.collectionService,
         schemaOptions,
       );
-      sendJson(response, 200, aiFill ? { ...schema, aiFill } : schema);
+      sendJson(response, 200, fillResult ? { ...schema, aiFill } : schema);
     } catch (error) { sendPublishingError(response, error); }
     return true;
   }
   const platformDraftCategoryResolution = /^\/v1\/platform-drafts\/([^/]+)\/category-resolution$/.exec(url.pathname);
-  const platformDraftCopyConfirm = /^\/v1\/platform-drafts\/([^/]+)\/copy\/confirm$/.exec(url.pathname);
+  const platformDraftCopyConfirm = /^\/v1\/platform-drafts\/([^/]+)\/copy\/(confirm|adopt-all)$/.exec(url.pathname);
   if (request.method === "POST" && platformDraftCopyConfirm) {
     try {
       const draftId = decodeURIComponent(platformDraftCopyConfirm[1]!);
-      const result = await confirmPlatformDraftCopy(database, draftId, dependencies.now());
-      await recordPublishingOperation(database, "platform_draft_copy_confirmed", "platform_draft", draftId, {}, dependencies.now());
+      const result = await confirmPlatformDraftCopy(database, draftId, dependencies.now(), platformDraftCopyConfirm[2] === "adopt-all");
+      await recordPublishingOperation(database, platformDraftCopyConfirm[2] === "adopt-all" ? "platform_draft_ai_manually_adopted" : "platform_draft_copy_confirmed", "platform_draft", draftId, {}, dependencies.now());
       sendJson(response, 200, result);
     } catch (error) { sendPublishingError(response, error); }
     return true;
@@ -379,8 +417,10 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
   if (request.method === "POST" && platformDraftCopyRegenerate) {
     try {
       const draftId = decodeURIComponent(platformDraftCopyRegenerate[1]!);
-      const { jobId } = await requestDraftCopyRegeneration(database, draftId, dependencies.now());
-      await recordPublishingOperation(database, "platform_draft_copy_requested", "platform_draft", draftId, { jobId }, dependencies.now());
+      const { jobId, reused } = await requestDraftCopyRegeneration(database, draftId, dependencies.now());
+      if (!reused) {
+        await recordPublishingOperation(database, "platform_draft_copy_requested", "platform_draft", draftId, { jobId }, dependencies.now());
+      }
       sendJson(response, 202, { ...(await getPlatformProduct(database, draftId)), jobId });
     } catch (error) { sendPublishingError(response, error); }
     return true;

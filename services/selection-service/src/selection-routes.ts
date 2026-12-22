@@ -1,6 +1,7 @@
 import { sendJson, sendProblem, type AsyncLocalServiceExtension } from "@commerce/service-runtime";
 import type { CollectionServiceClient, PublishingServiceClient } from "./collection-service-client.js";
 import type { StoreServiceClient } from "./store-service-client.js";
+import { reSourceAutoSelectionCandidate } from "./auto-selection-runner.js";
 import {
   cancelAutoSelectionRun,
   createAutoSelectionRun,
@@ -15,8 +16,10 @@ import {
   refreshMarketKeywordsFromStore,
   rejectAutoSelectionCandidate,
   resumeAutoSelectionRun,
+  retryAutoSelectionRunSources,
   updateAutoSelectionCandidate,
 } from "./auto-selection-store.js";
+import { CollectionDiscoveryAuthError } from "./collection-service-client.js";
 import { extendSelectionOpenApi } from "./selection-openapi.js";
 import { matchSelectionRoute } from "./selection-route-directory.js";
 import { createForwarder, readForwarderDirectory } from "./forwarders.js";
@@ -144,8 +147,8 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
             decision: url.searchParams.get("decision") ?? "",
             publishingDraftId: url.searchParams.get("publishingDraftId") ?? "",
           };
-          const category = url.searchParams.get("category");
-          if (category === "women_apparel" || category === "women_shoes") filters.category = category;
+          const category = url.searchParams.get("category")?.trim();
+          if (category) filters.category = category;
           const recommended = url.searchParams.get("recommended");
           if (recommended === "true" || recommended === "false") filters.recommended = recommended === "true";
           const createdDate = url.searchParams.get("createdDate");
@@ -239,7 +242,7 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
       }
       if (route.id === "getAutoSelectionKeywords") {
         try {
-          const cat = url.searchParams.get("category") === "women_apparel" ? "women_apparel" : "women_shoes";
+          const cat = url.searchParams.get("category")?.trim() || "women_shoes";
           sendJson(response, 200, await getKeywordsOverview(database, cat));
         } catch (error) { sendSelectionError(response, error); }
         return true;
@@ -360,6 +363,20 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
         } catch (error) { sendSelectionError(response, error); }
         return true;
       }
+      if (route.id === "retryAutoSelectionSource") {
+        try {
+          const body = await readRequestJson(request).catch(() => ({}));
+          const run = await retryAutoSelectionRunSources(
+            database,
+            decodeURIComponent(route.parameters.runId!),
+            body,
+            dependencies.now(),
+            dependencies.storeService,
+          );
+          sendJson(response, 200, { item: run });
+        } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
       if (route.id === "listAutoSelectionCandidates") {
         try {
           const recommendedParam = url.searchParams.get("recommended");
@@ -398,6 +415,29 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
           );
           sendJson(response, 200, { item });
         } catch (error) { sendSelectionError(response, error); }
+        return true;
+      }
+      if (route.id === "reSourceAutoSelectionCandidate") {
+        try {
+          const item = await reSourceAutoSelectionCandidate(
+            database,
+            decodeURIComponent(route.parameters.candidateId!),
+            dependencies.now(),
+            dependencies.collectionService,
+          );
+          sendJson(response, 200, { item });
+        } catch (error) {
+          if (error instanceof CollectionDiscoveryAuthError) {
+            sendJson(response, 409, {
+              code: "source_auth_required",
+              platform: error.platform,
+              recoveryUrl: error.recoveryUrl,
+              detail: error.message,
+            });
+            return true;
+          }
+          sendSelectionError(response, error);
+        }
         return true;
       }
       if (route.id === "promoteAutoSelectionCandidate") {

@@ -12,7 +12,7 @@ import {
 } from "./platform-category-catalog.js";
 import { publicationScopeForName, scopeLeaves } from "./platform-category-resolver.js";
 import type { PublishingAdapters, TargetPlatform } from "./publishing-browser.js";
-import { PublishingRequestError, readTargetStoreRules } from "./target-store.js";
+import { PublishingRequestError, readTargetStoreRules, type StoreOpenApiLookup } from "./target-store.js";
 
 export const CATEGORY_COLLECTION_JOB_KIND = "platform_category_field_collection";
 
@@ -155,6 +155,7 @@ export async function processCategoryCollectionJob(
   dataDir: string,
   adapters: PublishingAdapters,
   now: Date,
+  storeService?: StoreOpenApiLookup,
 ): Promise<boolean> {
   const job = await nextPersistedJob<CategoryCollectionPayload>(
     database, CATEGORY_COLLECTION_JOB_KIND, now,
@@ -171,6 +172,7 @@ export async function processCategoryCollectionJob(
       {
         scope: "catalog",
         ...(job.payload.categoryLabel ? { categoryLabel: job.payload.categoryLabel } : {}),
+        ...(storeService ? { storeService } : {}),
       },
     );
     await completePersistedJob(database, job.jobId, "collected", now);

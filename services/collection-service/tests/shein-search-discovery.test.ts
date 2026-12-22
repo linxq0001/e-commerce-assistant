@@ -65,6 +65,7 @@ describe("shein search discovery & dHash", () => {
         title: "Leather Loafers",
         price: "$29.99",
         reviews: "1.2k",
+        goods_img: "data:image/gif;base64,placeholder",
         image: "https://img.ltwebstatic.com/loafer.jpg",
       },
     ], 10);
@@ -81,6 +82,7 @@ describe("shein search discovery & dHash", () => {
       isNewArrival: true,
     });
     expect(items[1]?.reviewCount).toBe(1200);
+    expect(items[1]?.mainImageUrl).toBe("https://img.ltwebstatic.com/loafer.jpg");
     expect(items[1]?.canonicalUrl).toBe("https://us.shein.com/Leather-Loafers-p-99999999.html");
 
     expect(parseSheinSalesCount("200+ sold")).toBe(200);
@@ -259,5 +261,25 @@ describe("shein search discovery & dHash", () => {
       "https://us.shein.com/Shoes-c-1745.html?sort=9&page=2",
       { waitUntil: "domcontentloaded", timeout: 30_000 },
     );
+  });
+
+  test("routes non-shoe categories without silently falling back to Shoes-c-1745.html and computes dHash concurrently", async () => {
+    expect(buildSheinDiscoveryUrl({ channel: "new_arrivals", category: "bags", page: 2 })).toBe(
+      "https://us.shein.com/pdsearch/bags/?sort=9&page=2",
+    );
+    expect(buildSheinDiscoveryUrl({ channel: "bestsellers", category: "pet_supplies", categoryId: "8899", page: 1 })).toBe(
+      "https://us.shein.com/category-c-8899.html?sort=7&page=1",
+    );
+    expect(buildSheinDiscoveryUrl({ channel: "promotions", category: "bags", page: 1 })).toBe(
+      "https://us.shein.com/pdsearch/bags-sale/?sort=7&page=1",
+    );
+    expect(
+      buildSheinDiscoveryUrl({
+        channel: "new_arrivals",
+        category: "women_apparel",
+        categoryUrl: "https://us.shein.com/Women-Dresses-c-1727.html?attr=1",
+        page: 3,
+      }),
+    ).toBe("https://us.shein.com/Women-Dresses-c-1727.html?attr=1&sort=9&page=3");
   });
 });

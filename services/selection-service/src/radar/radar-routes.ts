@@ -236,6 +236,18 @@ export async function handleRadarRequest(
         ...(typeof body.seasonLeadDays === "number" && body.seasonLeadDays >= 0 && body.seasonLeadDays <= 120
           ? { seasonLeadDays: Math.trunc(body.seasonLeadDays) }
           : {}),
+        ...(body.coreSizeTemplate !== undefined
+          ? { coreSizeTemplate: (body.coreSizeTemplate ?? null) as NonNullable<CategoryStrategyPack["coreSizeTemplate"]> | null }
+          : {}),
+        ...(typeof body.defaultWeightKg === "number" && body.defaultWeightKg > 0
+          ? { defaultWeightKg: body.defaultWeightKg }
+          : {}),
+        ...(Array.isArray(body.weightRules)
+          ? { weightRules: body.weightRules as NonNullable<CategoryStrategyPack["weightRules"]> }
+          : {}),
+        ...(Array.isArray(body.offSeasonRules)
+          ? { offSeasonRules: body.offSeasonRules as NonNullable<CategoryStrategyPack["offSeasonRules"]> }
+          : {}),
         ...(body.categoryScope && typeof body.categoryScope === "object" && !Array.isArray(body.categoryScope)
           ? {
               categoryScope: normalizeCategoryScopeUpdate(
@@ -494,7 +506,7 @@ export async function handleRadarRequest(
           category: pack.categoryCode,
           keywords,
           sort: dispatchSort,
-          maxCompetitors: typeof body.maxCompetitors === "number" ? body.maxCompetitors : 30,
+          maxCompetitors: typeof body.maxCompetitors === "number" ? body.maxCompetitors : undefined,
           perKeywordLimit: typeof body.perKeywordLimit === "number" ? body.perKeywordLimit : 30,
           minReviewCount: typeof body.minReviewCount === "number" ? body.minReviewCount : defaultMinReview,
           maxReviewCount: typeof body.maxReviewCount === "number" ? body.maxReviewCount : 200,

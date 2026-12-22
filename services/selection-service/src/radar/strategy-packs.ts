@@ -57,6 +57,23 @@ export interface RadarAutomationConfig {
   lastWatchlistCheckAt?: string | null;
 }
 
+export interface CoreSizeTemplate {
+  sizes: readonly string[];
+  pattern?: string;
+  largeSizes?: readonly string[];
+}
+
+export interface StrategyWeightRule {
+  type: string;
+  weightKg: number;
+  pattern: string;
+}
+
+export interface StrategyOffSeasonRule {
+  offSeasonMonths: readonly number[];
+  pattern: string;
+}
+
 export interface CategoryStrategyPack {
   id: string;
   displayName: string;
@@ -65,6 +82,10 @@ export interface CategoryStrategyPack {
   categoryCode: RadarCategoryCode;
   visualDnaAxes: readonly string[];
   requiredUsSizes: readonly string[];
+  coreSizeTemplate?: CoreSizeTemplate | null;
+  defaultWeightKg?: number;
+  weightRules?: readonly StrategyWeightRule[];
+  offSeasonRules?: readonly StrategyOffSeasonRule[];
   dimensionWeights: DimensionWeights;
   verdictThresholds: VerdictThresholds;
   hardGates: HardGateThresholds;
@@ -100,6 +121,49 @@ export const SHEIN_US_WOMEN_SHOES_PACK: CategoryStrategyPack = {
     "seasonality",
   ],
   requiredUsSizes: ["US6", "US7", "US8", "US9", "US10", "US11"],
+  coreSizeTemplate: {
+    sizes: ["36", "37", "38", "39", "40"],
+    pattern: "(?:^|[\\s|/])((?:CN|EU)?(?:3[4-9]|4[0-5]))(?=\\s*(?:码|¥|￥|库存|$|[\\s|/]))",
+    largeSizes: ["41", "42", "43"],
+  },
+  defaultWeightKg: 0.55,
+  weightRules: [
+    {
+      type: "slipper",
+      weightKg: 0.35,
+      pattern: "\\b(slipper|slippers|slide|slides|mule|mules|flip[- ]?flop|clog|clogs|scuff)\\b|拖鞋|凉拖|洞洞鞋|半拖",
+    },
+    {
+      type: "sandal",
+      weightKg: 0.45,
+      pattern: "\\b(sandal|sandals|espadrille|wedge|wedges|slingback)\\b|凉鞋|罗马鞋|鱼嘴|坡跟",
+    },
+    {
+      type: "boot",
+      weightKg: 0.75,
+      pattern: "\\b(boot|boots|bootie|booties|ankle boot|knee[- ]?high|chelsea|combat boot|cowboy)\\b|靴|短靴|长靴|马丁靴|雪地靴|切尔西",
+    },
+    {
+      type: "sneaker",
+      weightKg: 0.65,
+      pattern: "\\b(sneaker|sneakers|trainer|trainers|running|skate|canvas shoe|tennis shoe)\\b|运动鞋|休闲鞋|帆布鞋|老爹鞋|板鞋|小白鞋",
+    },
+    {
+      type: "flat_heel",
+      weightKg: 0.55,
+      pattern: "\\b(flat|flats|ballet|ballerina|loafer|loafers|mary jane|pump|pumps|heel|heels|stiletto|oxford|moccasin)\\b|单鞋|芭蕾|乐福|玛丽珍|高跟|浅口|豆豆鞋",
+    },
+  ],
+  offSeasonRules: [
+    {
+      offSeasonMonths: [4, 5, 6, 7, 8],
+      pattern: "\\b(snow boots?|shearling|fleece lined|plush lined|fur lined)\\b|雪地靴|加绒|棉靴|毛毛靴",
+    },
+    {
+      offSeasonMonths: [11, 12, 1, 2],
+      pattern: "\\b(flip[- ]?flops?|jelly sandals?|beach slippers?|thong sandals?)\\b|人字拖|沙滩拖|果冻凉鞋",
+    },
+  ],
   dimensionWeights: {
     demand: 0.2,
     momentum: 0.2,
@@ -312,6 +376,44 @@ export const SHEIN_US_WOMEN_APPAREL_PACK: CategoryStrategyPack = {
     "seasonality",
   ],
   requiredUsSizes: ["S", "M", "L", "XL"],
+  coreSizeTemplate: {
+    sizes: ["S", "M", "L", "XL"],
+    pattern: "(?:^|[\\s|/])(XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL)(?=\\s*(?:码|¥|￥|库存|$|[\\s|/]))",
+    largeSizes: ["XL", "XXL", "2XL"],
+  },
+  defaultWeightKg: 0.35,
+  weightRules: [
+    {
+      type: "top",
+      weightKg: 0.22,
+      pattern: "\\b(bikini|swimsuit|camisole|tank|crop top|tee|t-shirt|blouse|shirt)\\b|背心|吊带|T恤|衬衫|泳衣|比基尼",
+    },
+    {
+      type: "coat",
+      weightKg: 0.65,
+      pattern: "\\b(coat|jacket|puffer|trench|blazer|hoodie|sweater|cardigan)\\b|大衣|外套|羽绒|风衣|西装|卫衣|毛衣",
+    },
+    {
+      type: "pants",
+      weightKg: 0.48,
+      pattern: "\\b(jeans|denim|trousers|pants|jumpsuit)\\b|牛仔裤|长裤|连体裤",
+    },
+    {
+      type: "dress",
+      weightKg: 0.35,
+      pattern: "\\b(dress|skirt|romper|set|outfit)\\b|连衣裙|半身裙|套装",
+    },
+  ],
+  offSeasonRules: [
+    {
+      offSeasonMonths: [4, 5, 6, 7, 8],
+      pattern: "\\b(puffer|fur coat|thermal|fleece jacket|heavy coat)\\b|羽绒服|棉服|毛呢大衣|加绒外套",
+    },
+    {
+      offSeasonMonths: [11, 12, 1, 2],
+      pattern: "\\b(bikini|swimsuit|beachwear|sundress)\\b|比基尼|泳衣|沙滩裙",
+    },
+  ],
   dimensionWeights: {
     demand: 0.2,
     momentum: 0.2,
@@ -442,9 +544,37 @@ export const SHEIN_US_WOMEN_APPAREL_PACK: CategoryStrategyPack = {
   },
 };
 
+export const SHEIN_US_WOMEN_BAGS_PACK: CategoryStrategyPack = {
+  ...buildCustomStrategyPack({
+    id: "shein-us-women-bags",
+    displayName: "SHEIN US 女包",
+    categoryCode: "women_bags",
+    returnBufferRate: 0.15,
+  }),
+  defaultIpBlocklist: ["chanel", "dior", "gucci", "hermes", "prada", "louis vuitton", "coach", "fendi", "loewe", "bottega veneta"],
+  weightRules: [
+    { type: "backpack", weightKg: 0.9, pattern: "\\b(backpacks?|rucksacks?)\\b|双肩包|背包" },
+    { type: "commuter_bag", weightKg: 0.65, pattern: "\\b(tote bags?|work bags?|laptop bags?|commuter bags?)\\b|托特包|通勤包|电脑包" },
+    { type: "fashion_bag", weightKg: 0.35, pattern: "\\b(handbags?|purses?|crossbody|shoulder bags?|bucket bags?|hobo bags?|satchels?)\\b|手提包|斜挎包|单肩包|水桶包|腋下包" },
+  ],
+  categoryScope: {
+    searchAnchorTerm: "women bags",
+    includeTerms: [
+      "handbag", "handbags", "purse", "purses", "tote", "crossbody", "shoulder bag", "bucket bag", "fashion bag",
+      "hobo bag", "satchel", "backpack", "backpacks", "rucksack", "laptop bag", "work bag",
+      "女包", "手提包", "托特包", "斜挎包", "单肩包", "水桶包", "腋下包", "通勤包", "双肩包", "背包", "电脑包",
+    ],
+    excludeTerms: [
+      "bag charm", "replacement strap", "bag organizer", "card holder", "wallet", "luggage", "suitcase",
+      "makeup bag", "duffel", "shoe bag", "kids", "男包", "童包", "卡包", "钱包", "行李箱", "包挂", "替换肩带", "化妆包",
+    ],
+  },
+};
+
 export const BUILTIN_STRATEGY_PACKS: readonly CategoryStrategyPack[] = [
   SHEIN_US_WOMEN_SHOES_PACK,
   SHEIN_US_WOMEN_APPAREL_PACK,
+  SHEIN_US_WOMEN_BAGS_PACK,
 ];
 
 export function getBuiltinStrategyPack(id: string): CategoryStrategyPack | undefined {
@@ -476,6 +606,10 @@ export function buildCustomStrategyPack(input: {
     categoryCode: input.categoryCode,
     visualDnaAxes: ["silhouette", "material", "colorFamily", "decorElements", "seasonality"],
     requiredUsSizes: [],
+    coreSizeTemplate: null,
+    defaultWeightKg: 0.4,
+    weightRules: [],
+    offSeasonRules: [],
     dimensionWeights: {
       demand: 0.2,
       momentum: 0.2,
@@ -521,4 +655,12 @@ export function normalizeDimensionWeights(weights: DimensionWeights): DimensionW
   const diff = Number((1 - totalAfterRounding).toFixed(4));
   normalized.demand = Number((normalized.demand + diff).toFixed(4));
   return normalized;
+}
+
+export function resolveStrategyCoreSizes(pack?: CategoryStrategyPack | null): readonly string[] {
+  if (!pack) return [];
+  if (pack.coreSizeTemplate !== undefined) {
+    return pack.coreSizeTemplate?.sizes ?? [];
+  }
+  return pack.requiredUsSizes;
 }

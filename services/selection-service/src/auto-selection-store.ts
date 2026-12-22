@@ -2,9 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import type { AsyncServiceDatabase } from "@commerce/service-runtime";
+import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
 import {
   analyzeMarketRankingSignals,
+  checkCompetitorCategoryScope,
   computeCandidateRankScore,
   computeWeightedSelectionScore,
   defaultAutoSelectionConfig,
@@ -22,7 +23,6 @@ import {
   type RejectionReason,
   type ShoeTypePriceBand,
   type VlmComparisonResult,
-  type WomenShoeType,
 } from "./auto-selection-rules.js";
 import type { SelectionVlmReviewer } from "./auto-selection-vlm.js";
 import type {
@@ -33,7 +33,8 @@ import type {
 } from "./collection-service-client.js";
 import { normalizeSourceUrl } from "./collection-url.js";
 import {
-  evaluateWithForwarder,
+  autoSelectionStressedMargin,
+  evaluateAutoSelectionWithForwarder,
   requestForwarder,
   saveSelectedProduct,
   startProductSelectionCollection,
@@ -54,11 +55,15 @@ import {
   type ForwarderRecord,
 } from "./forwarders.js";
 import { readStrategyPack, readStrategyPackByCategoryCode } from "./radar/radar-schema.js";
-import { listRiskRules, type RiskRuleRecord } from "./radar/risk-rules.js";
+import { listRiskRules } from "./radar/risk-rules.js";
 import { simulateFullChainProfit } from "./radar/scoring/profit-simulator.js";
 import {
+  buildCustomStrategyPack,
+  BUILTIN_STRATEGY_PACKS,
+  resolveStrategyCoreSizes,
   SHEIN_US_WOMEN_APPAREL_PACK,
   SHEIN_US_WOMEN_SHOES_PACK,
+  type CategoryScopeConfig,
   type CategoryStrategyPack,
 } from "./radar/strategy-packs.js";
 import { SelectionRequestError } from "./selection-errors.js";
@@ -112,8 +117,10 @@ export interface AutoSelectionSourceLog {
   passedCount: number;
   filteredOutCount: number;
   alreadyKnownCount?: number;
+  inRunDuplicateCount?: number;
   filterBreakdown?: Record<string, number>;
-  status: "pending" | "running" | "ok" | "empty" | "error" | "paused";
+  status: "pending" | "running" | "ok" | "empty" | "error" | "paused" | "skipped";
+  skipReason?: string;
   errorMessage?: string;
   updatedAt: string;
 }
@@ -127,6 +134,12 @@ export interface AutoSelectionRunProgress {
   matchedCandidates: number;
   recommendedCount: number;
   failedSourcingCount: number;
+  consecutiveSourcingErrors?: number;
+  sourcingFailureSource?: string;
+  consecutiveSourcingErrorCandidateIds?: string[];
+  currentKeywordPage?: number;
+  retrySourceKeys?: string[];
+  runtimeWarnings?: string[];
   currentStage?: AutoSelectionStageId | null;
   stages?: AutoSelectionStageRecord[];
   sourceLogs?: AutoSelectionSourceLog[];
@@ -193,6 +206,7 @@ export function buildInitialAutoSelectionProgress(
       passedCount: 0,
       filteredOutCount: 0,
       alreadyKnownCount: 0,
+      inRunDuplicateCount: 0,
       status: "pending",
       updatedAt: nowIso,
     });
@@ -207,6 +221,7 @@ export function buildInitialAutoSelectionProgress(
       passedCount: 0,
       filteredOutCount: 0,
       alreadyKnownCount: 0,
+      inRunDuplicateCount: 0,
       status: "pending",
       updatedAt: nowIso,
     });
@@ -223,6 +238,7 @@ export function buildInitialAutoSelectionProgress(
         passedCount: 0,
         filteredOutCount: 0,
         alreadyKnownCount: 0,
+        inRunDuplicateCount: 0,
         status: "pending",
         updatedAt: nowIso,
       });
@@ -273,21 +289,33 @@ const SOURCE_FILTER_REASON_LABELS: Record<string, string> = {
   listing_too_old: "上架超期",
   wrong_category: "类目不符",
   risk_rule: "风控/自营词拦截",
+  blocked_brand: "品牌词拦截",
   brand_blocked: "品牌词拦截",
   duplicate_relation_spu: "同款SPU去重",
   duplicate_image_in_run: "同批次同图去重",
   duplicate_image_dhash: "历史同图去重",
+  duplicate_or_cooldown_image_dhash: "同图去重",
+  duplicate_image_url: "同图链接去重",
   already_selected_competitor: "已选竞品去重",
   rejected_in_cooldown: "淘汰冷却期",
 };
 
 export function formatSourceFilterBreakdown(
-  log: Pick<AutoSelectionSourceLog, "alreadyKnownCount" | "filteredOutCount" | "filterBreakdown">,
+  log: Pick<AutoSelectionSourceLog, "alreadyKnownCount" | "inRunDuplicateCount" | "filteredOutCount" | "filterBreakdown">
+    & Partial<Pick<AutoSelectionSourceLog, "rawFetchedCount" | "discoveredCount">>,
 ): string {
   const breakdown = log.filterBreakdown ?? {};
   const duplicateFiltered =
     (breakdown.duplicate_relation_spu ?? 0) + (breakdown.already_selected_competitor ?? 0);
-  const priorBatchDup = Math.max(0, (log.alreadyKnownCount ?? 0) - duplicateFiltered);
+  const priorBatchDup = typeof log.inRunDuplicateCount === "number"
+    ? Math.max(0, log.inRunDuplicateCount)
+    : (() => {
+        const rawDup = Math.max(0, (log.alreadyKnownCount ?? 0) - duplicateFiltered);
+        if (typeof log.rawFetchedCount === "number" && typeof log.discoveredCount === "number") {
+          return Math.min(rawDup, Math.max(0, log.rawFetchedCount - log.discoveredCount));
+        }
+        return rawDup;
+      })();
   const parts: string[] = [];
   if (priorBatchDup > 0) {
     parts.push(`同批前词重复 ${priorBatchDup} 条`);
@@ -334,7 +362,9 @@ export function syncAutoSelectionProgressTelemetry(
   const sourcingTarget = progress.passedCompetitors;
   const sourcingDone = discoveryDone && (sourcingTarget === 0 || processed1688 >= sourcingTarget);
 
-  const warnings: string[] = [];
+  const warnings: string[] = Array.isArray(progress.runtimeWarnings)
+    ? [...progress.runtimeWarnings]
+    : [];
   for (const log of sourceLogs) {
     if (log.status === "error") {
       warnings.push(`数据源「${log.label}」抓取失败：${log.errorMessage || "未知错误"}`);
@@ -353,6 +383,7 @@ export function syncAutoSelectionProgressTelemetry(
   if (runStatus === "completed" && progress.discoveredCompetitors === 0) {
     warnings.push("本次任务未抓取到任何竞品数据，请检查选品来源或重新验证平台登录状态");
   }
+  const dedupedWarnings = Array.from(new Set(warnings));
 
   const computeDiscoverStatus = (): AutoSelectionStageStatus => {
     if (
@@ -494,9 +525,38 @@ export function syncAutoSelectionProgressTelemetry(
     currentStage: derivedCurrentStage,
     stages,
     sourceLogs,
-    warnings,
+    warnings: dedupedWarnings,
     lastUpdatedAt: nowIso,
   };
+}
+
+export function closeRemainingSourcesAsSkipped(
+  progress: AutoSelectionRunProgress,
+  reason: string,
+  nowIso: string,
+): AutoSelectionRunProgress {
+  const sourceLogs = (progress.sourceLogs ?? []).map((log) =>
+    log.status === "pending"
+      ? {
+          ...log,
+          status: "skipped" as const,
+          skipReason: reason,
+          updatedAt: nowIso,
+        }
+      : log,
+  );
+  const rest = { ...progress };
+  delete rest.currentKeywordPage;
+  return syncAutoSelectionProgressTelemetry(
+    {
+      ...rest,
+      keywordIndex: Math.max(progress.keywordIndex, progress.totalKeywords),
+      sourceLogs,
+    },
+    "running",
+    nowIso,
+    { currentStage: "source_1688" },
+  );
 }
 
 export interface AutoSelectionRunRecord {
@@ -534,10 +594,13 @@ export interface AutoSelectionCandidateRecord {
   competitorSalesCount: number | null;
   competitorSalesText: string | null;
   competitorListedAt: string | null;
+  competitorIsNewArrival: boolean;
+  riskReviewRequired: boolean;
+  imageDuplicateReviewRequired: boolean;
   competitorImageUrl: string;
   imageDhash: string | null;
   rankSignal: string | null;
-  shoeType: WomenShoeType | null;
+  shoeType: string | null;
   filterStatus: "passed" | "filtered_out";
   filterReason: string | null;
   supplierMatches: AlibabaSupplierMatch[];
@@ -699,6 +762,10 @@ export async function migrateAutoSelection(database: AsyncServiceDatabase): Prom
     ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS competitor_sales_count INTEGER;
     ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS competitor_sales_text TEXT;
     ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS competitor_listed_at TEXT;
+    ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS competitor_is_new_arrival BOOLEAN;
+    ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS first_evaluation_json TEXT;
+    ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS risk_review_required BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE auto_selection_candidates ADD COLUMN IF NOT EXISTS image_duplicate_review_required BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE auto_selection_runs ADD COLUMN IF NOT EXISTS last_scheduled_at TEXT;
     CREATE INDEX IF NOT EXISTS auto_selection_candidates_relation_idx
       ON auto_selection_candidates(product_relation_id, cooldown_until);
@@ -713,7 +780,156 @@ export async function migrateAutoSelection(database: AsyncServiceDatabase): Prom
     );
     CREATE INDEX IF NOT EXISTS auto_selection_market_ranking_cat_idx
       ON auto_selection_market_ranking_snapshots(category, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS auto_selection_supplier_detail_cache (
+      supplier_product_id TEXT PRIMARY KEY,
+      detail_json TEXT NOT NULL,
+      fetched_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
   `);
+}
+
+export const SUPPLIER_DETAIL_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export interface CachedSupplierDetailEntry {
+  productId: string;
+  shippingCostCny: number | null;
+  weightKg: number | null;
+  packageDimensionsCm?: NonNullable<AlibabaSupplierMatch["packageDimensionsCm"]>;
+  moq: number | null;
+  availableSizes: string[];
+}
+
+export async function readSupplierDetailCacheBatch(
+  database: AsyncServiceDatabase,
+  supplierProductIds: readonly string[],
+  now: Date,
+): Promise<Map<string, CachedSupplierDetailEntry>> {
+  const result = new Map<string, CachedSupplierDetailEntry>();
+  if (supplierProductIds.length === 0) return result;
+  try {
+    const rows = await database.query<{
+      supplierProductId: string;
+      detailJson: string;
+      expiresAt: string;
+    }>(
+      `
+        SELECT supplier_product_id AS "supplierProductId", detail_json AS "detailJson", expires_at AS "expiresAt"
+        FROM auto_selection_supplier_detail_cache
+        WHERE supplier_product_id = ANY($1::text[])
+      `,
+      [Array.from(new Set(supplierProductIds))],
+    );
+    const nowIso = now.toISOString();
+    for (const row of rows) {
+      if (row.expiresAt <= nowIso) continue;
+      try {
+        const parsed = JSON.parse(row.detailJson) as CachedSupplierDetailEntry;
+        if (parsed && typeof parsed === "object" && parsed.productId) {
+          result.set(row.supplierProductId, parsed);
+        }
+      } catch {
+        // Ignore malformed cache payload
+      }
+    }
+  } catch {
+    // Ignore cache query errors
+  }
+  return result;
+}
+
+export async function writeSupplierDetailCache(
+  database: AsyncServiceDatabase,
+  supplier: AlibabaSupplierMatch,
+  now: Date,
+  ttlMs = SUPPLIER_DETAIL_CACHE_TTL_MS,
+): Promise<void> {
+  if (supplier.detailAuthBlocked || (supplier.warnings && supplier.warnings.length > 0)) return;
+  if (supplier.weightKg === null && supplier.shippingCostCny === null && supplier.availableSizes.length === 0) {
+    return;
+  }
+  try {
+    const payload: CachedSupplierDetailEntry = {
+      productId: supplier.productId,
+      shippingCostCny: supplier.shippingCostCny,
+      weightKg: supplier.weightKg,
+      ...(supplier.packageDimensionsCm ? { packageDimensionsCm: supplier.packageDimensionsCm } : {}),
+      moq: supplier.moq,
+      availableSizes: supplier.availableSizes,
+    };
+    const fetchedAt = now.toISOString();
+    const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
+    await database.execute(
+      `
+        INSERT INTO auto_selection_supplier_detail_cache (supplier_product_id, detail_json, fetched_at, expires_at)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT(supplier_product_id) DO UPDATE SET
+          detail_json = excluded.detail_json,
+          fetched_at = excluded.fetched_at,
+          expires_at = excluded.expires_at
+      `,
+      [supplier.productId, JSON.stringify(payload), fetchedAt, expiresAt],
+    );
+  } catch {
+    // Ignore cache write errors
+  }
+}
+
+export async function hydrateSkcPricesFromHistory(
+  database: AsyncServiceDatabase,
+  productIds: readonly string[],
+): Promise<Map<string, {
+  priceUsd: number;
+  reviewCount: number;
+  canonicalUrl: string;
+  productRelationId: string | null;
+}>> {
+  const result = new Map<string, {
+    priceUsd: number;
+    reviewCount: number;
+    canonicalUrl: string;
+    productRelationId: string | null;
+  }>();
+  const cleanIds = Array.from(new Set(productIds.map((id) => id.trim()).filter(Boolean)));
+  if (cleanIds.length === 0) return result;
+  try {
+    const rows = await database.query<{
+      competitorProductId: string;
+      priceUsd: number;
+      reviewCount: number;
+      canonicalUrl: string;
+      productRelationId: string | null;
+    }>(
+      `
+        SELECT DISTINCT ON (competitor_product_id)
+          competitor_product_id AS "competitorProductId",
+          competitor_price_usd AS "priceUsd",
+          competitor_review_count AS "reviewCount",
+          competitor_product_url AS "canonicalUrl",
+          product_relation_id AS "productRelationId"
+        FROM auto_selection_candidates
+        WHERE competitor_product_id = ANY($1::text[])
+          AND COALESCE(price_estimated, 0) = 0
+          AND competitor_price_usd > 0
+        ORDER BY competitor_product_id, updated_at DESC
+      `,
+      [cleanIds],
+    );
+    for (const row of rows) {
+      if (row.priceUsd > 0) {
+        result.set(row.competitorProductId, {
+          priceUsd: Number(row.priceUsd),
+          reviewCount: Number(row.reviewCount) || 0,
+          canonicalUrl: row.canonicalUrl,
+          productRelationId: row.productRelationId,
+        });
+      }
+    }
+  } catch {
+    // Ignore lookup failure
+  }
+  return result;
 }
 
 export const SEARCH_CACHE_TTL_MS = 48 * 60 * 60 * 1000;
@@ -835,134 +1051,155 @@ export async function ingestCompetitorSeeds(
   filteredOutCount: number;
   passedCount: number;
   alreadyKnownCount: number;
+  inRunDuplicateCount: number;
   filterBreakdown: Record<string, number>;
 }> {
   const timestamp = now.toISOString();
-  const dedup = await loadCompetitorDedupState(database, now, run.runId);
-  const strategyPack = await loadStrategyPackForCategory(database, run.category);
-  let riskRules: RiskRuleRecord[] = [];
-  try {
-    riskRules = await listRiskRules(database, strategyPack.id);
-  } catch {
-    riskRules = [];
-  }
-  const runRows = await database.query<{
-    imageDhash: string | null;
-    productRelationId: string | null;
-  }>(
-    `SELECT image_dhash AS "imageDhash", product_relation_id AS "productRelationId" FROM auto_selection_candidates WHERE run_id = $1`,
-    [run.runId],
+  const strategyPack = await loadStrategyPackForCategory(
+    database,
+    run.category,
+    run.config.strategyId,
+    run.config.categoryScope,
   );
-  const seenHashes = [
-    ...dedup.recentImageDhashes,
-    ...runRows.map((r) => r.imageDhash).filter((v): v is string => Boolean(v)),
-  ];
-  const seenRelationIds = new Set<string>(dedup.existingRelationIds);
-  for (const row of runRows) {
-    if (row.productRelationId) seenRelationIds.add(row.productRelationId);
-  }
-
-  let discoveredCount = 0;
-  let filteredOutCount = 0;
-  let passedCount = 0;
-  let alreadyKnownCount = 0;
-  const filterBreakdown: Record<string, number> = {};
-
-  for (const item of items) {
-    if (run.progress.passedCompetitors + passedCount >= run.config.maxCompetitors) break;
-    if (options?.maxPassedInBatch !== undefined && passedCount >= options.maxPassedInBatch) break;
-    const alreadyInRun = await database.queryOne<{ candidateId: string }>(
-      `SELECT candidate_id AS "candidateId" FROM auto_selection_candidates WHERE run_id = $1 AND competitor_product_id = $2`,
-      [run.runId, item.productId],
+  const riskRules = await listRiskRules(database, strategyPack.id).catch((): null => null);
+  return database.transaction(async (tx) => {
+    await tx.query("SELECT pg_advisory_xact_lock(hashtext('auto-selection-competitor-ingestion'))");
+    const dedup = await loadCompetitorDedupState(tx, now, run.runId);
+    const runRows = await tx.query<{
+      imageDhash: string | null;
+      productRelationId: string | null;
+      imageUrl: string;
+      productUrl: string;
+    }>(
+      `SELECT image_dhash AS "imageDhash", product_relation_id AS "productRelationId", competitor_image_url AS "imageUrl", competitor_product_url AS "productUrl"
+        FROM auto_selection_candidates WHERE run_id = $1 AND filter_status = 'passed'`,
+      [run.runId],
     );
-    if (alreadyInRun) {
-      alreadyKnownCount += 1;
-      continue;
+    const seenHashes = [
+      ...dedup.recentImageDhashes,
+      ...runRows.map((r) => r.imageDhash).filter((v): v is string => Boolean(v)),
+    ];
+    const seenImages = new Set([...dedup.existingImageKeys, ...runRows.map((row) => competitorImageKey(row.imageUrl)).filter(Boolean)]);
+    const seenRelationIds = new Set<string>(dedup.existingRelationIds);
+    for (const row of runRows) {
+      if (row.productRelationId) seenRelationIds.add(row.productRelationId);
+      addCompetitorIdentity(row.productUrl, dedup.existingCompetitorUrls, dedup.existingCompetitorIds);
     }
 
-    const sourceKeyword = item.sourceKeyword?.trim() || defaultKeyword;
-    const rankingType = item.rankingType ?? defaultRankingType;
-    const nicheId = item.nicheId ?? options?.nicheId ?? null;
-    const nicheMeta = item.nicheMeta ?? options?.nicheMeta ?? null;
-    discoveredCount += 1;
-    const filterResult = filterCompetitorCandidate(item, sourceKeyword, {
-      config: run.config,
-      existingCompetitorUrls: dedup.existingCompetitorUrls,
-      existingCompetitorIds: dedup.existingCompetitorIds,
-      existingRelationIds: seenRelationIds,
-      recentImageDhashes: seenHashes,
-      riskRules,
-      categoryScope: strategyPack.categoryScope ?? null,
-    }, { ...options, now });
+    let discoveredCount = 0;
+    let filteredOutCount = 0;
+    let passedCount = 0;
+    let alreadyKnownCount = 0;
+    let inRunDuplicateCount = 0;
+    const filterBreakdown: Record<string, number> = {};
 
-    const sameRunHashDuplicate = item.imageDhash
-      ? seenHashes.some((h) => hammingDistanceHex64(item.imageDhash!, h) <= run.config.dhashMaxDistance)
-      : false;
-    const passed = filterResult.passed && !sameRunHashDuplicate;
-    const filterReason = filterResult.passed
-      ? (sameRunHashDuplicate ? "duplicate_image_in_run" : null)
-      : filterResult.reason;
+    for (const item of items) {
+      if (run.progress.passedCompetitors + passedCount >= run.config.maxCompetitors) break;
+      if (options?.maxPassedInBatch !== undefined && passedCount >= options.maxPassedInBatch) break;
+      const alreadyInRun = await tx.queryOne<{ candidateId: string }>(
+        `SELECT candidate_id AS "candidateId" FROM auto_selection_candidates WHERE run_id = $1 AND competitor_product_id = $2`,
+        [run.runId, item.productId],
+      );
+      if (alreadyInRun) {
+        alreadyKnownCount += 1;
+        inRunDuplicateCount += 1;
+        continue;
+      }
 
-    if (
-      dedup.recentCandidateIds.has(item.productId) ||
-      filterReason === "already_selected_competitor" ||
-      filterReason === "duplicate_relation_spu"
-    ) {
-      alreadyKnownCount += 1;
+      const sourceKeyword = item.sourceKeyword?.trim() || defaultKeyword;
+      const rankingType = item.rankingType ?? defaultRankingType;
+      const nicheId = item.nicheId ?? options?.nicheId ?? null;
+      const nicheMeta = item.nicheMeta ?? options?.nicheMeta ?? null;
+      discoveredCount += 1;
+      const filterResult = filterCompetitorCandidate(item, sourceKeyword, {
+        config: run.config,
+        existingCompetitorUrls: dedup.existingCompetitorUrls,
+        existingCompetitorIds: dedup.existingCompetitorIds,
+        existingRelationIds: seenRelationIds,
+        recentImageDhashes: seenHashes,
+        riskRules: riskRules ?? [],
+        categoryScope: strategyPack.categoryScope ?? null,
+      }, { ...options, now });
+
+      const imageKey = competitorImageKey(item.mainImageUrl);
+      const sameImage = imageKey && seenImages.has(imageKey);
+      const needsImageReview = run.category === "women_bags" && Boolean(
+        sameImage || (item.imageDhash && seenHashes.some((hash) =>
+          hammingDistanceHex64(item.imageDhash!, hash) <= run.config.dhashMaxDistance)),
+      );
+      const imageBlocked = sameImage && run.category !== "women_bags";
+      const passed = filterResult.passed && !imageBlocked;
+      const filterReason = filterResult.passed
+        ? (imageBlocked ? "duplicate_image_url" : null)
+        : filterResult.reason;
+
+      if (
+        dedup.recentCandidateIds.has(item.productId) ||
+        filterReason === "already_selected_competitor" ||
+        filterReason === "duplicate_relation_spu"
+      ) {
+        alreadyKnownCount += 1;
+      }
+
+      if (passed) {
+        passedCount += 1;
+        if (item.imageDhash) seenHashes.push(item.imageDhash);
+        if (imageKey) seenImages.add(imageKey);
+        if (item.productRelationId) seenRelationIds.add(item.productRelationId);
+        addCompetitorIdentity(item.canonicalUrl, dedup.existingCompetitorUrls, dedup.existingCompetitorIds);
+      } else {
+        filteredOutCount += 1;
+        const reasonKey = filterReason ? filterReason.split(":")[0] || "other" : "other";
+        filterBreakdown[reasonKey] = (filterBreakdown[reasonKey] ?? 0) + 1;
+      }
+
+      await tx.execute(
+        `
+          INSERT INTO auto_selection_candidates (
+            candidate_id, run_id, category, source_keyword, keyword_ranking_type,
+            niche_id, niche_meta_json,
+            competitor_product_id, product_relation_id, competitor_product_url, competitor_title,
+            competitor_price_usd, price_estimated, competitor_review_count,
+            competitor_sales_count, competitor_sales_text, competitor_listed_at, competitor_image_url,
+            image_dhash, rank_signal, filter_status, filter_reason, created_at, updated_at,
+            competitor_is_new_arrival, risk_review_required, image_duplicate_review_required
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+          ON CONFLICT(run_id, competitor_product_id) DO NOTHING
+        `,
+        [
+          randomUUID(),
+          run.runId,
+          run.category,
+          sourceKeyword,
+          rankingType,
+          nicheId,
+          nicheMeta ? JSON.stringify(nicheMeta) : null,
+          item.productId,
+          item.productRelationId ?? null,
+          item.canonicalUrl,
+          item.title,
+          item.priceUsd,
+          item.priceEstimated ? 1 : 0,
+          item.reviewCount,
+          typeof item.salesCount === "number" && Number.isFinite(item.salesCount) ? Math.trunc(item.salesCount) : null,
+          typeof item.salesText === "string" && item.salesText.trim() ? item.salesText.trim() : null,
+          typeof item.listedAt === "string" && item.listedAt.trim() ? item.listedAt.trim() : null,
+          item.mainImageUrl,
+          item.imageDhash ?? null,
+          item.rankSignal ?? null,
+          passed ? "passed" : "filtered_out",
+          filterReason,
+          timestamp,
+          timestamp,
+          item.isNewArrival || (options?.channel ?? item.channel) === "new_arrivals",
+          riskRules === null,
+          needsImageReview,
+        ],
+      );
     }
 
-    if (passed) {
-      passedCount += 1;
-      if (item.imageDhash) seenHashes.push(item.imageDhash);
-      if (item.productRelationId) seenRelationIds.add(item.productRelationId);
-    } else {
-      filteredOutCount += 1;
-      const reasonKey = filterReason ? filterReason.split(":")[0] || "other" : "other";
-      filterBreakdown[reasonKey] = (filterBreakdown[reasonKey] ?? 0) + 1;
-    }
-
-    await database.execute(
-      `
-        INSERT INTO auto_selection_candidates (
-          candidate_id, run_id, category, source_keyword, keyword_ranking_type,
-          niche_id, niche_meta_json,
-          competitor_product_id, product_relation_id, competitor_product_url, competitor_title,
-          competitor_price_usd, price_estimated, competitor_review_count,
-          competitor_sales_count, competitor_sales_text, competitor_listed_at, competitor_image_url,
-          image_dhash, rank_signal, filter_status, filter_reason, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
-        ON CONFLICT(run_id, competitor_product_id) DO NOTHING
-      `,
-      [
-        randomUUID(),
-        run.runId,
-        run.category,
-        sourceKeyword,
-        rankingType,
-        nicheId,
-        nicheMeta ? JSON.stringify(nicheMeta) : null,
-        item.productId,
-        item.productRelationId ?? null,
-        item.canonicalUrl,
-        item.title,
-        item.priceUsd,
-        item.priceEstimated ? 1 : 0,
-        item.reviewCount,
-        typeof item.salesCount === "number" && Number.isFinite(item.salesCount) ? Math.trunc(item.salesCount) : null,
-        typeof item.salesText === "string" && item.salesText.trim() ? item.salesText.trim() : null,
-        typeof item.listedAt === "string" && item.listedAt.trim() ? item.listedAt.trim() : null,
-        item.mainImageUrl,
-        item.imageDhash ?? null,
-        item.rankSignal ?? null,
-        passed ? "passed" : "filtered_out",
-        filterReason,
-        timestamp,
-        timestamp,
-      ],
-    );
-  }
-
-  return { discoveredCount, filteredOutCount, passedCount, alreadyKnownCount, filterBreakdown };
+    return { discoveredCount, filteredOutCount, passedCount, alreadyKnownCount, inRunDuplicateCount, filterBreakdown };
+  });
 }
 
 export async function saveKeywordSnapshot(
@@ -1051,7 +1288,8 @@ export async function refreshMarketKeywordsFromStore(
   if (!storeId) {
     throw new SelectionRequestError("invalid_request", "Provide a storeId to refresh keywords.", 400);
   }
-  const category: ProductSelectionCategory = rec.category === "women_apparel" ? "women_apparel" : "women_shoes";
+  const rawCategory = typeof rec.category === "string" ? rec.category.trim() : "";
+  const category: ProductSelectionCategory = rawCategory || "women_shoes";
   const limit = typeof rec.limit === "number" && Number.isInteger(rec.limit)
     ? Math.max(1, Math.min(200, rec.limit))
     : 200;
@@ -1100,20 +1338,23 @@ export async function createAutoSelectionRun(
 ): Promise<AutoSelectionRunRecord> {
   const rec = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {};
   const includeMarketRanking = rec.includeMarketRanking === true;
-  const parsedConfig = parseAutoSelectionConfig(body, { allowEmptyKeywords: includeMarketRanking });
-  if (parsedConfig.forwarderId) {
-    await requestForwarder(database, { forwarderId: parsedConfig.forwarderId });
-  }
+  const requestedCategory = typeof rec.category === "string" && rec.category.trim() ? rec.category.trim() : "women_shoes";
+  const requestedStrategyId = typeof rec.strategyId === "string" && rec.strategyId.trim() ? rec.strategyId.trim() : undefined;
+  const strategyPack = await loadStrategyPackForCategory(database, requestedCategory, requestedStrategyId);
+  const parsedConfig = parseAutoSelectionConfig(body, { allowEmptyKeywords: includeMarketRanking, strategyPack });
+  await configureAutoSelectionForwarder(database, parsedConfig);
 
   const hasOtherSources = (parsedConfig.channels?.length ?? 0) > 0 || parsedConfig.keywords.length > 0;
 
   let marketRankingSeeds: ImportedCompetitorSeedInput[] = [];
   let marketRankingError: string | null = null;
+  let marketRankingStoreId: string | undefined;
   if (includeMarketRanking) {
     const storeId = typeof rec.storeId === "string" ? rec.storeId.trim() : "";
     if (!storeId) {
       throw new SelectionRequestError("invalid_request", "Provide a storeId to fetch market ranking products.", 400);
     }
+    marketRankingStoreId = storeId;
     try {
       if (!storeService?.fetchSheinTrendingProducts) {
         throw new SelectionRequestError("store_service_unavailable", "Trending products fetch is unavailable.", 409);
@@ -1130,6 +1371,8 @@ export async function createAutoSelectionRun(
         {
           storeId,
           category: parsedConfig.category,
+          ...(parsedConfig.strategyId ? { strategyId: parsedConfig.strategyId } : {}),
+          ...(parsedConfig.categoryScope ? { categoryScope: parsedConfig.categoryScope } : {}),
           fetchLimit,
           benchmarkPriceUsd,
         },
@@ -1182,6 +1425,7 @@ export async function createAutoSelectionRun(
   const config: AutoSelectionConfig = {
     ...parsedConfig,
     ...(includeMarketRanking ? { includeMarketRanking: true } : {}),
+    ...(marketRankingStoreId ? { storeId: marketRankingStoreId } : {}),
     keywords: resolvedKeywords,
   };
   const rawSchedule = rec.scheduleConfig && typeof rec.scheduleConfig === "object"
@@ -1215,7 +1459,14 @@ export async function createAutoSelectionRun(
   );
   const createdRun = (await getAutoSelectionRun(database, runId))!;
   if (includeMarketRanking) {
-    let stats = { discoveredCount: 0, filteredOutCount: 0, passedCount: 0, alreadyKnownCount: 0 };
+    let stats: {
+      discoveredCount: number;
+      filteredOutCount: number;
+      passedCount: number;
+      alreadyKnownCount: number;
+      inRunDuplicateCount: number;
+      filterBreakdown: Record<string, number>;
+    } = { discoveredCount: 0, filteredOutCount: 0, passedCount: 0, alreadyKnownCount: 0, inRunDuplicateCount: 0, filterBreakdown: {} };
     if (marketRankingSeeds.length > 0) {
       const normalizedMarketItems = marketRankingSeeds.map((seed) => ({
         productId: seed.productId?.trim()
@@ -1230,6 +1481,7 @@ export async function createAutoSelectionRun(
         ...(seed.sourceKeyword ? { sourceKeyword: seed.sourceKeyword } : {}),
         ...(seed.rankingType ? { rankingType: seed.rankingType } : {}),
         ...(seed.rankSignal ? { rankSignal: seed.rankSignal } : {}),
+        ...(seed.priceEstimated ? { priceEstimated: true } : {}),
       }));
       const maxPassedInBatch = resolvedKeywords.length > 0
         ? Math.max(1, Math.ceil(config.maxCompetitors / (resolvedKeywords.length + 1)))
@@ -1265,6 +1517,8 @@ export async function createAutoSelectionRun(
         passedCount: stats.passedCount,
         filteredOutCount: stats.filteredOutCount,
         alreadyKnownCount: stats.alreadyKnownCount,
+        inRunDuplicateCount: stats.inRunDuplicateCount,
+        ...(Object.keys(stats.filterBreakdown).length > 0 ? { filterBreakdown: stats.filterBreakdown } : {}),
         status: marketRankingError ? "error" : (marketRankingSeeds.length === 0 ? "empty" : "ok"),
         ...(marketRankingError ? { errorMessage: marketRankingError } : {}),
         updatedAt: timestamp,
@@ -1308,6 +1562,8 @@ async function prepareMarketRankingSeeds(
   input: {
     storeId: string;
     category: ProductSelectionCategory;
+    strategyId?: string;
+    categoryScope?: CategoryScopeConfig;
     fetchLimit: number;
     benchmarkPriceUsd: number;
   },
@@ -1321,7 +1577,22 @@ async function prepareMarketRankingSeeds(
     site: "US",
     limit: input.fetchLimit,
   });
+  const strategyPack = await loadStrategyPackForCategory(
+    database,
+    input.category,
+    input.strategyId,
+    input.categoryScope,
+  );
   const filteredEntries = fetched.items.filter((entry) => {
+    if (strategyPack.categoryScope && (entry.category || entry.title)) {
+      if (input.category === "women_shoes" && entry.category) {
+        return /女士鞋子|Women Shoes/i.test(entry.category) && !/鞋配|鞋垫|shoe accessor|insole/i.test(entry.category);
+      }
+      return checkCompetitorCategoryScope(
+        { title: entry.title, platformCategoryName: entry.category },
+        strategyPack.categoryScope,
+      ).passed;
+    }
     if (input.category !== "women_shoes" || !entry.category) return true;
     return /女士鞋子|Women Shoes/i.test(entry.category) && !/鞋配|鞋垫|shoe accessor|insole/i.test(entry.category);
   });
@@ -1409,18 +1680,39 @@ async function prepareMarketRankingSeeds(
     return a.rank - b.rank;
   });
 
-  return selectedEntries.map((entry) => ({
-    productId: entry.productId,
-    canonicalUrl: entry.productUrl,
-    title: entry.title,
-    priceUsd: entry.priceUsd !== null && entry.priceUsd > 0 ? entry.priceUsd : input.benchmarkPriceUsd,
-    priceEstimated: !(entry.priceUsd !== null && entry.priceUsd > 0),
-    reviewCount: entry.reviewCount,
-    mainImageUrl: entry.mainImageUrl,
-    sourceKeyword: "channel:market_ranking",
-    rankingType: "fast_growing" as const,
-    rankSignal: analysis.orderedProductSignals.get(entry.productId) ?? null,
-  }));
+  const missingPriceIds = selectedEntries
+    .filter((entry) => !(entry.priceUsd !== null && entry.priceUsd > 0))
+    .map((entry) => entry.productId);
+  const historicalPrices = missingPriceIds.length > 0
+    ? await hydrateSkcPricesFromHistory(database, missingPriceIds)
+    : new Map();
+
+  return selectedEntries.map((entry) => {
+    const hasBackendPrice = entry.priceUsd !== null && entry.priceUsd > 0;
+    const cachedHistory = !hasBackendPrice ? historicalPrices.get(entry.productId) : undefined;
+    const resolvedPriceUsd = hasBackendPrice
+      ? entry.priceUsd!
+      : (cachedHistory ? cachedHistory.priceUsd : input.benchmarkPriceUsd);
+    const resolvedUrl = !hasBackendPrice && cachedHistory?.canonicalUrl
+      ? cachedHistory.canonicalUrl
+      : entry.productUrl;
+    const resolvedReviews = !hasBackendPrice && cachedHistory
+      ? Math.max(entry.reviewCount, cachedHistory.reviewCount)
+      : entry.reviewCount;
+    return {
+      productId: entry.productId,
+      ...(cachedHistory?.productRelationId ? { productRelationId: cachedHistory.productRelationId } : {}),
+      canonicalUrl: resolvedUrl,
+      title: entry.title,
+      priceUsd: resolvedPriceUsd,
+      priceEstimated: !hasBackendPrice && !cachedHistory,
+      reviewCount: resolvedReviews,
+      mainImageUrl: entry.mainImageUrl,
+      sourceKeyword: "channel:market_ranking",
+      rankingType: "fast_growing" as const,
+      rankSignal: analysis.orderedProductSignals.get(entry.productId) ?? null,
+    };
+  });
 }
 
 export function parseCompetitorImportCsv(csvText: string): ImportedCompetitorSeedInput[] {
@@ -1522,13 +1814,14 @@ export async function createSeededAutoSelectionRun(
       400,
     );
   }
-  const config = parseAutoSelectionConfig(input.configBody, { allowEmptyKeywords: true });
-  if (config.forwarderId) {
-    await requestForwarder(database, { forwarderId: config.forwarderId });
-  }
   const rec = input.configBody && typeof input.configBody === "object" && !Array.isArray(input.configBody)
     ? input.configBody as Record<string, unknown>
     : {};
+  const requestedCategory = typeof rec.category === "string" && rec.category.trim() ? rec.category.trim() : "women_shoes";
+  const requestedStrategyId = typeof rec.strategyId === "string" && rec.strategyId.trim() ? rec.strategyId.trim() : undefined;
+  const strategyPack = await loadStrategyPackForCategory(database, requestedCategory, requestedStrategyId);
+  const config = parseAutoSelectionConfig(input.configBody, { allowEmptyKeywords: true, strategyPack });
+  await configureAutoSelectionForwarder(database, config);
   const rawSchedule = rec.scheduleConfig && typeof rec.scheduleConfig === "object"
     ? rec.scheduleConfig as Record<string, unknown>
     : {};
@@ -1592,7 +1885,7 @@ export async function createSeededAutoSelectionRun(
     ...(seed.salesText ? { salesText: seed.salesText } : {}),
     ...(seed.listedAt ? { listedAt: seed.listedAt } : {}),
     mainImageUrl: seed.mainImageUrl.trim(),
-    isNewArrival: true,
+    isNewArrival: input.channel === "new_arrivals",
     ...(seed.sourceKeyword ? { sourceKeyword: seed.sourceKeyword } : {}),
     ...(seed.rankingType ? { rankingType: seed.rankingType } : {}),
     ...(seed.rankSignal ? { rankSignal: seed.rankSignal } : {}),
@@ -1626,6 +1919,8 @@ export async function createSeededAutoSelectionRun(
       passedCount: stats.passedCount,
       filteredOutCount: stats.filteredOutCount,
       alreadyKnownCount: stats.alreadyKnownCount,
+      inRunDuplicateCount: stats.inRunDuplicateCount,
+      ...(Object.keys(stats.filterBreakdown).length > 0 ? { filterBreakdown: stats.filterBreakdown } : {}),
       status: normalizedItems.length === 0 ? "empty" : "ok",
       updatedAt: timestamp,
     },
@@ -1655,7 +1950,9 @@ export async function createTrendingProductsAutoSelectionRun(
   if (!storeService.fetchSheinTrendingProducts) {
     throw new SelectionRequestError("store_service_unavailable", "Trending products fetch is unavailable.", 409);
   }
-  const category: ProductSelectionCategory = rec.category === "women_apparel" ? "women_apparel" : "women_shoes";
+  const rawCategory = typeof rec.category === "string" ? rec.category.trim() : "";
+  const category: ProductSelectionCategory = rawCategory || "women_shoes";
+  const strategyId = typeof rec.strategyId === "string" && rec.strategyId.trim() ? rec.strategyId.trim() : undefined;
   const fetchLimit = typeof rec.fetchLimit === "number" && Number.isInteger(rec.fetchLimit)
     ? Math.max(1, Math.min(200, rec.fetchLimit))
     : 100;
@@ -1664,7 +1961,13 @@ export async function createTrendingProductsAutoSelectionRun(
   const seeds = await prepareMarketRankingSeeds(
     database,
     storeService,
-    { storeId, category, fetchLimit, benchmarkPriceUsd },
+    {
+      storeId,
+      category,
+      ...(strategyId ? { strategyId } : {}),
+      fetchLimit,
+      benchmarkPriceUsd,
+    },
     now,
   );
   return await createSeededAutoSelectionRun(
@@ -1712,25 +2015,53 @@ export async function resumeAutoSelectionRun(
   runId: string,
   now: Date,
 ): Promise<AutoSelectionRunRecord> {
-  const run = await getAutoSelectionRun(database, runId);
-  if (!run) throw new SelectionRequestError("not_found", "The auto selection run does not exist.", 404);
-  if (run.status !== "paused_auth" && run.status !== "failed") {
-    throw new SelectionRequestError(
-      "invalid_run_state",
-      `Run ${runId} cannot be resumed from status ${run.status}.`,
-      409,
+  return database.transaction(async (tx) => {
+    const row = await tx.queryOne<AutoSelectionRunRow>(
+      `SELECT ${runSelectColumns} FROM auto_selection_runs WHERE run_id = $1 FOR UPDATE`,
+      [runId],
     );
-  }
-  await database.execute(
-    `
-      UPDATE auto_selection_runs
-      SET status = 'running', pause_platform = NULL, pause_reason = NULL,
-          pause_recovery_url = NULL, error_detail = NULL, updated_at = $1
-      WHERE run_id = $2
-    `,
-    [now.toISOString(), runId],
-  );
-  return (await getAutoSelectionRun(database, runId))!;
+    if (!row) throw new SelectionRequestError("not_found", "The auto selection run does not exist.", 404);
+    const run = mapRunRow(row);
+    if (run.status !== "paused_auth" && run.status !== "failed") {
+      throw new SelectionRequestError(
+        "invalid_run_state",
+        `Run ${runId} cannot be resumed from status ${run.status}.`,
+        409,
+      );
+    }
+    const restProgress = { ...run.progress };
+    delete restProgress.currentKeywordPage;
+    delete restProgress.runtimeWarnings;
+    delete restProgress.consecutiveSourcingErrors;
+    delete restProgress.sourcingFailureSource;
+    delete restProgress.consecutiveSourcingErrorCandidateIds;
+    const retryIds = run.progress.consecutiveSourcingErrorCandidateIds ?? [];
+    if (retryIds.length > 0) {
+      const reset = await tx.query<{ candidateId: string }>(
+        `
+          UPDATE auto_selection_candidates
+          SET sourcing_error = NULL, updated_at = $1
+          WHERE run_id = $2 AND candidate_id = ANY($3::text[])
+            AND supplier_matches_json IS NULL AND sourcing_error IS NOT NULL
+          RETURNING candidate_id AS "candidateId"
+        `,
+        [now.toISOString(), runId, retryIds],
+      );
+      restProgress.failedSourcingCount = Math.max(0, restProgress.failedSourcingCount - reset.length);
+    }
+    const resumedProgress = syncAutoSelectionProgressTelemetry(restProgress, "running", now.toISOString());
+    const resumed = await tx.queryOne<AutoSelectionRunRow>(
+      `
+        UPDATE auto_selection_runs
+        SET status = 'running', progress_json = $1, pause_platform = NULL, pause_reason = NULL,
+            pause_recovery_url = NULL, error_detail = NULL, updated_at = $2
+        WHERE run_id = $3
+        RETURNING ${runSelectColumns}
+      `,
+      [JSON.stringify(resumedProgress), now.toISOString(), runId],
+    );
+    return mapRunRow(resumed!);
+  });
 }
 
 export async function cancelAutoSelectionRun(
@@ -1829,6 +2160,7 @@ export async function updateAutoSelectionCandidate(
     throw new SelectionRequestError("invalid_request", "Provide candidate updates.", 400);
   }
   const rec = body as Record<string, unknown>;
+  let supplierMatches = [...candidate.supplierMatches];
   let selectedSupplierIndex = candidate.selectedSupplierIndex;
   let supplierProductId = candidate.supplierProductId;
   let supplierProductUrl = candidate.supplierProductUrl;
@@ -1843,16 +2175,105 @@ export async function updateAutoSelectionCandidate(
   let productCode = candidate.productCode;
   let competitorPriceUsd = candidate.competitorPriceUsd;
   let priceEstimated = candidate.priceEstimated;
+  let sourcingError = candidate.sourcingError;
 
-  if (typeof rec.selectedSupplierIndex === "number" && Number.isInteger(rec.selectedSupplierIndex)) {
-    const match = candidate.supplierMatches[rec.selectedSupplierIndex];
+  const runRecord = await getAutoSelectionRun(database, candidate.runId);
+  const strategyPack = await loadStrategyPackForCategory(
+    database,
+    candidate.category,
+    runRecord?.config.strategyId,
+    runRecord?.config.categoryScope,
+  );
+
+  if (typeof rec.supplierProductUrl === "string" && rec.supplierProductUrl.trim()) {
+    const normalized1688 = normalizeSourceUrl(rec.supplierProductUrl.trim(), "detail");
+    if (!normalized1688 || normalized1688.platform !== "1688") {
+      throw new SelectionRequestError(
+        "invalid_request",
+        "Provide a valid 1688 product detail URL (detail.1688.com/offer/<id>.html).",
+        400,
+      );
+    }
+    const manualProductId = normalized1688.productId ?? supplierProductId ?? candidate.competitorProductId;
+    const manualPriceCny = typeof rec.supplierPriceCny === "number" && rec.supplierPriceCny > 0
+      ? rec.supplierPriceCny
+      : (supplierPriceCny && supplierPriceCny > 0 ? supplierPriceCny : null);
+    if (manualPriceCny === null) {
+      throw new SelectionRequestError(
+        "invalid_request",
+        "Provide a positive supplierPriceCny when binding a manual 1688 URL.",
+        400,
+      );
+    }
+    const existingIdx = supplierMatches.findIndex(
+      (m) => m.productId === manualProductId || m.canonicalUrl === normalized1688.canonicalUrl,
+    );
+    const manualShippingCny = typeof rec.shippingCostCny === "number" && rec.shippingCostCny >= 0
+      ? rec.shippingCostCny
+      : null;
+    const manualWeightKg = typeof rec.weightKg === "number" && rec.weightKg > 0
+      ? rec.weightKg
+      : null;
+    const manualTitle = typeof rec.supplierTitle === "string" && rec.supplierTitle.trim()
+      ? rec.supplierTitle.trim()
+      : `手动绑定 1688 #${manualProductId}`;
+    const coreSizes = resolveStrategyCoreSizes(strategyPack);
+    const manualMatch: AlibabaSupplierMatch = existingIdx >= 0
+      ? {
+          ...supplierMatches[existingIdx]!,
+          canonicalUrl: normalized1688.canonicalUrl,
+          supplierPriceCny: manualPriceCny,
+          ...(manualShippingCny !== null ? { shippingCostCny: manualShippingCny } : {}),
+          ...(manualWeightKg !== null ? { weightKg: manualWeightKg } : {}),
+        }
+      : {
+          productId: manualProductId,
+          canonicalUrl: normalized1688.canonicalUrl,
+          title: manualTitle,
+          mainImageUrl: "",
+          supplierPriceCny: manualPriceCny,
+          shippingCostCny: manualShippingCny,
+          weightKg: manualWeightKg,
+          moq: 1,
+          salesHint: "手动绑定",
+          availableSizes: [],
+          coreSizeCoverage: {
+            covered: 0,
+            total: coreSizes.length,
+            missingSizes: [...coreSizes],
+          },
+        };
+    if (existingIdx >= 0) {
+      supplierMatches[existingIdx] = manualMatch;
+      selectedSupplierIndex = existingIdx;
+    } else {
+      supplierMatches = [manualMatch, ...supplierMatches];
+      selectedSupplierIndex = 0;
+    }
+    supplierProductId = manualMatch.productId;
+    supplierProductUrl = manualMatch.canonicalUrl;
+    const resolved = resolveSupplierEffectiveCostInputs(manualMatch, candidate.competitorTitle, strategyPack);
+    supplierPriceCny = resolved.supplierPriceCny;
+    shippingCostCny = resolved.shippingCostCny;
+    shippingEstimated = resolved.shippingEstimated;
+    weightKg = resolved.weightKg;
+    weightEstimated = resolved.weightEstimated;
+    moq = manualMatch.moq;
+    coreSizeCoverage = manualMatch.coreSizeCoverage;
+    shoeType = resolved.shoeType;
+    if (!productCode || productCode === candidate.supplierProductId || sourcingError) {
+      productCode = manualMatch.productId;
+    }
+    sourcingError = null;
+  } else if (typeof rec.selectedSupplierIndex === "number" && Number.isInteger(rec.selectedSupplierIndex)) {
+    const match = supplierMatches[rec.selectedSupplierIndex];
     if (!match) {
       throw new SelectionRequestError("invalid_request", "Selected supplier index is out of range.", 400);
     }
     selectedSupplierIndex = rec.selectedSupplierIndex;
     supplierProductId = match.productId;
     supplierProductUrl = match.canonicalUrl;
-    const resolved = resolveSupplierEffectiveCostInputs(match, candidate.competitorTitle);
+    const resolved = resolveSupplierEffectiveCostInputs(match, candidate.competitorTitle, strategyPack);
     supplierPriceCny = resolved.supplierPriceCny;
     shippingCostCny = resolved.shippingCostCny;
     shippingEstimated = resolved.shippingEstimated;
@@ -1864,6 +2285,7 @@ export async function updateAutoSelectionCandidate(
     if (!productCode || productCode === candidate.supplierProductId) {
       productCode = match.productId;
     }
+    sourcingError = null;
   }
 
   if (typeof rec.supplierPriceCny === "number" && rec.supplierPriceCny > 0) {
@@ -1896,7 +2318,7 @@ export async function updateAutoSelectionCandidate(
   let aiScoreDetail = candidate.aiScoreDetail;
 
   if (supplierProductUrl && supplierPriceCny !== null && weightKg !== null) {
-    evaluation = evaluateWithForwarder({
+    evaluation = evaluateAutoSelectionWithForwarder({
       category: candidate.category,
       productCode: productCode || supplierProductId || candidate.competitorProductId,
       supplierProductUrl,
@@ -1907,7 +2329,7 @@ export async function updateAutoSelectionCandidate(
       competitorPriceUsd,
       ...(forwarder?.forwarderId ? { forwarderId: forwarder.forwarderId } : {}),
     }, forwarder);
-    const activeMatch = candidate.supplierMatches[selectedSupplierIndex];
+    const activeMatch = supplierMatches[selectedSupplierIndex];
     if (activeMatch) {
       rankScore = computeCandidateRankScore({
         evaluation,
@@ -1917,19 +2339,23 @@ export async function updateAutoSelectionCandidate(
           title: candidate.competitorTitle,
           priceUsd: competitorPriceUsd,
           reviewCount: candidate.competitorReviewCount,
+          salesCount: candidate.competitorSalesCount,
+          salesText: candidate.competitorSalesText,
+          listedAt: candidate.competitorListedAt,
+          ...(candidate.sourceKeyword === "channel:bestsellers" ? { channel: "bestsellers" } : {}),
           mainImageUrl: candidate.competitorImageUrl,
-          isNewArrival: false,
+          isNewArrival: candidate.competitorIsNewArrival,
         },
         supplier: activeMatch,
-        maxMoq: 2,
-        minCoreSizesCovered: 4,
+        maxMoq: runRecord?.config.maxMoq ?? 2,
         keywordRankingType: candidate.keywordRankingType,
       });
-      const existingVlm = candidate.aiScoreDetail?.vlm ?? { status: "skipped_unconfigured" as const };
+      const existingVlm = supplierProductId === candidate.supplierProductId
+        ? candidate.aiScoreDetail?.vlm
+        : undefined;
       const funnel = await evaluateCandidateFunnel(database, {
         category: candidate.category,
-        productCode: productCode || supplierProductId || candidate.competitorProductId,
-        supplierProductUrl,
+        strategyPack,
         supplierPriceCny,
         shippingCostCny,
         weightKg,
@@ -1942,37 +2368,46 @@ export async function updateAutoSelectionCandidate(
           title: candidate.competitorTitle,
           priceUsd: competitorPriceUsd,
           reviewCount: candidate.competitorReviewCount,
+          salesCount: candidate.competitorSalesCount,
+          salesText: candidate.competitorSalesText,
+          listedAt: candidate.competitorListedAt,
+          ...(candidate.sourceKeyword === "channel:bestsellers" ? { channel: "bestsellers" } : {}),
           mainImageUrl: candidate.competitorImageUrl,
-          isNewArrival: false,
+          isNewArrival: candidate.competitorIsNewArrival,
         },
         supplier: activeMatch,
-        maxMoq: 2,
-        minCoreSizesCovered: 4,
+        maxMoq: runRecord?.config.maxMoq ?? 2,
         keywordRankingType: candidate.keywordRankingType,
         rankSignal: candidate.rankSignal,
-        existingVlm,
+        ...(existingVlm ? { existingVlm } : {}),
+        enableVlmReview: runRecord?.config.enableVlmReview !== false,
+        riskReviewRequired: candidate.riskReviewRequired,
+        imageDuplicateReviewRequired: candidate.imageDuplicateReviewRequired,
+        priceEstimated,
+        enableSeasonGate: runRecord?.config.enableSeasonGate !== false,
         now,
       });
       aiScore = funnel.breakdown.totalScore;
       aiScoreDetail = funnel.breakdown;
       recommended = funnel.recommended;
     } else {
-      recommended = evaluation.recommendation.recommended;
+      recommended = false;
     }
   }
 
   await database.execute(
     `
       UPDATE auto_selection_candidates
-      SET selected_supplier_index = $1, supplier_product_id = $2, supplier_product_url = $3,
-          supplier_price_cny = $4, shipping_cost_cny = $5, shipping_estimated = $6,
-          weight_kg = $7, weight_estimated = $8, moq = $9, core_size_coverage_json = $10,
-          shoe_type = $11, product_code = $12, forwarder_id = $13, evaluation_json = $14,
-          recommended = $15, rank_score = $16, competitor_price_usd = $17, price_estimated = $18,
-          ai_score = $19, ai_score_detail_json = $20, updated_at = $21
-      WHERE candidate_id = $22
+      SET supplier_matches_json = $1, selected_supplier_index = $2, supplier_product_id = $3, supplier_product_url = $4,
+          supplier_price_cny = $5, shipping_cost_cny = $6, shipping_estimated = $7,
+          weight_kg = $8, weight_estimated = $9, moq = $10, core_size_coverage_json = $11,
+          shoe_type = $12, product_code = $13, forwarder_id = $14, evaluation_json = $15,
+          recommended = $16, rank_score = $17, competitor_price_usd = $18, price_estimated = $19,
+          ai_score = $20, ai_score_detail_json = $21, sourcing_error = $22, updated_at = $23
+      WHERE candidate_id = $24
     `,
     [
+      JSON.stringify(supplierMatches),
       selectedSupplierIndex,
       supplierProductId,
       supplierProductUrl,
@@ -1993,6 +2428,7 @@ export async function updateAutoSelectionCandidate(
       priceEstimated ? 1 : 0,
       aiScore,
       aiScoreDetail ? JSON.stringify(aiScoreDetail) : null,
+      sourcingError,
       now.toISOString(),
       candidateId,
     ],
@@ -2032,6 +2468,7 @@ export async function rejectAutoSelectionCandidate(
     `,
     [reason, cooldownUntil, ts, candidateId],
   );
+  supplierRiskCache.delete(database);
   if (row.productRelationId) {
     await database.execute(
       `
@@ -2089,6 +2526,7 @@ export async function promoteAutoSelectionCandidate(
     },
     `auto-promote-${candidate.candidateId}`,
     now,
+    { uniqueSupplier: true },
   );
 
   const backupUrls = candidate.supplierMatches
@@ -2138,13 +2576,14 @@ export function toSupportedSheinDetailUrl(url: string): string {
 }
 
 export async function loadCompetitorDedupState(
-  database: AsyncServiceDatabase,
+  database: AsyncDatabaseQueryable,
   now: Date,
   currentRunId?: string,
 ): Promise<{
   existingCompetitorUrls: Set<string>;
   existingCompetitorIds: Set<string>;
   existingRelationIds: Set<string>;
+  existingImageKeys: Set<string>;
   recentCandidateIds: Set<string>;
   recentImageDhashes: string[];
 }> {
@@ -2155,35 +2594,38 @@ export async function loadCompetitorDedupState(
   const existingCompetitorIds = new Set<string>();
   const existingRelationIds = new Set<string>();
   for (const row of existingRows) {
-    const parsed = normalizeSourceUrl(row.competitorProductUrl, "detail");
-    if (parsed?.canonicalUrl) existingCompetitorUrls.add(parsed.canonicalUrl);
-    if (parsed?.productId) existingCompetitorIds.add(parsed.productId);
+    addCompetitorIdentity(row.competitorProductUrl, existingCompetitorUrls, existingCompetitorIds);
   }
 
   const nowIso = now.toISOString();
+  const lookbackIso = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000).toISOString();
   const activeCandidateRows = await database.query<{
     competitorProductId: string;
+    competitorProductUrl: string;
     productRelationId: string | null;
     imageDhash: string | null;
-  }>(
-    `
-      SELECT competitor_product_id AS "competitorProductId",
-             product_relation_id AS "productRelationId",
-             image_dhash AS "imageDhash"
-      FROM auto_selection_candidates
-      WHERE review_status = 'promoted'
-         OR (review_status = 'rejected' AND cooldown_until IS NOT NULL AND cooldown_until > $1)
-    `,
-    [nowIso],
-  );
+    imageUrl: string;
+  }>(`
+    SELECT competitor_product_id AS "competitorProductId", competitor_product_url AS "competitorProductUrl",
+           product_relation_id AS "productRelationId", image_dhash AS "imageDhash",
+           competitor_image_url AS "imageUrl"
+    FROM auto_selection_candidates
+    WHERE review_status = 'promoted'
+       OR (review_status = 'rejected' AND cooldown_until > $1)
+       OR (review_status = 'pending' AND filter_status = 'passed' AND sourcing_error IS NULL
+           AND created_at >= $2 AND ($3::text IS NULL OR run_id <> $3))
+  `, [nowIso, lookbackIso, currentRunId ?? null]);
   const recentImageDhashes: string[] = [];
+  const existingImageKeys = new Set<string>();
   for (const row of activeCandidateRows) {
     if (row.competitorProductId) existingCompetitorIds.add(row.competitorProductId);
+    addCompetitorIdentity(row.competitorProductUrl, existingCompetitorUrls, existingCompetitorIds);
     if (row.productRelationId) existingRelationIds.add(row.productRelationId);
     if (row.imageDhash) recentImageDhashes.push(row.imageDhash);
+    const imageKey = competitorImageKey(row.imageUrl);
+    if (imageKey) existingImageKeys.add(imageKey);
   }
 
-  const lookbackIso = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000).toISOString();
   const recentRows = await database.query<{ competitorProductId: string }>(
     currentRunId
       ? `SELECT competitor_product_id AS "competitorProductId" FROM auto_selection_candidates WHERE created_at >= $1 AND run_id <> $2`
@@ -2196,20 +2638,88 @@ export async function loadCompetitorDedupState(
     existingCompetitorUrls,
     existingCompetitorIds,
     existingRelationIds,
+    existingImageKeys,
     recentCandidateIds,
     recentImageDhashes,
   };
 }
 
+function addCompetitorIdentity(productUrl: string, urls: Set<string>, ids: Set<string>): void {
+  const parsed = normalizeSourceUrl(productUrl, "detail");
+  if (parsed?.canonicalUrl) urls.add(parsed.canonicalUrl);
+  if (parsed?.productId) ids.add(parsed.productId);
+}
+
+function competitorImageKey(imageUrl: string): string {
+  try {
+    const url = new URL(imageUrl);
+    url.hash = "";
+    if (url.hostname === "img.ltwebstatic.com") {
+      url.pathname = url.pathname.replace(/(?:_square)?_thumbnail_\d+x\d+(?=\.(?:jpe?g|png|webp)$)/i, "");
+      if (url.search) url.search = "";
+    }
+    return url.toString();
+  } catch {
+    return "";
+  }
+}
+
+export async function readUsedAutoSelectionSupplierIds(
+  database: AsyncDatabaseQueryable,
+  candidateId: string,
+  supplierIds: string[],
+): Promise<Set<string>> {
+  if (!supplierIds.length) return new Set();
+  const rows = await database.query<{ supplierId: string }>(`
+    SELECT supplier_product_id AS "supplierId"
+    FROM auto_selection_candidates
+    WHERE candidate_id <> $1 AND supplier_product_id = ANY($2::text[])
+      AND (review_status = 'promoted' OR (review_status = 'pending' AND recommended = 1))
+    UNION
+    SELECT substring(supplier_product_url from '/offer/([0-9]+)[.]html') AS "supplierId"
+    FROM product_selections
+    WHERE substring(supplier_product_url from '/offer/([0-9]+)[.]html') = ANY($2::text[])
+  `, [candidateId, supplierIds]);
+  return new Set(rows.map(({ supplierId }) => supplierId));
+}
+
 function parseAutoSelectionConfig(
   body: unknown,
-  options: { allowEmptyKeywords?: boolean } = {},
+  options: { allowEmptyKeywords?: boolean; strategyPack?: CategoryStrategyPack | null } = {},
 ): AutoSelectionConfig {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new SelectionRequestError("invalid_request", "Provide auto selection run parameters.", 400);
   }
   const rec = body as Record<string, unknown>;
-  const category: ProductSelectionCategory = rec.category === "women_apparel" ? "women_apparel" : "women_shoes";
+  const rawCategory = typeof rec.category === "string" ? rec.category.trim() : "";
+  const category: ProductSelectionCategory = rawCategory || options.strategyPack?.categoryCode || "women_shoes";
+  const strategyId = typeof rec.strategyId === "string" && rec.strategyId.trim()
+    ? rec.strategyId.trim()
+    : options.strategyPack?.id;
+  const rawScope = rec.categoryScope && typeof rec.categoryScope === "object" && !Array.isArray(rec.categoryScope)
+    ? rec.categoryScope as Record<string, unknown>
+    : null;
+  const parseStringArray = (val: unknown) =>
+    Array.isArray(val) ? val.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim()) : undefined;
+  const platformCategoryIds = rawScope ? parseStringArray(rawScope.platformCategoryIds) : undefined;
+  const includeTerms = rawScope ? parseStringArray(rawScope.includeTerms) : undefined;
+  const excludeTerms = rawScope ? parseStringArray(rawScope.excludeTerms) : undefined;
+  const categoryScope: CategoryScopeConfig | undefined = rawScope
+    ? {
+        ...(typeof rawScope.platformCategoryUrl === "string" && rawScope.platformCategoryUrl.trim()
+          ? { platformCategoryUrl: rawScope.platformCategoryUrl.trim() }
+          : {}),
+        ...(typeof rawScope.platformPromoSlug === "string" && rawScope.platformPromoSlug.trim()
+          ? { platformPromoSlug: rawScope.platformPromoSlug.trim() }
+          : {}),
+        ...(platformCategoryIds ? { platformCategoryIds } : {}),
+        ...(typeof rawScope.searchAnchorTerm === "string" && rawScope.searchAnchorTerm.trim()
+          ? { searchAnchorTerm: rawScope.searchAnchorTerm.trim() }
+          : {}),
+        ...(includeTerms ? { includeTerms } : {}),
+        ...(excludeTerms ? { excludeTerms } : {}),
+      }
+    : undefined;
   const rawKeywords = Array.isArray(rec.keywords) ? rec.keywords : [];
   const keywords = rawKeywords
     .map((item) => {
@@ -2238,12 +2748,24 @@ function parseAutoSelectionConfig(
               ...(typeof rawMeta.blueOceanGapScore === "number" ? { blueOceanGapScore: rawMeta.blueOceanGapScore } : {}),
             }
           : undefined;
+        const channel: SheinDiscoveryChannel | undefined =
+          entry.channel === "new_arrivals" ||
+          entry.channel === "promotions" ||
+          entry.channel === "bestsellers" ||
+          entry.channel === "keyword"
+            ? entry.channel
+            : undefined;
+        const page = typeof entry.page === "number" && Number.isInteger(entry.page) && entry.page >= 1
+          ? entry.page
+          : undefined;
         return {
           keyword: kw,
           rankingType,
           ...(typeof entry.translation === "string" && entry.translation.trim()
             ? { translation: entry.translation.trim() }
             : {}),
+          ...(channel ? { channel } : {}),
+          ...(page !== undefined ? { page } : {}),
           ...(typeof entry.nicheId === "string" && entry.nicheId.trim()
             ? { nicheId: entry.nicheId.trim() }
             : {}),
@@ -2279,10 +2801,13 @@ function parseAutoSelectionConfig(
   const maxPriceUsd = Math.max(minPriceUsd, bounded(rec.maxPriceUsd, defaultAutoSelectionConfig.maxPriceUsd, 1, 500));
   const brandBlocklist = Array.isArray(rec.brandBlocklist)
     ? rec.brandBlocklist.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [...defaultBrandBlocklist];
-
+    : (options.strategyPack?.defaultIpBlocklist && category !== "women_shoes"
+        ? [...options.strategyPack.defaultIpBlocklist]
+        : [...defaultBrandBlocklist]);
   return {
     category,
+    ...(strategyId ? { strategyId } : {}),
+    ...(categoryScope && Object.keys(categoryScope).length > 0 ? { categoryScope } : {}),
     keywords,
     ...(channels.length > 0 ? { channels } : {}),
     ...(rec.includeMarketRanking === true ? { includeMarketRanking: true } : {}),
@@ -2299,9 +2824,8 @@ function parseAutoSelectionConfig(
     maxPriceUsd,
     maxCompetitors: Math.trunc(bounded(rec.maxCompetitors, defaultAutoSelectionConfig.maxCompetitors, 1, 100)),
     perKeywordLimit: Math.trunc(bounded(rec.perKeywordLimit, defaultAutoSelectionConfig.perKeywordLimit, 1, 100)),
-    imageSearchLimit: Math.trunc(bounded(rec.imageSearchLimit, defaultAutoSelectionConfig.imageSearchLimit, 1, 10)),
+    imageSearchLimit: Math.trunc(bounded(rec.imageSearchLimit, defaultAutoSelectionConfig.imageSearchLimit, 1, 20)),
     maxMoq: Math.trunc(bounded(rec.maxMoq, defaultAutoSelectionConfig.maxMoq, 1, 50)),
-    minCoreSizesCovered: Math.trunc(bounded(rec.minCoreSizesCovered, defaultAutoSelectionConfig.minCoreSizesCovered, 0, 5)),
     dhashMaxDistance: Math.trunc(bounded(rec.dhashMaxDistance, defaultAutoSelectionConfig.dhashMaxDistance, 0, 32)),
     rejectionCooldownDays: Math.trunc(bounded(rec.rejectionCooldownDays, defaultAutoSelectionConfig.rejectionCooldownDays, 1, 365)),
     ...(typeof rec.forwarderId === "string" && rec.forwarderId.trim() ? { forwarderId: rec.forwarderId.trim() } : {}),
@@ -2311,18 +2835,19 @@ function parseAutoSelectionConfig(
 
 export async function loadShoeTypePriceBand(
   database: AsyncServiceDatabase,
-  shoeType: WomenShoeType | string | null | undefined,
+  shoeType: string | null | undefined,
+  category: ProductSelectionCategory,
 ): Promise<ShoeTypePriceBand | null> {
   if (!shoeType) return null;
   const rows = await database.query<{ price: number }>(
     `
       SELECT competitor_price_usd AS "price"
       FROM auto_selection_candidates
-      WHERE shoe_type = $1 AND competitor_price_usd > 0 AND COALESCE(price_estimated, 0) = 0
+      WHERE shoe_type = $1 AND category = $2 AND competitor_price_usd > 0 AND COALESCE(price_estimated, 0) = 0
       ORDER BY created_at DESC
       LIMIT 100
     `,
-    [shoeType],
+    [shoeType, category],
   );
   const prices = rows
     .map((r) => Number(r.price))
@@ -2337,17 +2862,46 @@ export async function loadShoeTypePriceBand(
 export async function loadStrategyPackForCategory(
   database: AsyncServiceDatabase,
   category: string,
+  strategyId?: string | null,
+  categoryScopeOverride?: CategoryScopeConfig | null,
 ): Promise<CategoryStrategyPack> {
+  let pack: CategoryStrategyPack | undefined;
   try {
-    const byCode = await readStrategyPackByCategoryCode(database, category);
-    if (byCode) return byCode;
-    const packId = category === "women_apparel" ? "shein-us-women-apparel" : "shein-us-women-shoes";
-    const stored = await readStrategyPack(database, packId);
-    if (stored) return stored;
+    if (strategyId) {
+      pack = await readStrategyPack(database, strategyId);
+    }
+    if (!pack) {
+      pack = await readStrategyPackByCategoryCode(database, category);
+    }
+    if (!pack && (category === "women_apparel" || category === "women_shoes")) {
+      const packId = category === "women_apparel" ? "shein-us-women-apparel" : "shein-us-women-shoes";
+      pack = await readStrategyPack(database, packId);
+    }
   } catch {
     // Fallback to built-in pack if radar_strategy_packs table is unavailable
   }
-  return category === "women_apparel" ? SHEIN_US_WOMEN_APPAREL_PACK : SHEIN_US_WOMEN_SHOES_PACK;
+  if (!pack) {
+    pack = BUILTIN_STRATEGY_PACKS.find((item) => item.categoryCode === category)
+      ?? (category === "women_apparel"
+        ? SHEIN_US_WOMEN_APPAREL_PACK
+        : category === "women_shoes"
+          ? SHEIN_US_WOMEN_SHOES_PACK
+          : buildCustomStrategyPack({
+              id: strategyId || `custom-${category}`,
+              displayName: category,
+              categoryCode: category,
+            }));
+  }
+  if (categoryScopeOverride) {
+    return {
+      ...pack,
+      categoryScope: {
+        ...(pack.categoryScope ?? {}),
+        ...categoryScopeOverride,
+      },
+    };
+  }
+  return pack;
 }
 
 export async function computeCandidateProfitSandbox(
@@ -2359,14 +2913,16 @@ export async function computeCandidateProfitSandbox(
     shippingCostCny: number;
     weightKg: number;
     primaryForwarderId?: string | null;
+    forwarder?: ForwarderRecord | null;
+    strategyPack?: CategoryStrategyPack;
   },
 ): Promise<CandidateProfitSandbox | null> {
   try {
     const [pack, directory] = await Promise.all([
-      loadStrategyPackForCategory(database, input.category),
-      readForwarderDirectory(database),
+      input.strategyPack ?? loadStrategyPackForCategory(database, input.category),
+      input.forwarder ? null : readForwarderDirectory(database),
     ]);
-    const activeForwarders = enabledForwarders(directory);
+    const activeForwarders = input.forwarder ? [input.forwarder] : directory ? enabledForwarders(directory) : [];
     const sim = simulateFullChainProfit({
       strategyPack: pack,
       targetPriceUsd: input.competitorPriceUsd,
@@ -2374,7 +2930,9 @@ export async function computeCandidateProfitSandbox(
       domesticFreightCny: input.shippingCostCny,
       weightGrams: Math.round(input.weightKg * 1000),
       forwarders: activeForwarders,
-      primaryForwarderId: input.primaryForwarderId ?? directory.primaryForwarderId,
+      primaryForwarderId: input.forwarder?.forwarderId ?? input.primaryForwarderId ?? directory?.primaryForwarderId ?? null,
+      marketingDiscountRate: 0,
+      includeShippingSubsidy: false,
     });
     if (!sim.canSimulate || !sim.bestForwarder) return null;
     const flatCells = sim.sensitivityMatrix3x3.flat();
@@ -2394,6 +2952,19 @@ export async function computeCandidateProfitSandbox(
   }
 }
 
+async function configureAutoSelectionForwarder(
+  database: AsyncServiceDatabase,
+  config: AutoSelectionConfig,
+): Promise<void> {
+  if (config.forwarderId) {
+    await requestForwarder(database, { forwarderId: config.forwarderId });
+    return;
+  }
+  const directory = await readForwarderDirectory(database);
+  const yuntu = enabledForwarders(directory).find((item) => item.name === "云途");
+  if (yuntu) config.forwarderId = yuntu.forwarderId;
+}
+
 export async function selectBestForwarderForCandidate(
   database: AsyncServiceDatabase,
   input: {
@@ -2410,6 +2981,8 @@ export async function selectBestForwarderForCandidate(
   }
   const directory = await readForwarderDirectory(database);
   const active = enabledForwarders(directory);
+  const yuntu = active.find((item) => item.name === "云途");
+  if (yuntu) return yuntu;
   if (active.length <= 1) {
     return resolveEffectiveForwarder(directory, null);
   }
@@ -2428,25 +3001,33 @@ export async function selectBestForwarderForCandidate(
   return resolveEffectiveForwarder(directory, null);
 }
 
-export async function loadHistoricallyBlockedSupplierIds(
-  database: AsyncServiceDatabase,
-): Promise<Set<string>> {
-  try {
-    const rows = await database.query<{ supplierProductId: string }>(
-      `
-        SELECT supplier_product_id AS "supplierProductId"
-        FROM auto_selection_candidates
-        WHERE review_status = 'rejected'
-          AND rejection_reason IN ('infringement', 'craft_unsupported')
-          AND supplier_product_id IS NOT NULL
-        GROUP BY supplier_product_id
-        HAVING COUNT(*) >= 2
-      `,
-    );
-    return new Set(rows.map((r) => r.supplierProductId));
-  } catch {
-    return new Set();
+type SupplierRisk = { blocked: Set<string>; deprioritized: Set<string> };
+
+const supplierRiskCache = new WeakMap<AsyncServiceDatabase, { risk: SupplierRisk; loadedAtMs: number }>();
+const SUPPLIER_RISK_CACHE_TTL_MS = 60_000;
+
+export async function loadHistoricalSupplierRisk(database: AsyncServiceDatabase): Promise<SupplierRisk> {
+  const nowMs = Date.now();
+  const cached = supplierRiskCache.get(database);
+  if (cached && nowMs - cached.loadedAtMs < SUPPLIER_RISK_CACHE_TTL_MS) {
+    return cached.risk;
   }
+  const risk: SupplierRisk = { blocked: new Set(), deprioritized: new Set() };
+  const rows = await database.query<{ supplierProductId: string; reason: string }>(`
+    SELECT supplier_product_id AS "supplierProductId", rejection_reason AS reason
+    FROM auto_selection_candidates
+    WHERE review_status = 'rejected'
+      AND rejection_reason IN ('infringement', 'craft_unsupported')
+      AND supplier_product_id IS NOT NULL
+    GROUP BY supplier_product_id, rejection_reason
+    HAVING COUNT(DISTINCT (run_id, COALESCE(NULLIF(product_relation_id, ''), competitor_product_id))) >= 2
+  `);
+  for (const row of rows) {
+    const target = row.reason === "infringement" ? risk.blocked : risk.deprioritized;
+    target.add(row.supplierProductId);
+  }
+  supplierRiskCache.set(database, { risk, loadedAtMs: nowMs });
+  return risk;
 }
 
 function matchCronField(field: string, value: number, min: number, max: number): boolean {
@@ -2550,55 +3131,41 @@ export async function evaluateCandidateFunnel(
   database: AsyncServiceDatabase,
   input: {
     category: ProductSelectionCategory;
-    productCode: string;
-    supplierProductUrl: string;
+    strategyPack?: CategoryStrategyPack | null;
     supplierPriceCny: number;
     shippingCostCny: number;
     weightKg: number;
-    shoeType: WomenShoeType;
+    shoeType: string;
     forwarder: ForwarderRecord | null | undefined;
     evaluation: ProductSelectionEvaluation;
     competitor: SheinSearchCompetitorItem;
     supplier: AlibabaSupplierMatch;
     maxMoq: number;
-    minCoreSizesCovered: number;
     keywordRankingType?: "popular" | "fast_growing" | "manual";
     rankSignal?: string | null;
     enableVlmReview?: boolean;
     enableSeasonGate?: boolean;
     vlmReviewer?: SelectionVlmReviewer | null;
     existingVlm?: VlmComparisonResult;
+    riskReviewRequired?: boolean;
+    imageDuplicateReviewRequired?: boolean;
+    priceEstimated?: boolean;
     now: Date;
   },
 ): Promise<{ breakdown: CandidateScoreBreakdown; recommended: boolean }> {
-  let stressedMargin10Pct = input.evaluation.calculations.competitorMargin;
-  try {
-    const stressedPriceUsd = Math.max(1, Number((input.competitor.priceUsd * 0.9).toFixed(2)));
-    const stressedEval = evaluateWithForwarder({
-      category: input.category,
-      productCode: input.productCode,
-      supplierProductUrl: input.supplierProductUrl,
-      supplierPriceCny: input.supplierPriceCny,
-      shippingCostCny: input.shippingCostCny,
-      weightKg: input.weightKg,
-      competitorProductUrl: toSupportedSheinDetailUrl(input.competitor.canonicalUrl),
-      competitorPriceUsd: stressedPriceUsd,
-      ...(input.forwarder?.forwarderId ? { forwarderId: input.forwarder.forwarderId } : {}),
-    }, input.forwarder);
-    stressedMargin10Pct = stressedEval.calculations.competitorMargin;
-  } catch {
-    stressedMargin10Pct = input.evaluation.calculations.competitorMargin - 0.1;
-  }
+  const stressedMargin10Pct = autoSelectionStressedMargin(input.evaluation);
 
+  const strategyPack = input.strategyPack ?? await loadStrategyPackForCategory(database, input.category);
   const [shoeTypePriceBand, profitSandbox] = await Promise.all([
-    loadShoeTypePriceBand(database, input.shoeType),
+    loadShoeTypePriceBand(database, input.shoeType, input.category),
     computeCandidateProfitSandbox(database, {
       category: input.category,
       competitorPriceUsd: input.competitor.priceUsd,
       supplierPriceCny: input.supplierPriceCny,
       shippingCostCny: input.shippingCostCny,
       weightKg: input.weightKg,
-      primaryForwarderId: input.forwarder?.forwarderId ?? null,
+      forwarder: input.forwarder ?? null,
+      strategyPack,
     }),
   ]);
   const localGate = evaluateCandidateHardGates({
@@ -2607,7 +3174,7 @@ export async function evaluateCandidateFunnel(
     competitorTitle: input.competitor.title,
     supplier: input.supplier,
     maxMoq: input.maxMoq,
-    minCoreSizesCovered: input.minCoreSizesCovered,
+    strategyPack,
     ...(input.enableSeasonGate !== undefined ? { enableSeasonGate: input.enableSeasonGate } : {}),
     now: input.now,
   });
@@ -2623,6 +3190,7 @@ export async function evaluateCandidateFunnel(
     vlm = { status: "skipped_unconfigured" };
   } else {
     vlm = await input.vlmReviewer.compare({
+      category: input.category,
       competitorTitle: input.competitor.title,
       competitorPriceUsd: input.competitor.priceUsd,
       competitorImageUrl: input.competitor.mainImageUrl,
@@ -2637,7 +3205,7 @@ export async function evaluateCandidateFunnel(
     competitor: input.competitor,
     supplier: input.supplier,
     maxMoq: input.maxMoq,
-    minCoreSizesCovered: input.minCoreSizesCovered,
+    strategyPack,
     ...(input.keywordRankingType ? { keywordRankingType: input.keywordRankingType } : {}),
     ...(input.rankSignal !== undefined ? { rankSignal: input.rankSignal } : {}),
     shoeTypePriceBand,
@@ -2647,12 +3215,197 @@ export async function evaluateCandidateFunnel(
     now: input.now,
   });
 
+  if (input.riskReviewRequired) {
+    breakdown.gateFailures.push("GATE_RISK_REVIEW_REQUIRED");
+    breakdown.deductions.push("发现商品时未能读取风险规则，需人工复核");
+    breakdown.decision = "red";
+  }
+
+  if (input.imageDuplicateReviewRequired) {
+    breakdown.gateFailures.push("GATE_IMAGE_DUPLICATE_REVIEW_REQUIRED");
+    breakdown.deductions.push("存在相似女包图片，需核对包型、规格或容量是否重复");
+    breakdown.decision = "red";
+  }
+  if (input.priceEstimated) {
+    breakdown.gateFailures.push("GATE_PRICE_REVIEW_REQUIRED");
+    breakdown.deductions.push("竞品售价为估算值，需复核后再推荐");
+    breakdown.decision = "red";
+  }
+
   const recommended =
     breakdown.gateFailures.length === 0 &&
     (breakdown.decision === "green" ||
-      (input.evaluation.recommendation.recommended && breakdown.totalScore >= 60));
+      (input.category !== "women_bags" && input.evaluation.recommendation.recommended && breakdown.totalScore >= 60));
 
   return { breakdown, recommended };
+}
+
+export async function retryAutoSelectionRunSources(
+  database: AsyncServiceDatabase,
+  runId: string,
+  body: unknown,
+  now: Date,
+  storeService?: StoreServiceClient,
+): Promise<AutoSelectionRunRecord> {
+  const run = await getAutoSelectionRun(database, runId);
+  if (!run) {
+    throw new SelectionRequestError("not_found", "The auto selection run does not exist.", 404);
+  }
+  if (run.status === "queued" || run.status === "running" || run.status === "cancelled") {
+    throw new SelectionRequestError(
+      "invalid_run_state",
+      `Run ${runId} cannot retry sources while in status ${run.status}.`,
+      409,
+    );
+  }
+  const rec = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {};
+  const requestedKey = typeof rec.sourceKey === "string" && rec.sourceKey.trim() ? rec.sourceKey.trim() : null;
+  const sourceLogs = run.progress.sourceLogs ?? [];
+  const targetLogs = sourceLogs.filter((log) =>
+    (log.status === "empty" || log.status === "error") &&
+    (!requestedKey || log.sourceKey === requestedKey),
+  );
+  if (targetLogs.length === 0) {
+    throw new SelectionRequestError(
+      "invalid_request",
+      requestedKey ? `Source ${requestedKey} is not in empty/error state.` : "No failed or empty sources to retry.",
+      400,
+    );
+  }
+
+  const nowIso = now.toISOString();
+  let nextProgress: AutoSelectionRunProgress = { ...run.progress };
+  const retryKeywordKeys: string[] = [...(nextProgress.retrySourceKeys ?? [])];
+
+  for (const log of targetLogs) {
+    if (log.sourceKey === "channel:market_ranking") {
+      const storeId = typeof rec.storeId === "string" && rec.storeId.trim()
+        ? rec.storeId.trim()
+        : run.config.storeId;
+      if (!storeService?.fetchSheinTrendingProducts || !storeId) {
+        throw new SelectionRequestError(
+          "invalid_request",
+          "Retry of market_ranking requires a configured storeService and storeId.",
+          400,
+        );
+      }
+      const seeds = await prepareMarketRankingSeeds(
+        database,
+        storeService,
+        {
+          storeId,
+          category: run.config.category,
+          ...(run.config.strategyId ? { strategyId: run.config.strategyId } : {}),
+          ...(run.config.categoryScope ? { categoryScope: run.config.categoryScope } : {}),
+          fetchLimit: Math.max(30, run.config.maxCompetitors),
+          benchmarkPriceUsd: 25,
+        },
+        now,
+      );
+      const normalizedMarketItems = seeds.map((seed) => ({
+        productId: seed.productId?.trim()
+          || /-p-(\d+)/.exec(seed.canonicalUrl)?.[1]
+          || createHash("sha256").update(seed.canonicalUrl).digest("hex").slice(0, 16),
+        canonicalUrl: seed.canonicalUrl.trim(),
+        title: seed.title.trim(),
+        priceUsd: seed.priceUsd,
+        reviewCount: Math.max(0, Math.trunc(seed.reviewCount ?? 0)),
+        mainImageUrl: seed.mainImageUrl.trim(),
+        isNewArrival: false,
+        ...(seed.sourceKeyword ? { sourceKeyword: seed.sourceKeyword } : {}),
+        ...(seed.rankingType ? { rankingType: seed.rankingType } : {}),
+        ...(seed.rankSignal ? { rankSignal: seed.rankSignal } : {}),
+        ...(seed.priceEstimated ? { priceEstimated: true } : {}),
+      }));
+      const stats = await ingestCompetitorSeeds(
+        database,
+        run,
+        normalizedMarketItems,
+        "channel:market_ranking",
+        "fast_growing",
+        now,
+        { channel: "bestsellers" },
+      );
+      nextProgress = upsertAutoSelectionSourceLog(
+        {
+          ...nextProgress,
+          discoveredCompetitors: nextProgress.discoveredCompetitors + stats.discoveredCount,
+          filteredOutCompetitors: nextProgress.filteredOutCompetitors + stats.filteredOutCount,
+          passedCompetitors: nextProgress.passedCompetitors + stats.passedCount,
+        },
+        {
+          sourceKey: "channel:market_ranking",
+          label: log.label,
+          sourceType: "market_ranking",
+          mode: "store_api",
+          pagesFetched: 1,
+          rawFetchedCount: seeds.length,
+          discoveredCount: stats.discoveredCount,
+          passedCount: stats.passedCount,
+          filteredOutCount: stats.filteredOutCount,
+          alreadyKnownCount: stats.alreadyKnownCount,
+          inRunDuplicateCount: stats.inRunDuplicateCount,
+          ...(Object.keys(stats.filterBreakdown).length > 0 ? { filterBreakdown: stats.filterBreakdown } : {}),
+          status: seeds.length === 0 ? "empty" : "ok",
+          updatedAt: nowIso,
+        },
+      );
+      continue;
+    }
+
+    const matchingEntry = run.config.keywords.find(
+      (entry) => describeAutoSelectionSource(entry).sourceKey === log.sourceKey,
+    );
+    if (!matchingEntry) {
+      throw new SelectionRequestError(
+        "invalid_request",
+        `Source ${log.sourceKey} cannot be retried automatically.`,
+        400,
+      );
+    }
+    if (!retryKeywordKeys.includes(log.sourceKey)) {
+      retryKeywordKeys.push(log.sourceKey);
+    }
+    nextProgress = upsertAutoSelectionSourceLog(nextProgress, {
+      ...log,
+      status: "pending",
+      updatedAt: nowIso,
+      errorMessage: undefined as unknown as string,
+    });
+    // Strip undefined errorMessage cleanly
+    if (nextProgress.sourceLogs) {
+      nextProgress.sourceLogs = nextProgress.sourceLogs.map((item) => {
+        if (item.sourceKey !== log.sourceKey) return item;
+        const clean = { ...item };
+        delete clean.errorMessage;
+        delete clean.skipReason;
+        return clean;
+      });
+    }
+  }
+
+  const cleanProgress = { ...nextProgress };
+  delete cleanProgress.currentKeywordPage;
+  const synced = syncAutoSelectionProgressTelemetry(
+    {
+      ...cleanProgress,
+      ...(retryKeywordKeys.length > 0 ? { retrySourceKeys: retryKeywordKeys } : {}),
+    },
+    "running",
+    nowIso,
+    { currentStage: retryKeywordKeys.length > 0 ? "discover" : "source_1688" },
+  );
+
+  await database.execute(
+    `
+      UPDATE auto_selection_runs
+      SET status = 'running', progress_json = $1, pause_platform = NULL, pause_reason = NULL,
+          pause_recovery_url = NULL, error_detail = NULL, finished_at = NULL, updated_at = $2
+      WHERE run_id = $3
+    `,
+    [JSON.stringify(synced), nowIso, runId],
+  );
+  return (await getAutoSelectionRun(database, runId))!;
 }
 
 function resolveRepoDataDir(): string | null {
@@ -2805,10 +3558,13 @@ export type AutoSelectionCandidateRow = {
   competitorSalesCount: number | null;
   competitorSalesText: string | null;
   competitorListedAt: string | null;
+  competitorIsNewArrival: boolean | null;
+  riskReviewRequired: boolean;
+  imageDuplicateReviewRequired: boolean;
   competitorImageUrl: string;
   imageDhash: string | null;
   rankSignal: string | null;
-  shoeType: WomenShoeType | null;
+  shoeType: string | null;
   filterStatus: "passed" | "filtered_out";
   filterReason: string | null;
   supplierMatchesJson: string | null;
@@ -2852,7 +3608,9 @@ export const candidateSelectColumns = `
   competitor_sales_count AS "competitorSalesCount",
   competitor_sales_text AS "competitorSalesText",
   competitor_listed_at AS "competitorListedAt",
-  competitor_image_url AS "competitorImageUrl",
+  competitor_is_new_arrival AS "competitorIsNewArrival",
+  competitor_image_url AS "competitorImageUrl", risk_review_required AS "riskReviewRequired",
+  image_duplicate_review_required AS "imageDuplicateReviewRequired",
   image_dhash AS "imageDhash", rank_signal AS "rankSignal", shoe_type AS "shoeType",
   filter_status AS "filterStatus", filter_reason AS "filterReason",
   supplier_matches_json AS "supplierMatchesJson",
@@ -2929,7 +3687,7 @@ export function buildCandidateCurrentPricingPlan(
   };
 }
 
-async function attachActiveSelectionPricingPlans(
+export async function attachActiveSelectionPricingPlans(
   database: AsyncServiceDatabase,
   items: AutoSelectionCandidateRecord[],
 ): Promise<AutoSelectionCandidateRecord[]> {
@@ -3001,6 +3759,9 @@ export function mapCandidateRow(row: AutoSelectionCandidateRow): AutoSelectionCa
     competitorSalesCount: row.competitorSalesCount ?? null,
     competitorSalesText: row.competitorSalesText ?? null,
     competitorListedAt: row.competitorListedAt ?? null,
+    competitorIsNewArrival: row.competitorIsNewArrival ?? (row.sourceKeyword === "channel:new_arrivals"),
+    riskReviewRequired: row.riskReviewRequired,
+    imageDuplicateReviewRequired: row.imageDuplicateReviewRequired,
     competitorImageUrl: row.competitorImageUrl,
     imageDhash: row.imageDhash,
     rankSignal: row.rankSignal ?? null,

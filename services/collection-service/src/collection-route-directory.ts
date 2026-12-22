@@ -26,6 +26,7 @@ export const collectionRoutes = [
   ["listCollectionOperations", "GET", "/v1/operations"],
   ["discoverSheinSearch", "POST", "/v1/discovery/shein/search"],
   ["discover1688ImageSearch", "POST", "/v1/discovery/1688/image-search"],
+  ["enrich1688Details", "POST", "/v1/discovery/1688/enrich-details"],
 ] as const;
 
 export type CollectionRouteId = (typeof collectionRoutes)[number][0];

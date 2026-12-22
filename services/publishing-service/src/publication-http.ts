@@ -274,6 +274,7 @@ async function refreshDraftRules(
     before.storeId,
     before.categoryId,
     dependencies.now(),
+    dependencies.storeService ? { storeService: dependencies.storeService } : {},
   );
   if (latest.ruleVersionId === before.revision.ruleVersionId) return;
   await saveDraftRevision(database, draftId, before.revision.content, dependencies.now());

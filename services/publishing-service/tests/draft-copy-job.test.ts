@@ -89,22 +89,21 @@ describe("platform draft copy generation", () => {
       extractedAt: "2026-12-08T10:00:00.000Z",
       model: "Qwen/Qwen3-VL-8B-Instruct",
     });
-    // 待确认的 AI 文案不能直接发布。
-    expect(generated.validationIssues).toContain("copy:ai-pending");
+    expect(generated.validationIssues).not.toContain("copy:ai-pending");
     expect(generated.content.copyGeneration).toMatchObject({
-      status: "pending_confirmation",
+      status: "auto_confirmed",
       provider: "commandcode",
       model: "commandcode/deepseek-v4.1-flash",
       promptVersion: "draft-copy-v4",
       baseRevisionId: expect.any(String),
     });
 
-    const confirmed = await request(harness.baseUrl, `/v1/platform-drafts/${draftId}/copy/confirm`, {
+    const confirmed = await request(harness.baseUrl, `/v1/platform-drafts/${draftId}/copy/adopt-all`, {
       method: "POST",
     });
     expect(confirmed.status).toBe(200);
     const afterConfirm = await draft(harness.baseUrl, draftId);
-    expect(afterConfirm.content.copyGeneration).toMatchObject({ status: "confirmed" });
+    expect(afterConfirm.content.copyGeneration).toMatchObject({ status: "manual_confirmed" });
     expect(afterConfirm.validationIssues).not.toContain("copy:ai-pending");
   });
 
@@ -164,10 +163,13 @@ describe("platform draft copy generation", () => {
     expect(failed.content.title.source).toBe("collected_product");
     expect(failed.validationIssues).not.toContain("copy:ai-failed");
 
-    const retry = await request(harness.baseUrl, `/v1/platform-drafts/${draftId}/copy/regenerate`, {
-      method: "POST",
-    });
-    expect(retry.status).toBe(202);
+    const retries = await Promise.all([1, 2].map(() =>
+      request(harness.baseUrl, `/v1/platform-drafts/${draftId}/copy/regenerate`, { method: "POST" }),
+    ));
+    expect(retries.map((retry) => retry.status)).toEqual([202, 202]);
+    const [first, second] = await Promise.all(retries.map((retry) => retry.json() as Promise<{ jobId: string }>));
+    expect(first?.jobId).toBeTruthy();
+    expect(second?.jobId).toBe(first?.jobId);
     expect((await draft(harness.baseUrl, draftId)).copyGeneration).toMatchObject({ status: "queued" });
   });
 
@@ -236,7 +238,7 @@ describe("platform draft copy generation", () => {
 
     const recovered = await draft(harness.baseUrl, draftId);
     expect(recovered.content.title).toMatchObject({ value: "Recovered Title", source: "ai_suggestion" });
-    expect(recovered.copyGeneration).toMatchObject({ status: "pending_confirmation" });
+    expect(recovered.copyGeneration).toMatchObject({ status: "auto_confirmed" });
 
     releaseFirst();
     await abandoned;
@@ -269,7 +271,7 @@ describe("platform draft copy generation", () => {
     expect(unchanged.status).toBe(201);
     const unchangedDraft = await draft(harness.baseUrl, draftId);
     expect(unchangedDraft.content.title.source).toBe("ai_suggestion");
-    expect(unchangedDraft.validationIssues).toContain("copy:ai-pending");
+    expect(unchangedDraft.validationIssues).not.toContain("copy:ai-pending");
 
     const rewritten = await request(harness.baseUrl, `/v1/platform-drafts/${draftId}/revisions`, {
       method: "POST",
@@ -283,7 +285,7 @@ describe("platform draft copy generation", () => {
     expect(rewritten.status).toBe(201);
     const rewrittenDraft = await draft(harness.baseUrl, draftId);
     expect(rewrittenDraft.content.title.source).toBe("manual");
-    expect(rewrittenDraft.copyGeneration?.status).toBe("confirmed");
+    expect(rewrittenDraft.copyGeneration?.status).toBe("manual_confirmed");
     expect(rewrittenDraft.validationIssues).not.toContain("copy:ai-pending");
 
     // 人工改写后点击「重新生成标题和描述」，仍然允许生成新的 AI 候选。
@@ -295,7 +297,7 @@ describe("platform draft copy generation", () => {
     const regenerated = await draft(harness.baseUrl, draftId);
     expect(regenerated.content.title).toEqual({ value: "AI Generated Title", source: "ai_suggestion" });
     expect(regenerated.content.description.source).toBe("ai_suggestion");
-    expect(regenerated.copyGeneration?.status).toBe("pending_confirmation");
+    expect(regenerated.copyGeneration?.status).toBe("auto_confirmed");
   });
 
   test("applies generated copy when only categoryId or non-copy fields changed in the meantime", async () => {
@@ -332,7 +334,7 @@ describe("platform draft copy generation", () => {
     const after = await draft(harness.baseUrl, draftId);
     expect(after.content.title).toEqual({ value: "Women Casual Loafers Comfortable", source: "ai_suggestion" });
     expect(after.content.description).toEqual({ value: "Comfortable casual loafers with soft lining.", source: "ai_suggestion" });
-    expect(after.copyGeneration).toMatchObject({ status: "pending_confirmation" });
+    expect(after.copyGeneration).toMatchObject({ status: "auto_confirmed" });
   });
 
   test("backfills SHEIN drafts that failed with draft_copy_ai_unavailable once AI becomes available", async () => {
@@ -371,7 +373,7 @@ describe("platform draft copy generation", () => {
     const backfilled = await draft(firstHarness.baseUrl, draftId);
     expect(backfilled.content.title).toEqual({ value: "Backfilled English Title", source: "ai_suggestion" });
     expect(backfilled.content.description).toEqual({ value: "Backfilled English description.", source: "ai_suggestion" });
-    expect(backfilled.copyGeneration).toMatchObject({ status: "pending_confirmation" });
+    expect(backfilled.copyGeneration).toMatchObject({ status: "auto_confirmed" });
   });
 
   test("filters wholesale shipping, origin, model code, and generic other attributes from copy evidence", async () => {

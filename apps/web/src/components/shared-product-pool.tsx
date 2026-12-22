@@ -173,9 +173,9 @@ function ProductRow({ p, item, selected, running, unavailable, alreadySelected, 
     <td className="px-3"><input type="checkbox" name="sourceProductId" value={item.id} aria-label={`选择 ${p.title.text}`} checked={selected} disabled={running} onChange={onToggle} className={checkboxControlClass} /></td>
     <td className="px-2 py-2 sm:px-3">
       <div className="flex items-center gap-3">
-        <Link className="hidden shrink-0 overflow-hidden rounded-md border border-[var(--border-cell)] sm:block" href={detail} aria-label="查看商品详情">
-          {image ? <Image unoptimized src={image} alt="" width={56} height={56} className="size-14 object-cover" /> : <span className="grid size-14 place-items-center text-xs">暂无图</span>}
-        </Link>
+        <div className="hidden shrink-0 overflow-hidden rounded-md border border-[var(--border-cell)] sm:block">
+          {image ? <Image unoptimized src={image} alt={p.title.text} width={56} height={56} className="size-14 cursor-zoom-in object-cover" /> : <span className="grid size-14 place-items-center text-xs">暂无图</span>}
+        </div>
         <div className="min-w-0">
           <Link className="line-clamp-2 break-all font-medium hover:text-[var(--accent-primary)] sm:line-clamp-1" title={p.title.text} href={detail}>{p.title.text}</Link>
           <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs">

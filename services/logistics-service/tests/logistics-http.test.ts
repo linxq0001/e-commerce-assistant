@@ -72,6 +72,26 @@ describe("procurement logistics HTTP API", () => {
     });
     expect(update.status).toBe(200);
     expect(await update.json()).toMatchObject({ export: null, autoExecuted: false, updatedOrderNos: ["GSU123ABC"], createdOrderNos: [] });
+
+    const exportPath = `/v1/inbound-exports/${run!.inboundExport!.exportId}`;
+    expect((await request(baseUrl, exportPath, { method: "DELETE" })).status).toBe(204);
+    expect((await request(baseUrl, `${exportPath}/download`)).status).toBe(404);
+    expect((await request(baseUrl, "/v1/inbound-exports?q=GSU123ABC").then((response) => response.json()))).toEqual({ items: [] });
+    expect(await request(baseUrl, `/v1/sync-runs/${runId}`).then((response) => response.json()))
+      .toMatchObject({ run: { status: "completed", inboundExport: null } });
+    const resync = await request(baseUrl, "/v1/sync-runs", { method: "POST" });
+    expect(resync.status).toBe(202);
+    const { runId: resyncId } = await resync.json() as { runId: string };
+    await vi.waitFor(async () => {
+      const response = await request(baseUrl, `/v1/sync-runs/${resyncId}`);
+      expect(await response.json()).toMatchObject({ run: { status: "completed", inboundExport: { rowCount: 1 } } });
+    });
+    const revised = await request(baseUrl, "/v1/inbound-exports", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "update", rows: [{ orderNo: "GSU123ABC", carrier: "韵达快递", tracking: "TRACK-3" }] }),
+    });
+    expect(revised.status).toBe(200);
+    expect(await revised.json()).toMatchObject({ updatedOrderNos: ["GSU123ABC"], createdOrderNos: [] });
   });
 
   test("falls back to visible login when headless check needs login and reports profile lock as 409", async () => {
@@ -112,7 +132,7 @@ describe("procurement logistics HTTP API", () => {
 
   test("deduplicates exported orders across sync runs, serves Excel download, and supports one-click ShopMell import", async () => {
     const directory = await mkdtemp(join(tmpdir(), "logistics-service-export-"));
-    let currentRows: ProcurementLogistics[] = [{
+    const currentRows: ProcurementLogistics[] = [{
       orderNo: "GSU1AV51500MXXX",
       purchaseNos: ["3316617194199056286"],
       quantity: 1,
@@ -186,15 +206,35 @@ describe("procurement logistics HTTP API", () => {
     expect(fileBytes[1]).toBe(0x4b);
 
     const startImport = () => request(baseUrl, `/v1/inbound-exports/${exportId}/import`, { method: "POST" });
-    const responses = await Promise.all([startImport(), startImport()]);
-    expect(responses.map(({ status }) => status).sort()).toEqual([200, 409]);
-    const imported = responses.find(({ status }) => status === 200)!;
+    let finishImport!: () => void;
+    const importInProgress = new Promise<void>((resolve) => { finishImport = resolve; });
+    importMock.mockImplementationOnce(async () => {
+      await importInProgress;
+      return { detail: "导入成功 1 条。" };
+    });
+    const importing = startImport();
+    try {
+      await vi.waitFor(() => expect(importMock).toHaveBeenCalledTimes(2));
+      expect((await startImport()).status).toBe(409);
+      expect((await request(baseUrl, `/v1/inbound-exports/${exportId}`, { method: "DELETE" })).status).toBe(409);
+    } finally {
+      finishImport();
+    }
+    const imported = await importing;
+    expect(imported.status).toBe(200);
     await expect(imported.json()).resolves.toMatchObject({
       detail: "导入成功 1 条。",
       export: { exportId, importStatus: "imported" },
     });
     expect(importMock).toHaveBeenCalledTimes(2);
-    currentRows = [];
+    expect((await request(baseUrl, `/v1/inbound-exports/${exportId}`, { method: "DELETE" })).status).toBe(204);
+    const resync = await request(baseUrl, "/v1/sync-runs", { method: "POST" });
+    const { runId: resyncId } = await resync.json() as { runId: string };
+    await vi.waitFor(async () => {
+      const response = await request(baseUrl, `/v1/sync-runs/${resyncId}`);
+      expect(await response.json()).toMatchObject({ run: { status: "completed", unchangedCount: 1, inboundExport: null } });
+    });
+    expect(importMock).toHaveBeenCalledTimes(2);
   });
 
   test("exposes manual and scheduled /v1/refresh-runs endpoints and updates downloadable Excel", async () => {

@@ -26,6 +26,8 @@ export function extendPublishingOpenApi(document: Record<string, unknown>): void
     route("POST", "/v1/platform-drafts/{draftId}/media", "uploadPlatformDraftMedia"),
     route("GET", "/v1/platform-drafts/{draftId}/media/{resourceId}", "getPlatformDraftMedia"),
     route("GET", "/v1/platform-drafts/{draftId}/generated-media", "getPlatformDraftGeneratedMedia"),
+    route("POST", "/v1/platform-drafts/{draftId}/media-classification", "reclassifyDraftMedia"),
+    route("GET", "/v1/platform-drafts/{draftId}/media-classification", "getDraftMediaClassificationJob"),
     route("POST", "/v1/platform-drafts/{draftId}/field-schema", "preparePlatformDraftFieldSchema"),
     route("POST", "/v1/platform-drafts/{draftId}/category-resolution", "resolvePlatformDraftCategory"),
     route("GET", "/v1/category-catalogs/{platform}", "getLocalCategoryCatalog"),
@@ -112,7 +114,10 @@ export function extendPublishingOpenApi(document: Record<string, unknown>): void
     }],
     requestBody: jsonRequest({
       type: "object", required: ["storeIds", "revisionId", "confirmed"],
-      properties: { storeIds, revisionId: { type: "string", minLength: 1 }, confirmed: { const: true } },
+      properties: {
+        storeIds, revisionId: { type: "string", minLength: 1 }, confirmed: { const: true },
+        preflightIfNeeded: { type: "boolean", description: "Run preflight for stores missing usable category rules." },
+      },
     }),
     responses: {
       "200": jsonResponse("Idempotent multi-store publication result.", responseSchema),
@@ -401,13 +406,14 @@ function platformDraftCopySchema() {
       draftId: { type: "string" },
       platform: { type: "string" },
       validationIssues: { type: "array", items: { type: "string" } },
+      fieldLabels: { type: "object", additionalProperties: { type: "string" } },
       copyGeneration: {
         type: "object",
         required: ["status"],
         properties: {
           status: {
             type: "string",
-            enum: ["queued", "running", "pending_confirmation", "confirmed", "failed", "stale"],
+            enum: ["queued", "running", "pending_confirmation", "confirmed", "auto_confirmed", "manual_confirmed", "failed", "stale"],
           },
           provider: { type: "string" },
           model: { type: "string" },

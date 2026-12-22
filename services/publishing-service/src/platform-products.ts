@@ -18,6 +18,8 @@ import {
 } from "./selection-service-client.js";
 import {
   classifyProductMediaByColor,
+  isColorAxis,
+  MEDIA_COLOR_CLASSIFIER_VERSION,
   type MediaClassification,
   type MediaColorClassificationResult,
 } from "./media-color-classifier.js";
@@ -29,8 +31,12 @@ import {
 } from "./vision-media-color-classifier.js";
 import { readVisionClassifierConfig } from "./vision-classifier-config.js";
 import {
+  extractSwatchesForProduct,
+  GENERATED_SKC_MEDIA_VERSION,
   generateSkcMedia,
   generatedSkcMediaDirectory,
+  writeSolidSwatchImage,
+  type GeneratedSkcImage,
   type GeneratedSkcMedia,
 } from "./generated-skc-media.js";
 import { claimCollectedProducts } from "./publishing-claims.js";
@@ -39,7 +45,7 @@ import { enqueueDraftCopyJob } from "./draft-copy-job.js";
 import type { VisualStyleTagsResult } from "./draft-copy-vision.js";
 import { enqueueCategoryResolutionJob } from "./category-resolution-job.js";
 import { getDraft, saveStoreSnapshotRevision } from "./publishing-drafts.js";
-import type { DraftContent } from "./publishing-draft-readiness.js";
+import { evaluateRequiredAiDraftFields, evaluateSheinAiAttributes, evaluateSheinAiReviewIssues, exceedsColorLimit, isGalleryMediaRole, issueFieldLabels, sheinAiReviewMode, type DraftContent, type RuleContent } from "./publishing-draft-readiness.js";
 import { PublishingRequestError } from "./target-store.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
 
@@ -159,7 +165,7 @@ export type PlatformProductContent = {
 };
 
 export interface PlatformCopyGeneration {
-  status: "queued" | "running" | "pending_confirmation" | "confirmed" | "failed" | "stale";
+  status: "queued" | "running" | "pending_confirmation" | "confirmed" | "auto_confirmed" | "manual_confirmed" | "failed" | "stale";
   provider?: string;
   model?: string;
   promptVersion?: string;
@@ -167,6 +173,7 @@ export interface PlatformCopyGeneration {
   baseRevisionId?: string;
   reason?: string;
   confirmedAt?: string;
+  qualityPassed?: boolean;
   updatedAt?: string;
 }
 
@@ -234,7 +241,7 @@ export async function claimPlatformProducts(
     return { ...JSON.parse(replay.responseJson), idempotent: true };
   }
   const visionConfig = readVisionClassifierConfig();
-  const products = await mapWithConcurrency(sourceProductIds, 2, async (sourceProductId) => {
+  const products = await mapWithConcurrency(sourceProductIds, 6, async (sourceProductId) => {
     const product = await readCollectedProduct(collectionService, sourceProductId);
     const selectionPrefill = await readSelectionPrefill(selectionService, product);
     // 云端模式认领不猜色：写入 pending，由 worker 用视觉模型精修后再派发。
@@ -298,6 +305,14 @@ export async function claimPlatformProducts(
   });
 }
 
+const platformDraftReadinessRules = `(
+  SELECT rule.rules_json FROM platform_rule_versions rule
+  JOIN target_stores store ON store.store_id = rule.store_id
+  WHERE p.platform = 'shein-us-marketplace' AND store.platform = p.platform
+    AND rule.category_id = (r.content_json::jsonb ->> 'categoryId')
+  ORDER BY rule.fetched_at DESC, rule.ctid DESC LIMIT 1
+) AS "readinessRulesJson"`;
+
 export async function listPlatformProducts(
   database: AsyncServiceDatabase,
   platform?: string | null,
@@ -305,24 +320,25 @@ export async function listPlatformProducts(
   const orderColumn = "ctid";
   const rows = await database.query<
     Omit<PlatformDraftRecord, "draftId" | "content" | "status" | "validationIssues">
-    & { contentJson: string; copyGenerationJson: string | null; aiGeneratedMediaJson: string | null }
+    & { contentJson: string; copyGenerationJson: string | null; aiGeneratedMediaJson: string | null; readinessRulesJson: string | null }
   >(`
     SELECT p.platform_product_id AS "platformProductId", p.source_product_id AS "sourceProductId",
       p.platform, p.created_at AS "createdAt", r.revision_id AS "revisionId", r.version,
       r.content_hash AS "contentHash", r.content_json AS "contentJson", r.created_at AS "revisionCreatedAt",
       p.copy_generation_json AS "copyGenerationJson",
-      p.ai_generated_media_json AS "aiGeneratedMediaJson"
+      p.ai_generated_media_json AS "aiGeneratedMediaJson",
+      ${platformDraftReadinessRules}
     FROM platform_products p
     JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
     ${platform ? "WHERE p.platform = $1" : ""}
     ORDER BY p.created_at DESC, p.${orderColumn} DESC
   `, platform ? [platform] : []);
-  return rows.map(({ contentJson, copyGenerationJson, aiGeneratedMediaJson, ...row }) => presentPlatformDraft({
+  return rows.map(({ contentJson, copyGenerationJson, aiGeneratedMediaJson, readinessRulesJson, ...row }) => presentPlatformDraft({
     ...row,
     ...optionalCopyGeneration(copyGenerationJson),
     ...optionalAiGeneratedMedia(aiGeneratedMediaJson),
     content: normalizeStoredContent(JSON.parse(String(contentJson))),
-  }));
+  }, readinessRulesJson));
 }
 
 export async function getPlatformProduct(
@@ -331,13 +347,13 @@ export async function getPlatformProduct(
 ): Promise<PlatformDraftRecord> {
   const [product] = await listPlatformProductsById(database, platformProductId);
   if (!product) throw new PublishingRequestError("not_found", "The platform product does not exist.", 404);
-  const { copyGenerationJson, aiGeneratedMediaJson, ...rest } = product;
+  const { copyGenerationJson, aiGeneratedMediaJson, readinessRulesJson, ...rest } = product;
   return presentPlatformDraft({
     ...rest,
     content: normalizeStoredContent(product.content as PlatformProductContent),
     ...optionalCopyGeneration(copyGenerationJson),
     ...optionalAiGeneratedMedia(aiGeneratedMediaJson),
-  });
+  }, readinessRulesJson);
 }
 
 /** exactOptionalPropertyTypes 下不能用 undefined 占位，所以只在该有值时才带上字段。 */
@@ -489,6 +505,177 @@ export async function applyAiGeneratedMediaCandidate(
   return getPlatformProduct(database, platformProductId);
 }
 
+export async function updatePlatformDraftSwatch(
+  database: AsyncServiceDatabase,
+  dataDir: string,
+  platformProductId: string,
+  body: unknown,
+  now: Date,
+  collectionService?: CollectionServiceConnection,
+) {
+  const input = (body && typeof body === "object" ? body : {}) as {
+    colorValueId?: unknown;
+    color?: unknown;
+    regenerate?: unknown;
+  };
+  const colorValueId = typeof input.colorValueId === "string" ? input.colorValueId.trim() : "";
+  if (!colorValueId) {
+    throw new PublishingRequestError("invalid_request", "Choose a color variant first.", 400);
+  }
+  const current = await getPlatformProduct(database, platformProductId);
+  const directory = generatedSkcMediaDirectory(dataDir, current.sourceProductId);
+  let swatch: GeneratedSkcImage | undefined;
+  if (typeof input.color === "string" && input.color.trim()) {
+    const rawColor = input.color.trim();
+    if (!/^#[0-9a-fA-F]{6}$/.test(rawColor)) {
+      throw new PublishingRequestError("invalid_request", "Color must be a 6-digit hex value like #1a1716.", 400);
+    }
+    swatch = await writeSolidSwatchImage(directory, colorValueId, rawColor.toLowerCase(), "manual:swatch");
+  } else {
+    const product = await resolveSwatchSourceProduct(current, collectionService);
+    const result = buildClassificationResultFromProduct(current.content, product);
+    const extracted = await extractSwatchesForProduct(product, result, dataDir);
+    swatch = extracted.get(colorValueId);
+    if (!swatch) {
+      throw new PublishingRequestError("swatch_source_missing", "该颜色没有可用于取色的商品图片。", 409);
+    }
+  }
+  const existingColors = current.content.generatedSkcMedia?.colors ?? [];
+  const nextColors = existingColors.some((entry) => entry.colorValueId === colorValueId)
+    ? existingColors.map((entry) =>
+      entry.colorValueId === colorValueId ? { ...entry, swatch } : entry)
+    : [...existingColors, { colorValueId, swatch }];
+  const nextContent: PlatformProductContent = {
+    ...current.content,
+    generatedSkcMedia: {
+      version: GENERATED_SKC_MEDIA_VERSION,
+      generatedAt: now.toISOString(),
+      colors: nextColors,
+    },
+  };
+  await writePlatformProductRevision(database, platformProductId, nextContent, Number(current.version) + 1, now);
+  return {
+    draft: await getPlatformProduct(database, platformProductId),
+    colorValueId,
+    swatch,
+  };
+}
+
+export async function refreshStalePlatformProductSwatches(
+  database: AsyncServiceDatabase,
+  dataDir: string,
+  platformProductId: string,
+  now: Date,
+  collectionService?: CollectionServiceConnection,
+): Promise<boolean> {
+  const current = await getPlatformProduct(database, platformProductId);
+  if (current.content.mediaClassification?.status !== "ready") return false;
+  if ((current.content.generatedSkcMedia?.version ?? 0) >= GENERATED_SKC_MEDIA_VERSION) return false;
+  const product = await resolveSwatchSourceProduct(current, collectionService);
+  const result = buildClassificationResultFromProduct(current.content, product);
+  const extracted = await extractSwatchesForProduct(product, result, dataDir);
+  const existingColors = current.content.generatedSkcMedia?.colors ?? [];
+  const existingByColor = new Map(existingColors.map((entry) => [entry.colorValueId, entry]));
+  const colorAxis = product.variants.axes.find(isColorAxis);
+  const orderedIds = colorAxis
+    ? colorAxis.values.map((value) => value.valueId)
+    : [...new Set([...existingByColor.keys(), ...extracted.keys()])];
+  const nextColors = orderedIds.flatMap((colorValueId) => {
+    const previous = existingByColor.get(colorValueId);
+    const keepManual = previous?.swatch?.sourceResourceId === "manual:swatch";
+    const swatch = keepManual ? previous.swatch : (extracted.get(colorValueId) ?? previous?.swatch);
+    if (!previous?.square && !swatch) return [];
+    return [{
+      colorValueId,
+      ...(previous?.square ? { square: previous.square } : {}),
+      ...(swatch ? { swatch } : {}),
+    }];
+  });
+  const nextContent: PlatformProductContent = {
+    ...current.content,
+    generatedSkcMedia: {
+      version: GENERATED_SKC_MEDIA_VERSION,
+      generatedAt: now.toISOString(),
+      colors: nextColors,
+    },
+  };
+  await writePlatformProductRevision(database, platformProductId, nextContent, Number(current.version) + 1, now);
+  return true;
+}
+
+async function resolveSwatchSourceProduct(
+  current: Awaited<ReturnType<typeof getPlatformProduct>>,
+  collectionService?: CollectionServiceConnection,
+): Promise<CollectedProduct> {
+  if (collectionService) {
+    try {
+      return await readCollectedProduct(collectionService, current.sourceProductId);
+    } catch {
+      // 来源商品暂时不可达时退回到当前草稿已保存的本地媒体。
+    }
+  }
+  const colorAxis = (current.content.variantAxes ?? []).find((axis) =>
+    /color|colour|颜色/i.test(`${axis.sourceName ?? ""} ${axis.axisCode ?? ""}`));
+  return {
+    sourceProductId: current.sourceProductId,
+    archived: false,
+    source: { platform: "1688", productId: current.sourceProductId, canonicalUrl: "" },
+    title: { language: "zh-CN", text: current.content.sourceTitle || current.content.title.value },
+    variants: {
+      axes: colorAxis ? [{
+        code: colorAxis.axisCode,
+        ...(colorAxis.sourceName ? { name: colorAxis.sourceName } : {}),
+        values: (colorAxis.values ?? []).map((value) => ({
+          valueId: value.valueId,
+          label: value.sourceLabel,
+        })),
+      }] : [],
+      skus: [],
+    },
+    resources: current.content.media
+      .filter((item) => Boolean(item.assetRef && item.sourceResourceId))
+      .map((item) => ({
+        resourceId: item.sourceResourceId,
+        kind: "image",
+        role: item.sourceRole ?? "detail",
+        skcId: item.colorValueId ?? null,
+        sourceUrl: "",
+        resourceRef: item.sourceAssetRef,
+        localPath: item.assetRef,
+        mimeType: "image/jpeg",
+        sha256: item.sourceResourceId,
+        byteSize: 1,
+        width: item.width,
+        height: item.height,
+      })),
+  };
+}
+
+function buildClassificationResultFromProduct(
+  content: PlatformProductContent,
+  product: CollectedProduct,
+): MediaColorClassificationResult {
+  const assignments = new Map<string, string>();
+  for (const media of content.media) {
+    if (media.sourceResourceId && media.colorValueId) {
+      assignments.set(media.sourceResourceId, media.colorValueId);
+    }
+  }
+  for (const resource of product.resources) {
+    if (!assignments.has(resource.resourceId) && resource.role === "sku" && resource.skcId) {
+      assignments.set(resource.resourceId, resource.skcId);
+    }
+  }
+  return {
+    assignments,
+    classification: content.mediaClassification ?? {
+      version: MEDIA_COLOR_CLASSIFIER_VERSION,
+      status: "ready",
+      completedAt: new Date().toISOString(),
+    },
+  };
+}
+
 export async function discardAiGeneratedMediaCandidate(
   database: AsyncServiceDatabase,
   platformProductId: string,
@@ -510,6 +697,7 @@ export async function writePlatformProductRevision(
   content: PlatformProductContent,
   version: number,
   now: Date,
+  copyGeneration?: PlatformCopyGeneration,
 ): Promise<string> {
   const revisionId = randomUUID();
   await database.transaction(async (tx) => {
@@ -522,6 +710,7 @@ export async function writePlatformProductRevision(
       "UPDATE platform_products SET current_revision_id = $1 WHERE platform_product_id = $2",
       [revisionId, platformProductId],
     );
+    if (copyGeneration) await setPlatformCopyGeneration(tx, platformProductId, copyGeneration, now);
   });
   return revisionId;
 }
@@ -597,6 +786,7 @@ export async function applyGeneratedPlatformCopy(
   options: {
     force?: boolean;
     visualStyleTags?: PlatformProductContent["visualStyleTags"];
+    qualityIssues?: string[];
   } = {},
 ): Promise<{ applied: boolean; revisionId?: string; reason?: string }> {
   const current = await getPlatformProduct(database, platformProductId);
@@ -620,30 +810,29 @@ export async function applyGeneratedPlatformCopy(
     : normalizedKeywords.length
       ? { value: normalizedKeywords, source: "ai_suggestion" }
       : current.content.searchKeywords;
+  const generation: PlatformCopyGeneration = {
+    status: options.qualityIssues?.length === 0 && sheinAiReviewMode() === "auto"
+      ? "auto_confirmed" : "pending_confirmation",
+    provider: copy.provider,
+    model: copy.model,
+    promptVersion: copy.promptVersion,
+    generatedAt,
+    baseRevisionId,
+    ...(options.qualityIssues?.length ? { reason: options.qualityIssues.join("；") } : {}),
+    ...(options.qualityIssues?.length === 0 ? { qualityPassed: true } : {}),
+    ...(options.qualityIssues?.length === 0 && sheinAiReviewMode() === "auto" ? { confirmedAt: generatedAt } : {}),
+  };
   const content: PlatformProductContent = {
     ...current.content,
     title: { value: copy.title, source: "ai_suggestion" },
     description: { value: copy.description, source: "ai_suggestion" },
     ...(nextSearchKeywords ? { searchKeywords: nextSearchKeywords } : {}),
     ...(options.visualStyleTags ? { visualStyleTags: options.visualStyleTags } : {}),
-    copyGeneration: {
-      status: "pending_confirmation",
-      provider: copy.provider,
-      model: copy.model,
-      promptVersion: copy.promptVersion,
-      generatedAt,
-      baseRevisionId,
-    },
+    copyGeneration: generation,
   };
-  const revisionId = await writePlatformProductRevision(database, platformProductId, content, Number(current.version) + 1, now);
-  await setPlatformCopyGeneration(database, platformProductId, {
-    status: "pending_confirmation",
-    provider: copy.provider,
-    model: copy.model,
-    promptVersion: copy.promptVersion,
-    generatedAt,
-    baseRevisionId,
-  }, now);
+  const revisionId = await writePlatformProductRevision(
+    database, platformProductId, content, Number(current.version) + 1, now, generation,
+  );
   return { applied: true, revisionId };
 }
 
@@ -652,26 +841,36 @@ export async function confirmPlatformDraftCopy(
   database: AsyncServiceDatabase,
   platformProductId: string,
   now: Date,
+  includeAttributes = false,
 ) {
   const current = await getPlatformProduct(database, platformProductId);
   const generation = current.content.copyGeneration;
-  if (!generation || generation.status !== "pending_confirmation") {
-    throw new PublishingRequestError(
-      "draft_copy_not_pending",
-      "There is no pending AI copy to confirm.",
-      409,
-    );
+  const confirmCopy = generation?.status === "pending_confirmation"
+    || (includeAttributes && generation?.status === "auto_confirmed");
+  const hasAttributes = includeAttributes && Object.values(current.content.dynamicFields)
+    .some((field) => field.source === "ai_suggestion" || field.source === "auto_confirmed");
+  if (!confirmCopy && !hasAttributes) {
+    if (includeAttributes && (generation?.status === "manual_confirmed" || generation?.status === "confirmed")) return current;
+    throw new PublishingRequestError("draft_copy_not_pending", "没有待采纳的 AI 建议。", 409);
   }
+  if (confirmCopy && (!current.content.title.value.trim() || !current.content.description.value.trim()
+    || draftCopyTitleLength(current.content.title.value) > maxDraftCopyTitleLength)) {
+    throw new PublishingRequestError("draft_copy_invalid", "请先补齐英文标题和描述，并将标题控制在 150 字符内。", 422);
+  }
+  const confirmed: PlatformCopyGeneration | undefined = confirmCopy
+    ? { ...generation, status: "manual_confirmed", confirmedAt: now.toISOString() }
+    : undefined;
   const content: PlatformProductContent = {
     ...current.content,
-    copyGeneration: { ...generation, status: "confirmed", confirmedAt: now.toISOString() },
+    ...(confirmed ? { copyGeneration: confirmed } : {}),
+    dynamicFields: hasAttributes
+      ? Object.fromEntries(Object.entries(current.content.dynamicFields).map(([id, field]) => [
+        id, field.source === "ai_suggestion" || field.source === "auto_confirmed"
+          ? { ...field, source: "manual_confirmed" } : field,
+      ]))
+      : current.content.dynamicFields,
   };
-  await writePlatformProductRevision(database, platformProductId, content, Number(current.version) + 1, now);
-  await setPlatformCopyGeneration(database, platformProductId, {
-    ...generation,
-    status: "confirmed",
-    confirmedAt: now.toISOString(),
-  }, now);
+  await writePlatformProductRevision(database, platformProductId, content, Number(current.version) + 1, now, confirmed);
   return getPlatformProduct(database, platformProductId);
 }
 
@@ -684,7 +883,7 @@ export async function batchConfirmPlatformDraftCopy(
   items: Array<{ draftId: string; ok: boolean; code?: string; detail?: string }>;
   summary: { confirmed: number; skipped: number; total: number };
 }> {
-  const input = (body && typeof body === "object" ? body : {}) as { draftIds?: unknown };
+  const input = (body && typeof body === "object" ? body : {}) as { draftIds?: unknown; includeAttributes?: unknown };
   if (!Array.isArray(input.draftIds) || !input.draftIds.length || input.draftIds.length > 100) {
     throw new PublishingRequestError("invalid_request", "Choose between one and 100 publishing drafts.", 400);
   }
@@ -707,11 +906,11 @@ export async function batchConfirmPlatformDraftCopy(
         continue;
       }
       const status = current.copyGeneration?.status ?? current.content.copyGeneration?.status;
-      if (status === "confirmed") {
+      if (input.includeAttributes !== true && (status === "confirmed" || status === "manual_confirmed" || status === "auto_confirmed")) {
         items.push({ draftId, ok: true });
         continue;
       }
-      await confirmPlatformDraftCopy(database, draftId, now);
+      await confirmPlatformDraftCopy(database, draftId, now, input.includeAttributes === true);
       items.push({ draftId, ok: true });
     } catch (error) {
       if (error instanceof PublishingRequestError) {
@@ -745,10 +944,10 @@ export async function savePlatformProductRevision(
   content.dynamicFields = { ...content.dynamicFields, ...merchantDeclarations(current.platform) };
   // 商家已经改写了全部 AI 文案：待确认状态随之解除，列表不再显示「AI 文案待确认」。
   let confirmedGeneration: PlatformCopyGeneration | undefined;
-  const pendingGeneration = content.copyGeneration;
-  if (pendingGeneration?.status === "pending_confirmation" &&
-    content.title.source !== "ai_suggestion" && content.description.source !== "ai_suggestion") {
-    confirmedGeneration = { ...pendingGeneration, status: "confirmed", confirmedAt: now.toISOString() };
+  const pendingGeneration = current.copyGeneration ?? content.copyGeneration;
+  if ((pendingGeneration?.status === "pending_confirmation" || pendingGeneration?.status === "auto_confirmed") &&
+    content.title.source === "manual" && content.description.source === "manual") {
+    confirmedGeneration = { ...pendingGeneration, status: "manual_confirmed", confirmedAt: now.toISOString() };
     content.copyGeneration = confirmedGeneration;
   }
   const revisionId = randomUUID();
@@ -1008,14 +1207,15 @@ async function listPlatformProductsById(
   platformProductId: string,
 ): Promise<Array<
   Omit<PlatformDraftRecord, "draftId" | "status" | "validationIssues">
-  & { copyGenerationJson: string | null; aiGeneratedMediaJson: string | null }
+  & { copyGenerationJson: string | null; aiGeneratedMediaJson: string | null; readinessRulesJson: string | null }
 >> {
   const rows = await database.query<Record<string, unknown>>(`
     SELECT p.platform_product_id AS "platformProductId", p.source_product_id AS "sourceProductId",
       p.platform, p.created_at AS "createdAt", r.revision_id AS "revisionId", r.version,
       r.content_hash AS "contentHash", r.content_json AS "contentJson", r.created_at AS "revisionCreatedAt",
       p.copy_generation_json AS "copyGenerationJson",
-      p.ai_generated_media_json AS "aiGeneratedMediaJson"
+      p.ai_generated_media_json AS "aiGeneratedMediaJson",
+      ${platformDraftReadinessRules}
     FROM platform_products p JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
     WHERE p.platform_product_id = $1
   `, [platformProductId]);
@@ -1027,7 +1227,7 @@ async function listPlatformProductsById(
       copyGenerationJson: (copyGenerationJson ?? null) as string | null,
       aiGeneratedMediaJson: (aiGeneratedMediaJson ?? null) as string | null,
     } as Omit<PlatformDraftRecord, "draftId" | "status" | "validationIssues">
-      & { copyGenerationJson: string | null; aiGeneratedMediaJson: string | null };
+      & { copyGenerationJson: string | null; aiGeneratedMediaJson: string | null; readinessRulesJson: string | null };
   });
 }
 
@@ -1115,21 +1315,43 @@ function agreedSkuValue<T>(values: Array<T | undefined>): T | undefined {
   return values.some((value) => value !== first) ? undefined : first;
 }
 
-function presentPlatformDraft<T extends { platformProductId?: unknown; content: PlatformProductContent }>(draft: T) {
+const sheinDefaultMaxColorMedia = 11;
+
+function presentPlatformDraft<T extends { platformProductId?: unknown; platform?: string; content: PlatformProductContent }>(draft: T, readinessRulesJson: string | null) {
   const copyGeneration = (draft as { copyGeneration?: PlatformCopyGeneration }).copyGeneration
     ?? draft.content.copyGeneration;
-  const validationIssues = evaluatePlatformDraftIssues(draft.content, copyGeneration);
+  const validationIssues = evaluatePlatformDraftIssues(draft.content, draft.platform);
+  let fieldLabels: Record<string, string> | undefined;
+  if (draft.platform === "shein-us-marketplace") {
+    const mode = sheinAiReviewMode();
+    validationIssues.push(...evaluateSheinAiReviewIssues(draft.content, copyGeneration, mode));
+    if (readinessRulesJson) {
+      const rules = JSON.parse(readinessRulesJson) as RuleContent;
+      const review = evaluateSheinAiAttributes(draft.content.dynamicFields, rules, mode);
+      validationIssues.push(...review.issues);
+      if (draft.content.categoryResolution) {
+        validationIssues.push(...evaluateRequiredAiDraftFields(review.fields, rules).filter((issue) =>
+          !issue.endsWith(":required") || !review.issues.includes(issue.replace(/:required$/, ":ai-review"))));
+      }
+      fieldLabels = issueFieldLabels(rules, validationIssues);
+    } else if (mode === "manual") {
+      for (const [id, field] of Object.entries(draft.content.dynamicFields)) {
+        if (field.source === "ai_suggestion" || field.source === "auto_confirmed") validationIssues.push(`field:${id}:ai-review`);
+      }
+    }
+  }
   return {
     ...draft,
     draftId: String(draft.platformProductId ?? ""),
     status: validationIssues.length ? "needs_input" as const : "ready" as const,
     validationIssues,
+    ...(fieldLabels && Object.keys(fieldLabels).length ? { fieldLabels } : {}),
   };
 }
 
 function evaluatePlatformDraftIssues(
   content: PlatformProductContent,
-  copyGeneration?: PlatformCopyGeneration,
+  platform?: string,
 ): string[] {
   const issues: string[] = [];
   if (!content.productCode?.value) issues.push("product-code:required");
@@ -1146,17 +1368,10 @@ function evaluatePlatformDraftIssues(
     issues.push("skus:incomplete");
   }
   if (!content.media.length) issues.push("media:required");
-  if (content.mediaClassification?.status === "pending") issues.push("media:classification-pending");
-  // 生成中和生成失败只是可见状态（copyGeneration），不算待完善：外部模型变慢或
-  // 不可用不能挡住发布业务。只有已经落地的 AI 文案等待确认时才阻断发布。
-  const copyStatus = copyGeneration?.status ?? content.copyGeneration?.status;
-  if (
-    (content.title.source === "ai_suggestion" || content.description.source === "ai_suggestion") &&
-    copyStatus !== "confirmed"
-  ) {
-    // AI 文案是待确认内容，不是事实来源：确认或改完才能发布。
-    issues.push("copy:ai-pending");
+  if (platform === "shein-us-marketplace" && exceedsColorLimit(content.media, sheinDefaultMaxColorMedia)) {
+    issues.push("media:maximum-count");
   }
+  if (content.mediaClassification?.status === "pending") issues.push("media:classification-pending");
   return issues;
 }
 
@@ -1489,11 +1704,12 @@ export async function savePlatformProductMediaClassification(
 ) {
   await database.transaction(async (tx) => {
     const current = await getPlatformProduct(tx, platformProductId);
-    const manualMedia = current.content.media.filter((item) =>
-      item.sourceResourceId.startsWith(MANUAL_DETAIL_MEDIA_PREFIX));
+    const retainedMedia = current.content.media.filter((item) =>
+      item.sourceResourceId.startsWith(MANUAL_DETAIL_MEDIA_PREFIX)
+      || item.sourceResourceId.startsWith(AI_GENERATED_MEDIA_PREFIX));
     const content: PlatformProductContent = {
       ...current.content,
-      media: [...classifiedMedia(product, result), ...manualMedia],
+      media: [...classifiedMedia(product, result), ...retainedMedia],
       mediaClassification: result.classification,
     };
     // 生成图必须跟着当前颜色归属走：新一轮分类没有产出时清掉旧图，避免上传出错色方块图。
@@ -1550,10 +1766,28 @@ function classifiedMedia(
   product: CollectedProduct,
   result: MediaColorClassificationResult,
 ): PlatformProductMedia[] {
-  return product.resources.filter((resource) => resource.kind === "image").map((resource) => {
+  const seenHashesByColor = new Map<string, Set<string>>();
+  const galleryCountsByColor = new Map<string, number>();
+  const media: PlatformProductMedia[] = [];
+  for (const resource of product.resources) {
+    if (resource.kind !== "image") continue;
     const colorValueId = result.assignments.get(resource.resourceId) ??
       (resource.role === "sku" && resource.skcId ? resource.skcId : undefined);
-    return {
+    const bucket = colorValueId ?? "";
+    const seenHashes = seenHashesByColor.get(bucket) ?? new Set<string>();
+    const hashKey = resource.sha256?.trim().toLowerCase();
+    if (hashKey && seenHashes.has(hashKey)) continue;
+    const gallery = isGalleryMediaRole(resource.role);
+    const currentCount = galleryCountsByColor.get(bucket) ?? 0;
+    if (gallery && currentCount >= sheinDefaultMaxColorMedia) continue;
+    if (hashKey) {
+      seenHashes.add(hashKey);
+      seenHashesByColor.set(bucket, seenHashes);
+    }
+    if (gallery) {
+      galleryCountsByColor.set(bucket, currentCount + 1);
+    }
+    media.push({
       assetRef: resource.localPath,
       sourceAssetRef: resource.resourceRef,
       sourceResourceId: resource.resourceId,
@@ -1561,8 +1795,9 @@ function classifiedMedia(
       width: resource.width ?? 0,
       height: resource.height ?? 0,
       ...(colorValueId ? { colorValueId } : {}),
-    };
-  });
+    });
+  }
+  return media;
 }
 
 async function mapWithConcurrency<T, R>(

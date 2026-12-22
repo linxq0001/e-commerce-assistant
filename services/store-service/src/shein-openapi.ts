@@ -43,6 +43,7 @@ export interface SheinOpenApiConfig {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  mediaBatchSize?: number;
   randomKey?: () => string;
 }
 
@@ -138,6 +139,8 @@ export interface SheinPublishOrEditResult {
 export interface SheinOpenApiPublicationStepInput {
   reviewBatch?: { id: string; spus: string[] };
   mediaReceipts?: Record<string, string>;
+  mediaBatchSize?: number;
+  imageHashByKey?: Record<string, string>;
   storeId: string;
   platformStoreId: string;
   attemptId: string;
@@ -992,6 +995,7 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
     credentials: SheinOpenApiStoreCredentials,
     staged: StagedOpenApiPublication,
     batchSize = 0,
+    imageHashByKey?: Record<string, string>,
   ): Promise<{ mismatches: string[]; firstListingPads: FirstListingPad[]; firstListingGalleries: FirstListingTarget["galleries"] }> {
     const tasks = collectPublicationMediaTasks(staged.content);
     if (!tasks.length) {
@@ -1002,34 +1006,62 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
       };
     }
     const prepare = batchSize > 0;
-    const uploadTask = async (task: (typeof tasks)[number]) => {
-      const cacheKey = mediaUploadKey(task);
-      if (staged.uploadedUrls.has(cacheKey)) return;
+    const inFlightByHash = new Map<string, Promise<string>>();
+    const uploadSingleTask = async (task: (typeof tasks)[number]): Promise<string> => {
       for (let retry = 0; ; retry++) {
         try {
-          const url = /^https?:\/\//i.test(task.assetRef)
+          return /^https?:\/\//i.test(task.assetRef)
             ? isSheinHostedImageUrl(task.assetRef) ? task.assetRef
               : (await transformPic(credentials, { originalUrl: task.assetRef, imageType: task.imageType })).imageUrl
             : (await uploadPic(credentials, { filePath: task.assetRef, imageType: task.imageType }, prepare)).imageUrl;
-          staged.uploadedUrls.set(cacheKey, url);
-          return;
         } catch (error) {
           const status = error instanceof StoreRequestError ? Number(error.details.status) : 0;
+          const rateLimited = error instanceof StoreRequestError && error.code === "shein_openapi_rejected"
+            && /限流|频繁|rate\s*limit|too\s*many|qps|frequency|busy/i.test(error.message);
           const transient = error instanceof StoreRequestError && (error.code === "shein_openapi_network_error"
-            || status === 408 || status === 429 || status >= 500);
+            || status === 408 || status === 429 || status >= 500 || rateLimited);
           if (!transient || retry >= 3) throw error;
           await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** retry));
         }
       }
     };
+    const uploadTask = async (task: (typeof tasks)[number]) => {
+      const cacheKey = mediaUploadKey(task);
+      if (staged.uploadedUrls.has(cacheKey)) return;
+      const hashKey = imageHashByKey?.[cacheKey];
+      if (hashKey) {
+        let pending = inFlightByHash.get(hashKey);
+        if (!pending) {
+          pending = uploadSingleTask(task);
+          inFlightByHash.set(hashKey, pending);
+        }
+        try {
+          const url = await pending;
+          staged.uploadedUrls.set(cacheKey, url);
+        } catch (error) {
+          inFlightByHash.delete(hashKey);
+          throw error;
+        }
+        return;
+      }
+      const url = await uploadSingleTask(task);
+      staged.uploadedUrls.set(cacheKey, url);
+    };
     if (batchSize > 1) {
       const pendingByKey = new Map<string, (typeof tasks)[number]>();
+      const selectedHashes = new Set<string>();
       for (const task of tasks) {
         const key = mediaUploadKey(task);
-        if (!staged.uploadedUrls.has(key) && !pendingByKey.has(key)) {
+        if (staged.uploadedUrls.has(key) || pendingByKey.has(key)) continue;
+        const hashKey = imageHashByKey?.[key];
+        if (hashKey && selectedHashes.has(hashKey)) {
           pendingByKey.set(key, task);
-          if (pendingByKey.size >= batchSize) break;
+          continue;
         }
+        if (selectedHashes.size >= batchSize || (!hashKey && pendingByKey.size >= batchSize)) continue;
+        pendingByKey.set(key, task);
+        if (hashKey) selectedHashes.add(hashKey);
+        if (!imageHashByKey && pendingByKey.size >= batchSize) break;
       }
       await Promise.all([...pendingByKey.values()].map(uploadTask));
     } else {
@@ -2273,9 +2305,17 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
         };
         let uploaded;
         try {
-          const rawBatch = Number(process.env.SHEIN_OPENAPI_MEDIA_BATCH_SIZE);
-          const batchSize = Number.isFinite(rawBatch) && rawBatch >= 1 ? Math.min(8, Math.trunc(rawBatch)) : 1;
-          uploaded = await uploadPublicationMedia(credentials, staged, input.mediaReceipts !== undefined ? batchSize : 0);
+          const envBatch = Number(process.env.SHEIN_OPENAPI_MEDIA_BATCH_SIZE);
+          const requestedBatch = input.mediaBatchSize ?? (Number.isFinite(envBatch) && envBatch >= 1 ? envBatch : config.mediaBatchSize);
+          const batchSize = typeof requestedBatch === "number" && Number.isFinite(requestedBatch) && requestedBatch >= 1
+            ? Math.min(8, Math.trunc(requestedBatch))
+            : 1;
+          uploaded = await uploadPublicationMedia(
+            credentials,
+            staged,
+            input.mediaReceipts !== undefined ? batchSize : 0,
+            input.imageHashByKey,
+          );
         } catch (error) {
           const detail = error instanceof StoreRequestError ? error.message : "本地图片不可读或上传中断，请检查文件。";
           return { state: "mismatch", verified: false, mismatches: [`${label} · ${detail}`], mediaUpload: progress(), identity };
@@ -2829,6 +2869,9 @@ export function mapSheinAttributeTemplateToRuleSet(
       }],
       fields,
       variantAxes: sortedAxes,
+      media: {
+        maximumCount: 11,
+      },
     },
     "shein-openapi-rules-1",
   );
@@ -3696,7 +3739,7 @@ export function buildFirstListingObservationFromOpenApi(input: {
   };
 }
 
-function receiptId(key: string) {
+export function receiptId(key: string) {
   return createHash("sha256").update(key).digest("hex");
 }
 
@@ -3864,7 +3907,7 @@ function validatePublicationSkus(content: unknown): string[] {
   return mismatches;
 }
 
-function mediaUploadKey(task: SheinPublicationMediaTask) {
+export function mediaUploadKey(task: SheinPublicationMediaTask) {
   const key = `${task.imageType}:${task.assetRef}`;
   return task.sourceResourceId?.startsWith("library:") ? `${key}:${task.sourceResourceId}` : key;
 }

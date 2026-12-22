@@ -48,12 +48,17 @@ import { SelectionRequestError } from "./selection-errors.js";
 import { migrateAutoSelection } from "./auto-selection-store.js";
 import { migrateRadarSchema } from "./radar/radar-schema.js";
 
-export type ProductSelectionCategory = "women_apparel" | "women_shoes";
+export type KnownProductSelectionCategory = "women_apparel" | "women_shoes";
+export type ProductSelectionCategory = KnownProductSelectionCategory | (string & {});
 
-const originalProductDiscountRates: Record<ProductSelectionCategory, number> = {
+const originalProductDiscountRates: Record<string, number> = {
   women_apparel: 0.8,
   women_shoes: 0.8,
 };
+
+function resolveOriginalDiscountRate(category: ProductSelectionCategory): number {
+  return originalProductDiscountRates[category] ?? 0.8;
+}
 
 const maximumBackupSupplierProductUrlCount = 10;
 
@@ -685,6 +690,20 @@ export function evaluateWithForwarder(body: unknown, forwarder: ForwarderRecord 
   return evaluateProductSelectionWithForwarder(parseInput(body), forwarder ?? defaultForwarder);
 }
 
+/** 自动选品按竞品页面售价测算，不计尚未确认的运费补贴。 */
+export function evaluateAutoSelectionWithForwarder(
+  body: unknown,
+  forwarder: ForwarderRecord | null | undefined,
+): ProductSelectionEvaluation {
+  return evaluateProductSelectionWithForwarder(parseInput(body), forwarder ?? defaultForwarder, false);
+}
+
+export function autoSelectionStressedMargin(evaluation: ProductSelectionEvaluation): number {
+  const stressedPriceUsd = Math.max(1, Number((evaluation.input.competitorPriceUsd * 0.9).toFixed(2)));
+  const revenueCny = stressedPriceUsd * evaluation.parameters.exchangeRateCnyPerUsd;
+  return round((revenueCny - evaluation.calculations.totalCostCny) / revenueCny);
+}
+
 /** 预览请求的货代：缺省用主货代，显式指定必须是启用的货代。 */
 export async function requestForwarder(database: AsyncServiceDatabase, body: unknown): Promise<ForwarderRecord | null> {
   const values = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {};
@@ -709,18 +728,20 @@ export async function withForwarderComparison(
 function evaluateProductSelectionWithForwarder(
   input: ProductSelectionInput,
   forwarder: ForwarderRecord,
+  includeShippingSubsidy = true,
 ): ProductSelectionEvaluation {
   const parameters: ProductSelectionParameters = {
     ...globalSelectionParameters,
+    shippingSubsidyCny: includeShippingSubsidy ? globalSelectionParameters.shippingSubsidyCny : 0,
     internationalFreightCnyPerKg: forwarder.internationalFreightCnyPerKg,
     packingFeeCny: forwarder.packingFeeCny,
     operationFeeCny: forwarder.operationFeeCny,
     lastMileFeeCny: forwarder.lastMileFeeCny,
-    discountRate: originalProductDiscountRates[input.category],
+    discountRate: resolveOriginalDiscountRate(input.category),
   };
-  const purchaseLimitCny = input.category === "women_apparel"
-    ? parameters.womenApparelPurchaseLimitCny
-    : parameters.womenShoesPurchaseLimitCny;
+  const purchaseLimitCny = input.category === "women_shoes"
+    ? parameters.womenShoesPurchaseLimitCny
+    : parameters.womenApparelPurchaseLimitCny;
   const competitorPriceCny = input.competitorPriceUsd * parameters.exchangeRateCnyPerUsd;
   const competitorShippingSubsidyCny = input.competitorPriceUsd < parameters.shippingSubsidyThresholdUsd
     ? parameters.shippingSubsidyCny
@@ -753,8 +774,10 @@ function evaluateProductSelectionWithForwarder(
     suggestedSalePriceUsd,
   );
   const failedChecks: ProductSelectionEvaluation["recommendation"]["failedChecks"] = [];
-  if (input.supplierPriceCny > purchaseLimitCny) failedChecks.push("purchase_price");
-  if (input.weightKg < parameters.minimumWeightKg || input.weightKg > parameters.maximumWeightKg) failedChecks.push("weight");
+  if (includeShippingSubsidy || input.category !== "women_bags") {
+    if (input.supplierPriceCny > purchaseLimitCny) failedChecks.push("purchase_price");
+    if (input.weightKg < parameters.minimumWeightKg || input.weightKg > parameters.maximumWeightKg) failedChecks.push("weight");
+  }
   if (competitorMargin < parameters.minimumCompetitorMargin) failedChecks.push("competitor_margin");
   return {
     input,
@@ -821,7 +844,10 @@ function calculatePpCodePricing(
   };
 }
 
-export async function saveSelectedProduct(database: AsyncServiceDatabase, body: unknown, idempotencyKey: string, now: Date) {
+export async function saveSelectedProduct(
+  database: AsyncServiceDatabase, body: unknown, idempotencyKey: string, now: Date,
+  options?: { uniqueSupplier?: boolean },
+) {
   if (!idempotencyKey.trim()) throw new SelectionRequestError("invalid_request", "Provide an idempotency key.", 400);
   const values = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {};
   const forwarderId = await nextForwarderId(database, values, null);
@@ -842,7 +868,28 @@ export async function saveSelectedProduct(database: AsyncServiceDatabase, body: 
   }
   const selectionId = randomUUID();
   const timestamp = now.toISOString();
-  await database.transaction(async (tx) => {
+  const savedSelectionId = await database.transaction(async (tx) => {
+    if (options?.uniqueSupplier) {
+      const supplier = normalizeSourceUrl(evaluation.input.supplierProductUrl, "detail");
+      const supplierKey = supplier?.productId ?? supplier?.canonicalUrl ?? evaluation.input.supplierProductUrl;
+      await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`auto-selection-supplier:${supplierKey}`]);
+      const replay = await tx.queryOne<{ selectionId: string; requestSha256: string }>(`
+        SELECT selection_id AS "selectionId", request_sha256 AS "requestSha256"
+        FROM product_selections WHERE idempotency_key = $1
+      `, [idempotencyKey]);
+      if (replay) {
+        if (replay.requestSha256 !== requestSha256) {
+          throw new SelectionRequestError("idempotency_key_reused", "This idempotency key was used for a different product selection.", 409);
+        }
+        return replay.selectionId;
+      }
+      const duplicate = await tx.queryOne(`
+        SELECT 1 FROM product_selections WHERE idempotency_key <> $1 AND (
+          supplier_product_url = $2 OR substring(supplier_product_url from '/offer/([0-9]+)[.]html') = $3
+        ) LIMIT 1
+      `, [idempotencyKey, evaluation.input.supplierProductUrl, supplier?.productId ?? null]);
+      if (duplicate) throw new SelectionRequestError("conflict", "该 1688 货源已有正式选品，请更换货源。", 409);
+    }
     await tx.execute(
       `
         INSERT INTO product_selections (
@@ -869,9 +916,10 @@ export async function saveSelectedProduct(database: AsyncServiceDatabase, body: 
     const plan = await createInitialPricingPlans(tx, selectionId, evaluation);
     await mirrorForwarderPricing(tx, selectionId, evaluation.forwarder.forwarderId, plan.quoteUsd, plan.discountRate);
     await mirrorSelectionPricing(tx, selectionId, plan.quoteUsd, plan.discountRate, now);
+    return selectionId;
   });
-  const [row, directory] = await Promise.all([readSelectionRow(database, selectionId), readForwarderDirectory(database)]);
-  return { item: await mapRow(database, row!, directory), idempotent: false };
+  const [row, directory] = await Promise.all([readSelectionRow(database, savedSelectionId), readForwarderDirectory(database)]);
+  return { item: await mapRow(database, row!, directory), idempotent: savedSelectionId !== selectionId };
 }
 
 export async function updateSelectedProduct(
@@ -1568,13 +1616,14 @@ async function setPublishFailure(
 function parseInput(body: unknown): ProductSelectionInput {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new SelectionRequestError("invalid_request", "Provide product selection inputs.", 400);
   const input = body as Record<string, unknown>;
-  if (input.category !== "women_apparel" && input.category !== "women_shoes") throw new SelectionRequestError("invalid_request", "Choose women apparel or women shoes.", 400);
+  const category = typeof input.category === "string" ? input.category.trim() : "";
+  if (!category) throw new SelectionRequestError("invalid_request", "Choose a valid category.", 400);
   const supplierProduct = optionalPlatformUrl(input.supplierProductUrl, "1688", "supplier");
   const competitorProduct = optionalPlatformUrl(input.competitorProductUrl, "shein", "competitor");
   const explicitProductCode = typeof input.productCode === "string" ? input.productCode.trim() : "";
   const productCode = explicitProductCode || supplierProduct.productId || "";
   return {
-    category: input.category,
+    category,
     productCode,
     supplierProductUrl: supplierProduct.canonicalUrl,
     supplierPriceCny: positiveNumber(input.supplierPriceCny, "supplier price"),

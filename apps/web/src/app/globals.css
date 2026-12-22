@@ -293,3 +293,8 @@ a {
 .garden-store-dialog > header,
 .garden-store-dialog footer { flex-shrink: 0; }
 .garden-store-dialog::backdrop { background: rgb(45 25 45 / 35%); }
+
+#main-content img:not([data-no-lightbox]):not(label img):not(button img):not(a[href^="/publishing/"] img),
+dialog:not([data-lightbox-root]) img:not([data-no-lightbox]):not(label img):not(button img):not(a[href^="/publishing/"] img) {
+  cursor: zoom-in;
+}

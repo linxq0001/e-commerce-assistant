@@ -4,8 +4,9 @@ import { randomUUID } from "node:crypto";
 import { addAsyncColumnIfMissing, type AsyncDatabaseQueryable, type AsyncServiceDatabase } from "@commerce/service-runtime";
 import type { FirstListingAction, FirstListingObservation, FirstListingTarget } from "@commerce/publishing-contracts";
 import { firstListingWarehouse, type FirstListingQuote, type FirstListingSku } from "./first-listing-rules.js";
-import { PublishingRequestError, withTargetStoreProfile } from "./target-store.js";
+import { PublishingRequestError, withStoreTableLease } from "./target-store.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
+import { nextFirstListingCheckAt } from "./first-listing-schedule.js";
 
 export type FirstListingStage = "awaiting_quote" | "awaiting_review" | "checking_recolor" | "awaiting_recolor" | "recolor_review"
   | "pricing" | "stock" | "ready_to_list" | "listed" | "rejected";
@@ -87,7 +88,9 @@ export async function migrateFirstListing(database: AsyncServiceDatabase): Promi
     CREATE TABLE IF NOT EXISTS first_listing_stores (
       store_id TEXT PRIMARY KEY REFERENCES target_stores(store_id) ON DELETE CASCADE,
       enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-      next_scan_at TEXT NOT NULL
+      next_scan_at TEXT NOT NULL,
+      scan_lease_owner TEXT,
+      scan_lease_expires_at TEXT
     );
     CREATE TABLE IF NOT EXISTS first_listing_runs (
       attempt_id TEXT PRIMARY KEY REFERENCES publication_attempts(attempt_id) ON DELETE CASCADE,
@@ -105,6 +108,8 @@ export async function migrateFirstListing(database: AsyncServiceDatabase): Promi
     );
     CREATE INDEX IF NOT EXISTS first_listing_runs_store_stage_idx ON first_listing_runs(store_id, stage);
   `);
+  await addAsyncColumnIfMissing(database, "first_listing_stores", "scan_lease_owner", "TEXT");
+  await addAsyncColumnIfMissing(database, "first_listing_stores", "scan_lease_expires_at", "TEXT");
   await addAsyncColumnIfMissing(database, "first_listing_runs", "pending_quote_ticket", "TEXT");
   await addAsyncColumnIfMissing(database, "first_listing_runs", "can_list", "INTEGER NOT NULL DEFAULT 0");
   for (const column of ["stage_entered_at", "next_check_at", "alerted_at"]) {
@@ -152,15 +157,40 @@ export async function enrollFirstListing(
   `, [attemptId, storeId, JSON.stringify(plan)]);
 }
 
+/**
+ * 首次上架扫描只序列化同一店铺的巡检/回读/改价/上架动作，不抢占 target_stores.lease_owner，
+ * 避免与发布预检、OpenAPI 规则读取等无冲突操作互相阻塞。
+ */
+async function withFirstListingScanLease<T>(
+  database: AsyncServiceDatabase,
+  storeId: string,
+  now: Date,
+  action: () => Promise<T>,
+): Promise<T> {
+  return withStoreTableLease(
+    database,
+    "first_listing_stores",
+    "scan_lease_owner",
+    "scan_lease_expires_at",
+    storeId,
+    now,
+    action,
+  );
+}
+
 export async function setFirstListingEnabled(database: AsyncServiceDatabase, storeId: string, enabled: boolean, now: Date) {
   const store = await database.queryOne<{ platform: string }>("SELECT platform FROM target_stores WHERE store_id = $1", [storeId]);
   if (!store || store.platform !== "shein-us-marketplace") {
     throw new PublishingRequestError("first_listing_store_invalid", "首次上架流程仅适用于 SHEIN 美国站店铺。", 409);
   }
-  await withTargetStoreProfile(database, storeId, now, async () => {
+  await database.execute(`
+    INSERT INTO first_listing_stores (store_id, enabled, next_scan_at) VALUES ($1, $2, $3)
+    ON CONFLICT (store_id) DO NOTHING
+  `, [storeId, Number(enabled), now.toISOString()]);
+  await withFirstListingScanLease(database, storeId, now, async () => {
     await database.execute(`
-      INSERT INTO first_listing_stores (store_id, enabled, next_scan_at) VALUES ($1, $2, $3)
-      ON CONFLICT (store_id) DO UPDATE SET enabled = excluded.enabled, next_scan_at = excluded.next_scan_at
+      UPDATE first_listing_stores SET enabled = $2, next_scan_at = $3
+      WHERE store_id = $1
     `, [storeId, Number(enabled), now.toISOString()]);
   });
   return { enabled };
@@ -198,13 +228,16 @@ const activeRun = `a.history_removed_at IS NULL AND COALESCE(a.control_state, 'a
   AND a.locked_by IS NULL AND a.status IN ('published','platform_processing','result_unknown')
   AND r.stage NOT IN ('listed','rejected')`;
 
-const checkInterval = 15 * 60_000;
-
 export async function scanFirstListingStore(
   database: AsyncServiceDatabase, browser: FirstListingBrowser, storeId: string, now: Date,
   options: { scheduled?: boolean; recheckAttemptId?: string; listAttemptId?: string } = {},
 ): Promise<{ checked: number }> {
-  return withTargetStoreProfile(database, storeId, now, async () => {
+  const registered = await database.queryOne("SELECT 1 FROM first_listing_stores WHERE store_id = $1", [storeId]);
+  if (!registered) {
+    if (options.scheduled) return { checked: 0 };
+    throw new PublishingRequestError("first_listing_disabled", "店铺尚未启用首次上架流程。", 409);
+  }
+  return withFirstListingScanLease(database, storeId, now, async () => {
     if (!await isFirstListingEnabled(database, storeId)) {
       if (options.scheduled) return { checked: 0 };
       throw new PublishingRequestError("first_listing_disabled", "店铺尚未启用首次上架流程。", 409);
@@ -223,7 +256,7 @@ export async function scanFirstListingStore(
         AND ($2 = '' OR r.attempt_id = $2)
         AND ($3 = 0 OR (r.manual_required = 0 AND (r.next_check_at IS NULL OR r.next_check_at <= $4)))
         AND ($5 = 1 OR (a.status <> 'result_unknown' AND r.stage <> 'awaiting_review'))
-      ORDER BY r.next_check_at, a.submitted_at, a.attempt_id
+      ORDER BY CASE WHEN r.stage = 'awaiting_quote' THEN 0 ELSE 1 END, r.next_check_at, a.submitted_at, a.attempt_id
     `, [storeId, selected ?? "", Number(!!options.scheduled), now.toISOString(), Number(!!browser.review)]);
     if (options.recheckAttemptId && !rows.length) {
       throw new PublishingRequestError("first_listing_inactive", "商品已结束或当前不可复核。", 409);
@@ -232,14 +265,18 @@ export async function scanFirstListingStore(
       throw new PublishingRequestError("first_listing_not_ready", "复色、改价和库存确认全部完成后才能上架。", 409);
     }
     const batch = { id: randomUUID(), manual: !options.scheduled, spus: rows.flatMap(row =>
-      row.openApiTarget !== null && row.spu && row.status === "platform_processing" && row.stage === "awaiting_review" ? [row.spu] : []) };
+      row.openApiTarget !== null && row.spu && row.status === "platform_processing"
+      && (row.stage === "awaiting_review" || row.stage === "awaiting_quote")
+        ? [row.spu]
+        : []) };
     for (const row of rows) {
       now = browser.now?.() ?? now;
       row.batch = batch;
       row.mode = options.scheduled ? "自动" : "手动";
+      const enteredAt = row.stageEnteredAt ?? row.submittedAt;
       await database.execute(`UPDATE first_listing_runs SET manual_required = 0,
         stage_entered_at = COALESCE(stage_entered_at, $1), next_check_at = $2, checked_at = $3
-        WHERE attempt_id = $4`, [row.submittedAt, new Date(now.getTime() + checkInterval).toISOString(), now.toISOString(), row.attemptId]);
+        WHERE attempt_id = $4`, [row.submittedAt, nextFirstListingCheckAt(row.stage, enteredAt, now, row.failures), now.toISOString(), row.attemptId]);
       try {
         await processFirstListing(database, browser, storeId, row, now, !!options.listAttemptId);
         if (row.failures) await database.execute("UPDATE first_listing_runs SET failures = 0 WHERE attempt_id = $1", [row.attemptId]);
@@ -249,16 +286,19 @@ export async function scanFirstListingStore(
         const reason = error instanceof PublishingRequestError ? error.message : "平台请求异常，稍后重新核实。";
         await database.execute(`UPDATE first_listing_runs SET reason = $1, manual_required = $2, failures = failures + 1,
           next_check_at = $3, can_list = 0 WHERE attempt_id = $4`,
-        [reason, Number(manual), manual ? null : new Date(now.getTime() + checkInterval * 2 ** Math.min(row.failures, 2)).toISOString(), row.attemptId]);
+        [reason, Number(manual), manual ? null : nextFirstListingCheckAt(row.stage, enteredAt, now, row.failures + 1), row.attemptId]);
         if (options.listAttemptId) throw error;
       } finally {
         now = browser.now?.() ?? now;
+        const result = await database.queryOne<{ stage: string; reason: string | null; manual: number; entered: string; failures: number }>(
+          `SELECT stage, reason, manual_required AS manual, stage_entered_at AS entered, failures FROM first_listing_runs WHERE attempt_id = $1`, [row.attemptId]);
+        const nextCheckAt = result && !result.manual && !["listed", "rejected"].includes(result.stage)
+          ? nextFirstListingCheckAt(result.stage, result.entered, now, result.failures)
+          : null;
         await database.execute(`UPDATE first_listing_runs SET checked_at = $1,
           next_check_at = CASE WHEN failures = 0 AND manual_required = 0 AND stage NOT IN ('listed','rejected')
             THEN $2 ELSE next_check_at END WHERE attempt_id = $3`,
-          [now.toISOString(), new Date(now.getTime() + checkInterval).toISOString(), row.attemptId]);
-        const result = await database.queryOne<{ stage: string; reason: string | null; manual: number; entered: string }>(
-          `SELECT stage, reason, manual_required AS manual, stage_entered_at AS entered FROM first_listing_runs WHERE attempt_id = $1`, [row.attemptId]);
+          [now.toISOString(), nextCheckAt, row.attemptId]);
         if (result && !["listed","rejected"].includes(result.stage)) {
           if (!result.manual && now.getTime() - Date.parse(result.entered) >= 86400000) {
             await database.execute("UPDATE first_listing_runs SET alerted_at = COALESCE(alerted_at, $1) WHERE attempt_id = $2",
@@ -377,7 +417,7 @@ export async function refreshFirstListingQuote(
       AND a.binding_external_store_id = 'openapi' AND a.binding_target_id IS NOT NULL
   `, [attemptId, storeId]);
   if (!row?.spu) return;
-  return withTargetStoreProfile(database, storeId, now, async () => {
+  return withFirstListingScanLease(database, storeId, now, async () => {
     const { target } = firstListingTarget(row);
     const view = await observe(storeId, target);
     if (view?.spu !== row.spu || view.quoteStatus !== "actionable"

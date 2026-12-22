@@ -39,7 +39,8 @@ describe("dynamic fields and store management controls", () => {
     expect(html).toContain('name="dynamicRatio-materials-pu"');
     expect(html).toContain('name="dynamicConfirm" value="materials"');
     expect(html).toContain("必填属性");
-    expect(html).toContain("普通属性");
+    expect(html.replace(/<[^>]+>/g, "")).toContain("已确认 0 / 1 · 1 项待确认");
+    expect(html).toMatch(/<details open[^>]*><summary[^>]*><span>普通属性/);
     expect(html).toContain("sm:grid-cols-2");
     expect(html).toContain("AI 候选");
     expect(html).toContain("人工确认");

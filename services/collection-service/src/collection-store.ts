@@ -83,6 +83,21 @@ export async function migrateCollectionStore(database: AsyncServiceDatabase): Pr
   await backfillCollectedPackageParameters(database);
   await migrateOperationLog(database);
   await database.exec(`
+    CREATE TABLE IF NOT EXISTS collection_1688_detail_cache (
+      product_id TEXT PRIMARY KEY,
+      detail_json TEXT NOT NULL,
+      fetched_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS collection_1688_image_search_cache (
+      image_url TEXT PRIMARY KEY,
+      candidates_json TEXT NOT NULL,
+      fetched_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
+  `);
+  await database.exec(`
     UPDATE collection_items
     SET status = 'interrupted', error_code = 'process_interrupted',
       error_detail = 'The collection process stopped before this item completed.',

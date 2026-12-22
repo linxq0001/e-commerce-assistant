@@ -3,6 +3,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
+import type { ManagedStore } from "@/lib/store-service-client";
 import {
   DUPLICATE_STATUS_LABELS,
   ENGINE_LABELS,
@@ -75,7 +76,7 @@ async function radarApi<T>(path: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
-export function SelectionRadarWorkbench() {
+export function SelectionRadarWorkbench({ stores = [] }: { stores?: ManagedStore[] }) {
   const [activeTab, setActiveTab] = useState<TabId>("niches");
   const [packs, setPacks] = useState<StrategyPackItem[]>([]);
   const [packId, setPackId] = useState("shein-us-women-shoes");
@@ -122,9 +123,13 @@ export function SelectionRadarWorkbench() {
   const [scopeExcludeText, setScopeExcludeText] = useState("");
   const [scopeCategoryUrl, setScopeCategoryUrl] = useState("");
 
+  const defaultStoreId = useMemo(
+    () => stores.find((s) => s.connectionStatus === "connected")?.storeId ?? stores[0]?.storeId ?? "",
+    [stores],
+  );
   const [onlyDelta, setOnlyDelta] = useState<boolean>(false);
   const [refreshSource, setRefreshSource] = useState<"local_csv" | "live_store" | "external_google_trends">("local_csv");
-  const [refreshStoreId, setRefreshStoreId] = useState<string>("");
+  const [refreshStoreId, setRefreshStoreId] = useState<string>(defaultStoreId);
 
   const [showCreatePack, setShowCreatePack] = useState<boolean>(false);
   const [newPackDisplayName, setNewPackDisplayName] = useState("");
@@ -144,6 +149,25 @@ export function SelectionRadarWorkbench() {
   const [autoDispatchMaxNiches, setAutoDispatchMaxNiches] = useState("3");
   const [watchlistAutoCheckEnabled, setWatchlistAutoCheckEnabled] = useState(false);
   const [watchlistCheckIntervalHours, setWatchlistCheckIntervalHours] = useState("168");
+
+  const syncPackForm = useCallback((pack: StrategyPackItem | undefined) => {
+    const scope = pack?.config.categoryScope;
+    setScopeAnchor(scope?.searchAnchorTerm ?? "");
+    setScopeIncludeText((scope?.includeTerms ?? []).join(", "));
+    setScopeExcludeText((scope?.excludeTerms ?? []).join(", "));
+    setScopeCategoryUrl(scope?.platformCategoryUrl ?? "");
+    const auto = pack?.config.automation;
+    setAutoRefreshEnabled(Boolean(auto?.autoRefreshEnabled));
+    setAutoRefreshMode(auto?.refreshMode ?? "local_csv");
+    setAutoRefreshStoreId(auto?.refreshStoreId ?? "");
+    setAutoRefreshIntervalHours(String(auto?.refreshIntervalHours ?? 24));
+    setAutoDispatchEnabled(Boolean(auto?.autoDispatchEnabled));
+    setAutoDispatchMinScore(String(auto?.autoDispatchMinScore ?? 75));
+    setAutoDispatchCooldownDays(String(auto?.autoDispatchCooldownDays ?? 14));
+    setAutoDispatchMaxNiches(String(auto?.autoDispatchMaxNichesPerCycle ?? 3));
+    setWatchlistAutoCheckEnabled(Boolean(auto?.watchlistAutoCheckEnabled));
+    setWatchlistCheckIntervalHours(String(auto?.watchlistCheckIntervalHours ?? 168));
+  }, []);
 
   const fetchRadarData = useCallback(async (selectedPackId: string) => {
     const [packsRes, nichesRes, combosRes, candsRes, timelineRes, rulesRes, watchRes, propRes] = await Promise.all([
@@ -167,6 +191,7 @@ export function SelectionRadarWorkbench() {
     try {
       const data = await fetchRadarData(selectedPackId);
       setPacks(data.packsRes.items);
+      syncPackForm(data.packsRes.items.find((p) => p.id === selectedPackId));
       setNiches(data.nichesRes.items);
       setCombos(data.combosRes.items);
       setCandidates(data.candsRes.items);
@@ -179,7 +204,7 @@ export function SelectionRadarWorkbench() {
     } finally {
       setBusy(false);
     }
-  }, [fetchRadarData]);
+  }, [fetchRadarData, syncPackForm]);
 
   useEffect(() => {
     let active = true;
@@ -187,6 +212,7 @@ export function SelectionRadarWorkbench() {
       .then((data) => {
         if (!active) return;
         setPacks(data.packsRes.items);
+        syncPackForm(data.packsRes.items.find((p) => p.id === packId));
         setNiches(data.nichesRes.items);
         setCombos(data.combosRes.items);
         setCandidates(data.candsRes.items);
@@ -203,7 +229,7 @@ export function SelectionRadarWorkbench() {
     return () => {
       active = false;
     };
-  }, [packId, fetchRadarData]);
+  }, [packId, fetchRadarData, syncPackForm]);
 
   const runAction = async (label: string, fn: () => Promise<string | void>) => {
     setBusy(true);
@@ -221,25 +247,6 @@ export function SelectionRadarWorkbench() {
   };
 
   const activePack = packs.find((p) => p.id === packId);
-
-  useEffect(() => {
-    const scope = activePack?.config.categoryScope;
-    setScopeAnchor(scope?.searchAnchorTerm ?? "");
-    setScopeIncludeText((scope?.includeTerms ?? []).join(", "));
-    setScopeExcludeText((scope?.excludeTerms ?? []).join(", "));
-    setScopeCategoryUrl(scope?.platformCategoryUrl ?? "");
-    const auto = activePack?.config.automation;
-    setAutoRefreshEnabled(Boolean(auto?.autoRefreshEnabled));
-    setAutoRefreshMode(auto?.refreshMode ?? "local_csv");
-    setAutoRefreshStoreId(auto?.refreshStoreId ?? "");
-    setAutoRefreshIntervalHours(String(auto?.refreshIntervalHours ?? 24));
-    setAutoDispatchEnabled(Boolean(auto?.autoDispatchEnabled));
-    setAutoDispatchMinScore(String(auto?.autoDispatchMinScore ?? 75));
-    setAutoDispatchCooldownDays(String(auto?.autoDispatchCooldownDays ?? 14));
-    setAutoDispatchMaxNiches(String(auto?.autoDispatchMaxNichesPerCycle ?? 3));
-    setWatchlistAutoCheckEnabled(Boolean(auto?.watchlistAutoCheckEnabled));
-    setWatchlistCheckIntervalHours(String(auto?.watchlistCheckIntervalHours ?? 168));
-  }, [activePack]);
 
   const clearNiches = useMemo(
     () => niches.filter((n) => !n.riskStatus.startsWith("blocked")),
@@ -392,13 +399,28 @@ export function SelectionRadarWorkbench() {
           </select>
 
           {refreshSource === "live_store" && (
-            <input
-              value={refreshStoreId}
-              onChange={(e) => setRefreshStoreId(e.target.value)}
-              placeholder="店铺 ID（可选）"
-              className="w-36 rounded-lg border px-2.5 py-2 text-xs"
-              style={{ background: "var(--bg-subtle)", borderColor: "var(--border-default)" }}
-            />
+            stores.length > 0 ? (
+              <select
+                aria-label="选择紫鸟店铺"
+                value={refreshStoreId || defaultStoreId}
+                onChange={(e) => setRefreshStoreId(e.target.value)}
+                className="rounded-lg border px-2.5 py-2 text-xs font-medium"
+                style={{ background: "var(--bg-subtle)", borderColor: "var(--border-default)", color: "var(--text-primary)" }}
+              >
+                {stores.map((s) => (
+                  <option key={s.storeId} value={s.storeId}>
+                    店铺：{s.name}{s.connectionStatus === "connected" ? "" : "（未连接）"}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span
+                className="rounded-lg border px-2.5 py-2 text-xs"
+                style={{ background: "var(--bg-subtle)", borderColor: "var(--border-default)", color: "var(--text-muted)" }}
+              >
+                暂无已绑定紫鸟店铺
+              </span>
+            )
           )}
 
           <button
@@ -406,6 +428,7 @@ export function SelectionRadarWorkbench() {
             disabled={busy}
             onClick={() =>
               void runAction("已刷新市场热搜数据，并整理好可做方向。", async () => {
+                const effectiveStoreId = refreshStoreId || defaultStoreId;
                 const payload =
                   refreshSource === "external_google_trends"
                     ? { strategyPackId: packId, sourceType: "external_google_trends" }
@@ -413,8 +436,8 @@ export function SelectionRadarWorkbench() {
                         strategyPackId: packId,
                         sourceType: "shein_market_analysis",
                         mode: refreshSource,
-                        ...(refreshSource === "live_store" && refreshStoreId.trim()
-                          ? { storeId: refreshStoreId.trim() }
+                        ...(refreshSource === "live_store" && effectiveStoreId
+                          ? { storeId: effectiveStoreId }
                           : {}),
                       };
                 const res = await radarApi<{
@@ -2012,13 +2035,23 @@ export function SelectionRadarWorkbench() {
                   <option value="external_google_trends">Google Trends 站外趋势</option>
                 </select>
                 {autoRefreshMode === "live_store" && (
-                  <input
+                  <select
+                    aria-label="定时拉取紫鸟店铺"
                     value={autoRefreshStoreId}
                     onChange={(e) => setAutoRefreshStoreId(e.target.value)}
-                    placeholder="店铺 ID（可选）"
                     className="w-full rounded border px-2 py-1.5"
                     style={{ borderColor: "var(--border-default)", background: "var(--bg-surface)" }}
-                  />
+                  >
+                    <option value="">自动选择已连接店铺</option>
+                    {stores.map((s) => (
+                      <option key={s.storeId} value={s.storeId}>
+                        {s.name} ({s.platformStoreId}){s.connectionStatus === "connected" ? "" : "（未连接）"}
+                      </option>
+                    ))}
+                    {autoRefreshStoreId && !stores.some((s) => s.storeId === autoRefreshStoreId) && (
+                      <option value={autoRefreshStoreId}>{autoRefreshStoreId}</option>
+                    )}
+                  </select>
                 )}
                 <label className="flex items-center justify-between gap-2">
                   <span style={{ color: "var(--text-secondary)" }}>拉取间隔（小时）</span>

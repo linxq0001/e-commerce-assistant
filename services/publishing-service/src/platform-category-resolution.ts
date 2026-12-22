@@ -1,3 +1,4 @@
+import { runDraftGeneration } from "./persisted-job.js";
 import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import {
   CATEGORY_RESOLUTION_JOB_KIND,
@@ -75,7 +76,7 @@ export async function processCategoryResolution(
   collectionService: CollectionServiceConnection | undefined,
   now: Date,
   ai?: PlatformDraftAiBoundary,
-  limit = 3,
+  limit = 5,
 ): Promise<boolean> {
   const staleBefore = new Date(now.getTime() - categoryResolutionRunningLeaseMs).toISOString();
   await database.execute(`
@@ -149,19 +150,36 @@ export async function resolveCategoryForPlatformProduct(
   localCategoryCount: number;
   catalogSyncedAt?: string;
 }> {
-  const platformProduct = await getPlatformProduct(database, platformProductId);
+  const resolved = await runDraftGeneration(database, platformProductId, "category", async () => {
+    const draft = await getPlatformProduct(database, platformProductId);
+    const { content } = draft;
+    const rerun = options.rerun === true && content.categoryResolution;
+    if (options.force !== true && !rerun && (content.categoryId || content.categoryResolution)) return undefined;
+    return identifyPlatformProductCategory(database, dataDir, adapters, collectionService, draft, now, ai, options);
+  });
+  if (resolved) return resolved;
+  const draft = await getPlatformProduct(database, platformProductId);
+  return {
+    resolution: toResolution(draft.content.categoryResolution, draft.content.categoryId),
+    catalogVersionId: draft.content.categoryResolution?.catalogVersionId ?? "",
+    changed: false,
+    localCategoryCount: (await localPlatformCategoryCatalog(database, draft.platform)).categories.length,
+  };
+}
+
+async function identifyPlatformProductCategory(
+  database: AsyncServiceDatabase,
+  dataDir: string,
+  adapters: PublishingAdapters,
+  collectionService: CollectionServiceConnection | undefined,
+  platformProduct: Awaited<ReturnType<typeof getPlatformProduct>>,
+  now: Date,
+  ai: PlatformDraftAiBoundary | undefined,
+  options: NonNullable<Parameters<typeof resolveCategoryForPlatformProduct>[7]>,
+) {
+  const platformProductId = platformProduct.platformProductId;
   const content = platformProduct.content as PlatformProductContent;
   const product = await readCollectedProduct(collectionService, platformProduct.sourceProductId);
-  // 已保存的类目在非强制模式下，只在它由自动识别写入且明确要求重跑时才重新评估；
-  // 商家在草稿页显式点击“重新识别”（force: true）时强制重算。
-  if (content.categoryId && options.force !== true && !(options.rerun === true && content.categoryResolution)) {
-    return {
-      resolution: toResolution(content.categoryResolution, content.categoryId),
-      catalogVersionId: content.categoryResolution?.catalogVersionId ?? "",
-      changed: false,
-      localCategoryCount: (await localPlatformCategoryCatalog(database, platformProduct.platform)).categories.length,
-    };
-  }
   // 本地识别只读缓存；只有显式刷新才需要同步平台目录。
   const localCatalog = options.catalog ?? await localPlatformCategoryCatalog(database, platformProduct.platform);
   if (options.syncCatalog === false && !localCatalog.categories.length) {
@@ -208,6 +226,15 @@ export async function resolveCategoryForPlatformProduct(
     evidence: resolution.evidence,
     candidates: resolution.candidates,
   };
+  const latest = await getPlatformProduct(database, platformProductId);
+  if (latest.content.categoryId !== content.categoryId) {
+    return {
+      resolution: toResolution(latest.content.categoryResolution, latest.content.categoryId),
+      catalogVersionId: latest.content.categoryResolution?.catalogVersionId ?? "",
+      changed: false,
+      localCategoryCount: scoped.categories.length,
+    };
+  }
   const categoryId = resolution.selectedCategoryId ?? content.categoryId;
   const unchanged = !resolutionOutcomeChanged(content.categoryResolution, record)
     && content.categoryId === categoryId;
@@ -223,7 +250,7 @@ export async function resolveCategoryForPlatformProduct(
     try {
       await fillMissingRequiredFieldsWithAi(
         database, dataDir, adapters, collectionService, platformProductId, now, ai,
-        { localOnly: options.syncCatalog === false },
+        { localOnly: options.syncCatalog === false, product },
       );
     } catch {
       // 属性候选失败不影响已经写入的类目识别结果，草稿仍可人工补充。

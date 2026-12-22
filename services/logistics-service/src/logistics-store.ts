@@ -183,6 +183,7 @@ export async function migrateLogistics(database: AsyncServiceDatabase): Promise<
   await ensureSharedShopmellPlanLinks(database);
   await ensureColumn(database, "logistics_inbound_exports", "logistics_refreshed_at", "TEXT");
   await ensureColumn(database, "logistics_inbound_export_orders", "purchase_order_no", "TEXT");
+  await ensureColumn(database, "logistics_inbound_exports", "deleted_at", "TEXT");
   await ensureColumn(database, "logistics_bind_runs", "fulfill_summary", "TEXT");
   const seedConnection = `
     INSERT INTO logistics_connections (system, status)
@@ -348,10 +349,15 @@ export async function prepareRetrySyncRun(
       return { ok: false, reason: "sync_in_progress" };
     }
     const existingRun = await tx.queryOne<{ runId: string }>(`
-      SELECT run_id AS "runId" FROM logistics_sync_runs WHERE run_id = $1
+      SELECT run_id AS "runId" FROM logistics_sync_runs WHERE run_id = $1 FOR UPDATE
     `, [runId]);
     if (!existingRun) {
       return { ok: false, reason: "run_not_found" };
+    }
+    if (await tx.queryOne(`
+      SELECT 1 FROM logistics_inbound_exports WHERE run_id = $1 AND deleted_at IS NOT NULL
+    `, [runId])) {
+      return { ok: false, reason: "missing_inbound_export" };
     }
     const timestamp = now.toISOString();
     for (const def of syncNodeDefinitions) {
@@ -385,7 +391,7 @@ export async function prepareRetrySyncRun(
     }
     if (targetNode.nodeKey !== "collect_miaoshou") {
       const exportRow = await tx.queryOne<{ exportId: string }>(`
-        SELECT export_id AS "exportId" FROM logistics_inbound_exports WHERE run_id = $1
+        SELECT export_id AS "exportId" FROM logistics_inbound_exports WHERE run_id = $1 AND deleted_at IS NULL
       `, [runId]);
       if (!exportRow) {
         return { ok: false, reason: "missing_inbound_export", nodeKey: targetNode.nodeKey };
@@ -629,9 +635,14 @@ export async function listExportOrderLinks(
     const chunk = unique.slice(offset, offset + chunkSize);
     const placeholders = chunk.map((_, index) => `$${index + 1}`).join(", ");
     const rows = await database.query<{ orderNo: string; exportId: string }>(`
-      SELECT order_no AS "orderNo", export_id AS "exportId"
-      FROM logistics_inbound_export_orders
-      WHERE order_no IN (${placeholders})
+      SELECT orders.order_no AS "orderNo", orders.export_id AS "exportId"
+      FROM logistics_inbound_export_orders AS orders
+      WHERE orders.order_no IN (${placeholders})
+        AND NOT EXISTS (
+          SELECT 1 FROM logistics_inbound_exports AS previous
+          WHERE previous.export_id = orders.export_id
+            AND previous.deleted_at IS NOT NULL AND previous.import_status = 'generated'
+        )
     `, chunk);
     for (const row of rows) {
       links.set(row.orderNo, row.exportId);
@@ -685,6 +696,11 @@ export async function createInboundExport(
       INSERT INTO logistics_inbound_export_orders (order_no, export_id, purchase_order_no, created_at)
       VALUES ($1, $2, $3, $4)
       ON CONFLICT (order_no) DO UPDATE SET
+        export_id = CASE WHEN EXISTS (
+          SELECT 1 FROM logistics_inbound_exports AS previous
+          WHERE previous.export_id = logistics_inbound_export_orders.export_id
+            AND previous.deleted_at IS NOT NULL AND previous.import_status = 'generated'
+        ) THEN excluded.export_id ELSE logistics_inbound_export_orders.export_id END,
         purchase_order_no = COALESCE(excluded.purchase_order_no, logistics_inbound_export_orders.purchase_order_no)
     `, [row.orderNo, created.exportId, purchaseNo, timestamp]);
   }
@@ -713,7 +729,7 @@ export async function getInboundExport(
       import_status AS "importStatus", import_detail AS "importDetail",
       created_at AS "createdAt", imported_at AS "importedAt",
       logistics_refreshed_at AS "logisticsRefreshedAt"
-    FROM logistics_inbound_exports WHERE export_id = $1
+    FROM logistics_inbound_exports WHERE export_id = $1 AND deleted_at IS NULL
   `, [exportId]);
   if (!row) return undefined;
   return {
@@ -752,7 +768,7 @@ export async function getInboundExportByRun(
       import_status AS "importStatus", import_detail AS "importDetail",
       created_at AS "createdAt", imported_at AS "importedAt",
       logistics_refreshed_at AS "logisticsRefreshedAt"
-    FROM logistics_inbound_exports WHERE run_id = $1
+    FROM logistics_inbound_exports WHERE run_id = $1 AND deleted_at IS NULL
   `, [runId]);
   if (!row) return undefined;
   return {
@@ -775,7 +791,7 @@ export async function listInboundExports(
   search = "",
 ): Promise<LogisticsInboundExport[]> {
   const term = search.trim().toLowerCase();
-  const where = !term ? "" : `WHERE EXISTS (
+  const searchClause = !term ? "" : `AND EXISTS (
     SELECT 1 FROM jsonb_array_elements(rows_json::jsonb) AS entry(item)
     WHERE strpos(lower(item->>'orderNo'), $1) > 0
       OR strpos(lower(item->>'purchaseOrderNo'), $1) > 0
@@ -798,7 +814,7 @@ export async function listInboundExports(
       import_status AS "importStatus", import_detail AS "importDetail",
       created_at AS "createdAt", imported_at AS "importedAt",
       logistics_refreshed_at AS "logisticsRefreshedAt"
-    FROM logistics_inbound_exports ${where}
+    FROM logistics_inbound_exports WHERE deleted_at IS NULL ${searchClause}
     ORDER BY created_at DESC, export_id DESC ${term ? "" : "LIMIT $1"}
   `, [term || limit]);
   return rows.map((row) => ({
@@ -836,7 +852,7 @@ export async function listAllInboundExportsWithPath(
       import_status AS "importStatus", import_detail AS "importDetail",
       created_at AS "createdAt", imported_at AS "importedAt",
       logistics_refreshed_at AS "logisticsRefreshedAt"
-    FROM logistics_inbound_exports ORDER BY created_at DESC
+    FROM logistics_inbound_exports WHERE deleted_at IS NULL ORDER BY created_at DESC
   `);
   return rows.map((row) => ({
     exportId: row.exportId,
@@ -853,6 +869,37 @@ export async function listAllInboundExportsWithPath(
   }));
 }
 
+export async function deleteInboundExport(
+  database: AsyncServiceDatabase,
+  exportId: string,
+  now: Date,
+): Promise<"deleted" | "busy" | "not_found"> {
+  return database.transaction(async (tx) => {
+    // 与从失败节点继续执行串行，避免重试刚领取原任务时恰好删除其建单记录。
+    await tx.query(`
+      SELECT run_id FROM logistics_sync_runs
+      WHERE run_id = (SELECT run_id FROM logistics_inbound_exports WHERE export_id = $1)
+      FOR UPDATE
+    `, [exportId]);
+    const result = await tx.execute(`
+      UPDATE logistics_inbound_exports AS inbound
+      SET deleted_at = $2
+      WHERE export_id = $1 AND deleted_at IS NULL AND import_status <> 'importing'
+        AND NOT EXISTS (
+          SELECT 1 FROM logistics_sync_runs
+          WHERE run_id = inbound.run_id AND status IN ('queued', 'running')
+        )
+        AND NOT EXISTS (SELECT 1 FROM logistics_refresh_runs WHERE status IN ('queued', 'running'))
+        AND NOT EXISTS (
+          SELECT 1 FROM logistics_bind_runs
+          WHERE status IN ('queued', 'running') AND (export_id IS NULL OR export_id = inbound.export_id)
+        )
+    `, [exportId, now.toISOString()]);
+    if (result.rowCount) return "deleted";
+    return await getInboundExport(tx, exportId) ? "busy" : "not_found";
+  });
+}
+
 export async function updateInboundExportRows(
   database: AsyncDatabaseQueryable,
   exportId: string,
@@ -866,7 +913,7 @@ export async function updateInboundExportRows(
       row_count = $2,
       logistics_refreshed_at = $3,
       updated_at = $4
-    WHERE export_id = $5
+    WHERE export_id = $5 AND deleted_at IS NULL
   `, [
     JSON.stringify(rows),
     rows.length,
@@ -888,7 +935,7 @@ export async function updateInboundExportContent(
     SET rows_json = $1,
       row_count = $2,
       updated_at = $3
-    WHERE export_id = $4
+    WHERE export_id = $4 AND deleted_at IS NULL
   `, [
     JSON.stringify(rows),
     rows.length,
@@ -1102,7 +1149,7 @@ export async function markInboundExportStatus(
       import_detail = $2,
       imported_at = CASE WHEN $3 = 'imported' THEN $4 ELSE imported_at END,
       updated_at = $5
-    WHERE export_id = $6
+    WHERE export_id = $6 AND deleted_at IS NULL
       AND ($7 <> 'importing' OR import_status IN ('generated', 'import_failed'))
   `, [status, detail, status, timestamp, timestamp, exportId, status]);
   return result.rowCount === 1;
@@ -1193,7 +1240,7 @@ export async function listPendingInboundExportOrderNos(
   const rows = await database.query<{ rowsJson: string }>(`
     SELECT rows_json AS "rowsJson"
     FROM logistics_inbound_exports
-    WHERE import_status != 'imported'
+    WHERE import_status != 'imported' AND deleted_at IS NULL
     ORDER BY created_at DESC
   `);
   const orderNos = new Set<string>();

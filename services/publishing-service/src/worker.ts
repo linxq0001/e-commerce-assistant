@@ -25,6 +25,14 @@ const worker = await createPublishingWorker({
         },
       }
     : {}),
+  ...(process.env.SELECTION_SERVICE_URL && process.env.SELECTION_SERVICE_TOKEN
+    ? {
+        selectionService: {
+          baseUrl: process.env.SELECTION_SERVICE_URL,
+          token: process.env.SELECTION_SERVICE_TOKEN,
+        },
+      }
+    : {}),
   pollIntervalMs: 500,
   ...(categoryAi ? { categoryAi } : {}),
 });

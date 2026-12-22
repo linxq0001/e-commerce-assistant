@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
 
 export interface PersistedJobPayload {
@@ -124,4 +126,35 @@ export async function completePersistedJob(
     "UPDATE persisted_jobs SET status = 'completed', payload_json = $1, updated_at = $2 WHERE job_id = $3",
     [JSON.stringify({ result: status }), now.toISOString(), jobId],
   );
+}
+
+// A web request and a worker can reach the same draft through different processes.
+export async function runDraftGeneration<T>(
+  database: AsyncDatabaseQueryable,
+  platformProductId: string,
+  action: "category" | "attributes",
+  generate: () => Promise<T>,
+): Promise<T | undefined> {
+  const id = `draft-generation:${action}:${platformProductId}`;
+  const now = new Date();
+  const payload = JSON.stringify({ platformProductId, owner: randomUUID() });
+  const { rowCount } = await database.execute(`
+    INSERT INTO persisted_jobs (job_id, kind, status, payload_json, created_at, updated_at)
+    VALUES ($1, 'draft_generation', 'running', $2, $3, $3)
+    ON CONFLICT (job_id) DO UPDATE
+    SET payload_json = excluded.payload_json, updated_at = excluded.updated_at
+    WHERE persisted_jobs.updated_at < $4
+  `, [id, payload, now.toISOString(), new Date(now.getTime() - 300_000).toISOString()]);
+  if (!rowCount) {
+    const deadline = now.getTime() + 60_000;
+    while (Date.now() < deadline && await database.queryOne("SELECT 1 FROM persisted_jobs WHERE job_id = $1", [id])) {
+      await delay(1000);
+    }
+    return undefined;
+  }
+  try {
+    return await generate();
+  } finally {
+    await database.execute("DELETE FROM persisted_jobs WHERE job_id = $1 AND payload_json = $2", [id, payload]);
+  }
 }

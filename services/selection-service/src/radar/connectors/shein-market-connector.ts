@@ -111,11 +111,37 @@ export function createSheinMarketConnector(options: SheinMarketConnectorOptions 
     sourceType: "shein_market_analysis",
     displayName: "SHEIN 商机中心（热搜/飙升/热销榜）",
     async fetchSignals(context: SignalConnectorContext): Promise<SignalFetchResult> {
-      const storeId = typeof context.options?.storeId === "string" ? context.options.storeId.trim() : "";
+      let storeId = typeof context.options?.storeId === "string" ? context.options.storeId.trim() : "";
       const category = context.strategyPack.categoryCode;
       const mode = typeof context.options?.mode === "string" ? context.options.mode : (storeId ? "live_store" : "local_csv");
 
-      if (mode === "live_store" && storeId && options.storeService) {
+      if (mode === "live_store") {
+        if (!options.storeService) {
+          return {
+            sourceType: "shein_market_analysis",
+            sourceLabel: "SHEIN 商机中心（实时刷新）",
+            status: "failed",
+            errorMessage: "未配置店铺服务，无法从紫鸟店铺实时拉取市场数据。",
+            items: [],
+          };
+        }
+        if (!storeId && options.storeService.listStores) {
+          try {
+            const stores = await options.storeService.listStores();
+            storeId = stores.find((s) => s.connectionStatus === "connected")?.storeId ?? stores[0]?.storeId ?? "";
+          } catch {
+            // Fall through to missing-store error below
+          }
+        }
+        if (!storeId) {
+          return {
+            sourceType: "shein_market_analysis",
+            sourceLabel: "SHEIN 商机中心（实时刷新）",
+            status: "failed",
+            errorMessage: "未找到可用的已绑定紫鸟店铺，请先在店铺管理绑定并连接店铺。",
+            items: [],
+          };
+        }
         try {
           const keywordsResult = await options.storeService.fetchSheinMarketKeywords(storeId, {
             category,

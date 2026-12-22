@@ -24,3 +24,29 @@ export async function GET(
     return publishingServiceUnavailable();
   }
 }
+
+export async function POST(
+  request: Request,
+  { params }: { params: Promise<{ draftId: string }> },
+) {
+  const { draftId } = await params;
+  let body = "";
+  try {
+    body = await request.text();
+  } catch {
+    return Response.json({ code: "invalid_request", detail: "Invalid JSON body." }, { status: 400 });
+  }
+  try {
+    const response = await publishingServiceFetch(
+      `/v1/platform-drafts/${encodeURIComponent(draftId)}/generated-media/swatch`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body,
+      },
+    );
+    return Response.json(await response.json().catch(() => ({})), { status: response.status });
+  } catch {
+    return publishingServiceUnavailable();
+  }
+}

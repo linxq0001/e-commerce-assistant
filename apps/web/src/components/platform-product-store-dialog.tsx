@@ -1,9 +1,11 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
+import { useStorePublishQuotas } from "./store-publish-quotas";
+import { StorePublishQuotaBar } from "./store-publish-quota-bar";
 
 type Store = { storeId: string; name: string; platform: string };
 
@@ -26,6 +28,8 @@ export function PlatformProductStoreDialog({ platformProductId, title, stores, e
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [resultUnknown, setResultUnknown] = useState(false);
+  const storeIds = useMemo(() => stores.map((store) => store.storeId), [stores]);
+  const quotas = useStorePublishQuotas(storeIds);
   const lockedIds = new Set([...existingStoreIds, ...completedIds]);
   const visibleStores = stores.filter((store) => store.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   const selectableIds = visibleStores.filter((store) => !lockedIds.has(store.storeId)).map((store) => store.storeId);
@@ -95,7 +99,17 @@ export function PlatformProductStoreDialog({ platformProductId, title, stores, e
         <label className="garden-caption block text-[var(--garden-muted)]">搜索店铺
           <input ref={searchRef} type="search" placeholder="输入店铺名称" value={query} onChange={(event) => setQuery(event.target.value)} className={fieldClass} />
         </label>
-        <fieldset disabled={saving || resultUnknown} className="mt-5 overflow-hidden rounded-xl border border-[var(--garden-border)]">
+        <div className="mt-4">
+          <StorePublishQuotaBar
+            visible={storeIds.length > 0}
+            lastUpdatedAt={quotas.lastUpdatedAt}
+            refreshing={quotas.refreshing}
+            loading={quotas.loading}
+            disabled={saving || resultUnknown}
+            onRefresh={quotas.refresh}
+          />
+        </div>
+        <fieldset disabled={saving || resultUnknown} className="mt-2 overflow-hidden rounded-xl border border-[var(--garden-border)]">
           <legend className="sr-only">预发布店铺</legend>
           <label className="flex min-h-12 items-center gap-3 bg-[var(--garden-cream)] px-4 py-3">
             <input ref={allRef} type="checkbox" checked={selectableIds.length > 0 && visibleSelectedCount === selectableIds.length} disabled={!selectableIds.length} onChange={(event) => setSelectedIds((ids) => event.target.checked ? [...new Set([...ids, ...selectableIds])] : ids.filter((id) => !selectableIds.includes(id)))} className={checkboxClass} />
@@ -103,11 +117,17 @@ export function PlatformProductStoreDialog({ platformProductId, title, stores, e
             <span className="garden-caption ml-auto text-[var(--garden-muted)]">{visibleStores.length} 家</span>
           </label>
           <div className="max-h-64 overflow-y-auto">
-            {visibleStores.map((store) => <label key={store.storeId} className="flex min-h-14 items-center gap-3 border-t border-[var(--garden-border)] px-4 py-3 hover:bg-[var(--garden-cream)]/40">
+            {visibleStores.map((store) => {
+              const quota = quotas.label(store.storeId);
+              return <label key={store.storeId} className="flex min-h-14 items-center gap-3 border-t border-[var(--garden-border)] px-4 py-3 hover:bg-[var(--garden-cream)]/40">
               <input type="checkbox" value={store.storeId} checked={lockedIds.has(store.storeId) || selectedIds.includes(store.storeId)} disabled={lockedIds.has(store.storeId)} onChange={(event) => setSelectedIds((ids) => event.target.checked ? [...ids, store.storeId] : ids.filter((id) => id !== store.storeId))} className={checkboxClass} />
-              <span className="min-w-0 flex-1 break-words text-sm font-medium">{store.name}</span>
+              <span className="min-w-0 flex-1 break-words text-sm font-medium">
+                <span className="block">{store.name}</span>
+                {quota ? <span className={`mt-0.5 block text-xs tabular-nums ${quota.tone === "danger" ? "font-medium text-red-700" : "text-[var(--garden-muted)]"}`}>{quota.text}</span> : null}
+              </span>
               {lockedIds.has(store.storeId) ? <span className="garden-caption shrink-0 rounded-full bg-[var(--garden-lilac)] px-2.5 py-1 text-[var(--garden-muted)]">已添加</span> : null}
-            </label>)}
+            </label>;
+            })}
             {!visibleStores.length ? <p className="px-4 py-8 text-center text-sm text-[var(--garden-muted)]">{stores.length ? "没有匹配的店铺，请换个名称搜索。" : <>当前平台还没有店铺。<Link href="/stores" className="text-[var(--garden-rose)] underline">去店铺管理添加</Link></>}</p> : null}
           </div>
         </fieldset>

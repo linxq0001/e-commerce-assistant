@@ -1,6 +1,12 @@
 import { openAsyncServiceDatabase, type AsyncServiceDatabase } from "@commerce/service-runtime";
-import { describe, expect, test } from "vitest";
-import { prepareDraftContent } from "../src/publishing-draft-readiness.js";
+import { afterEach, describe, expect, it, test, vi } from "vitest";
+import {
+  evaluateRequiredAiDraftFields,
+  evaluateSheinAiAttributes,
+  evaluateSheinAiReviewIssues,
+  prepareDraftContent,
+  sheinAiReviewMode,
+} from "../src/publishing-draft-readiness.js";
 
 describe("publishing draft readiness", () => {
   test("refreshes a moved media path without dropping its source and SKC metadata", async () => {
@@ -100,3 +106,69 @@ async function createDatabase(): Promise<AsyncServiceDatabase> {
   `);
   return database;
 }
+
+afterEach(() => vi.unstubAllEnvs());
+
+describe("SHEIN draft review", () => {
+  const rules = {
+    fields: [
+      { id: "toe", required: true, options: ["round"] },
+      { id: "closure", required: true, options: ["zip"] },
+      { id: "fabric", labelEn: "Material", required: true, options: ["cotton"] },
+      { id: "occasion", required: false, options: ["casual"] },
+      { id: "style", required: false, options: ["classic"] },
+      { id: "heel", required: false, options: ["block"] },
+    ],
+  };
+
+  it("adopts legal high and medium values, skips optional exceptions and flags required attributes", () => {
+    const result = evaluateSheinAiAttributes({
+      toe: { source: "ai_suggestion", confidence: "medium", value: "round" },
+      closure: { source: "auto_confirmed", confidence: "high", value: "other" },
+      fabric: { source: "ai_suggestion", confidence: "high", value: "cotton" },
+      occasion: { source: "ai_suggestion", confidence: "low", value: "casual" },
+      style: { source: "ai_suggestion", confidence: "high", value: "classic" },
+      heel: { source: "ai_suggestion", confidence: "high", value: "unknown" },
+    }, rules, "auto");
+
+    expect(Object.keys(result.fields)).toEqual(["toe", "style"]);
+    expect(result.fields.toe?.source).toBe("auto_confirmed");
+    expect(result.fields.style?.source).toBe("auto_confirmed");
+    expect(result.issues).toEqual(["field:closure:ai-review", "field:fabric:ai-review"]);
+    expect(evaluateRequiredAiDraftFields(result.fields, rules))
+      .toEqual(["field:closure:required", "field:fabric:required"]);
+  });
+
+  it("honors store overrides and requires manual confirmation in strict mode", () => {
+    vi.stubEnv("SHEIN_AI_REVIEW_MODE", "manual");
+    vi.stubEnv("SHEIN_AUTO_REVIEW_STORE_IDS", "store-2, store-3");
+    vi.stubEnv("SHEIN_MANUAL_REVIEW_STORE_IDS", "store-3");
+    expect(sheinAiReviewMode()).toBe("manual");
+    expect(sheinAiReviewMode("store-2")).toBe("auto");
+    expect(sheinAiReviewMode("store-3")).toBe("manual");
+    expect(evaluateSheinAiAttributes({
+      toe: { source: "auto_confirmed", confidence: "high", value: "round" },
+      fabric: { source: "manual_confirmed", value: "cotton" },
+    }, rules, "manual").issues).toEqual(["field:toe:ai-review"]);
+
+    const content = {
+      title: { value: "Loafers", source: "ai_suggestion" },
+      description: { value: "Casual loafers.", source: "ai_suggestion" },
+      categoryId: "shoes",
+      categoryResolution: {
+        resolvedAt: "2026-12-19",
+        confidence: "medium" as const,
+        source: "ai" as const,
+        selectedCategoryId: "shoes",
+        candidates: [],
+        evidence: [],
+      },
+    };
+    expect(evaluateSheinAiReviewIssues(content, { status: "auto_confirmed" }, "auto")).toEqual([]);
+    expect(evaluateSheinAiReviewIssues(content, { status: "auto_confirmed" }, "manual")).toEqual(["copy:ai-pending"]);
+    expect(evaluateSheinAiReviewIssues(content, { status: "manual_confirmed" }, "manual")).toEqual([]);
+    expect(evaluateSheinAiReviewIssues({
+      ...content, categoryResolution: { ...content.categoryResolution, confidence: "low" },
+    }, { status: "auto_confirmed" }, "auto")).toEqual(["category:ai-review"]);
+  });
+});

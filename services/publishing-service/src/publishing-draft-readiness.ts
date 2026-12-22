@@ -4,7 +4,7 @@ import { PublishingRequestError } from "./target-store.js";
 export interface DraftContent {
   title?: { value?: unknown; source?: unknown };
   description?: { value?: unknown; source?: unknown };
-  dynamicFields?: Record<string, { value?: unknown; source?: unknown; evidenceRef?: unknown }>;
+  dynamicFields?: Record<string, { value?: unknown; source?: unknown; evidenceRef?: unknown; confidence?: unknown }>;
   skus?: Array<{
     sourceSkuId?: unknown;
     storeSku?: unknown;
@@ -24,9 +24,12 @@ export interface DraftContent {
     width?: number;
     height?: number;
   }>;
+  mediaClassification?: { colorAxisCode?: unknown };
   variantAxes?: Array<{
     axisCode?: unknown;
+    sourceName?: unknown;
     platformAttributeId?: unknown;
+    platformAttributeLabel?: unknown;
     values?: Array<{
       valueId?: unknown;
       platformValueId?: unknown;
@@ -38,7 +41,7 @@ export interface DraftContent {
   [key: string]: unknown;
 }
 
-interface RuleContent {
+export interface RuleContent {
   fields?: Array<{
     id: string;
     label?: string;
@@ -55,6 +58,79 @@ interface RuleContent {
     };
   }>;
   media?: { minimumWidth?: number; minimumHeight?: number; maximumCount?: number };
+}
+
+export function sheinAiReviewMode(storeId?: string): "auto" | "manual" {
+  const configuredStores = (value: string | undefined) => value?.split(",").map((id) => id.trim());
+  if (storeId && configuredStores(process.env.SHEIN_MANUAL_REVIEW_STORE_IDS)?.includes(storeId)) return "manual";
+  if (storeId && configuredStores(process.env.SHEIN_AUTO_REVIEW_STORE_IDS)?.includes(storeId)) return "auto";
+  return process.env.SHEIN_AI_REVIEW_MODE === "manual" ? "manual" : "auto";
+}
+
+export function evaluateSheinAiReviewIssues(
+  content: Pick<import("./platform-products.js").PlatformProductContent,
+    "categoryResolution" | "categoryId" | "title" | "description">,
+  generation: import("./platform-products.js").PlatformCopyGeneration | undefined,
+  mode: "auto" | "manual",
+): string[] {
+  const issues: string[] = [];
+  const category = content.categoryResolution;
+  if (category && (category.confidence === "low" || category.confidence === "none")) {
+    issues.push("category:ai-review");
+  }
+  const status = generation?.status;
+  const hasAiCopy = content.title.source === "ai_suggestion" || content.description.source === "ai_suggestion";
+  const systemAccepted = mode === "auto" && (status === "auto_confirmed" || generation?.qualityPassed === true);
+  if ((hasAiCopy || (status === "pending_confirmation" && generation?.reason))
+    && status !== "confirmed" && status !== "manual_confirmed" && !systemAccepted) {
+    issues.push("copy:ai-pending");
+  }
+  return issues;
+}
+
+export function evaluateSheinAiAttributes(
+  fields: DraftContent["dynamicFields"],
+  rules: RuleContent,
+  mode: "auto" | "manual",
+): { fields: NonNullable<DraftContent["dynamicFields"]>; issues: string[] } {
+  const resolved = { ...fields };
+  const issues: string[] = [];
+  for (const rule of rules.fields ?? []) {
+    const field = resolved[rule.id];
+    if (!field || (field.source !== "ai_suggestion" && field.source !== "auto_confirmed")) continue;
+    const required = rule.required && (rule.conditions ?? []).every(({ fieldId, equals }) =>
+      resolved[fieldId]?.value === equals);
+    if (mode === "manual") {
+      issues.push(`field:${rule.id}:ai-review`);
+      continue;
+    }
+    const optionIds = fieldOptionIds(field.value);
+    const eligible = (field.confidence === "high" || field.confidence === "medium")
+      && optionIds.length > 0 && optionIds.every((id) => rule.options?.includes(id))
+      && !isComplianceField(rule.id, rule.label, rule.labelEn);
+    if (eligible) {
+      resolved[rule.id] = { ...field, source: "auto_confirmed" };
+    } else {
+      delete resolved[rule.id];
+      if (required) issues.push(`field:${rule.id}:ai-review`);
+    }
+  }
+  return { fields: resolved, issues };
+}
+
+export function evaluateRequiredAiDraftFields(
+  fields: DraftContent["dynamicFields"],
+  rules: RuleContent,
+): string[] {
+  return (rules.fields ?? []).flatMap((field) => {
+    if (!field.required || !(field.conditions ?? []).every(({ fieldId, equals }) =>
+      fields?.[fieldId]?.value === equals)) return [];
+    const value = fields?.[field.id]?.value;
+    if (!hasFieldValue(value)) return [`field:${field.id}:required`];
+    const ids = fieldOptionIds(value);
+    return field.options?.length && (!ids.length || ids.some((id) => !field.options!.includes(id)))
+      ? [`field:${field.id}:option`] : [];
+  });
 }
 
 export async function prepareDraftContent(
@@ -185,8 +261,9 @@ export async function evaluateDraftIssues(
   if (!media.length || media.some((asset) =>
     (asset.width ?? 0) < (rules.media?.minimumWidth ?? 1) ||
     (asset.height ?? 0) < (rules.media?.minimumHeight ?? 1))) issues.push("media:dimensions");
-  if (rules.media?.maximumCount !== undefined && (media.some(m => String(m.sourceResourceId).startsWith("library:"))
-    ? exceedsColorLimit(media, rules.media.maximumCount) : media.length > rules.media.maximumCount)) issues.push("media:maximum-count");
+  if (rules.media?.maximumCount !== undefined && exceedsColorLimit(media, rules.media.maximumCount)) {
+    issues.push("media:maximum-count");
+  }
   if (!await storeSkusAreUnique(database, draftId, content)) issues.push("skus:not-unique");
   return [...new Set(issues)];
 }
@@ -277,14 +354,14 @@ export function evaluateComplianceIssues(
   return Object.entries(fields ?? {}).flatMap(([fieldId, field]) => {
     const rule = (rules.fields ?? []).find((candidate) => candidate.id === fieldId);
     return isComplianceField(fieldId, rule?.label, rule?.labelEn) && hasFieldValue(field.value) &&
-      field.source !== "manual" && field.source !== "platform_rule" &&
+      field.source !== "manual" && field.source !== "manual_confirmed" && field.source !== "platform_rule" &&
       !(field.source === "collected_product" && typeof field.evidenceRef === "string" && field.evidenceRef)
       ? [`field:${fieldId}:compliance-source`]
       : [];
   });
 }
 
-function isComplianceField(fieldId: string, label?: string, labelEn?: string): boolean {
+export function isComplianceField(fieldId: string, label?: string, labelEn?: string): boolean {
   return /material|certif|brand|origin|responsible|ean|upc|barcode|材质|危险品|产地|认证|品牌/i
     .test(`${fieldId} ${label ?? ""} ${labelEn ?? ""}`);
 }
@@ -335,6 +412,41 @@ export function isGalleryMediaRole(role: unknown): boolean {
   return normalized !== "swatch" && normalized !== "square";
 }
 
+/** 计算发布草稿当前启用的 SKC（颜色分组）数量，用于校验店铺可发布 SKC 额度。 */
+export function countDraftSkcs(
+  content: DraftContent,
+  fallbackAxes?: Array<{ code?: string; name?: string }>,
+): number {
+  const activeSkus = (content.skus ?? []).filter((sku) => sku.enabled !== false);
+  if (!activeSkus.length) return 1;
+
+  const isColorName = (text: string) => /颜色|color|colour/i.test(text);
+  const classifiedColorAxis = typeof content.mediaClassification?.colorAxisCode === "string"
+    ? content.mediaClassification.colorAxisCode
+    : "";
+  const colorAxis = classifiedColorAxis
+    || String(
+      content.variantAxes?.find((axis) =>
+        String(axis.platformAttributeId ?? "") === "27"
+        || axis.axisCode === "color"
+        || isColorName(String(axis.platformAttributeLabel ?? axis.sourceName ?? axis.axisCode ?? "")))?.axisCode
+      ?? fallbackAxes?.find((axis) => axis.code === "color" || isColorName(axis.name ?? axis.code ?? ""))?.code
+      ?? content.variantAxes?.[0]?.axisCode
+      ?? fallbackAxes?.[0]?.code
+      ?? "",
+    );
+
+  const colors = new Set<string>();
+  for (const sku of activeSkus) {
+    const selections = sku.selections ?? [];
+    const match = colorAxis
+      ? selections.find((sel) => String(sel.axisCode ?? "") === colorAxis)?.valueId
+      : selections[0]?.valueId;
+    if (typeof match === "string" && match) colors.add(match);
+  }
+  return Math.max(1, colors.size);
+}
+
 export function exceedsColorLimit(media: NonNullable<DraftContent["media"]>, limit: number) {
   const counts = new Map<unknown, number>();
   for (const m of media) {
@@ -344,4 +456,12 @@ export function exceedsColorLimit(media: NonNullable<DraftContent["media"]>, lim
     counts.set(m.colorValueId, n);
   }
   return false;
+}
+
+/** 预检问题里的动态字段中文名来自店铺规则，回传界面后不必再显示原始字段 ID。 */
+export function issueFieldLabels(rules: RuleContent, issues: string[]) {
+  return Object.fromEntries((rules.fields ?? []).flatMap((field) =>
+    field.label && issues.some((issue) => issue.startsWith(`field:${field.id}:`))
+      ? [[field.id, field.label] as const]
+      : []));
 }

@@ -1,7 +1,7 @@
 import { publishingServiceFetch } from "@/lib/publishing-service-client";
 import { publishingProxy, publishingServiceUnavailable } from "@/lib/publishing-route-response";
 
-const actions = new Set(["confirm", "regenerate"]);
+const actions = new Set(["confirm", "regenerate", "adopt-all"]);
 
 export async function POST(
   _request: Request,

@@ -28,10 +28,11 @@ export interface PublishingDraftReferences {
     version: number;
     status?: "ready" | "needs_input";
     validationIssues?: string[];
+    fieldLabels?: Record<string, string>;
     createdAt?: string;
     revisionCreatedAt?: string;
     copyGeneration?: {
-      status: "queued" | "running" | "pending_confirmation" | "confirmed" | "failed" | "stale";
+      status: "queued" | "running" | "pending_confirmation" | "confirmed" | "auto_confirmed" | "manual_confirmed" | "failed" | "stale";
       provider?: string;
       model?: string;
       reason?: string;
@@ -42,7 +43,7 @@ export interface PublishingDraftReferences {
       title?: { value?: string; source?: string };
       description?: { value?: string; source?: string };
       copyGeneration?: {
-        status: "queued" | "running" | "pending_confirmation" | "confirmed" | "failed" | "stale";
+        status: "queued" | "running" | "pending_confirmation" | "confirmed" | "auto_confirmed" | "manual_confirmed" | "failed" | "stale";
         provider?: string;
         model?: string;
         reason?: string;

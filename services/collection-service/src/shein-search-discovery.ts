@@ -1,6 +1,7 @@
 import type { BrowserContext, Page } from "playwright-core";
 import { SourceLoginRequiredError } from "./browser-session.js";
 import { computeImageDHashViaPage } from "./image-dhash.js";
+import { sheinImageUrls } from "./shein-image-urls.js";
 
 export type SheinDiscoveryChannel = "keyword" | "new_arrivals" | "promotions" | "bestsellers";
 
@@ -57,19 +58,34 @@ export function buildSheinSearchUrl(
 export function buildSheinDiscoveryUrl(input: SheinSearchInput): string {
   const channel = input.channel ?? "keyword";
   const page = Math.max(1, Math.min(20, Math.trunc(input.page ?? 1)));
-  const category = input.category === "women_apparel" ? "women_apparel" : "women_shoes";
-  const categoryBase = input.categoryUrl?.trim()
-    || (category === "women_apparel"
-      ? "https://us.shein.com/Women-Clothing-c-2030.html"
-      : "https://us.shein.com/Shoes-c-1745.html");
+  const rawCategory = input.category?.trim() || "women_shoes";
+  const explicitUrl = input.categoryUrl?.trim();
+  const explicitCategoryId = input.categoryId?.trim();
+  const categoryBase = explicitUrl
+    || (explicitCategoryId
+      ? `https://us.shein.com/category-c-${encodeURIComponent(explicitCategoryId)}.html`
+      : rawCategory === "women_apparel"
+        ? "https://us.shein.com/Women-Clothing-c-2030.html"
+        : rawCategory === "women_shoes"
+          ? "https://us.shein.com/Shoes-c-1745.html"
+          : `https://us.shein.com/pdsearch/${encodeURIComponent(
+              (input.keyword?.trim() || rawCategory).replace(/[_\s]+/g, "-"),
+            )}/`);
   const promoSlug = input.promoSlug?.trim()
-    || (category === "women_apparel" ? "women-clothing-sale" : "women-shoes-sale");
+    || (rawCategory === "women_bags"
+      ? "women-bags-sale"
+      : rawCategory === "women_apparel"
+      ? "women-clothing-sale"
+      : rawCategory === "women_shoes"
+        ? "women-shoes-sale"
+        : `${rawCategory.replace(/[_\s]+/g, "-").toLowerCase()}-sale`);
+  const separator = categoryBase.includes("?") ? "&" : "?";
 
   if (channel === "new_arrivals") {
-    return `${categoryBase}?sort=9&page=${page}`;
+    return `${categoryBase}${separator}sort=9&page=${page}`;
   }
   if (channel === "bestsellers") {
-    return `${categoryBase}?sort=7&page=${page}`;
+    return `${categoryBase}${separator}sort=7&page=${page}`;
   }
   if (channel === "promotions") {
     return `https://us.shein.com/pdsearch/${encodeURIComponent(promoSlug)}/?sort=7&page=${page}`;
@@ -166,9 +182,8 @@ export function parseSheinSearchItemsFromPayload(
       rec.publishTime ??
       rec.new_time;
     const listedAt = parseSheinListedAt(rawListedAt);
-    const mainImageUrl = normalizeImageUrl(
-      rec.goods_img ?? rec.goodsImg ?? rec.mainImageUrl ?? rec.image ?? rec.img,
-    );
+    const mainImageUrl = [rec.goods_img, rec.goodsImg, rec.mainImageUrl, rec.image, rec.img]
+      .map(normalizeImageUrl).find(Boolean);
     const isNewArrival = Boolean(
       rec.is_new ?? rec.isNew ?? rec.isNewArrival ?? rec.newArrival ?? false,
     );
@@ -300,12 +315,12 @@ export async function searchSheinCompetitors(
         const href = link?.getAttribute("href") ?? "";
         const idMatch = href.match(/-p-(\\d+)/) ?? card.getAttribute("data-goods-id")?.match(/(\\d+)/);
         const productId = idMatch?.[1] ?? "";
-        const img = card.querySelector("img");
+        const img = link?.querySelector("img") ?? card.querySelector("img");
         const cropEl = card.querySelector(".crop-image-container[data-before-crop-src]");
         const image =
-          cropEl?.getAttribute("data-before-crop-src") ||
-          img?.getAttribute("data-src") ||
-          img?.getAttribute("src") ||
+          [cropEl?.getAttribute("data-before-crop-src"), img?.getAttribute("data-original"),
+            img?.getAttribute("data-src"), img?.currentSrc, img?.getAttribute("src")]
+            .find((url) => /^(?:https?:)?\\/\\//i.test(url || "")) ||
           "";
         const titleEl = card.querySelector(".bs-product-card__goods-title-container a, .product-card__goods-title-container, .S-product-item__name, a[title]");
         const title = titleEl?.getAttribute("title") || titleEl?.textContent || img?.getAttribute("alt") || "";
@@ -318,7 +333,10 @@ export async function searchSheinCompetitors(
         const reviewEl = card.querySelector(".bs-product-card__review-num, .product-card__review-num, .S-product-item__comment, [class*='comment'], [class*='review']");
         const reviewText = reviewEl?.textContent || "0";
         const salesEl = card.querySelector("[class*='sold'], [class*='sales'], [class*='sell-point'], .product-card__sales, .bs-product-card__sales");
-        const rawSalesAttr = salesEl?.textContent || "";
+        const rawSalesAttr =
+          card.getAttribute("data-sales-count") || card.getAttribute("data-sold-count") || salesEl?.textContent || "";
+        const listedAt = card.getAttribute("data-listed-at") || card.getAttribute("data-on-sale-time") ||
+          card.querySelector("time[data-listed-at]")?.getAttribute("datetime") || undefined;
         const matchedSalesFromCard = (card.textContent || "").match(
           /\\b\\d+(?:[.,]\\d+)?\\s*[kKwW]?\\+?\\s*sold(?:\\s+recently)?\\b|(?:已售|月销|销量)\\s*\\d+(?:\\.\\d+)?\\s*[万wWkK]?\\+?/i,
         )?.[0] || "";
@@ -335,6 +353,7 @@ export async function searchSheinCompetitors(
           isPromotion,
           reviews: reviewText,
           salesText,
+          listedAt,
           image,
           isNewArrival: Boolean(newBadge),
         };
@@ -349,18 +368,38 @@ export async function searchSheinCompetitors(
     const parsed = channel === "promotions" && parsedRaw.some((item) => item.isPromotion)
       ? parsedRaw.filter((item) => item.isPromotion).slice(0, limit)
       : parsedRaw.slice(0, limit);
-    const enriched: SheinSearchCompetitor[] = [];
-    for (const item of parsed) {
-      const dhash = await computeImageDHashViaPage(page, item.mainImageUrl);
-      enriched.push({
-        ...item,
-        imageDhash: dhash,
-      });
-    }
-    return enriched;
+    return await mapWithConcurrency(parsed, 5, async (item) => {
+      for (const mainImageUrl of sheinImageUrls(item.mainImageUrl)) {
+        const imageDhash = await computeImageDHashViaPage(page, mainImageUrl);
+        if (imageDhash) return { ...item, imageDhash };
+      }
+      return { ...item, imageDhash: null };
+    });
   } finally {
     await page.close().catch(() => undefined);
   }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= items.length) return;
+        results[index] = await worker(items[index]!, index);
+      }
+    }),
+  );
+  return results;
 }
 
 async function isSheinAuthOrChallengePage(page: Page): Promise<boolean> {
@@ -396,7 +435,7 @@ function normalizeImageUrl(raw: unknown): string {
   const text = cleanText(raw);
   if (!text) return "";
   if (text.startsWith("//")) return `https:${text}`;
-  return text;
+  return /^https?:\/\//i.test(text) ? text : "";
 }
 
 function parseUsdNumber(raw: unknown): number | null {

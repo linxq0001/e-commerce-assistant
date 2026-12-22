@@ -19,7 +19,7 @@ describe("shared product pool", () => {
           skuCount: 3,
           imageCount: 4,
           videoCount: 1,
-          media: null,
+          media: { resourceRef: "main.jpg", width: 800, height: 800 },
           resources: [],
           qualityIssues: [{ code: "original_media_low_resolution", message: "Low resolution" }],
           collectedAt: "2026-08-29T00:00:00.000Z",
@@ -29,7 +29,8 @@ describe("shared product pool", () => {
     );
 
     expect(html).toContain("共享商品池");
-    expect(html).toContain("合金项链");
+    expect(html).toMatch(/<div[^>]*><img[^>]*alt="合金项链"[^>]*src="[^"]*assets\?ref=main.jpg"/);
+    expect(html).toContain('href="/collection/products/product-1">合金项链</a>');
     expect(html).toContain("<table");
     expect(html).toContain('name="sourceProductId"');
     expect(html).toContain("全选本页");

@@ -46,6 +46,7 @@ export default async function PlatformDraftEditPage({
     || loaded.product.source.sourceCategory?.name;
   const platformStores = allStores.filter((store) => store.platform === platformProduct.platform);
   const imageGroups = buildSkcImageGroups(loaded.product, platformProduct);
+  const imageClassification = platformProduct.content.mediaClassification;
   const heroImageUrl = primaryProductImageUrl(loaded.product, imageGroups);
 
   return (
@@ -120,6 +121,16 @@ export default async function PlatformDraftEditPage({
           <div className="mt-3 space-y-2">
             {query.success ? <AlertBanner tone="success">{query.success}</AlertBanner> : null}
             {query.error ? <AlertBanner tone="danger">{query.error}</AlertBanner> : null}
+          </div>
+        ) : null}
+
+        {imageClassification?.status === "pending" || imageClassification?.status === "failed" ? (
+          <div className="mt-3">
+            {imageClassification.status === "pending" ? (
+              <AlertBanner tone="info">正在按颜色整理来源图片。分组完成后，刷新页面可查看结果。</AlertBanner>
+            ) : (
+              <AlertBanner tone="warning">来源图片自动分色失败。已归类的图片仍可查看，原图可在「查看采集商品」中核对。</AlertBanner>
+            )}
           </div>
         ) : null}
 
@@ -210,7 +221,7 @@ function buildSkcImageGroups(product: SharedProductDetails, platformProduct: Pla
         generatedSquareSrc: `/api/publishing/platform-drafts/${encodeURIComponent(platformProduct.platformProductId)}/generated-media?colorValueId=${encodeURIComponent(skcId)}&slot=square`,
       } : {}),
       ...(generated?.swatch?.assetRef ? {
-        generatedSwatchSrc: `/api/publishing/platform-drafts/${encodeURIComponent(platformProduct.platformProductId)}/generated-media?colorValueId=${encodeURIComponent(skcId)}&slot=swatch`,
+        generatedSwatchSrc: `/api/publishing/platform-drafts/${encodeURIComponent(platformProduct.platformProductId)}/generated-media?colorValueId=${encodeURIComponent(skcId)}&slot=swatch&v=${encodeURIComponent(generated.swatch.color ?? generated.swatch.assetRef)}`,
       } : {}),
       ...(generated?.swatch?.color ? { generatedSwatchColor: generated.swatch.color } : {}),
     };

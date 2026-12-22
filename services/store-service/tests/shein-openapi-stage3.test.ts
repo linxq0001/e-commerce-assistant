@@ -160,14 +160,23 @@ describe("SHEIN OpenAPI Stage 3", () => {
     }
   });
 
-  test("处理小图只补白，保留原图，拒绝错误色块尺寸和损坏文件", async () => {
-    const source = await sharp({ create: { width: 750, height: 750, channels: 3, background: "red" } }).jpeg().toBuffer();
-    const image = await prepareUploadImage(source, 1);
-    expect(await sharp(image.data).metadata()).toMatchObject({ width: 900, height: 900, format: "png" });
-    expect(await sharp(image.data).extract({ top: 75, left: 75, width: 750, height: 750 }).raw().toBuffer()
-      .then(async (data) => data.equals(await sharp(source).raw().toBuffer()))).toBe(true);
-    expect(await sharp(source).metadata()).toMatchObject({ width: 750 });
-    await expect(prepareUploadImage(source, 6)).rejects.toThrow(/80×80/);
+  test("小方图等比放大至 900×900 无白边，小矩形图先等比放大长边再补白，拒绝错误色块尺寸和损坏文件", async () => {
+    const squareSource = await sharp({ create: { width: 310, height: 310, channels: 3, background: "red" } }).jpeg().toBuffer();
+    const squareImage = await prepareUploadImage(squareSource, 1);
+    expect(await sharp(squareImage.data).metadata()).toMatchObject({ width: 900, height: 900, format: "png" });
+    const corner = await sharp(squareImage.data).extract({ left: 0, top: 0, width: 1, height: 1 }).raw().toBuffer();
+    expect(corner[0]).toBeGreaterThan(200);
+    expect(corner[1]).toBeLessThan(50);
+
+    const rectSource = await sharp({ create: { width: 600, height: 800, channels: 3, background: "red" } }).jpeg().toBuffer();
+    const rectImage = await prepareUploadImage(rectSource, 2);
+    expect(await sharp(rectImage.data).metadata()).toMatchObject({ width: 900, height: 900, format: "png" });
+    const topCenter = await sharp(rectImage.data).extract({ left: 450, top: 0, width: 1, height: 1 }).raw().toBuffer();
+    const leftCenter = await sharp(rectImage.data).extract({ left: 0, top: 450, width: 1, height: 1 }).raw().toBuffer();
+    expect(topCenter[1]).toBeLessThan(50);
+    expect([...leftCenter].slice(0, 3)).toEqual([255, 255, 255]);
+
+    await expect(prepareUploadImage(squareSource, 6)).rejects.toThrow(/80×80/);
     await expect(prepareUploadImage(Buffer.from("bad"), 2)).rejects.toThrow(/无法读取/);
   });
 

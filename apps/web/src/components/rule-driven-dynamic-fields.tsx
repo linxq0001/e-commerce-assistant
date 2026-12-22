@@ -51,6 +51,10 @@ export function RuleDrivenDynamicFields({ fields, rules, ruleChanges }: {
     rules[fieldId]?.requirement ?? (rules[fieldId]?.required ? "required" : "optional");
 
   const requiredIds = fieldIds.filter((id) => bucketOf(id) === "required");
+  const activeRequiredIds = requiredIds.filter((id) => (rules[id]?.conditions ?? []).every(
+    ({ fieldId, equals }) => fields[fieldId]?.value === equals,
+  ));
+  const pendingRequiredIds = activeRequiredIds.filter((id) => fields[id]?.source === "ai_suggestion");
   const recommendedIds = fieldIds.filter((id) => bucketOf(id) === "recommended");
   const optionalIds = fieldIds.filter((id) => bucketOf(id) === "optional");
   const highConfidenceAiIds = fieldIds.filter((id) =>
@@ -68,10 +72,9 @@ export function RuleDrivenDynamicFields({ fields, rules, ruleChanges }: {
     const control = ruleControl === "multi-select" || ruleControl === "ratio-list"
       ? ruleControl
       : rule?.options.length ? "select" : ruleControl;
-    const requirement = bucketOf(fieldId);
     const selectedOptions = dynamicOptionIds(field?.value);
     const isAi = field?.source === "ai_suggestion";
-    const missingRequired = requirement === "required" && !hasDynamicFieldValue(field);
+    const missingRequired = activeRequiredIds.includes(fieldId) && !hasDynamicFieldValue(field);
     const isHighlighted = missingRequired || isAi;
     const spanFull = control === "multi-select" || control === "ratio-list" || control === "textarea";
     // 筛选只隐藏视觉呈现，不能卸载节点，确保表单提交时所有已填字段仍完整携带。
@@ -272,7 +275,8 @@ export function RuleDrivenDynamicFields({ fields, rules, ruleChanges }: {
               必填属性
             </h4>
             <span className="text-xs tabular-nums text-[var(--text-muted)]">
-              已填 {countFilled(requiredIds)} / {requiredIds.length}
+              已确认 {countFilled(activeRequiredIds) - countFilled(pendingRequiredIds)} / {activeRequiredIds.length}
+              {pendingRequiredIds.length ? ` · ${pendingRequiredIds.length} 项待确认` : ""}
             </span>
           </div>
           <div className="grid gap-x-5 gap-y-4 sm:grid-cols-2">
@@ -296,7 +300,7 @@ export function RuleDrivenDynamicFields({ fields, rules, ruleChanges }: {
       ) : null}
 
       {optionalIds.length ? (
-        <details open={!requiredIds.length && !recommendedIds.length} className="rounded-xl border border-[var(--border-cell)] bg-[var(--bg-subtle)]/45 p-4">
+        <details open className="rounded-xl border border-[var(--border-cell)] bg-[var(--bg-subtle)]/45 p-4">
           <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-semibold text-[var(--text-primary)]">
             <span>普通属性（点击展开或收起）</span>
             <span className="rounded-full bg-[var(--bg-surface)] px-2.5 py-0.5 font-medium tabular-nums text-[var(--text-muted)]">
@@ -346,6 +350,8 @@ function fieldSourceLabel(source: string | undefined): string {
     platform_rule: "平台规则",
     generated: "系统生成",
     ai_suggestion: "AI 建议",
+    auto_confirmed: "系统已自动确认",
+    manual_confirmed: "人工已确认",
   } as Record<string, string>)[source ?? ""] ?? "";
 }
 

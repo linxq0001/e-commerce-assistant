@@ -12,6 +12,7 @@ export interface ProfitSimulationInput {
   forwarders: readonly ForwarderRecord[];
   primaryForwarderId?: string | null;
   marketingDiscountRate?: number;
+  includeShippingSubsidy?: boolean;
   fixedMonthlyLaunchBudgetUsd?: number;
 }
 
@@ -70,6 +71,7 @@ function computeSingleForwarder(input: {
   weightEstimated: boolean;
   volumetricWeightKg: number | null;
   marketingDiscountRate: number;
+  includeShippingSubsidy: boolean;
   returnBufferRate: number;
   fixedMonthlyLaunchBudgetUsd: number;
 }): ForwarderProfitBreakdown {
@@ -93,7 +95,7 @@ function computeSingleForwarder(input: {
   const landedCostUsd = Number((landedCostCny / fx).toFixed(2));
 
   const discountedPriceUsd = input.targetPriceUsd * (1 - input.marketingDiscountRate);
-  const shippingSubsidyUsd = discountedPriceUsd >= globalSelectionParameters.shippingSubsidyThresholdUsd
+  const shippingSubsidyUsd = input.includeShippingSubsidy && discountedPriceUsd >= globalSelectionParameters.shippingSubsidyThresholdUsd
     ? globalSelectionParameters.shippingSubsidyCny / fx
     : 0;
   const effectiveRevenueUsd = Number(
@@ -222,6 +224,7 @@ export function simulateFullChainProfit(input: ProfitSimulationInput): ProfitSim
     weightEstimated,
     volumetricWeightKg,
     marketingDiscountRate,
+    includeShippingSubsidy: input.includeShippingSubsidy !== false,
     returnBufferRate: input.strategyPack.returnBufferRate,
     fixedMonthlyLaunchBudgetUsd,
   }));
@@ -255,6 +258,7 @@ export function simulateFullChainProfit(input: ProfitSimulationInput): ProfitSim
         weightEstimated,
         volumetricWeightKg,
         marketingDiscountRate,
+        includeShippingSubsidy: input.includeShippingSubsidy !== false,
         returnBufferRate: returnRate,
         fixedMonthlyLaunchBudgetUsd,
       });

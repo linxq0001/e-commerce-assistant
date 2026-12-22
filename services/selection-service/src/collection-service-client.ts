@@ -42,6 +42,7 @@ export interface AlibabaSupplierMatch {
   supplierPriceCny: number;
   shippingCostCny: number | null;
   weightKg: number | null;
+  packageDimensionsCm?: { length: number; width: number; height: number };
   moq: number | null;
   salesHint: string | null;
   availableSizes: string[];
@@ -50,6 +51,14 @@ export interface AlibabaSupplierMatch {
     total: number;
     missingSizes: string[];
   };
+  warnings?: string[];
+  detailAuthBlocked?: boolean;
+  authRecoveryUrl?: string;
+}
+
+export interface AlibabaSizeConfig {
+  coreSizes?: readonly string[];
+  sizePattern?: string;
 }
 
 export class CollectionDiscoveryAuthError extends Error {
@@ -71,6 +80,8 @@ export class CollectionProfileBusyError extends Error {
   }
 }
 
+export class CollectionCompetitorImageUnavailableError extends Error {}
+
 export interface CollectionServiceClient {
   createBatch(urls: string[], idempotencyKey: string): Promise<{ batchId: string }>;
   getBatch(batchId: string): Promise<CollectionBatch | undefined>;
@@ -88,7 +99,16 @@ export interface CollectionServiceClient {
   search1688ByImage?(input: {
     imageUrl: string;
     limit?: number;
+    enrichDetails?: boolean;
+    maxDetailEnrich?: number;
+    sizeConfig?: AlibabaSizeConfig;
+    bypassCache?: boolean;
   }): Promise<AlibabaSupplierMatch[]>;
+  enrich1688Suppliers?(input: {
+    candidates: AlibabaSupplierMatch[];
+    sizeConfig?: AlibabaSizeConfig;
+    bypassCache?: boolean;
+  }): Promise<{ items: AlibabaSupplierMatch[]; warnings: string[] }>;
 }
 
 export interface PublishingClaimResult {
@@ -140,6 +160,13 @@ export function createCollectionServiceClient(
         409,
       );
     }
+  };
+
+  const readErrorDetail = async (response: Response, fallback: string): Promise<string> => {
+    const body = await response.json().catch(() => null) as { detail?: unknown; message?: unknown } | null;
+    if (typeof body?.detail === "string" && body.detail.trim()) return body.detail.trim();
+    if (typeof body?.message === "string" && body.message.trim()) return body.message.trim();
+    return fallback;
   };
 
   return {
@@ -215,7 +242,7 @@ export function createCollectionServiceClient(
       if (!response.ok) {
         throw new SelectionRequestError(
           "collection_service_unavailable",
-          "The collection service failed during SHEIN search discovery.",
+          await readErrorDetail(response, "The collection service failed during SHEIN search discovery."),
           409,
         );
       }
@@ -252,15 +279,64 @@ export function createCollectionServiceClient(
           409,
         );
       }
+      if (response.status === 422) {
+        const detail = await response.clone().json().catch(() => null) as { code?: string; detail?: string } | null;
+        if (detail?.code === "competitor_image_unavailable") {
+          throw new CollectionCompetitorImageUnavailableError(detail.detail ?? "竞品图片无法下载。");
+        }
+      }
       if (!response.ok) {
         throw new SelectionRequestError(
           "collection_service_unavailable",
-          "The collection service failed during 1688 image search discovery.",
+          await readErrorDetail(response, "The collection service failed during 1688 image search discovery."),
           409,
         );
       }
       const body = await response.json() as { items?: AlibabaSupplierMatch[] };
       return Array.isArray(body.items) ? body.items : [];
+    },
+
+    async enrich1688Suppliers(input) {
+      const response = await request("/v1/discovery/1688/enrich-details", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(input),
+      });
+      if (response.status === 409) {
+        const body = await response.json().catch(() => null) as {
+          code?: unknown; platform?: unknown; recoveryUrl?: unknown; detail?: unknown;
+        } | null;
+        if (body?.code === "source_auth_required") {
+          throw new CollectionDiscoveryAuthError(
+            "1688",
+            typeof body.recoveryUrl === "string" ? body.recoveryUrl : null,
+            typeof body.detail === "string" ? body.detail : "The 1688 collection connection needs login.",
+          );
+        }
+        if (body?.code === "source_profile_busy") {
+          throw new CollectionProfileBusyError(
+            "1688",
+            typeof body.detail === "string" ? body.detail : "The 1688 collection profile is currently in use.",
+          );
+        }
+        throw new SelectionRequestError(
+          "collection_discovery_conflict",
+          typeof body?.detail === "string" ? body.detail : "1688 detail enrichment could not run.",
+          409,
+        );
+      }
+      if (!response.ok) {
+        throw new SelectionRequestError(
+          "collection_service_unavailable",
+          await readErrorDetail(response, "The collection service failed during 1688 detail enrichment."),
+          409,
+        );
+      }
+      const body = await response.json() as { items?: AlibabaSupplierMatch[]; warnings?: string[] };
+      return {
+        items: Array.isArray(body.items) ? body.items : [],
+        warnings: Array.isArray(body.warnings) ? body.warnings : [],
+      };
     },
   };
 }

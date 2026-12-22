@@ -43,13 +43,14 @@ export function PublicationProgress({ task, detail = false }: { task: Publicatio
   const failed = task.group === "failed";
   const done = task.group === "completed";
   const listing = listingProgress(task);
-  const afterSubmit = task.status === "published" || task.status === "platform_processing";
+  const afterSubmit = task.status === "published" || task.status === "platform_processing" || Boolean(listing);
   const uploaded = upload && upload.total > 0 ? upload.completed / upload.total : 0;
-  const complete = task.steps.filter((step) => step.status === "completed").length;
-  const partial = task.currentStep === "media_upload" && !task.steps.some((s) => s.step === "media_upload" && s.status === "completed") ? uploaded : 0;
-  const total = task.steps.length + 1 + (task.listingStage ? stages.length - 1 : 0);
-  const count = listing ? task.steps.length + 1 + listing.index : afterSubmit ? task.steps.length : complete + partial;
-  const pct = done ? 100 : Math.min(99, Math.floor(count * 100 / total));
+  // 区分「提交发布阶段」与「平台异步核价/上架阶段」：提交完成即达到 100%，不再把平台审核/核价混入同一百分比条而卡在 55%。
+  const submissionSteps = task.steps.filter((step) => step.step !== "status_sync");
+  const complete = submissionSteps.filter((step) => step.status === "completed").length;
+  const partial = task.currentStep === "media_upload" && !submissionSteps.some((s) => s.step === "media_upload" && s.status === "completed") ? uploaded : 0;
+  const total = Math.max(1, submissionSteps.length);
+  const pct = done || afterSubmit ? 100 : Math.min(99, Math.floor((complete + partial) * 100 / total));
   const waiting = task.group === "queued" || task.group === "paused" || task.executionState?.startsWith("waiting_")
     || task.status.startsWith("awaiting_") || task.controlState === "pause_requested" || task.controlState === "cancel_requested";
   const label = waiting ? publicationTaskStatusLabel(task)
@@ -59,14 +60,17 @@ export function PublicationProgress({ task, detail = false }: { task: Publicatio
       : failed ? `${publicationStepLabel(task.currentStep)}失败`
         : task.currentStep ? publicationStepLabel(task.currentStep)
         : task.status === "queued" && task.group === "running" ? "正在执行" : publicationTaskStatusLabel(task);
+  const phaseLabel = !failed && !done && afterSubmit
+    ? `已提交 · 后台${listing ? `${listing.label} (${listing.index + 1}/${stages.length})` : "等待平台审核"}`
+    : null;
   return (
     <span className={`mt-1.5 block min-w-0 text-xs ${failed ? "text-red-700" : "text-[var(--text-secondary)]"}`}>
       <span className="flex flex-wrap justify-between gap-1">
         <span>{task.storeName} · {label}{task.listingSchedule?.timedOut ? " · 已等待超过 24 小时" : ""}</span>
-        <span className="tabular-nums">{upload ? `图片 ${upload.completed}/${upload.total} · ` : ""}{pct}%</span>
+        <span className="tabular-nums">{phaseLabel ?? `${upload ? `图片 ${upload.completed}/${upload.total} · ` : ""}${pct}%`}</span>
       </span>
       <span role="progressbar" aria-label={`${task.storeName} 发布步骤进度`} aria-valuenow={pct} className="mt-1 block h-1.5 overflow-hidden rounded-full bg-black/10">
-        <span className={`block h-full rounded-full ${failed ? "bg-red-600" : done ? "bg-emerald-600" : "bg-orange-600"}`} style={{ width: `${pct}%` }} />
+        <span className={`block h-full rounded-full ${failed ? "bg-red-600" : done || afterSubmit ? "bg-emerald-600" : "bg-orange-600"}`} style={{ width: `${pct}%` }} />
       </span>
       {detail && !failed && task.currentStep === "media_upload" && upload ? <span className="mt-1 block">最近上传 {upload.current}</span> : null}
       {detail && (task.listingReason || (failed && task.platformReason)) ? <span className="mt-1 block break-words">{task.listingReason || task.platformReason}</span> : null}

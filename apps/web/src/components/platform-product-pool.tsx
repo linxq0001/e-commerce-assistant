@@ -16,7 +16,8 @@ import { segmentedGroupClass, segmentedOptionClass } from "@/components/ui/segme
 import { SlideOverDrawer } from "@/components/ui/slide-over-drawer";
 import { draftIssueLabel, publicationFailureDetail } from "@/components/publishing-ui-labels";
 import { usePublicationBlocks } from "./publication-blocks";
-import { useStorePublishQuotas } from "./store-publish-quotas";
+import { countDraftSkcs, isStoreQuotaInsufficient, useStorePublishQuotas } from "./store-publish-quotas";
+import { StorePublishQuotaBar } from "./store-publish-quota-bar";
 import { StoreProgressSummary } from "./store-progress-summary";
 import { PublicationProgress, usePublicationProgress } from "./publication-progress";
 import { PlatformDraftBatchDialog } from "./platform-draft-batch-dialog";
@@ -31,8 +32,9 @@ type PlatformProduct = {
   revisionCreatedAt?: string;
   status?: "ready" | "needs_input";
   validationIssues?: string[];
+  fieldLabels?: Record<string, string>;
   copyGeneration?: {
-    status: "queued" | "running" | "pending_confirmation" | "confirmed" | "failed" | "stale";
+    status: "queued" | "running" | "pending_confirmation" | "confirmed" | "auto_confirmed" | "manual_confirmed" | "failed" | "stale";
     provider?: string;
     model?: string;
     reason?: string;
@@ -60,7 +62,7 @@ type PlatformProduct = {
     title?: { value?: string; source?: string };
     description?: { value?: string; source?: string };
     copyGeneration?: {
-      status: "queued" | "running" | "pending_confirmation" | "confirmed" | "failed" | "stale";
+      status: "queued" | "running" | "pending_confirmation" | "confirmed" | "auto_confirmed" | "manual_confirmed" | "failed" | "stale";
       provider?: string;
       model?: string;
       reason?: string;
@@ -80,7 +82,15 @@ type PlatformProduct = {
       enabled?: boolean;
       inventory?: number;
       price?: { amount?: string; confirmed?: boolean } | null;
+      selections?: Array<{ axisCode?: string; valueId?: string }>;
     }>;
+    variantAxes?: Array<{
+      axisCode?: string;
+      sourceName?: string;
+      platformAttributeId?: string;
+      platformAttributeLabel?: string;
+    }>;
+    mediaClassification?: { colorAxisCode?: string };
     media?: Array<{ sourceAssetRef?: string }>;
   };
   sourceProduct?: {
@@ -140,12 +150,13 @@ const draftIssueLabels: Record<string, string> = {
   "category:required": "类目",
   "skus:incomplete": "售价/库存",
   "media:required": "图片",
+  "media:maximum-count": "图片超限",
   "media:classification-pending": "图片分类",
   "copy:ai-pending": "AI 文案待确认",
 };
 
 function draftMissingLabels(product: PlatformProduct): string[] {
-  return (product.validationIssues ?? []).map((issue) => draftIssueLabels[issue] ?? draftIssueLabel(issue));
+  return (product.validationIssues ?? []).map((issue) => draftIssueLabels[issue] ?? draftIssueLabel(issue, product.fieldLabels));
 }
 
 function isDraftReady(product: PlatformProduct): boolean {
@@ -409,24 +420,26 @@ export function PlatformProductPool({
       const response = await fetch("/api/publishing/platform-drafts/batch-confirm-copy", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ draftIds: selectedDrafts.map((draft) => draft.draftId) }),
+        body: JSON.stringify({ draftIds: selectedDrafts.map((draft) => draft.draftId), includeAttributes: true }),
         signal: AbortSignal.timeout(30_000),
       });
       const body = await response.json().catch(() => null) as {
         detail?: string;
         summary?: { confirmed: number; skipped: number; total: number };
+        items?: Array<{ ok: boolean; detail?: string }>;
       } | null;
       if (!response.ok || !body?.summary) {
-        setBatchActionNotice({ tone: "error", text: body?.detail ?? "批量确认 AI 文案失败。" });
+        setBatchActionNotice({ tone: "error", text: body?.detail ?? "批量采纳 AI 文案与属性失败。" });
         return;
       }
       setBatchActionNotice({
-        tone: "ok",
-        text: `已确认 ${body.summary.confirmed} 个草稿文案${body.summary.skipped ? `，跳过 ${body.summary.skipped} 个` : ""}。`,
+        tone: body.summary.skipped ? "error" : "ok",
+        text: `已采纳 ${body.summary.confirmed} 个草稿的 AI 建议${body.summary.skipped ? `，跳过 ${body.summary.skipped} 个` : ""}。`
+          + (body.items?.find((item) => !item.ok)?.detail ?? ""),
       });
       router.refresh();
     } catch {
-      setBatchActionNotice({ tone: "error", text: "批量确认 AI 文案超时或网络异常。" });
+      setBatchActionNotice({ tone: "error", text: "批量采纳 AI 文案与属性超时或网络异常。" });
     } finally {
       setBatchActionPending(null);
     }
@@ -514,7 +527,7 @@ export function PlatformProductPool({
   const draftFilters: Array<{ value: DraftFilter; label: string; count: number }> = [
     { value: "all", label: "全部草稿", count: currentProducts.length },
     { value: "ready", label: "待发布", count: currentProducts.length - needsInputCount },
-    { value: "needs_input", label: "待完善", count: needsInputCount },
+    { value: "needs_input", label: "仅看需人工处理", count: needsInputCount },
   ];
   const visibleProducts = currentProducts.filter((product) => {
     if (draftFilter === "ready" && !isDraftReady(product)) return false;
@@ -539,6 +552,7 @@ export function PlatformProductPool({
       revisionId: product.revisionId ?? "",
       productCode: product.content.productCode?.value ?? "",
       title: product.content.title?.value || product.content.sourceTitle || product.sourceProductId,
+      skcCount: countDraftSkcs(product.content, product.sourceProduct?.variants.axes),
       status: isDraftReady(product) ? "ready" as const : "needs_input" as const,
       validationIssues: product.validationIssues ?? [],
     }));
@@ -620,7 +634,7 @@ export function PlatformProductPool({
             onClick={() => void runBatchConfirmCopy()}
             className="h-9 min-h-9 px-3 text-xs"
           >
-            {batchActionPending === "confirm-copy" ? "确认中…" : "批量确认文案"}
+            {batchActionPending === "confirm-copy" ? "确认中…" : "批量采纳 AI 文案与属性"}
           </Button>
           <Button
             variant="outline"
@@ -892,6 +906,11 @@ function PlatformDraftRow({
           {copyStatus === "queued" || copyStatus === "running" ? (
             <StatusBadge tone="info" className="px-1.5 text-xs">文案生成中</StatusBadge>
           ) : null}
+          {copyStatus === "auto_confirmed" || copyStatus === "manual_confirmed" || copyStatus === "confirmed" ? (
+            <StatusBadge tone="success" className="px-1.5 text-xs">
+              {copyStatus === "auto_confirmed" ? "系统已自动确认" : "人工已确认"}
+            </StatusBadge>
+          ) : null}
           {missing.length ? (
             <ul className="flex flex-wrap gap-1">
               {missing.slice(0, 3).map((label) => (
@@ -962,6 +981,7 @@ function PlatformDraftRow({
             platformDraftId={product.platformProductId}
             revisionId={product.revisionId ?? ""}
             title={title}
+            requiredSkcCount={countDraftSkcs(product.content, product.sourceProduct?.variants.axes)}
             stores={stores}
             onClose={() => setShowPublish(false)}
           />
@@ -981,7 +1001,15 @@ type StorePublicationResult = {
   attemptId?: string;
 };
 
-export function PublicationResultBanner({ succeeded, attemptId }: { succeeded: number; attemptId?: string | undefined }) {
+export function PublicationResultBanner({
+  succeeded,
+  attemptId,
+  allSubmitted = false,
+}: {
+  succeeded: number;
+  attemptId?: string | undefined;
+  allSubmitted?: boolean;
+}) {
   if (!succeeded) {
     return (
       <p role="alert" className="mt-4 rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3 text-sm text-[var(--status-warning-text)]">
@@ -991,7 +1019,10 @@ export function PublicationResultBanner({ succeeded, attemptId }: { succeeded: n
   }
   return (
     <p role="status" className="mt-4 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)] p-3 text-sm text-[var(--status-success-text)]">
-      已启动 {succeeded} 个发布任务。<Link href={attemptId ? `/publishing?attemptId=${encodeURIComponent(attemptId)}` : "/publishing"} className="ml-1 font-medium underline">查看进度</Link>
+      {allSubmitted
+        ? "已全部提交至 SHEIN 平台，正在后台自动跟进核价与上架，可立即关闭弹窗处理下一款。"
+        : `已启动 ${succeeded} 个发布任务，可立即关闭弹窗，后台会继续自动提交与核价。`}
+      <Link href={attemptId ? `/publishing?attemptId=${encodeURIComponent(attemptId)}` : "/publishing"} className="ml-1 font-medium underline">查看进度</Link>
     </p>
   );
 }
@@ -1000,19 +1031,21 @@ export function PlatformProductPublishDialog({
   platformDraftId,
   revisionId,
   title,
+  requiredSkcCount = 1,
   stores,
   onClose,
 }: {
   platformDraftId: string;
   revisionId: string;
   title: string;
+  requiredSkcCount?: number;
   stores: Store[];
   onClose: () => void;
 }) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const idempotencyKey = useRef<string | null>(null);
-  const [selectedStoreIds, setSelectedStoreIds] = useState<string[]>([]);
+  const [checkedStoreIds, setSelectedStoreIds] = useState<string[]>([]);
   const [stage, setStage] = useState<"select" | "done">("select");
   const [results, setResults] = useState<StorePublicationResult[]>([]);
   const [publishing, setPublishing] = useState(false);
@@ -1026,16 +1059,26 @@ export function PlatformProductPublishDialog({
     [stores],
   );
   const quotas = useStorePublishQuotas(stage === "select" ? connectedStoreIds : []);
+  const neededSkcs = Math.max(1, requiredSkcCount);
   const succeeded = results.filter((item) => item.ok).length;
+  const startedAttemptIds = results.filter((item) => item.ok && item.attemptId).map((item) => item.attemptId!);
+  const allSubmitted = startedAttemptIds.length > 0 && startedAttemptIds.every((attemptId) => {
+    const task = progress.find((entry) => entry.attemptId === attemptId);
+    return task && (task.status === "platform_processing" || task.status === "published" || Boolean(task.listingStage));
+  });
   const selectableStoreIds = stores
     .filter((store) => {
       const storeDisconnected = Boolean(store.connectionStatus) && store.connectionStatus !== "connected";
       const reason = blocks.reason(platformDraftId, store.storeId);
-      return !reason && blocks.ready && !storeDisconnected;
+      const quotaItem = !storeDisconnected ? quotas.get(store.storeId) : undefined;
+      const quotaBlocked = !storeDisconnected && (quotas.loading || isStoreQuotaInsufficient(quotaItem, neededSkcs));
+      return !reason && blocks.ready && !storeDisconnected && !quotaBlocked;
     })
     .map((store) => store.storeId);
+  const selectedStoreIds = checkedStoreIds.filter((id) => selectableStoreIds.includes(id));
   const allSelected = selectableStoreIds.length > 0
     && selectableStoreIds.every((id) => selectedStoreIds.includes(id));
+  const storeSelectionReady = blocks.ready && !quotas.loading;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -1044,7 +1087,7 @@ export function PlatformProductPublishDialog({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!blocks.ready || publishing || !selectedStoreIds.length || stage === "done") return;
+    if (!storeSelectionReady || publishing || !selectedStoreIds.length || stage === "done") return;
     setPublishing(true);
     setError("");
     try {
@@ -1069,50 +1112,7 @@ export function PlatformProductPublishDialog({
         setError(body?.detail || "发布任务创建失败，请重试。");
         return;
       }
-      let finalItems = body.items;
-      const needCheckIds = finalItems
-        .filter((item) => !item.ok && item.code === "preflight_required")
-        .map((item) => item.storeId);
-      if (needCheckIds.length) {
-        const checkedResponse = await fetch(`/api/publishing/platform-drafts/${encodeURIComponent(platformDraftId)}/preflight`, {
-          method: "POST",
-          headers: { "content-type": "application/json", accept: "application/json" },
-          body: JSON.stringify({ storeIds: needCheckIds }),
-          signal: AbortSignal.timeout(180_000),
-        });
-        const checkedBody = await checkedResponse.json().catch(() => null) as {
-          items?: StorePublicationResult[];
-        } | null;
-        if (checkedResponse.ok && checkedBody?.items) {
-          const checkedByStore = new Map(checkedBody.items.map((item) => [item.storeId, item]));
-          const readyIds = checkedBody.items.filter((item) => item.ok).map((item) => item.storeId);
-          const retriedByStore = new Map<string, StorePublicationResult>();
-          if (readyIds.length) {
-            const retriedResponse = await fetch(`/api/publishing/platform-drafts/${encodeURIComponent(platformDraftId)}/publish`, {
-              method: "POST",
-              headers: { "content-type": "application/json", accept: "application/json" },
-              body: JSON.stringify({
-                storeIds: readyIds,
-                confirmed: true,
-                revisionId,
-                idempotencyKey: crypto.randomUUID(),
-              }),
-              signal: AbortSignal.timeout(180_000),
-            });
-            const retriedBody = await retriedResponse.json().catch(() => null) as {
-              items?: StorePublicationResult[];
-            } | null;
-            if (!retriedResponse.ok || !retriedBody?.items) {
-              throw new Error("Publication retry failed");
-            }
-            for (const item of retriedBody.items) retriedByStore.set(item.storeId, item);
-            if (readyIds.some((id) => !retriedByStore.has(id))) throw new Error("Incomplete publication result");
-          }
-          finalItems = finalItems.map((item) =>
-            retriedByStore.get(item.storeId) ?? checkedByStore.get(item.storeId) ?? item);
-        }
-      }
-      setResults(finalItems);
+      setResults(body.items);
       setStage("done");
     } catch {
       setError("请求中断，无法确认发布任务是否创建。请到发布管理查看后再重试。");
@@ -1151,6 +1151,16 @@ export function PlatformProductPublishDialog({
       <form onSubmit={submit} aria-busy={publishing} className="flex min-h-0 flex-col">
         <div className="min-h-0 overflow-y-auto px-6 py-5">
           {stage === "select" ? <p className="mb-3 text-xs text-[var(--text-secondary)]">SHEIN API 店铺确认后会自动上传并提交审核，无需再次确认。</p> : null}
+          {stage === "select" ? (
+            <StorePublishQuotaBar
+              visible={connectedStoreIds.length > 0}
+              lastUpdatedAt={quotas.lastUpdatedAt}
+              refreshing={quotas.refreshing}
+              loading={quotas.loading}
+              disabled={publishing}
+              onRefresh={quotas.refresh}
+            />
+          ) : null}
           {blocks.failed ? <button type="button" onClick={blocks.retry} className="mb-2 text-sm text-red-700 underline">店铺状态读取失败，点击重试</button> : null}
           <fieldset disabled={publishing} className="overflow-hidden rounded-xl border border-[var(--border-default)]">
             <legend className="sr-only">选择要发布的店铺</legend>
@@ -1167,7 +1177,7 @@ export function PlatformProductPublishDialog({
                 <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
                   <span>{allSelected ? "取消全选" : "全选"}</span>
                   <span className="text-[var(--text-muted)]">
-                    {blocks.ready ? `可选 ${selectableStoreIds.length} / ${stores.length} 家` : "正在查询…"}
+                    {storeSelectionReady ? `可选 ${selectableStoreIds.length} / ${stores.length} 家` : "正在查询…"}
                   </span>
                 </span>
               </label>
@@ -1175,11 +1185,14 @@ export function PlatformProductPublishDialog({
             {stores.map((store) => {
               const storeDisconnected = Boolean(store.connectionStatus) && store.connectionStatus !== "connected";
               const reason = blocks.reason(platformDraftId, store.storeId);
-              const disabled = !!reason || !blocks.ready || storeDisconnected;
+              const quotaItem = stage === "select" && !storeDisconnected ? quotas.get(store.storeId) : undefined;
+              const quotaInsufficient = !storeDisconnected && isStoreQuotaInsufficient(quotaItem, neededSkcs);
+              const quotaBlocked = !storeDisconnected && (quotas.loading || quotaInsufficient);
+              const disabled = !!reason || !blocks.ready || storeDisconnected || quotaBlocked;
               const result = results.find((item) => item.storeId === store.storeId);
               if (stage === "done" && !result) return null;
               const task = result?.attemptId ? progress.find((entry) => entry.attemptId === result.attemptId) : undefined;
-              const quota = stage === "select" && !storeDisconnected ? quotas.label(store.storeId) : null;
+              const quota = stage === "select" && !storeDisconnected ? quotas.label(store.storeId, neededSkcs) : null;
               const Row = stage === "done" ? "div" : "label";
               return (
                 <Row
@@ -1225,8 +1238,12 @@ export function PlatformProductPublishDialog({
                       <span className="mt-0.5 block text-xs text-[var(--status-warning-text)]">
                         店铺未连接，请先完成 API 授权或登录。<Link href="/stores" className="font-medium underline underline-offset-2 hover:text-[var(--accent-brand)]">前往店铺管理</Link>
                       </span>
+                    ) : quotaInsufficient ? (
+                      <span className="mt-0.5 block text-xs font-medium text-[var(--status-danger-text)]">
+                        额度不满足发布 SKC 额度（需 {neededSkcs}），不可发布
+                      </span>
                     ) : (
-                      <span className="mt-0.5 block text-xs text-[var(--text-muted)]">{blocks.ready ? "可选择" : blocks.failed ? "状态未知" : "正在查询…"}</span>
+                      <span className="mt-0.5 block text-xs text-[var(--text-muted)]">{storeSelectionReady ? "可选择" : blocks.failed ? "状态未知" : "正在查询…"}</span>
                     )}
                   </span>
                   {result ? (
@@ -1252,7 +1269,7 @@ export function PlatformProductPublishDialog({
             </Link>
           ) : null}
           {stage === "done" && !results.some((result) => progress.some((task) => task.attemptId === result.attemptId && task.group === "failed"))
-            ? <PublicationResultBanner succeeded={succeeded} attemptId={results.find((item) => item.ok)?.attemptId} /> : null}
+            ? <PublicationResultBanner succeeded={succeeded} attemptId={results.find((item) => item.ok)?.attemptId} allSubmitted={allSubmitted} /> : null}
           {error ? (
             <p role="alert" className="mt-4 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-3 text-sm text-[var(--status-danger-text)]">
               {error}

@@ -19,7 +19,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ dra
       "content-type": "application/json",
       "idempotency-key": body.idempotencyKey,
     },
-    body: JSON.stringify({ storeIds: body.storeIds, revisionId: body.revisionId, confirmed: true }),
+    body: JSON.stringify({ storeIds: body.storeIds, revisionId: body.revisionId, confirmed: true, preflightIfNeeded: true }),
   });
   return new Response(response.body, {
     status: response.status,

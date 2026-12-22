@@ -1,5 +1,5 @@
 import { openAsyncServiceDatabase } from "@commerce/service-runtime";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { publishingServiceDefinition } from "../src/definition.js";
 import {
   addPlatformStore,
@@ -11,9 +11,10 @@ import {
 } from "./support/publication-fixture.js";
 
 afterEach(closePublicationFixtures);
+afterEach(() => vi.unstubAllEnvs());
 
 describe("batch platform draft publishing", () => {
-  test("SHEIN API 直接发布列出未确认文案和材质，确认后补齐空白币种和仓库", async () => {
+  test("SHEIN API 拦截未确认文案，跳过可选的 AI 材质，并补齐空白币种和仓库", async () => {
     const adapter = recordingAdapter();
     adapter.readRules = async () => ({
       parserVersion: "shein-openapi-rules-1",
@@ -50,8 +51,7 @@ describe("batch platform draft publishing", () => {
       };
       await setSource("ai_suggestion");
       expect(await post("/publish", "blocked")).toMatchObject({ items: [{
-        ok: false, code: "draft_not_ready", issues: ["copy:ai-pending", "field:112:compliance-source"],
-        fieldLabels: { "112": "鞋面材质" },
+        ok: false, code: "draft_not_ready", issues: ["copy:ai-pending"],
       }] });
       await setSource("manual");
       expect(await post("/preflight", "check")).toMatchObject({ items: [{ ok: true }] });
@@ -63,6 +63,71 @@ describe("batch platform draft publishing", () => {
       expect((JSON.parse(savedDraft.contentJson) as { defaults?: unknown }).defaults)
         .toMatchObject({ currency: "USD", warehouse: "零界限-美东JFK" });
     } finally { await db.close(); }
+  });
+
+  test("queues a reviewed draft once for its opted-in API store and retains strict review per store", async () => {
+    const adapter = recordingAdapter();
+    adapter.readRules = async () => ({
+      parserVersion: "shein-openapi-rules-1",
+      categories: [{ id: "necklaces", label: "Necklaces" }],
+      fields: [{ id: "style", required: true, options: ["classic"] }],
+    });
+    const { baseUrl, dataDir, worker } = await startHarness(adapter, { withCollectionService: true });
+    const storeId = await addPlatformStore(baseUrl, "auto-eligible", "shein-us-marketplace");
+    const manualStoreId = await addPlatformStore(baseUrl, "strict-review", "shein-us-marketplace");
+    const [draft] = await readyPlatformDrafts(baseUrl, "shein-us-marketplace", ["auto-eligible-sku"], "auto-review");
+    vi.stubEnv("SHEIN_AI_REVIEW_MODE", "auto");
+    vi.stubEnv("SHEIN_MANUAL_REVIEW_STORE_IDS", manualStoreId);
+    vi.stubEnv("SHEIN_AUTO_PUBLISH_STORE_IDS", `${storeId},${manualStoreId}`);
+    const db = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir });
+    try {
+      const revision = (await db.queryOne<{ contentJson: string }>(
+        'SELECT content_json AS "contentJson" FROM platform_product_revisions WHERE revision_id = $1',
+        [draft!.revisionId],
+      ))!;
+      const content = {
+        ...JSON.parse(revision.contentJson),
+        title: { value: "Classic Necklace", source: "ai_suggestion" },
+        copyGeneration: { status: "auto_confirmed" },
+        categoryResolution: { selectedCategoryId: "necklaces", confidence: "medium", candidates: [] },
+        dynamicFields: { style: { source: "auto_confirmed", confidence: "medium", value: "classic" } },
+      };
+      await db.execute("UPDATE platform_product_revisions SET content_json = $1 WHERE revision_id = $2",
+        [JSON.stringify(content), draft!.revisionId]);
+      await db.execute("UPDATE platform_products SET copy_generation_json = $1 WHERE platform_product_id = $2",
+        [JSON.stringify(content.copyGeneration), draft!.platformProductId]);
+      await db.execute("UPDATE persisted_jobs SET status = 'completed' WHERE kind = 'platform_draft_copy'");
+      const path = `/v1/platform-drafts/${draft!.platformProductId}`;
+      const strict = await request(baseUrl, `${path}/preflight`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ storeIds: [manualStoreId] }),
+      });
+      expect(await strict.json()).toMatchObject({ items: [{
+        ok: false, issues: expect.arrayContaining(["copy:ai-pending", "field:style:ai-review"]),
+      }] });
+      const automatic = await request(baseUrl, `${path}/preflight`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ storeIds: [storeId] }),
+      });
+      expect(await automatic.json()).toMatchObject({ items: [{ ok: true }] });
+      await worker.runOnce();
+      expect(await db.query('SELECT store_id AS "storeId" FROM publication_attempts')).toEqual([{ storeId }]);
+      await worker.runOnce();
+      expect(await db.query('SELECT store_id AS "storeId" FROM publication_attempts')).toEqual([{ storeId }]);
+
+      const adopted = await request(baseUrl, "/v1/platform-drafts/batch-confirm-copy", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ draftIds: [draft!.platformProductId], includeAttributes: true }),
+      });
+      expect(await adopted.json()).toMatchObject({ summary: { confirmed: 1, skipped: 0 } });
+      const reviewed = await request(baseUrl, path);
+      expect(await reviewed.json()).toMatchObject({ content: {
+        copyGeneration: { status: "manual_confirmed" },
+        dynamicFields: { style: { source: "manual_confirmed", value: "classic" } },
+      } });
+    } finally {
+      await db.close();
+    }
   });
 
   test("preflights every draft and store combination without creating any work", async () => {

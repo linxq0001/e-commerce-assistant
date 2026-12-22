@@ -10,8 +10,11 @@ import type {
 } from "./publishing-browser.js";
 import { refreshDraftStatuses } from "./publishing-drafts.js";
 import { hashJson } from "./json-hash.js";
-import type { StoreServiceClient } from "./store-service-client.js";
-import type { StoreConnectionRecoveryView } from "./store-service-client.js";
+import type {
+  StoreConnectionRecoveryBoundary,
+  StoreConnectionRecoveryView,
+  StoreServiceClient,
+} from "./store-service-client.js";
 
 export class PublishingRequestError extends Error {
   constructor(
@@ -338,36 +341,30 @@ async function mirrorStoreConnection(
   }
 }
 
-export async function readTargetStoreRules(
-  database: AsyncServiceDatabase,
-  dataDir: string,
-  adapters: PublishingAdapters,
+export type StoreOpenApiLookup = Pick<StoreConnectionRecoveryBoundary, "readConnectionRecovery">;
+
+export async function isStoreOpenApiReady(
+  storeService: StoreOpenApiLookup | undefined,
   storeId: string,
-  categoryId: unknown,
+  cache?: Map<string, Promise<boolean>>,
+): Promise<boolean> {
+  if (!storeService?.readConnectionRecovery) return false;
+  const cached = cache?.get(storeId);
+  if (cached) return cached;
+  const check = storeService.readConnectionRecovery(storeId)
+    .then((state) => state?.openApiReady === true)
+    .catch(() => false);
+  cache?.set(storeId, check);
+  return check;
+}
+
+export async function saveTargetStoreRuleVersion(
+  database: AsyncServiceDatabase,
+  storeId: string,
+  categoryId: string,
+  rules: PlatformRuleSet,
   now: Date,
-  options: { scope?: "publication" | "catalog"; categoryLabel?: string; apiOnly?: boolean } = {},
-) {
-  if (typeof categoryId !== "string" || !categoryId) {
-    throw new PublishingRequestError("invalid_request", "Category ID is required.", 400);
-  }
-  const store = await getStore(database, storeId);
-  if (store.status !== "connected") {
-    throw new PublishingRequestError("store_connection_required", "Reconnect this store first.", 409);
-  }
-  const rules = await withTargetStoreProfile(database, storeId, now, () =>
-    adapters[store.platform].readRules({
-      storeId,
-      platformStoreId: store.platformStoreId,
-      categoryId,
-      profileDirectory: targetStoreProfileDirectory(
-        dataDir, store.platform, store.platformStoreId, storeId,
-      ),
-      ...(options.apiOnly ? { apiOnly: true } : {}),
-      ...(options.scope ? { scope: options.scope } : {}),
-      ...(options.categoryLabel ? { categoryLabel: options.categoryLabel } : {}),
-      maxPages: 2,
-    }));
-  validateRules(rules, categoryId);
+): Promise<{ ruleVersionId: string; contentHash: string }> {
   const contentHash = hashJson(rules);
   const existing = await database.queryOne<{ ruleVersionId: string }>(`
     SELECT rule_version_id AS "ruleVersionId" FROM platform_rule_versions
@@ -380,53 +377,130 @@ export async function readTargetStoreRules(
         rule_version_id, store_id, category_id, parser_version,
         content_hash, rules_json, fetched_at
       ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+      ON CONFLICT (store_id, category_id, content_hash) DO NOTHING
     `, [
       ruleVersionId, storeId, categoryId, rules.parserVersion,
       contentHash, JSON.stringify(rules), now.toISOString(),
     ]);
-    await database.execute(`
-      UPDATE placement_tasks SET rule_version_id = $1
-      WHERE store_id = $2 AND category_id = $3 AND rule_version_id <> $4
-    `, [ruleVersionId, storeId, categoryId, ruleVersionId]);
   }
+  const saved = await database.queryOne<{ ruleVersionId: string }>(`
+    SELECT rule_version_id AS "ruleVersionId" FROM platform_rule_versions
+    WHERE store_id = $1 AND category_id = $2 AND content_hash = $3
+  `, [storeId, categoryId, contentHash]);
+  const persistedRuleVersionId = saved?.ruleVersionId ?? ruleVersionId;
+  await database.execute(`
+    UPDATE placement_tasks SET rule_version_id = $1
+    WHERE store_id = $2 AND category_id = $3 AND rule_version_id <> $4
+  `, [persistedRuleVersionId, storeId, categoryId, persistedRuleVersionId]);
+  return { ruleVersionId: persistedRuleVersionId, contentHash };
+}
+
+export async function readTargetStoreRules(
+  database: AsyncServiceDatabase,
+  dataDir: string,
+  adapters: PublishingAdapters,
+  storeId: string,
+  categoryId: unknown,
+  now: Date,
+  options: {
+    scope?: "publication" | "catalog";
+    categoryLabel?: string;
+    apiOnly?: boolean;
+    skipProfileLease?: boolean;
+    waitForLeaseMs?: number;
+    storeService?: StoreOpenApiLookup;
+    openApiReadyByStore?: Map<string, Promise<boolean>>;
+  } = {},
+) {
+  if (typeof categoryId !== "string" || !categoryId) {
+    throw new PublishingRequestError("invalid_request", "Category ID is required.", 400);
+  }
+  const store = await getStore(database, storeId);
+  if (store.status !== "connected") {
+    throw new PublishingRequestError("store_connection_required", "Reconnect this store first.", 409);
+  }
+  const skipLease = options.skipProfileLease === true
+    || options.apiOnly === true
+    || await isStoreOpenApiReady(options.storeService, storeId, options.openApiReadyByStore);
+  const runRead = () =>
+    adapters[store.platform].readRules({
+      storeId,
+      platformStoreId: store.platformStoreId,
+      categoryId,
+      profileDirectory: targetStoreProfileDirectory(
+        dataDir, store.platform, store.platformStoreId, storeId,
+      ),
+      ...(options.apiOnly ? { apiOnly: true } : {}),
+      ...(options.scope ? { scope: options.scope } : {}),
+      ...(options.categoryLabel ? { categoryLabel: options.categoryLabel } : {}),
+      maxPages: 2,
+    });
+  const rules = skipLease
+    ? await runRead()
+    : await withTargetStoreProfile(
+      database,
+      storeId,
+      now,
+      runRead,
+      options.waitForLeaseMs ? { waitMs: options.waitForLeaseMs } : undefined,
+    );
+  validateRules(rules, categoryId);
+  const { ruleVersionId, contentHash } = await saveTargetStoreRuleVersion(
+    database, storeId, categoryId, rules, now,
+  );
   // 每次读到规则都按最新规则重判草稿状态：规则内容没变时草稿也可能已经可以发布，
   // 一律保留旧的 needs_input 会让确认发布一直失败。
   await refreshDraftStatuses(database, storeId, categoryId);
   return { ruleVersionId, storeId, categoryId, contentHash, ...rules };
 }
 
-export async function withTargetStoreProfile<T>(
+export async function withStoreTableLease<T>(
   database: AsyncServiceDatabase,
+  tableName: "target_stores" | "first_listing_stores",
+  ownerColumn: "lease_owner" | "scan_lease_owner",
+  expiresColumn: "lease_expires_at" | "scan_lease_expires_at",
   storeId: string,
   now: Date,
   action: () => Promise<T>,
+  options: { waitMs?: number } = {},
 ): Promise<T> {
   const owner = randomUUID();
-  const expiresAt = new Date(now.getTime() + 5 * 60_000).toISOString();
-  await database.transaction(async (tx) => {
-    const result = await tx.execute(`
-      UPDATE target_stores SET lease_owner = $1, lease_expires_at = $2
-      WHERE store_id = $3 AND (lease_owner IS NULL OR lease_expires_at <= $4)
-    `, [owner, expiresAt, storeId, now.toISOString()]);
-    if (result.rowCount !== 1) {
-      if (!await tx.queryOne("SELECT 1 FROM target_stores WHERE store_id = $1", [storeId])) {
+  const waitMs = Math.max(0, options.waitMs ?? 0);
+  const deadline = Date.now() + waitMs;
+  let attemptNow = now;
+  while (true) {
+    const expiresAt = new Date(attemptNow.getTime() + 5 * 60_000).toISOString();
+    const acquired = await database.transaction(async (tx) => {
+      const result = await tx.execute(`
+        UPDATE ${tableName} SET ${ownerColumn} = $1, ${expiresColumn} = $2
+        WHERE store_id = $3 AND (${ownerColumn} IS NULL OR ${expiresColumn} <= $4)
+      `, [owner, expiresAt, storeId, attemptNow.toISOString()]);
+      if (result.rowCount === 1) return true;
+      if (!await tx.queryOne(`SELECT 1 FROM ${tableName} WHERE store_id = $1`, [storeId])) {
         throw new PublishingRequestError("not_found", "The target store does not exist.", 404);
       }
+      return false;
+    });
+    if (acquired) break;
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
       throw new PublishingRequestError(
         "store_profile_busy",
         "Another browser operation is using this store profile.",
         409,
       );
     }
-  });
+    await new Promise((resolve) => setTimeout(resolve, Math.min(200, remainingMs)));
+    attemptNow = new Date();
+  }
   let leaseLost = false;
   const renewal = setInterval(() => {
     void (async () => {
       try {
         const renewedUntil = new Date(Date.now() + 5 * 60_000).toISOString();
         const result = await database.execute(`
-          UPDATE target_stores SET lease_expires_at = $1
-          WHERE store_id = $2 AND lease_owner = $3
+          UPDATE ${tableName} SET ${expiresColumn} = $1
+          WHERE store_id = $2 AND ${ownerColumn} = $3
         `, [renewedUntil, storeId, owner]);
         if (result.rowCount !== 1) leaseLost = true;
       } catch {
@@ -448,10 +522,29 @@ export async function withTargetStoreProfile<T>(
   } finally {
     clearInterval(renewal);
     await database.execute(`
-      UPDATE target_stores SET lease_owner = NULL, lease_expires_at = NULL
-      WHERE store_id = $1 AND lease_owner = $2
+      UPDATE ${tableName} SET ${ownerColumn} = NULL, ${expiresColumn} = NULL
+      WHERE store_id = $1 AND ${ownerColumn} = $2
     `, [storeId, owner]);
   }
+}
+
+export async function withTargetStoreProfile<T>(
+  database: AsyncServiceDatabase,
+  storeId: string,
+  now: Date,
+  action: () => Promise<T>,
+  options?: { waitMs?: number },
+): Promise<T> {
+  return withStoreTableLease(
+    database,
+    "target_stores",
+    "lease_owner",
+    "lease_expires_at",
+    storeId,
+    now,
+    action,
+    options,
+  );
 }
 
 async function getStore(database: AsyncServiceDatabase, storeId: string): Promise<{
