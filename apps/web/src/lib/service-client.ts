@@ -1,4 +1,5 @@
 import "server-only";
+import { readCloudflareAccessHeaders } from "./tunnel-auth-headers";
 
 export interface ServiceConnectionConfig {
   baseUrl: string;
@@ -36,6 +37,7 @@ export function serviceFetch(
   return fetch(`${connection.baseUrl}${path}`, {
     ...init,
     headers: {
+      ...readCloudflareAccessHeaders(),
       authorization: `Bearer ${connection.token}`,
       ...init?.headers,
     },
