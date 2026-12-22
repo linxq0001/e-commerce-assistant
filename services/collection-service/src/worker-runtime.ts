@@ -26,6 +26,7 @@ import {
   CollectionValidationError,
   persistCollectedProduct,
 } from "./collected-product-store.js";
+import { processCloudCollectionJobs } from "./cloud-job-consumer.js";
 import { collectionServiceDefinition } from "./definition.js";
 import { createSourceAdapters } from "./source-adapters.js";
 
@@ -65,6 +66,9 @@ export async function createCollectionWorker(
     if (closed || running) return false;
     running = true;
     try {
+      if (await processCloudCollectionJobs(database, { now: now() })) {
+        return true;
+      }
       if (await recoverPersistedLoginBlockedWork(
         database,
         browserSessions,

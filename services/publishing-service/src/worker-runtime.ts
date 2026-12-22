@@ -47,6 +47,7 @@ import { processImageGenJobs } from "./image-gen-job.js";
 import { recoverAwaitingConnectionPublications, syncTargetStoreConnections } from "./store-connection-recovery.js";
 import { processScheduledFirstListings, resumeBlockedInitialStock } from "./first-listing-workflow.js";
 import type { FirstListingBrowser } from "./first-listing-workflow.js";
+import { processCloudPublishingJobs } from "./cloud-job-consumer.js";
 import {
   createStoreServiceClient,
   type StoreConnectionRecoveryBoundary,
@@ -129,6 +130,14 @@ export async function createPublishingWorker(
         await syncTargetStoreConnections(database, storeService, { onlyDisconnected: true })
           .catch(() => 0);
       }
+      const cloudBatchQueued = await processCloudPublishingJobs(database, {
+        dataDir: options.dataDir,
+        adapters,
+        now: cycleNow,
+        ...(options.collectionService ? { collectionService: options.collectionService } : {}),
+        ...(options.selectionService ? { selectionService: options.selectionService } : {}),
+        ...(storeService && "createStore" in storeService ? { storeService: storeService as StoreServiceClient } : {}),
+      });
       // 发布批次是长浏览器步骤；类目识别、文案、生图和图片分色互相独立且不占用店铺浏览器，
       // 全部并行推进，避免慢文案作业阻塞快速的类目识别与属性自动填充。
       const publication = processPublicationBatch(
@@ -178,7 +187,7 @@ export async function createPublishingWorker(
           storeService: storeService && "createStore" in storeService ? storeService as StoreServiceClient : undefined,
         },
       );
-      if (published || backgroundProgressed || synced || firstListingsProgressed || autoQueued) return true;
+      if (cloudBatchQueued || published || backgroundProgressed || synced || firstListingsProgressed || autoQueued) return true;
       // 采集作业只由 Settings 页显式排队，启动时不会自动生成；它要用店铺浏览器，所以只在发布空闲时运行。
       if (await processCategoryCollectionJob(database, options.dataDir, adapters, cycleNow, storeService)) return true;
       return recovered;

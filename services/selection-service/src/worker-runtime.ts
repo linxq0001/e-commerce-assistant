@@ -10,6 +10,7 @@ import { processAutoSelectionRuns } from "./auto-selection-runner.js";
 import { triggerScheduledAutoSelectionRuns } from "./auto-selection-store.js";
 import type { SelectionVlmReviewer } from "./auto-selection-vlm.js";
 import { migrateProductSelections, processProductSelectionPublishing } from "./product-selection.js";
+import { processCloudSelectionJobs } from "./cloud-job-consumer.js";
 import { processRadarAutomationTick } from "./radar/radar-automation.js";
 import type { StoreServiceClient } from "./store-service-client.js";
 
@@ -95,12 +96,13 @@ export async function createSelectionWorker(options: SelectionWorkerOptions): Pr
         autoSelectionRunning = false;
       }
     };
-    const [publishingAdvanced, radarAdvanced, autoSelectionAdvanced] = await Promise.all([
+    const [cloudAdvanced, publishingAdvanced, radarAdvanced, autoSelectionAdvanced] = await Promise.all([
+      processCloudSelectionJobs(database, { now: currentNow }),
       runPublishing(),
       runRadar(),
       runAutoSelection(),
     ]);
-    return publishingAdvanced || radarAdvanced || autoSelectionAdvanced;
+    return cloudAdvanced || publishingAdvanced || radarAdvanced || autoSelectionAdvanced;
   };
   const polling = options.pollIntervalMs
     ? setInterval(() => void runOnce().catch(() => undefined), options.pollIntervalMs)

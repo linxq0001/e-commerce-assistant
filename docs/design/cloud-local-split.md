@@ -25,9 +25,9 @@
 ## 3. 分阶段改造步骤
 
 ### Phase 1：数据库迁移至 Supabase（最小改动，不改业务逻辑）
-- [ ] 在 Supabase 创建项目并获取 `DATABASE_URL`（6543）与 `DIRECT_URL`（5432）。
+- [x] 在 Supabase（东京区域）创建隔离联调项目并获取 `DATABASE_URL`（6543 Transaction Pooler）与 `DIRECT_URL`（5432 Session Pooler，兼容纯 IPv4 网络；联调配置独立保存在 `.run/supabase-link/.env`，不影响本地 PostgreSQL 18）。
 - [x] 核对 `packages/service-runtime` 及各服务 `src/migrate.ts` 的数据库连接配置，已兼容 Supabase SSL（`sslmode=require`）、6543 Transaction Pooler（`pg_advisory_xact_lock` + `SET LOCAL search_path`）、`DIRECT_URL` 迁移直连与单库多 Schema 自动隔离。
-- [ ] 在 Supabase SQL Editor 执行 `docs/operations/supabase-rls-baseline.sql`，并使用 `DIRECT_URL` 运行 `npm run migrate:all` 完成全部服务迁移。
+- [x] 在 Supabase SQL Editor 执行 `docs/operations/supabase-rls-baseline.sql`（21 张核心表已启用 RLS，7 个 Schema 已加入 Data API `Exposed schemas`），并使用 `DIRECT_URL` 运行 `npm run migrate:all`（共建成 110 张表）与 `npm run verify:supabase` 验证通过。
 
 ### Phase 2：本地执行面独立启动（PM2）
 - [x] 已补齐 `collection-service` / `selection-service` / `publishing-service` 的 `start:worker` 脚本，并更新 `ecosystem.local-worker.cjs` 统一拉起本地执行面服务与 Worker（自动加载根目录 `.env`）。
