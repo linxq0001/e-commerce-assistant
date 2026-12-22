@@ -25,7 +25,8 @@
     "migrate:store": "npm run migrate --workspace @commerce/store-service",
     "migrate:settlement": "npm run migrate --workspace @commerce/settlement-service",
     "migrate:maintenance": "npm run migrate --workspace @commerce/maintenance-service",
-    "migrate:logistics": "npm run migrate --workspace @commerce/logistics-service"
+    "migrate:logistics": "npm run migrate --workspace @commerce/logistics-service",
+    "migrate:all": "npm run migrate:collection && npm run migrate:selection && npm run migrate:publishing && npm run migrate:store && npm run migrate:settlement && npm run migrate:maintenance && npm run migrate:logistics"
   },
   "devDependencies": {
     "@types/node": "24.13.3",

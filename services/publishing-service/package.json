@@ -9,7 +9,8 @@
     "build": "tsup --config tsup.config.ts",
     "typecheck": "tsc -p tsconfig.json",
     "migrate": "tsx src/migrate.ts",
-    "worker": "tsx watch src/worker.ts"
+    "worker": "tsx watch src/worker.ts",
+    "start:worker": "node dist/worker.js"
   },
   "dependencies": {
     "@commerce/publishing-contracts": "*",

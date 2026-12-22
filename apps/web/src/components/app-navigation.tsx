@@ -245,7 +245,11 @@ export function AppNavigation() {
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5 text-[11px] leading-4 text-[var(--text-muted)]">
                 <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden="true" />
-                <span className="truncate">私有部署 · 127.0.0.1</span>
+                <span className="truncate">
+                  {process.env.NEXT_PUBLIC_DEPLOYMENT_MODE === "cloud"
+                    ? "云端控制面 · Supabase"
+                    : "私有部署 · 127.0.0.1"}
+                </span>
               </div>
               <button
                 type="button"

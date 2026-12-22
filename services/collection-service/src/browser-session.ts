@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { resolvePinnedChromiumVersion } from "@commerce/service-runtime";
 import { launchPersistentContext } from "cloakbrowser";
 import type { BrowserContext } from "playwright-core";
@@ -133,6 +133,11 @@ export function createCloakBrowserSessionBoundary(): BrowserSessionBoundary {
 export function collectionProfileDirectory(
   dataDir: string,
   platform: SourcePlatform,
+  environment: NodeJS.ProcessEnv = process.env,
 ): string {
+  const configuredBaseDir = environment.BROWSER_PROFILE_DIR?.trim();
+  if (configuredBaseDir) {
+    return resolve(configuredBaseDir, platform);
+  }
   return join(dataDir, "profiles", platform);
 }

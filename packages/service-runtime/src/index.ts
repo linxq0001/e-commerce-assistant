@@ -1,10 +1,39 @@
 export {
   addAsyncColumnIfMissing,
+  getAsyncWorkerStatus,
+  listActiveWorkers,
   migrateAsyncLocalService,
   openAsyncServiceDatabase,
+  type ActiveWorkerInfo,
   type AsyncDatabaseQueryable,
   type AsyncServiceDatabase,
 } from "./async-database.js";
+export {
+  buildTestSchemaName,
+  normalizeServiceSchemaName,
+  resolvePostgresConnectionConfig,
+  type DatabaseConnectionMode,
+  type ResolvedPostgresConnectionConfig,
+  type ResolvedPostgresSslConfig,
+} from "./database-config.js";
+export {
+  claimNextPersistedJob,
+  completePersistedJob,
+  enqueuePersistedJob,
+  failPersistedJob,
+  getPersistedJob,
+  listPersistedJobs,
+  normalizeCapabilities,
+  parseCapabilitiesCsv,
+  pausePersistedJobForAuth,
+  resumePersistedJob,
+  workerSatisfiesCapabilities,
+  type ClaimPersistedJobOptions,
+  type EnqueuePersistedJobInput,
+  type PausePersistedJobForAuthInput,
+  type PersistedJobRecord,
+  type PersistedJobStatus,
+} from "./job-queue.js";
 export {
   DEFAULT_PINNED_CHROMIUM_VERSION,
   resolvePinnedChromiumVersion,
@@ -20,7 +49,11 @@ export { inspectImage } from "./image-metadata.js";
 export { inspectVideo } from "./video-metadata.js";
 export { productMediaDir } from "./media-directory.js";
 export { redactSensitiveFields } from "./sensitive-fields.js";
-export { createAsyncLocalWorker } from "./worker-runtime.js";
+export {
+  createAsyncLocalWorker,
+  resolveWorkerIdentity,
+  type WorkerIdentity,
+} from "./worker-runtime.js";
 export type {
   AsyncLocalServiceExtension,
   LocalService,

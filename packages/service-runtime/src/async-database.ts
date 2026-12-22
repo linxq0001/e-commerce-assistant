@@ -1,6 +1,9 @@
-import { createHash } from "node:crypto";
-import { resolve } from "node:path";
 import type { Pool, PoolClient } from "pg";
+import {
+  resolvePostgresConnectionConfig,
+  type DatabaseConnectionMode,
+} from "./database-config.js";
+import { normalizeCapabilities } from "./job-queue.js";
 import type { LocalServiceDefinition, LocalWorkerOptions } from "./types.js";
 
 export interface AsyncDatabaseQueryable {
@@ -22,12 +25,25 @@ export interface AsyncServiceDatabase extends AsyncDatabaseQueryable {
   close(): Promise<void>;
 }
 
+export interface ActiveWorkerInfo {
+  workerId: string;
+  heartbeatAt: string;
+  capabilities: string[];
+  hostname: string | null;
+  serviceName: string | null;
+}
+
 export async function migrateAsyncLocalService(
   definition: LocalServiceDefinition,
   options: LocalWorkerOptions,
   migrate?: (database: AsyncServiceDatabase) => Promise<void> | void,
 ): Promise<void> {
-  const database = await openAsyncServiceDatabase(definition, options, migrate);
+  const database = await openAsyncServiceDatabaseWithMode(
+    definition,
+    options,
+    "migrate",
+    migrate,
+  );
   await database.close();
 }
 
@@ -36,25 +52,25 @@ export async function openAsyncServiceDatabase(
   options: LocalWorkerOptions,
   migrate?: (database: AsyncServiceDatabase) => Promise<void> | void,
 ): Promise<AsyncServiceDatabase> {
-  const environmentName = `${definition.serviceName.replace(/-/g, "_").toUpperCase()}_DATABASE_URL`;
-  const explicitUrl = options.databaseUrl ?? process.env[environmentName];
-  const testPostgresUrl = !explicitUrl ? process.env.COMMERCE_TEST_POSTGRES_URL : undefined;
-  const connectionString = explicitUrl ?? testPostgresUrl;
-  if (!connectionString) {
-    throw new Error(
-      `Missing PostgreSQL connection string: set ${environmentName} or pass options.databaseUrl.`,
-    );
-  }
+  return openAsyncServiceDatabaseWithMode(definition, options, "runtime", migrate);
+}
 
-  const schema = testPostgresUrl
-    ? buildTestSchemaName(definition.serviceName, options.dataDir)
-    : undefined;
+async function openAsyncServiceDatabaseWithMode(
+  definition: LocalServiceDefinition,
+  options: LocalWorkerOptions,
+  mode: DatabaseConnectionMode,
+  migrate?: (database: AsyncServiceDatabase) => Promise<void> | void,
+): Promise<AsyncServiceDatabase> {
+  const config = resolvePostgresConnectionConfig(definition, options, process.env, mode);
   const { Pool: PgPool } = await import("pg");
   const pool = new PgPool({
-    connectionString,
-    max: testPostgresUrl ? 2 : 10,
-    ...(testPostgresUrl ? { idleTimeoutMillis: 500, allowExitOnIdle: true } : {}),
-    ...(schema ? { options: `-c search_path=${schema},public` } : {}),
+    connectionString: config.sanitizedConnectionString,
+    max: config.isTestDatabase ? 2 : 10,
+    ...(config.isTestDatabase ? { idleTimeoutMillis: 500, allowExitOnIdle: true } : {}),
+    ...(config.ssl ? { ssl: config.ssl } : {}),
+    ...(config.schema && !config.isTransactionPooler
+      ? { options: `-c search_path=${config.schema},public` }
+      : {}),
   });
   pool.on("error", (error) => {
     console.error(JSON.stringify({
@@ -64,50 +80,94 @@ export async function openAsyncServiceDatabase(
     }));
   });
 
-  const poolDb = createPostgresPoolDatabase(pool);
-  const migrationLockKey = `migration:${schema ?? "public"}:${definition.serviceName}`;
-  const migrationClient = await pool.connect();
-  let migrating = true;
-  try {
-    await migrationClient.query("SELECT pg_advisory_lock(hashtext($1))", [migrationLockKey]);
+  const poolerSchema = config.isTransactionPooler ? config.schema : undefined;
+  const poolDb = createPostgresPoolDatabase(pool, poolerSchema);
+  const skipStartupMigrations =
+    mode === "runtime"
+    && (process.env.SKIP_STARTUP_MIGRATIONS?.trim().toLowerCase() === "true");
+
+  if (!skipStartupMigrations) {
+    const migrationLockKey = `migration:${config.schema ?? "public"}:${definition.serviceName}`;
+    const migrationClient = await pool.connect();
+    let migrating = true;
     try {
-      if (schema) {
-        await migrationClient.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
-        await migrationClient.query(`SET search_path TO "${schema}", public`);
+      if (config.isTransactionPooler) {
+        // PgBouncer transaction pooling does not support session-level advisory locks.
+        // Run schema initialization and migrations inside a transaction with an xact lock.
+        await migrationClient.query("BEGIN");
+        try {
+          await migrationClient.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+            migrationLockKey,
+          ]);
+          if (config.schema) {
+            await migrationClient.query(`CREATE SCHEMA IF NOT EXISTS "${config.schema}"`);
+            await migrationClient.query(`SET LOCAL search_path TO "${config.schema}", public`);
+          }
+          const migrationDb = wrapPostgresMigrationDatabase(
+            migrationClient,
+            poolDb,
+            () => migrating,
+            true,
+          );
+          await initializeAsyncDatabase(migrationDb);
+          await migrate?.(migrationDb);
+          await migrationClient.query("COMMIT");
+        } catch (error) {
+          await migrationClient.query("ROLLBACK").catch(() => undefined);
+          throw error;
+        } finally {
+          migrating = false;
+        }
+      } else {
+        await migrationClient.query("SELECT pg_advisory_lock(hashtext($1))", [
+          migrationLockKey,
+        ]);
+        try {
+          if (config.schema) {
+            await migrationClient.query(`CREATE SCHEMA IF NOT EXISTS "${config.schema}"`);
+            await migrationClient.query(`SET search_path TO "${config.schema}", public`);
+          }
+          const migrationDb = wrapPostgresMigrationDatabase(
+            migrationClient,
+            poolDb,
+            () => migrating,
+            false,
+          );
+          await initializeAsyncDatabase(migrationDb);
+          await migrate?.(migrationDb);
+        } finally {
+          migrating = false;
+          await migrationClient.query("SELECT pg_advisory_unlock(hashtext($1))", [
+            migrationLockKey,
+          ]);
+        }
       }
-      const migrationDb = wrapPostgresMigrationDatabase(migrationClient, poolDb, () => migrating);
-      await initializeAsyncDatabase(migrationDb);
-      await migrate?.(migrationDb);
     } finally {
-      migrating = false;
-      await migrationClient.query("SELECT pg_advisory_unlock(hashtext($1))", [migrationLockKey]);
+      migrationClient.release();
     }
-  } finally {
-    migrationClient.release();
   }
 
   console.info(JSON.stringify({
     event: "service_database_ready",
     service: definition.serviceName,
     dialect: "postgresql",
-    mode: "async",
-    target: describeDatabaseTarget(connectionString),
-    ...(schema ? { schema } : {}),
+    mode: mode === "migrate" ? "migrate" : "async",
+    target: describeDatabaseTarget(config.connectionString),
+    sourceEnv: config.sourceEnv,
+    ...(config.schema ? { schema: config.schema } : {}),
+    ...(config.isTransactionPooler ? { pooler: "transaction" } : {}),
   }));
 
   return poolDb;
 }
 
-function buildTestSchemaName(serviceName: string, dataDir: string): string {
-  const hash = createHash("sha256")
-    .update(`${serviceName}:${resolve(dataDir)}`)
-    .digest("hex")
-    .slice(0, 20);
-  return `t_${hash}`;
-}
-
-function createPostgresPoolDatabase(pool: Pool): AsyncServiceDatabase {
-  const queryable = makePoolQueryable(pool);
+function createPostgresPoolDatabase(
+  pool: Pool,
+  poolerSchema?: string,
+): AsyncServiceDatabase {
+  const queryable = poolerSchema
+    ? makePoolerScopedQueryable(pool, poolerSchema)
+    : makePoolQueryable(pool);
   return {
     dialect: "postgresql",
     ...queryable,
@@ -116,6 +176,9 @@ function createPostgresPoolDatabase(pool: Pool): AsyncServiceDatabase {
       const tx = makePoolQueryable(client);
       try {
         await client.query("BEGIN");
+        if (poolerSchema) {
+          await client.query(`SET LOCAL search_path TO "${poolerSchema}", public`);
+        }
         const result = await fn(tx);
         await client.query("COMMIT");
         return result;
@@ -132,10 +195,59 @@ function createPostgresPoolDatabase(pool: Pool): AsyncServiceDatabase {
   };
 }
 
+function makePoolerScopedQueryable(pool: Pool, schema: string): AsyncDatabaseQueryable {
+  const runScoped = async <T>(
+    fn: (client: PoolClient) => Promise<T>,
+  ): Promise<T> => {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SET LOCAL search_path TO "${schema}", public`);
+      const result = await fn(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  };
+
+  return {
+    query: <T extends Record<string, unknown> = Record<string, unknown>>(
+      sql: string,
+      values: unknown[] = [],
+    ) =>
+      runScoped(async (client) => {
+        const result = await client.query(sql, values);
+        return result.rows as T[];
+      }),
+    queryOne: <T extends Record<string, unknown> = Record<string, unknown>>(
+      sql: string,
+      values: unknown[] = [],
+    ) =>
+      runScoped(async (client) => {
+        const result = await client.query(sql, values);
+        return result.rows[0] as T | undefined;
+      }),
+    execute: (sql: string, values: unknown[] = []) =>
+      runScoped(async (client) => {
+        const result = await client.query(sql, values);
+        return { rowCount: result.rowCount ?? 0 };
+      }),
+    exec: (sql: string) =>
+      runScoped(async (client) => {
+        await client.query(sql);
+      }),
+  };
+}
+
 export function wrapPostgresMigrationDatabase(
   client: PoolClient,
   poolDb: AsyncServiceDatabase,
   isMigrating: () => boolean,
+  inOuterTransaction = false,
 ): AsyncServiceDatabase {
   const clientQueryable = makePoolQueryable(client);
   const active = (): AsyncDatabaseQueryable => (isMigrating() ? clientQueryable : poolDb);
@@ -147,6 +259,18 @@ export function wrapPostgresMigrationDatabase(
     exec: (sql) => active().exec(sql),
     async transaction<T>(fn: (tx: AsyncDatabaseQueryable) => Promise<T>): Promise<T> {
       if (!isMigrating()) return poolDb.transaction(fn);
+      if (inOuterTransaction) {
+        const savepoint = `sp_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+        await client.query(`SAVEPOINT ${savepoint}`);
+        try {
+          const result = await fn(clientQueryable);
+          await client.query(`RELEASE SAVEPOINT ${savepoint}`);
+          return result;
+        } catch (error) {
+          await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`).catch(() => undefined);
+          throw error;
+        }
+      }
       await client.query("BEGIN");
       try {
         const result = await fn(clientQueryable);
@@ -201,23 +325,83 @@ async function initializeAsyncDatabase(database: AsyncDatabaseQueryable): Promis
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+    ALTER TABLE persisted_jobs ADD COLUMN IF NOT EXISTS required_capabilities_json TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE persisted_jobs ADD COLUMN IF NOT EXISTS claimed_by TEXT;
+    ALTER TABLE persisted_jobs ADD COLUMN IF NOT EXISTS claimed_at TEXT;
+    ALTER TABLE persisted_jobs ADD COLUMN IF NOT EXISTS checkpoint_json TEXT;
+    ALTER TABLE persisted_jobs ADD COLUMN IF NOT EXISTS result_json TEXT;
+    ALTER TABLE persisted_jobs ADD COLUMN IF NOT EXISTS error_message TEXT;
+    CREATE INDEX IF NOT EXISTS idx_persisted_jobs_status_created
+      ON persisted_jobs (status, created_at);
+
     CREATE TABLE IF NOT EXISTS worker_state (
       worker_id TEXT PRIMARY KEY,
       heartbeat_at TEXT NOT NULL
     );
+    ALTER TABLE worker_state ADD COLUMN IF NOT EXISTS capabilities_json TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE worker_state ADD COLUMN IF NOT EXISTS hostname TEXT;
+    ALTER TABLE worker_state ADD COLUMN IF NOT EXISTS service_name TEXT;
+
     INSERT INTO schema_migrations (version, applied_at)
     VALUES (1, CURRENT_TIMESTAMP)
     ON CONFLICT (version) DO NOTHING;
   `);
 }
 
+export async function listActiveWorkers(
+  database: AsyncDatabaseQueryable,
+  maxAgeMs = 15_000,
+): Promise<ActiveWorkerInfo[]> {
+  const rows = await database.query<{
+    workerId: string;
+    heartbeatAt: string;
+    capabilitiesJson: string | null;
+    hostname: string | null;
+    serviceName: string | null;
+  }>(`
+    SELECT
+      worker_id AS "workerId",
+      heartbeat_at AS "heartbeatAt",
+      capabilities_json AS "capabilitiesJson",
+      hostname,
+      service_name AS "serviceName"
+    FROM worker_state
+    ORDER BY worker_id ASC
+  `);
+
+  const now = Date.now();
+  return rows
+    .filter((row) => {
+      const parsed = Date.parse(row.heartbeatAt);
+      return Number.isFinite(parsed) && now - parsed <= maxAgeMs;
+    })
+    .map((row) => {
+      let capabilities: string[] = [];
+      if (row.capabilitiesJson) {
+        try {
+          const parsed = JSON.parse(row.capabilitiesJson);
+          if (Array.isArray(parsed)) {
+            capabilities = normalizeCapabilities(parsed.map(String));
+          }
+        } catch {
+          capabilities = [];
+        }
+      }
+      return {
+        workerId: row.workerId,
+        heartbeatAt: row.heartbeatAt,
+        capabilities,
+        hostname: row.hostname ?? null,
+        serviceName: row.serviceName ?? null,
+      };
+    });
+}
+
 export async function getAsyncWorkerStatus(
   database: AsyncDatabaseQueryable,
 ): Promise<"configured" | "ready"> {
-  const row = await database.queryOne<{ heartbeatAt: string }>(`
-    SELECT heartbeat_at AS "heartbeatAt" FROM worker_state WHERE worker_id = 'primary'
-  `);
-  return row && Date.now() - Date.parse(row.heartbeatAt) <= 5_000 ? "ready" : "configured";
+  const active = await listActiveWorkers(database, 15_000);
+  return active.length > 0 ? "ready" : "configured";
 }
 
 export async function addAsyncColumnIfMissing(
