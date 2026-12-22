@@ -27,7 +27,8 @@
     "migrate:maintenance": "npm run migrate --workspace @commerce/maintenance-service",
     "migrate:logistics": "npm run migrate --workspace @commerce/logistics-service",
     "migrate:all": "node scripts/run-migrations.mjs",
-    "verify:supabase": "node scripts/verify-supabase-split.mjs"
+    "verify:supabase": "node scripts/verify-supabase-split.mjs",
+    "verify:cloud-queue": "tsx --tsconfig apps/web/tsconfig.json --conditions=react-server scripts/verify-cloud-business-queue.ts"
   },
   "devDependencies": {
     "@types/node": "24.13.3",

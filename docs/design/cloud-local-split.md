@@ -30,12 +30,13 @@
 - [x] 在 Supabase SQL Editor 执行 `docs/operations/supabase-rls-baseline.sql`（21 张核心表已启用 RLS，7 个 Schema 已加入 Data API `Exposed schemas`），并使用 `DIRECT_URL` 运行 `npm run migrate:all`（共建成 110 张表）与 `npm run verify:supabase` 验证通过。
 
 ### Phase 2：本地执行面独立启动（PM2）
-- [x] 已补齐 `collection-service` / `selection-service` / `publishing-service` 的 `start:worker` 脚本，并更新 `ecosystem.local-worker.cjs` 统一拉起本地执行面服务与 Worker（自动加载根目录 `.env`）。
+- [x] 已补齐 `collection-service` / `selection-service` / `publishing-service` 的 `start:worker` 脚本，并更新 `ecosystem.local-worker.cjs` 统一拉起本地执行面服务与 Worker（默认加载根目录 `.env`，支持 `ENV_FILE=.run/supabase-link/.env` 隔离联调）。
 - [x] 已在 `packages/service-runtime` 实现基于 `FOR UPDATE SKIP LOCKED` 的任务队列、节点心跳与能力标签隔离（`WORKER_ID` / `WORKER_CAPABILITIES`）以及 `paused_auth` + `checkpoint` 暂停恢复机制。
 - [x] 已在 `collection-service` 支持通过 `BROWSER_PROFILE_DIR` 固定浏览器 Profile 绝对路径，防止重启丢失 1688 登录态。
 - [ ] 配置 macOS 接电不休眠：`sudo pmset -c sleep 0 disksleep 0`，确保紫鸟客户端在同一图形桌面会话下常驻。
 
 ### Phase 3：`apps/web` 上云（Cloudflare Pages / Vercel）
 - [x] 已新增云端控制面队列客户端（`apps/web/src/lib/cloud-control-plane.ts`）及 `/api/control-plane/health`、`/api/control-plane/jobs`、`/api/control-plane/jobs/[jobId]/resume` 路由，支持读写 Supabase 任务队列与本地执行面节点心跳。
+- [x] 已将采集批次、选品雷达触发指令与批量发布三条核心链路接入云端异步队列与本地 Worker 消费，并通过 `npm run verify:cloud-queue` 在东京 Supabase（6543 Pooler + Data API）端到端验证通过（含 `paused_auth` / `checkpoint` 恢复与能力标签隔离）。
 - [x] 已新增单人令牌鉴权保护（`apps/web/src/proxy.ts`）与 Supabase RLS 基线脚本（`docs/operations/supabase-rls-baseline.sql`），并支持通过 `NEXT_PUBLIC_APP_URL` 配置 SHEIN OAuth 云端 HTTPS 回调域名。
 - [ ] 将 `apps/web` 部署到 Cloudflare Pages / Vercel，并在 SHEIN 开放平台后台将 OAuth 回调地址切换为云端 HTTPS 域名。

@@ -4,11 +4,15 @@
  *
  * 启动前请确认：
  * 1. 已执行 `npm run build` 生成各服务 `dist/main.js` 与 `dist/worker.js`
- * 2. 已将根目录 `.env` 中的 `DATABASE_URL` 指向云端 Supabase (6543 Pooler)，并用 `DIRECT_URL` 跑完 `npm run migrate:all`
+ * 2. 已将环境变量文件中的 `DATABASE_URL` 指向云端 Supabase (6543 Pooler)，并用 `DIRECT_URL` 跑完 `npm run migrate:all`
+ *    （默认读取仓库根目录 `.env`，也可用 `ENV_FILE=.run/supabase-link/.env pm2 start ecosystem.local-worker.cjs` 隔离联调）
  * 3. 已在当前登录桌面会话打开紫鸟客户端（供 store-service 调用）
- * 4. 建议在 `.env` 中设置 `BROWSER_PROFILE_DIR` 为固定绝对路径，防止 1688 登录态因工作目录变动丢失
+ * 4. 建议设置 `BROWSER_PROFILE_DIR` 为固定绝对路径，防止 1688 登录态因工作目录变动丢失
  */
-const rootEnvFile = `${__dirname}/.env`;
+const configuredEnvFile = process.env.ENV_FILE ? process.env.ENV_FILE.trim() : "";
+const rootEnvFile = configuredEnvFile
+  ? (configuredEnvFile.startsWith("/") ? configuredEnvFile : `${__dirname}/${configuredEnvFile}`)
+  : `${__dirname}/.env`;
 
 module.exports = {
   apps: [
