@@ -1,0 +1,132 @@
+name: eca-cloud
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-env-file: &default-env-file
+  - path: .env
+    required: false
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    mem_limit: 128m
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      CLOUD_DOMAIN: ${CLOUD_DOMAIN:-localhost}
+    volumes:
+      - ./deploy/cloud/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+    networks:
+      - eca-cloud
+    logging: *default-logging
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.cloud
+      target: runner-web
+      args:
+        NEXT_PUBLIC_DEPLOYMENT_MODE: ${NEXT_PUBLIC_DEPLOYMENT_MODE:-cloud}
+        NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-}
+        NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL:-}
+        NEXT_PUBLIC_SUPABASE_ANON_KEY: ${NEXT_PUBLIC_SUPABASE_ANON_KEY:-}
+    restart: unless-stopped
+    mem_limit: 1024m
+    env_file: *default-env-file
+    environment:
+      NODE_ENV: production
+      DEPLOYMENT_MODE: cloud
+      NEXT_PUBLIC_DEPLOYMENT_MODE: cloud
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      LOGISTICS_SERVICE_URL: http://logistics-service:4107
+      SETTLEMENT_SERVICE_URL: http://settlement-service:4105
+      MAINTENANCE_SERVICE_URL: http://maintenance-service:4106
+    depends_on:
+      - logistics-service
+      - settlement-service
+      - maintenance-service
+    networks:
+      - eca-cloud
+    logging: *default-logging
+
+  logistics-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.cloud
+      target: runner-service
+      args:
+        SERVICE_NAME: logistics-service
+    restart: unless-stopped
+    mem_limit: 512m
+    env_file: *default-env-file
+    environment:
+      NODE_ENV: production
+      SERVICE_HOST: 0.0.0.0
+      LOGISTICS_SERVICE_PORT: "4107"
+      LOGISTICS_DATA_DIR: /app/data/logistics-service
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    networks:
+      - eca-cloud
+    logging: *default-logging
+
+  settlement-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.cloud
+      target: runner-service
+      args:
+        SERVICE_NAME: settlement-service
+    restart: unless-stopped
+    mem_limit: 512m
+    env_file: *default-env-file
+    environment:
+      NODE_ENV: production
+      SERVICE_HOST: 0.0.0.0
+      SETTLEMENT_SERVICE_PORT: "4105"
+      SETTLEMENT_DATA_DIR: /app/data/settlement-service
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    networks:
+      - eca-cloud
+    logging: *default-logging
+
+  maintenance-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.cloud
+      target: runner-service
+      args:
+        SERVICE_NAME: maintenance-service
+    restart: unless-stopped
+    mem_limit: 384m
+    env_file: *default-env-file
+    environment:
+      NODE_ENV: production
+      SERVICE_HOST: 0.0.0.0
+      MAINTENANCE_SERVICE_PORT: "4106"
+      MAINTENANCE_DATA_DIR: /app/data/maintenance-service
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    networks:
+      - eca-cloud
+    logging: *default-logging
+
+networks:
+  eca-cloud:
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:

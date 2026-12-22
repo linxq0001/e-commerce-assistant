@@ -8,6 +8,7 @@ import {
   DEFAULT_PINNED_CHROMIUM_VERSION,
   resolvePinnedChromiumVersion,
 } from "../src/browser-config.js";
+import { resolveServiceHost } from "../src/process.js";
 
 describe("shared service helpers", () => {
   test("redacts sensitive keys without changing ordinary details", () => {
@@ -40,5 +41,11 @@ describe("shared service helpers", () => {
   test("resolves pinned chromium version with optional env override", () => {
     expect(resolvePinnedChromiumVersion({})).toBe(DEFAULT_PINNED_CHROMIUM_VERSION);
     expect(resolvePinnedChromiumVersion({ CLOAK_BROWSER_VERSION: "  146.0.1.0  " })).toBe("146.0.1.0");
+  });
+
+  test("resolves service host with optional SERVICE_HOST override", () => {
+    expect(resolveServiceHost("127.0.0.1", {})).toBe("127.0.0.1");
+    expect(resolveServiceHost("127.0.0.1", { SERVICE_HOST: "   " })).toBe("127.0.0.1");
+    expect(resolveServiceHost("127.0.0.1", { SERVICE_HOST: "0.0.0.0" })).toBe("0.0.0.0");
   });
 });

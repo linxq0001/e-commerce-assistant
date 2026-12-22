@@ -2,19 +2,19 @@
 
 > 基线版本：`main` @ `8154831`（已包含最新自动选品、SKC 生成图与颜色分类回填、1688 以图搜款、紫鸟 CLI/浏览器集成与入库导出优化）
 
-本方案将 `e-commerce-assistant` 从全本地一体化部署，拆分为 **云端控制面（Cloudflare Pages / Vercel + Supabase）** 与 **本地执行面（macOS + PM2 + 紫鸟 / 浏览器自动化）**，在不破坏现有微服务边界的前提下实现零成本云端访问与本地抗风控抓取。
+本方案将 `e-commerce-assistant` 从全本地一体化部署，拆分为 **云端控制面（VPS + Docker Compose + Caddy + Supabase，或 Cloudflare Pages / Vercel + Supabase）** 与 **本地执行面（macOS + PM2 + 紫鸟 / 浏览器自动化）**，在不破坏现有微服务边界的前提下实现稳定公网访问与本地抗风控抓取。
 
 ## 1. 模块归属划分（按最新代码核对）
 
 | 模块路径 | 部署位置 | 依据与改造要点 |
 | :--- | :--- | :--- |
-| `apps/web` | **云端**（Cloudflare Pages / Vercel） | 托管 Next.js 控制台（含最新 `auto-selection-workspace`、`selection-radar-workbench`、`image-lightbox` 及 API 路由）；将本地直连服务的同步抓取调用切换为写入 Supabase 任务表 + 状态轮询/Realtime；承接 SHEIN OAuth 回调。 |
+| `apps/web` | **云端**（VPS + Docker Compose + Caddy，或 Cloudflare Pages / Vercel） | 托管 Next.js 控制台（含最新 `auto-selection-workspace`、`selection-radar-workbench`、`image-lightbox` 及 API 路由）；将本地直连服务的同步抓取调用切换为写入 Supabase 任务表 + 状态轮询/Realtime；承接 SHEIN OAuth 回调。 |
 | **PostgreSQL / Storage** | **云端**（Supabase） | 替代本地 Docker PostgreSQL 18；各服务 `migrate.ts` 使用 5432 直连（`DIRECT_URL`）执行迁移，运行时业务连接统一走 6543 Transaction Pooler（`DATABASE_URL`）；SKC 生成图与商品媒体可同步存入 Supabase Storage / Cloudflare R2。 |
 | `services/store-service` | **本地执行面**（Mac + PM2） | **核心纠正**：包含 `ziniao-browser.ts`、`ziniao-cli.ts`、`ziniao-bound-page-runner.ts`、`store-browser.ts` 与 `shein-market-analysis.ts`，强依赖本机紫鸟桌面客户端会话，必须留在本地执行面（`shein-openapi.ts` 等纯 OpenAPI 能力后续可按需独立上云）。 |
 | `services/collection-service` | **本地执行面**（Mac + PM2） | 包含 `browser-session.ts`、`alibaba-image-search.ts`、`shein-search-discovery.ts` 与 `shein-image-urls.ts`，强依赖本地持久化浏览器 Profile 与住宅宽带 IP。 |
 | `services/selection-service`（Worker） | **本地执行面**（Mac + PM2） | 包含 `worker-runtime.ts`、`auto-selection-runner.ts` 与选品雷达 `shein-market-connector.ts`，长耗时轮询且强耦合本地 `collection-service` 与 `store-service`，留在本地轮询 Supabase 任务表。 |
 | `services/publishing-service` | **本地执行面**（Mac + PM2） | 包含 `worker-runtime.ts`、`publishing-browser.ts`、`generated-skc-media.ts`、`media-color-backfill.ts` 与 `platform-draft-publication.ts`，涉及长耗时生图/文案队列、本地媒体处理及店铺发布链路，留在本地监听 Supabase 草稿与作业队列。 |
-| `services/logistics-service`<br>`services/settlement-service`<br>`services/maintenance-service` | **云端**（Render / Cloudflare Workers）或 **按需保留本地** | 无紫鸟与浏览器自动化依赖的纯 HTTP/DB 服务（含最新入库导出路由与存储），可共享同一个 Supabase 数据库，按需迁往云端免费实例或整合进 `apps/web` API 路由。 |
+| `services/logistics-service`<br>`services/settlement-service`<br>`services/maintenance-service` | **云端**（VPS + Docker Compose 内部网络 `eca-cloud`）或 **按需保留本地** | 无紫鸟与浏览器自动化依赖的纯 HTTP/DB 服务（含最新入库导出路由与存储），共享同一个 Supabase 数据库，通过 `Dockerfile.cloud` 与 `docker-compose.cloud.yml` 部署在云端内部网络供 `web` 调用。 |
 
 ## 2. 数据与通信解耦原则
 
@@ -35,8 +35,9 @@
 - [x] 已在 `collection-service` 支持通过 `BROWSER_PROFILE_DIR` 固定浏览器 Profile 绝对路径，防止重启丢失 1688 登录态。
 - [ ] 配置 macOS 接电不休眠：`sudo pmset -c sleep 0 disksleep 0`，确保紫鸟客户端在同一图形桌面会话下常驻。
 
-### Phase 3：`apps/web` 上云（Cloudflare Pages / Vercel）
+### Phase 3：云端控制面上云（VPS + Docker Compose + Caddy，可选 Cloudflare Pages / Vercel）
 - [x] 已新增云端控制面队列客户端（`apps/web/src/lib/cloud-control-plane.ts`）及 `/api/control-plane/health`、`/api/control-plane/jobs`、`/api/control-plane/jobs/[jobId]/resume` 路由，支持读写 Supabase 任务队列与本地执行面节点心跳。
 - [x] 已将采集批次、选品雷达触发指令与批量发布三条核心链路接入云端异步队列与本地 Worker 消费，并通过 `npm run verify:cloud-queue` 在东京 Supabase（6543 Pooler + Data API）端到端验证通过（含 `paused_auth` / `checkpoint` 恢复与能力标签隔离）。
 - [x] 已新增单人令牌鉴权保护（`apps/web/src/proxy.ts`）与 Supabase RLS 基线脚本（`docs/operations/supabase-rls-baseline.sql`），并支持通过 `NEXT_PUBLIC_APP_URL` 配置 SHEIN OAuth 云端 HTTPS 回调域名。
-- [ ] 将 `apps/web` 部署到 Cloudflare Pages / Vercel，并在 SHEIN 开放平台后台将 OAuth 回调地址切换为云端 HTTPS 域名。
+- [x] 已补齐 VPS 云端部署编排文件（`Dockerfile.cloud`、`.dockerignore`、`docker-compose.cloud.yml`、`deploy/cloud/Caddyfile`），仅由 Caddy 暴露 80/443，并通过内部 `eca-cloud` 网络连接 `web`、`logistics-service`、`settlement-service` 与 `maintenance-service`；`packages/service-runtime` 已支持 `SERVICE_HOST=0.0.0.0` 容器监听覆盖。
+- [ ] 在 VPS（建议 2C 4G）上配置 `.env` 与 `CLOUD_DOMAIN` DNS 解析，执行 `docker compose -f docker-compose.cloud.yml up -d --build`（或备选部署 `apps/web` 到 Cloudflare Pages / Vercel），并在 SHEIN 开放平台后台将 OAuth 回调地址切换为云端 HTTPS 域名。

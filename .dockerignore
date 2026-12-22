@@ -1,0 +1,41 @@
+# VCS & IDE
+.git
+.gitignore
+.github
+.vscode
+.idea
+.codegraph
+
+# Dependencies & Build Outputs
+node_modules
+**/node_modules
+.next
+**/.next
+dist
+**/dist
+out
+build
+coverage
+*.tsbuildinfo
+
+# Environment & Secrets (keep .env.example)
+.env
+.env.*
+!.env.example
+
+# Logs & Runtime
+*.log
+npm-debug.log*
+logs
+.run
+
+# Local Data, Browser Profiles & Scratch Files
+data
+product
+outputs
+config
+docs
+.scratch
+**/profiles
+**/*browser-profile*
+.browser-profile*

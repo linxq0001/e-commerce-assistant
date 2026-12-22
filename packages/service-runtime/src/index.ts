@@ -42,6 +42,7 @@ export { createAsyncLocalService } from "./http-service.js";
 export { sendJson, sendProblem } from "./http-service.js";
 export {
   parseServicePort,
+  resolveServiceHost,
   runHttpServiceProcess,
   runWorkerProcess,
 } from "./process.js";

@@ -4,14 +4,22 @@ import type {
   ServiceProcessOptions,
 } from "./types.js";
 
+export function resolveServiceHost(
+  fallback: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): string {
+  return environment.SERVICE_HOST?.trim() || fallback;
+}
+
 export async function runHttpServiceProcess(
   serviceName: string,
   service: LocalService,
   options: ServiceProcessOptions,
 ): Promise<void> {
+  const host = resolveServiceHost(options.host);
   await new Promise<void>((resolve, reject) => {
     service.server.once("error", reject);
-    service.server.listen(options.port, options.host, () => {
+    service.server.listen(options.port, host, () => {
       service.server.off("error", reject);
       const address = service.server.address();
       const port =
@@ -20,7 +28,7 @@ export async function runHttpServiceProcess(
         JSON.stringify({
           event: "service_listening",
           service: serviceName,
-          host: options.host,
+          host,
           port,
         }),
       );

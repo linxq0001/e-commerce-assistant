@@ -1,0 +1,74 @@
+FROM node:24-alpine AS base
+RUN apk add --no-cache libc6-compat
+WORKDIR /app
+ENV NEXT_TELEMETRY_DISABLED=1
+
+# Install full workspace dependencies (including devDependencies for build stages)
+FROM base AS deps
+COPY package.json package-lock.json ./
+COPY apps/web/package.json apps/web/package.json
+COPY packages/service-runtime/package.json packages/service-runtime/package.json
+COPY packages/publishing-contracts/package.json packages/publishing-contracts/package.json
+COPY services/collection-service/package.json services/collection-service/package.json
+COPY services/selection-service/package.json services/selection-service/package.json
+COPY services/publishing-service/package.json services/publishing-service/package.json
+COPY services/store-service/package.json services/store-service/package.json
+COPY services/settlement-service/package.json services/settlement-service/package.json
+COPY services/maintenance-service/package.json services/maintenance-service/package.json
+COPY services/logistics-service/package.json services/logistics-service/package.json
+RUN npm ci --no-audit --no-fund --fetch-retries=5 --fetch-retry-mintimeout=2000 --fetch-retry-maxtimeout=20000 --maxsockets=8 || (tail -n 60 /root/.npm/_logs/*debug*.log 2>/dev/null; exit 1)
+
+# Prune devDependencies locally for slim runtime images without duplicate network downloads.
+# Verified: neither `next start` nor bundled `node dist/main.js` requires `tsx` or devDependencies.
+FROM deps AS prod-deps
+RUN npm prune --omit=dev
+
+# Build apps/web
+FROM deps AS builder-web
+ARG NEXT_PUBLIC_DEPLOYMENT_MODE=cloud
+ARG NEXT_PUBLIC_APP_URL=""
+ARG NEXT_PUBLIC_SUPABASE_URL=""
+ARG NEXT_PUBLIC_SUPABASE_ANON_KEY=""
+ENV NEXT_PUBLIC_DEPLOYMENT_MODE=$NEXT_PUBLIC_DEPLOYMENT_MODE \
+    NEXT_PUBLIC_APP_URL=$NEXT_PUBLIC_APP_URL \
+    NEXT_PUBLIC_SUPABASE_URL=$NEXT_PUBLIC_SUPABASE_URL \
+    NEXT_PUBLIC_SUPABASE_ANON_KEY=$NEXT_PUBLIC_SUPABASE_ANON_KEY
+COPY tsconfig.base.json ./
+COPY packages ./packages
+COPY apps/web ./apps/web
+RUN npm run build --workspace @commerce/web
+
+# Runtime image for apps/web
+FROM base AS runner-web
+ENV NODE_ENV=production \
+    PORT=3000 \
+    HOSTNAME=0.0.0.0
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY package.json ./
+COPY apps/web/package.json ./apps/web/package.json
+COPY --from=builder-web /app/apps/web/next.config.ts ./apps/web/next.config.ts
+COPY --from=builder-web /app/apps/web/.next ./apps/web/.next
+WORKDIR /app/apps/web
+EXPOSE 3000
+CMD ["sh", "-c", "exec /app/node_modules/.bin/next start --hostname 0.0.0.0 --port ${PORT:-3000}"]
+
+# Build a single backend microservice (e.g. logistics-service)
+FROM deps AS builder-service
+ARG SERVICE_NAME
+COPY tsconfig.base.json ./
+COPY packages ./packages
+COPY services/${SERVICE_NAME} ./services/${SERVICE_NAME}
+RUN test -n "$SERVICE_NAME" && npm run build --workspace "@commerce/${SERVICE_NAME}"
+
+# Runtime image for a single backend microservice
+FROM base AS runner-service
+ARG SERVICE_NAME
+ENV NODE_ENV=production \
+    SERVICE_HOST=0.0.0.0 \
+    SERVICE_NAME=$SERVICE_NAME
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY package.json ./
+COPY --from=builder-service /app/services/${SERVICE_NAME}/package.json ./services/${SERVICE_NAME}/package.json
+COPY --from=builder-service /app/services/${SERVICE_NAME}/dist ./services/${SERVICE_NAME}/dist
+WORKDIR /app/services/${SERVICE_NAME}
+CMD ["node", "dist/main.js"]
