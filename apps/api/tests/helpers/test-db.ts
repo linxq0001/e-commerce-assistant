@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import pg from "pg";
-import { runPlatformMigrations } from "../../src/db/migrate.js";
+import { runAllMigrations } from "../../src/db/migrate.js";
 import { createDatabaseContext, type DatabaseContext } from "../../src/db/pool.js";
 
 export function getTestAdminUrl(): string {
@@ -36,7 +36,7 @@ export async function createIsolatedTestDatabase(prefix = "eca_api_test"): Promi
   targetParsed.pathname = `/${dbName}`;
   const connectionString = targetParsed.toString();
   const ctx = createDatabaseContext(connectionString, { maxConnections: 6 });
-  await runPlatformMigrations(ctx.pool);
+  await runAllMigrations(ctx.pool);
 
   return {
     dbName,

@@ -1,7 +1,10 @@
 import { fileURLToPath } from "node:url";
 import type pg from "pg";
-import { DOMAIN_SCHEMAS } from "./schema/domains.js";
 import { createDatabaseContext } from "./pool.js";
+import { createSchemaDatabase } from "./schema-db.js";
+import { DOMAIN_SCHEMAS } from "./schema/domains.js";
+import { migrateMaintenance } from "../modules/maintenance/store.js";
+import { migrateSettlement } from "../modules/settlement/store.js";
 
 const PLATFORM_DDL = `
 CREATE SCHEMA IF NOT EXISTS "platform";
@@ -67,6 +70,12 @@ export async function runPlatformMigrations(pool: pg.Pool): Promise<void> {
   }
 }
 
+export async function runAllMigrations(pool: pg.Pool): Promise<void> {
+  await runPlatformMigrations(pool);
+  await migrateMaintenance(createSchemaDatabase(pool, "maintenance"));
+  await migrateSettlement(createSchemaDatabase(pool, "settlement"));
+}
+
 async function main(): Promise<void> {
   const databaseUrl = process.env.DATABASE_URL?.trim();
   if (!databaseUrl) {
@@ -74,7 +83,7 @@ async function main(): Promise<void> {
   }
   const ctx = createDatabaseContext(databaseUrl, { maxConnections: 2 });
   try {
-    await runPlatformMigrations(ctx.pool);
+    await runAllMigrations(ctx.pool);
     console.log("Platform and domain schemas migrated successfully.");
   } finally {
     await ctx.close();

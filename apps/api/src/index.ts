@@ -1,9 +1,11 @@
 import { resolve } from "node:path";
 import { serve } from "@hono/node-server";
 import { createApiApp } from "./app.js";
-import { runPlatformMigrations } from "./db/migrate.js";
+import { runAllMigrations } from "./db/migrate.js";
 import { createDatabaseContext } from "./db/pool.js";
+import { createSchemaDatabase } from "./db/schema-db.js";
 import { reclaimExpiredLeases } from "./jobs/queue.js";
+import { stopUnattendedTasks } from "./modules/maintenance/store.js";
 
 const LEASE_RECLAIM_INTERVAL_MS = 30_000;
 
@@ -18,7 +20,14 @@ async function main(): Promise<void> {
   const mediaDir = resolve(process.env.MEDIA_DATA_DIR ?? "./data/media");
 
   const dbCtx = createDatabaseContext(databaseUrl);
-  await runPlatformMigrations(dbCtx.pool);
+  await runAllMigrations(dbCtx.pool);
+  await stopUnattendedTasks(createSchemaDatabase(dbCtx.pool, "maintenance"), new Date());
+  await dbCtx.pool.query(`
+    UPDATE "settlement"."order_sync_runs"
+    SET status = 'failed', error_detail = '服务重启前同步未完成。',
+      completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+    WHERE status IN ('queued', 'running')
+  `);
 
   const app = createApiApp({ dbCtx, mediaDir });
   const server = serve({
