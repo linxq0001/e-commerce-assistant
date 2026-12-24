@@ -49,6 +49,6 @@ export function listingSchedule(row: Record<string, unknown>, stage: string, pen
     enteredAt, waitingMinutes: finished ? 0 : waitingMinutes, manualRequired, paused, nextStep,
     timedOut: !finished && !manualRequired && (Boolean(row.alertedAt) || waitingMinutes >= 1440),
     lastCheckedAt: typeof row.lastCheckedAt === "string" ? row.lastCheckedAt : null,
-    nextCheckAt: !paused && !finished && !manualRequired && typeof row.nextCheckAt === "string" ? row.nextCheckAt : null,
+    nextCheckAt: !paused && !finished && typeof row.nextCheckAt === "string" ? row.nextCheckAt : null,
   };
 }

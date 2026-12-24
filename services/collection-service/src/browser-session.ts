@@ -1,5 +1,8 @@
 import { join, resolve } from "node:path";
-import { resolvePinnedChromiumVersion } from "@commerce/service-runtime";
+import {
+  launchManagedCloakBrowserContext,
+  resolvePinnedChromiumVersion,
+} from "@commerce/service-runtime";
 import { launchPersistentContext } from "cloakbrowser";
 import type { BrowserContext } from "playwright-core";
 import type { PackageParameters } from "./package-parameters.js";
@@ -119,14 +122,18 @@ const profileFingerprintSeeds: Record<SourcePlatform, string> = {
 export function createCloakBrowserSessionBoundary(): BrowserSessionBoundary {
   return {
     openPersistentContext: ({ platform, profileDirectory, visible }) =>
-      launchPersistentContext({
-        userDataDir: profileDirectory,
-        headless: !visible,
-        args: [`--fingerprint=${profileFingerprintSeeds[platform]}`],
-        browserVersion: pinnedCloakBrowser.chromiumVersion,
-        releaseChannel: "stable",
-        humanize: true,
-      }),
+      launchManagedCloakBrowserContext(
+        () =>
+          launchPersistentContext({
+            userDataDir: profileDirectory,
+            headless: !visible,
+            args: [`--fingerprint=${profileFingerprintSeeds[platform]}`],
+            browserVersion: pinnedCloakBrowser.chromiumVersion,
+            releaseChannel: "stable",
+            humanize: true,
+          }),
+        { owner: `collection:${platform}` },
+      ),
   };
 }
 

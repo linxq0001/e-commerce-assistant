@@ -1,5 +1,3 @@
-import { readCloudflareAccessHeaders } from "./tunnel-auth-headers";
-
 export type DeploymentMode = "local" | "cloud";
 
 export const CONTROL_PLANE_SERVICES = [
@@ -24,7 +22,6 @@ export interface ControlPlaneConfig {
   publicAppUrl: string | null;
   accessToken: string | null;
   services: Record<ControlPlaneServiceSchema, ControlPlaneServiceEndpoint>;
-  accessHeaders: Record<string, string>;
 }
 
 const SERVICE_DESCRIPTORS: Record<
@@ -128,7 +125,6 @@ export function readControlPlaneConfig(
     publicAppUrl: normalizeBaseUrl(environment.NEXT_PUBLIC_APP_URL),
     accessToken: environment.CONTROL_PLANE_ACCESS_TOKEN?.trim() || null,
     services,
-    accessHeaders: readCloudflareAccessHeaders(environment),
   };
 }
 
@@ -167,7 +163,7 @@ export async function listCloudQueueJobs(
     `${endpoint.baseUrl}/v1/control-plane/jobs${query ? `?${query}` : ""}`,
     {
       method: "GET",
-      headers: buildServiceHeaders(endpoint.token, config.accessHeaders),
+      headers: buildServiceHeaders(endpoint.token),
       cache: "no-store",
       signal: AbortSignal.timeout(15_000),
     },
@@ -192,7 +188,7 @@ export async function enqueueCloudQueueJob(
   const response = await fetchImpl(`${endpoint.baseUrl}/v1/control-plane/jobs`, {
     method: "POST",
     headers: {
-      ...buildServiceHeaders(endpoint.token, config.accessHeaders),
+      ...buildServiceHeaders(endpoint.token),
       "content-type": "application/json",
     },
     body: JSON.stringify({
@@ -226,7 +222,7 @@ export async function resumeCloudPausedJob(
     `${endpoint.baseUrl}/v1/control-plane/jobs/${encodeURIComponent(jobId)}/resume`,
     {
       method: "POST",
-      headers: buildServiceHeaders(endpoint.token, config.accessHeaders),
+      headers: buildServiceHeaders(endpoint.token),
       cache: "no-store",
       signal: AbortSignal.timeout(15_000),
     },
@@ -253,7 +249,7 @@ export async function listCloudActiveWorkers(
   const endpoint = config.services[service];
   const response = await fetchImpl(`${endpoint.baseUrl}/v1/control-plane/health`, {
     method: "GET",
-    headers: buildServiceHeaders(endpoint.token, config.accessHeaders),
+    headers: buildServiceHeaders(endpoint.token),
     cache: "no-store",
     signal: AbortSignal.timeout(10_000),
   });
@@ -264,12 +260,8 @@ export async function listCloudActiveWorkers(
   return Array.isArray(body.workers) ? body.workers : [];
 }
 
-function buildServiceHeaders(
-  token: string,
-  accessHeaders: Record<string, string>,
-): Record<string, string> {
+function buildServiceHeaders(token: string): Record<string, string> {
   return {
-    ...accessHeaders,
     authorization: `Bearer ${token}`,
   };
 }

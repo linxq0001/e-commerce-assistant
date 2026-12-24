@@ -10,7 +10,8 @@ import { createPng } from "../../../tests/support/media-fixtures.js";
 import { publishingServiceDefinition } from "../src/definition.js";
 import { dollarsToCents, firstListingMedia, firstListingSkuTargets } from "../src/first-listing-rules.js";
 import {
-  enrollFirstListing, firstListingWarehouse, resumeBlockedInitialStock, nextFirstListingStep, processScheduledFirstListings, scanFirstListingStore, setFirstListingEnabled,
+  enrollFirstListing, firstListingWarehouse, resumeBlockedInitialStock, scheduleManualRecolorReviews,
+  nextFirstListingStep, processScheduledFirstListings, scanFirstListingStore, setFirstListingEnabled,
   type FirstListingBrowser, type FirstListingPlan,
 } from "../src/first-listing-workflow.js";
 import { historyForAttempts } from "../src/publication-history.js";
@@ -673,6 +674,132 @@ describe("SHEIN 首次上架", () => {
     }
   });
 
+  it("list 阶段抛出 shein_openapi_rejected 时清理 pending_action 并转人工复核且记录失败日志", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "listing-list-reject-"));
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+    try {
+      await prepareShop(database);
+      await enrollFirstListing(database, "attempt", "shop", plan);
+      await saveMedia(database);
+      await database.exec("UPDATE publication_attempts SET status = 'published', binding_external_store_id = 'openapi', binding_target_id = 'openapi:test'");
+      await database.execute("UPDATE first_listing_runs SET stage = 'ready_to_list'");
+      const view = {
+        ...observation,
+        automaticShelf: true,
+        pendingListing: true,
+        recolorVerified: true,
+        pricesVerified: true,
+        inventoryVerified: true,
+        canList: true,
+      };
+      const browser: FirstListingBrowser = {
+        observeFirstListing: async () => view,
+        applyFirstListing: async () => {
+          throw new PublishingRequestError("shein_openapi_rejected", "售价未维护，无法上架", 409);
+        },
+      };
+      await processScheduledFirstListings(database, browser, now);
+      expect(await database.queryOne("SELECT pending_action, manual_required, reason FROM first_listing_runs")).toEqual({
+        pending_action: null,
+        manual_required: 1,
+        reason: "售价未维护，无法上架",
+      });
+      expect(await database.queryOne("SELECT action, result FROM publishing_operations WHERE action = 'first_listing_list'")).toEqual({
+        action: "first_listing_list",
+        result: "failed",
+      });
+    } finally {
+      await database.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("store_service_unavailable 时清理 pending_action 并保持自动重试，store_service_timeout 时保留且仅回读", async () => {
+    for (const code of ["store_service_unavailable", "store_service_timeout"] as const) {
+      const directory = await mkdtemp(join(tmpdir(), `listing-${code}-`));
+      const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+      try {
+        await prepareShop(database);
+        await enrollFirstListing(database, "attempt", "shop", plan);
+        await saveMedia(database);
+        await database.exec("UPDATE publication_attempts SET status = 'published', binding_external_store_id = 'openapi', binding_target_id = 'openapi:test'");
+        await database.execute("UPDATE first_listing_runs SET stage = 'pricing'");
+        const view = { ...observation, automaticShelf: true, recolorVerified: true };
+        let shouldFail = true;
+        const apply = vi.fn<FirstListingBrowser["applyFirstListing"]>(async () => {
+          if (shouldFail) {
+            shouldFail = false;
+            throw new PublishingRequestError(code, code, 409);
+          }
+          view.pricesVerified = true;
+          return "submitted";
+        });
+        const browser: FirstListingBrowser = {
+          observeFirstListing: async () => view,
+          applyFirstListing: apply,
+        };
+        await processScheduledFirstListings(database, browser, now);
+        expect(await database.queryOne("SELECT pending_action, manual_required FROM first_listing_runs")).toEqual({
+          pending_action: code === "store_service_unavailable" ? null : "price",
+          manual_required: 0,
+        });
+        const later = new Date(now.getTime() + 30 * 60_000);
+        await processScheduledFirstListings(database, browser, later);
+        expect(apply.mock.calls.map((call) => call[2])).toEqual(
+          code === "store_service_unavailable" ? ["price", "price", "stock"] : ["price"],
+        );
+      } finally {
+        await database.close();
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("无提交日志且超过2小时时仅非 stock/recolor_review 自动重置并重试", async () => {
+    for (const scenario of [
+      { stage: "pricing", pendingAction: "price", expectRetry: true },
+      { stage: "recolor_review", pendingAction: "recolor", expectRetry: false },
+      { stage: "stock", pendingAction: "stock", expectRetry: false },
+    ] as const) {
+      const directory = await mkdtemp(join(tmpdir(), `listing-stale-${scenario.stage}-`));
+      const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+      try {
+        await prepareShop(database);
+        await enrollFirstListing(database, "attempt", "shop", plan);
+        await saveMedia(database);
+        await database.exec("UPDATE publication_attempts SET status = 'published', binding_external_store_id = 'openapi', binding_target_id = 'openapi:test'");
+        await database.execute(
+          "UPDATE first_listing_runs SET stage = $1, pending_action = $2, stage_entered_at = $3",
+          [scenario.stage, scenario.pendingAction, now.toISOString()],
+        );
+        const view = {
+          ...observation,
+          automaticShelf: true,
+          pendingListing: true,
+          recolorVerified: scenario.stage !== "recolor_review",
+          pricesVerified: scenario.stage === "stock",
+        };
+        const apply = vi.fn<FirstListingBrowser["applyFirstListing"]>(async () => "submitted");
+        const browser: FirstListingBrowser = {
+          observeFirstListing: async () => view,
+          applyFirstListing: apply,
+        };
+        const afterTwoHours = new Date(now.getTime() + 2 * 60 * 60_000);
+        await processScheduledFirstListings(database, browser, afterTwoHours);
+        expect(apply).toHaveBeenCalledTimes(scenario.expectRetry ? 1 : 0);
+        if (scenario.expectRetry) {
+          expect(await database.queryOne("SELECT action, result FROM publishing_operations WHERE action = 'first_listing_price' ORDER BY occurred_at ASC LIMIT 1")).toEqual({
+            action: "first_listing_price",
+            result: "failed",
+          });
+        }
+      } finally {
+        await database.close();
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  });
+
   it.each([9900, 8811])("无议价单审核通过，核定价 %i，仅明确达标才检查复色", async (quoteCents) => {
     const directory = await mkdtemp(join(tmpdir(), "listing-review-"));
     const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
@@ -872,6 +999,10 @@ describe("SHEIN 首次上架", () => {
         await recheck();
         expect(await database.queryOne("SELECT next_scan_at FROM first_listing_stores")).toEqual(scheduled);
         expect(apply).toHaveBeenCalledTimes(1);
+        await recheck();
+        expect(apply.mock.calls.map((call) => call[2])).toEqual(["accept_quote", "recolor"]);
+        expect(await database.queryOne("SELECT stage, pending_action, next_check_at FROM first_listing_runs WHERE attempt_id = 'attempt'"))
+          .toMatchObject({ stage: "recolor_review", pending_action: "recolor", next_check_at: expect.any(String) });
         await recheck();
         await expect(recheck()).rejects.toThrow(/已结束/);
         expect(await processScheduledFirstListings(database, browser, now)).toBe(false);
@@ -1174,5 +1305,170 @@ describe("SHEIN 首次上架", () => {
         { storeId: shopB, ok: true, attemptId: expect.any(String) },
       ],
     });
+  });
+
+  it("遇到 IP 白名单拦截时触发同店熔断并延后 60 分钟重试", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "listing-ip-circuit-"));
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+    try {
+      await prepareShop(database);
+      await database.exec(`
+        INSERT INTO draft_revisions (revision_id, draft_id, version, rule_version_id, content_hash, content_json, created_at)
+          VALUES ('other-revision', 'draft', 2, 'rule', 'hash2', '{}', '${now.toISOString()}');
+        INSERT INTO publication_attempts (attempt_id, draft_id, revision_id, store_id, idempotency_key, request_hash,
+          submission_mode, status, product_code, submitted_at, created_at)
+          VALUES ('other', 'draft', 'other-revision', 'shop', 'other', 'hash', 'manual', 'platform_processing', 'other',
+            '${now.toISOString()}', '${now.toISOString()}');
+      `);
+      await enrollFirstListing(database, "attempt", "shop", plan);
+      await enrollFirstListing(database, "other", "shop", plan);
+      await database.exec(`
+        UPDATE publication_attempts SET binding_external_store_id = 'openapi', binding_target_id = 'openapi:spu-1'
+        WHERE attempt_id IN ('attempt', 'other');
+        UPDATE first_listing_runs SET spu = CASE WHEN attempt_id = 'attempt' THEN 'SPU-1' ELSE 'SPU-2' END;
+      `);
+
+      const observeFirstListing = vi.fn<FirstListingBrowser["observeFirstListing"]>(async () => {
+        throw new PublishingRequestError("shein_openapi_rejected", "IP is not in the whitelist: 14.19.38.34", 409);
+      });
+      await scanFirstListingStore(database, {
+        observeFirstListing,
+        applyFirstListing: vi.fn(),
+      }, "shop", now, { scheduled: true });
+
+      expect(observeFirstListing).toHaveBeenCalledTimes(1);
+      const firstRun = await database.queryOne<{
+        failures: number;
+        manual_required: number;
+        next_check_at: string | null;
+        reason: string | null;
+      }>("SELECT failures, manual_required, next_check_at, reason FROM first_listing_runs WHERE attempt_id = 'attempt'");
+      expect(firstRun).toEqual({
+        failures: 1,
+        manual_required: 0,
+        next_check_at: new Date(now.getTime() + 60 * 60_000).toISOString(),
+        reason: "IP is not in the whitelist: 14.19.38.34",
+      });
+      const secondRun = await database.queryOne<{ failures: number }>(
+        "SELECT failures FROM first_listing_runs WHERE attempt_id = 'other'",
+      );
+      expect(secondRun?.failures).toBe(0);
+    } finally {
+      await database.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("提交复色后不立即回读，复色驳回转人工后保留每60分钟定时查验并在审核通过后自动继续", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "listing-recolor-retry-"));
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+    try {
+      await prepareShop(database);
+      await enrollFirstListing(database, "attempt", "shop", plan);
+      await saveMedia(database);
+      await database.exec("UPDATE publication_attempts SET status = 'published', binding_external_store_id = 'openapi', binding_target_id = 'openapi:test'");
+      await database.execute("UPDATE first_listing_runs SET stage = 'awaiting_recolor', spu = 'original-spu'");
+
+      let recolorVerified = false;
+      let rejected = false;
+      const observeFirstListing = vi.fn<FirstListingBrowser["observeFirstListing"]>(async () => ({
+        ...observation,
+        pendingListing: true,
+        automaticShelf: true,
+        canRecolor: !rejected && !recolorVerified,
+        recolorVerified,
+        ...(rejected ? { conflict: "复色审核驳回。" } : {}),
+      }));
+      const applyFirstListing = vi.fn<FirstListingBrowser["applyFirstListing"]>(async () => "submitted");
+      const browser: FirstListingBrowser = { observeFirstListing, applyFirstListing };
+
+      // 提交复色后停在 recolor_review 并预约 15 分钟后回读，不在同一次扫描内立即查询审核结果。
+      expect(await processScheduledFirstListings(database, browser, now)).toBe(true);
+      expect(applyFirstListing).toHaveBeenCalledTimes(1);
+      expect(applyFirstListing).toHaveBeenCalledWith("shop", expect.objectContaining({ spu: "original-spu" }), "recolor", undefined);
+      expect(observeFirstListing).toHaveBeenCalledTimes(1);
+      expect(await database.queryOne("SELECT stage, pending_action, manual_required, next_check_at FROM first_listing_runs WHERE attempt_id = 'attempt'"))
+        .toEqual({
+          stage: "recolor_review",
+          pending_action: "recolor",
+          manual_required: 0,
+          next_check_at: new Date(now.getTime() + 15 * 60_000).toISOString(),
+        });
+
+      // 15 分钟后回读遇到「复色审核驳回。」转人工，同时保留 60 分钟后的低频定时查验。
+      rejected = true;
+      const t15 = new Date(now.getTime() + 15 * 60_000);
+      expect(await processScheduledFirstListings(database, browser, t15)).toBe(true);
+      expect(await database.queryOne("SELECT stage, pending_action, manual_required, reason, next_check_at FROM first_listing_runs WHERE attempt_id = 'attempt'"))
+        .toEqual({
+          stage: "recolor_review",
+          pending_action: "recolor",
+          manual_required: 1,
+          reason: "复色审核驳回。",
+          next_check_at: new Date(t15.getTime() + 60 * 60_000).toISOString(),
+        });
+
+      // 未到 60 分钟不扫描，到期后复色通过则自动清零转人工并推进至改价。
+      expect(await processScheduledFirstListings(database, browser, new Date(t15.getTime() + 59 * 60_000))).toBe(false);
+      rejected = false;
+      recolorVerified = true;
+      const t75 = new Date(t15.getTime() + 60 * 60_000);
+      expect(await processScheduledFirstListings(database, browser, t75)).toBe(true);
+      expect(applyFirstListing.mock.calls.map((call) => call[2])).toEqual(["recolor", "price"]);
+      expect(await database.queryOne("SELECT stage, pending_action, manual_required, reason FROM first_listing_runs WHERE attempt_id = 'attempt'"))
+        .toEqual({
+          stage: "pricing",
+          pending_action: "price",
+          manual_required: 0,
+          reason: "尚未确认各尺码供货价已生效，仅回读核实，暂不补库存。",
+        });
+    } finally {
+      await database.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("scheduleManualRecolorReviews 仅补齐复色审核转人工的存量定时计划", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "listing-recolor-backfill-"));
+    const database = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: directory });
+    try {
+      await prepareShop(database);
+      await database.exec(`
+        INSERT INTO draft_revisions (revision_id, draft_id, version, rule_version_id, content_hash, content_json, created_at)
+          VALUES ('rev-stock', 'draft', 2, 'rule', 'hash2', '{}', '${now.toISOString()}'),
+                 ('rev-quote', 'draft', 3, 'rule', 'hash3', '{}', '${now.toISOString()}');
+        INSERT INTO publication_attempts (attempt_id, draft_id, revision_id, store_id, idempotency_key, request_hash,
+          submission_mode, status, product_code, submitted_at, created_at)
+          VALUES ('stock-manual', 'draft', 'rev-stock', 'shop', 'stock-manual', 'hash2', 'manual', 'published', 'p2',
+            '${now.toISOString()}', '${now.toISOString()}'),
+                 ('quote-manual', 'draft', 'rev-quote', 'shop', 'quote-manual', 'hash3', 'manual', 'platform_processing', 'p3',
+            '${now.toISOString()}', '${now.toISOString()}');
+      `);
+      await enrollFirstListing(database, "attempt", "shop", plan);
+      await enrollFirstListing(database, "stock-manual", "shop", plan);
+      await enrollFirstListing(database, "quote-manual", "shop", plan);
+      await database.exec(`
+        UPDATE publication_attempts SET status = 'published' WHERE attempt_id = 'attempt';
+        UPDATE first_listing_runs SET stage = 'recolor_review', manual_required = 1, next_check_at = NULL, reason = '复色审核驳回。'
+          WHERE attempt_id = 'attempt';
+        UPDATE first_listing_runs SET stage = 'stock', manual_required = 1, next_check_at = NULL, reason = '库存缺口'
+          WHERE attempt_id = 'stock-manual';
+        UPDATE first_listing_runs SET stage = 'awaiting_quote', manual_required = 1, next_check_at = NULL, reason = '报价冲突'
+          WHERE attempt_id = 'quote-manual';
+      `);
+
+      expect(await scheduleManualRecolorReviews(database, now)).toBe(1);
+      expect(await scheduleManualRecolorReviews(database, now)).toBe(0);
+      expect(await database.query(`
+        SELECT attempt_id, next_check_at FROM first_listing_runs ORDER BY attempt_id
+      `)).toEqual([
+        { attempt_id: "attempt", next_check_at: now.toISOString() },
+        { attempt_id: "quote-manual", next_check_at: null },
+        { attempt_id: "stock-manual", next_check_at: null },
+      ]);
+    } finally {
+      await database.close();
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

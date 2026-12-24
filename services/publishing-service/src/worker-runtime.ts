@@ -45,7 +45,11 @@ import { createImageGenAi, type ImageGenAiBoundary } from "./image-gen-ai.js";
 import { readImageGenAiConfig } from "./image-gen-ai-config.js";
 import { processImageGenJobs } from "./image-gen-job.js";
 import { recoverAwaitingConnectionPublications, syncTargetStoreConnections } from "./store-connection-recovery.js";
-import { processScheduledFirstListings, resumeBlockedInitialStock } from "./first-listing-workflow.js";
+import {
+  processScheduledFirstListings,
+  resumeBlockedInitialStock,
+  scheduleManualRecolorReviews,
+} from "./first-listing-workflow.js";
 import type { FirstListingBrowser } from "./first-listing-workflow.js";
 import { processCloudPublishingJobs } from "./cloud-job-consumer.js";
 import {
@@ -110,6 +114,7 @@ export async function createPublishingWorker(
   let closed = false;
   let running = false;
   if (firstListingBrowser) await resumeBlockedInitialStock(database, now());
+  if (firstListingBrowser) await scheduleManualRecolorReviews(database, now());
   await enqueueMissingMediaColorJobs(database, now());
   await enqueueMissingMediaColorVisionJobs(database, now());
   await enqueueMissingCategoryResolutionJobs(database, now());
@@ -141,7 +146,7 @@ export async function createPublishingWorker(
       // 发布批次是长浏览器步骤；类目识别、文案、生图和图片分色互相独立且不占用店铺浏览器，
       // 全部并行推进，避免慢文案作业阻塞快速的类目识别与属性自动填充。
       const publication = processPublicationBatch(
-        database, options.dataDir, adapters, cycleNow, claimOwner,
+        database, options.dataDir, adapters, cycleNow, claimOwner, now,
       );
       const categoryTask = processCategoryResolution(
         database, options.dataDir, adapters, options.collectionService, cycleNow, options.categoryAi,

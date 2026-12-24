@@ -1,13 +1,19 @@
 /**
- * 本地执行面 PM2 配置（macOS 常驻运行）
- * 仅承载强依赖本地紫鸟客户端、浏览器 Profile、住宅宽带或长耗时异步队列的服务与 Worker。
+ * 本地纯出站 HTTP 爬取节点 PM2 配置（macOS 常驻运行）
+ *
+ * 架构边界：
+ * - 零开放本地端口、零直连数据库（本地不配置 *_DATABASE_URL，不监听 4101~4107）
+ * - 仅保留 3 个强依赖本机浏览器/紫鸟桌面会话/住宅宽带的出站爬取 Worker：
+ *   1. eca-collection-worker: 1688 商品采集、以图搜款、SHEIN 搜索发现（通过 HTTPS DB RPC 拉取任务并上传图片到服务器）
+ *   2. eca-store-worker: 紫鸟浏览器抓取 SHEIN 市场分析（通过 HTTPS DB RPC 拉取任务并回传榜单）
+ *   3. eca-logistics-worker: ShopMell Playwright 自动化（通过 HTTPS DB RPC 拉取任务并回传同步结果）
+ * - 发布、首架巡检、AI 生图/文案、选品、结算、维护及全部 SHEIN OpenAPI 均在服务器 43.133.218.253 内运行。
  *
  * 启动前请确认：
- * 1. 已执行 `npm run build` 生成各服务 `dist/main.js` 与 `dist/worker.js`
- * 2. 已将环境变量文件中的 `DATABASE_URL` 指向云端 Supabase (6543 Pooler)，并用 `DIRECT_URL` 跑完 `npm run migrate:all`
- *    （默认读取仓库根目录 `.env`，也可用 `ENV_FILE=.run/supabase-link/.env pm2 start ecosystem.local-worker.cjs` 隔离联调）
- * 3. 已在当前登录桌面会话打开紫鸟客户端（供 store-service 调用）
- * 4. 建议设置 `BROWSER_PROFILE_DIR` 为固定绝对路径，防止 1688 登录态因工作目录变动丢失
+ * 1. 已执行 `npm run build` 生成各服务 `dist/worker.js`
+ * 2. `.env`（或 `ENV_FILE`）已配置 `COLLECTION_SERVICE_REMOTE_DB_URL`、`STORE_SERVICE_REMOTE_DB_URL`、
+ *    `LOGISTICS_SERVICE_REMOTE_DB_URL`、`COLLECTION_SERVICE_URL`、`INTERNAL_API_TOKEN` 及对应 `*_SERVICE_TOKEN`
+ * 3. 已在当前图形桌面会话登录紫鸟客户端，且设置固定 `BROWSER_PROFILE_DIR`
  */
 const configuredEnvFile = process.env.ENV_FILE ? process.env.ENV_FILE.trim() : "";
 const rootEnvFile = configuredEnvFile
@@ -16,32 +22,6 @@ const rootEnvFile = configuredEnvFile
 
 module.exports = {
   apps: [
-    {
-      name: "eca-store-service",
-      cwd: `${__dirname}/services/store-service`,
-      script: "dist/main.js",
-      node_args: `--env-file-if-exists=${rootEnvFile}`,
-      max_memory_restart: "1200M",
-      restart_delay: 5000,
-      env: {
-        NODE_ENV: "production",
-        WORKER_ID: "local-mac-store-01",
-        WORKER_CAPABILITIES: "ziniao",
-      },
-    },
-    {
-      name: "eca-collection-service",
-      cwd: `${__dirname}/services/collection-service`,
-      script: "dist/main.js",
-      node_args: `--env-file-if-exists=${rootEnvFile}`,
-      max_memory_restart: "1500M",
-      restart_delay: 5000,
-      env: {
-        NODE_ENV: "production",
-        WORKER_ID: "local-mac-collection-api-01",
-        WORKER_CAPABILITIES: "1688,shein",
-      },
-    },
     {
       name: "eca-collection-worker",
       cwd: `${__dirname}/services/collection-service`,
@@ -56,79 +36,31 @@ module.exports = {
       },
     },
     {
-      name: "eca-selection-worker",
-      cwd: `${__dirname}/services/selection-service`,
+      name: "eca-store-worker",
+      cwd: `${__dirname}/services/store-service`,
       script: "dist/worker.js",
       node_args: `--env-file-if-exists=${rootEnvFile}`,
       max_memory_restart: "1200M",
       restart_delay: 5000,
       env: {
         NODE_ENV: "production",
-        WORKER_ID: "local-mac-selection-01",
-        WORKER_CAPABILITIES: "1688,shein,ziniao",
+        STORE_SERVICE_MODE: "local",
+        WORKER_ID: "local-mac-store-worker-01",
+        WORKER_CAPABILITIES: "ziniao,cloak",
       },
     },
     {
-      name: "eca-publishing-worker",
-      cwd: `${__dirname}/services/publishing-service`,
+      name: "eca-logistics-worker",
+      cwd: `${__dirname}/services/logistics-service`,
       script: "dist/worker.js",
       node_args: `--env-file-if-exists=${rootEnvFile}`,
-      max_memory_restart: "1500M",
+      max_memory_restart: "1200M",
       restart_delay: 5000,
       env: {
         NODE_ENV: "production",
-        WORKER_ID: "local-mac-publishing-01",
-        WORKER_CAPABILITIES: "shein,ziniao",
+        WORKER_ID: "local-mac-logistics-worker-01",
+        WORKER_CAPABILITIES: "shopmell",
       },
     },
-    ...(process.env.INCLUDE_READ_APIS === "true"
-      ? [
-          {
-            name: "eca-selection-service",
-            cwd: `${__dirname}/services/selection-service`,
-            script: "dist/main.js",
-            node_args: `--env-file-if-exists=${rootEnvFile}`,
-            max_memory_restart: "800M",
-            restart_delay: 5000,
-            env: { NODE_ENV: "production" },
-          },
-          {
-            name: "eca-publishing-service",
-            cwd: `${__dirname}/services/publishing-service`,
-            script: "dist/main.js",
-            node_args: `--env-file-if-exists=${rootEnvFile}`,
-            max_memory_restart: "800M",
-            restart_delay: 5000,
-            env: { NODE_ENV: "production" },
-          },
-          {
-            name: "eca-settlement-service",
-            cwd: `${__dirname}/services/settlement-service`,
-            script: "dist/main.js",
-            node_args: `--env-file-if-exists=${rootEnvFile}`,
-            max_memory_restart: "600M",
-            restart_delay: 5000,
-            env: { NODE_ENV: "production" },
-          },
-          {
-            name: "eca-maintenance-service",
-            cwd: `${__dirname}/services/maintenance-service`,
-            script: "dist/main.js",
-            node_args: `--env-file-if-exists=${rootEnvFile}`,
-            max_memory_restart: "600M",
-            restart_delay: 5000,
-            env: { NODE_ENV: "production" },
-          },
-          {
-            name: "eca-logistics-service",
-            cwd: `${__dirname}/services/logistics-service`,
-            script: "dist/main.js",
-            node_args: `--env-file-if-exists=${rootEnvFile}`,
-            max_memory_restart: "800M",
-            restart_delay: 5000,
-            env: { NODE_ENV: "production" },
-          },
-        ]
-      : []),
   ],
 };

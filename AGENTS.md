@@ -10,6 +10,7 @@
 
 - 运行数据库固定为 PostgreSQL 18 单实例，各服务分别使用 `collection`、`selection`、`publishing`、`store`、`settlement`、`maintenance`、`logistics` 逻辑库，连接串来自各自的 `*_DATABASE_URL`。用户已确认这一选择（见 `docs/adr/0019-use-postgresql-as-the-only-runtime-database.md`、`docs/adr/0021-separate-platform-product-maintenance.md` 与 `docs/adr/0022-separate-procurement-logistics-sync.md`），不得更换数据库产品；确需变更时先取得用户明确同意并新增 ADR。
 - 仓库已彻底移除 SQLite 支持；运行态与 `npm test` 单元测试均直连 PostgreSQL 18。
+- 生产与日常运行环境全部部署在线上服务器（SSH 别名 `eca-tokyo`，域名 `https://app.ecacloudlocal.dpdns.org`，线上 PostgreSQL 18 容器 `eca-postgres-postgres-1`），仓库根目录 `.env` 统一使用线上远程配置，不再使用本地 `127.0.0.1:5432` 数据库或本地服务配置；排查线上数据或 worker 状态时直接查询线上服务器，不得将本机残留数据库当作线上状态。
 
 ## 构建、测试与开发命令
 

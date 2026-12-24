@@ -537,6 +537,51 @@ describe("collection connections", () => {
     expect(await acquireCollectionProfileLease(database, "1688", now)).toBeUndefined();
     await database.close();
   });
+
+  test("retries post-handshake CloakBrowser session limit errors with a fresh browser context", async () => {
+    const database = await openMemoryCollectionDatabase();
+    await migrateCollectionConnections(database);
+    const closedContexts: number[] = [];
+    let opened = 0;
+    const boundary: BrowserSessionBoundary = {
+      openPersistentContext: vi.fn(async () => {
+        const index = ++opened;
+        return {
+          close: vi.fn(async () => {
+            closedContexts.push(index);
+          }),
+        } as unknown as BrowserContext;
+      }),
+    };
+
+    let workCalls = 0;
+    const result = await withCollectionProfile(
+      database,
+      "shein",
+      {
+        dataDir: "/tmp/collection",
+        browserSessions: boundary,
+        now: () => new Date("2026-08-21T00:00:00.000Z"),
+        sessionLimitRetryDelaysMs: [10, 10],
+      },
+      false,
+      async () => {
+        workCalls += 1;
+        if (workCalls < 3) {
+          throw new Error(
+            "CloakBrowser Pro: session limit reached for your plan. Close another running session or upgrade your plan.",
+          );
+        }
+        return "ok";
+      },
+    );
+
+    expect(result).toEqual({ acquired: true, opened: true, value: "ok" });
+    expect(workCalls).toBe(3);
+    expect(boundary.openPersistentContext).toHaveBeenCalledTimes(3);
+    expect(closedContexts).toEqual([1, 2, 3]);
+    await database.close();
+  });
 });
 
 let memoryDbSeq = 0;

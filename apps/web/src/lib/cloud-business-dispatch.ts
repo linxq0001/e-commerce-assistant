@@ -1,5 +1,5 @@
 import {
-  isSupabaseControlPlaneConfigured,
+  isControlPlaneConfigured,
   readControlPlaneConfig,
   type ControlPlaneConfig,
 } from "./cloud-control-plane";
@@ -7,7 +7,7 @@ import {
 export function shouldUseCloudQueue(
   config: ControlPlaneConfig = readControlPlaneConfig(),
 ): boolean {
-  return config.deploymentMode === "cloud" && isSupabaseControlPlaneConfigured(config);
+  return config.deploymentMode === "cloud" && isControlPlaneConfigured(config);
 }
 
 export function inferCollectionCapabilities(body: {

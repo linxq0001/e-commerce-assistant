@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openAsyncServiceDatabase } from "@commerce/service-runtime";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { processAutoSelectionRuns, reSourceAutoSelectionCandidate } from "../src/auto-selection-runner.js";
+import {
+  processAutoSelectionRuns,
+  refreshAutoSelectionCandidatePrice,
+  reSourceAutoSelectionCandidate,
+} from "../src/auto-selection-runner.js";
 import {
   createAutoSelectionRun,
   createTrendingProductsAutoSelectionRun,
@@ -1674,5 +1678,132 @@ describe("auto selection runner", () => {
     expect(completed.status).toBe("completed");
     expect(completed.progress.matchedCandidates).toBe(matched);
     expect(completed.progress.failedSourcingCount).toBe(remainingErrors);
+  });
+
+  test("refreshes competitor price with forceCleanSession, skips caching suspect price, and clears anomaly gate on manual override", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "auto-selection-refresh-price-"));
+    const now = new Date("2026-12-22T10:00:00.000Z");
+    const database = await openAsyncServiceDatabase(
+      selectionServiceDefinition,
+      { dataDir },
+      (db) => migrateProductSelections(db, now),
+    );
+    resources.push({
+      close: async () => {
+        await database.close();
+        await rm(dataDir, { recursive: true, force: true });
+      },
+    });
+    await createForwarder(database, {
+      name: "云途",
+      internationalFreightCnyPerKg: 80,
+      packingFeeCny: 2,
+      operationFeeCny: 4,
+      lastMileFeeCny: 42,
+      isPrimary: true,
+    }, now);
+
+    let nextPrice = 24;
+    let nextSuspect = false;
+    const searchSheinCompetitors = vi.fn(async () => [
+      {
+        productId: "424446711",
+        goodsSn: "sx260316043533526694264",
+        canonicalUrl: "https://us.shein.com/flip-flops-p-424446711.html",
+        title: "Women's Summer Square Toe Flip Flops Sandals",
+        priceUsd: nextPrice,
+        ...(nextSuspect ? { priceSuspect: true } : {}),
+        reviewCount: 20,
+        mainImageUrl: "https://img.ltwebstatic.com/424446711.jpg",
+        isNewArrival: true,
+      },
+    ]);
+    const search1688ByImage = vi.fn(async () => [
+      {
+        productId: "1048377266186",
+        canonicalUrl: "https://detail.1688.com/offer/1048377266186.html",
+        title: "方头夹脚人字拖",
+        mainImageUrl: "https://cbu01.alicdn.com/1048377266186.jpg",
+        supplierPriceCny: 8,
+        shippingCostCny: 5,
+        weightKg: 0.35,
+        moq: 1,
+        salesHint: "月销500+",
+        availableSizes: ["36", "37", "38", "39", "40"],
+        coreSizeCoverage: { covered: 5, total: 5, missingSizes: [] },
+      },
+    ]);
+    const collectionService: CollectionServiceClient = {
+      createBatch: vi.fn(),
+      getBatch: vi.fn(),
+      searchSheinCompetitors,
+      search1688ByImage,
+    };
+
+    const run = await createAutoSelectionRun(database, {
+      keywords: [{ keyword: "flip flops", rankingType: "manual" }],
+      maxReviewCount: 2000,
+      maxCompetitors: 5,
+    }, now);
+    await processAutoSelectionRuns(database, now, collectionService, { throttleMs: 0 });
+    await processAutoSelectionRuns(database, now, collectionService, { throttleMs: 0 });
+
+    const [cand] = (await listAutoSelectionCandidates(database, { runId: run.runId })).items;
+    expect(cand).toBeDefined();
+
+    // First refresh returns suspect price -> flags gate and skips writing cache
+    nextPrice = 28.58;
+    nextSuspect = true;
+    const suspectRefreshed = await refreshAutoSelectionCandidatePrice(
+      database,
+      cand!.candidateId,
+      now,
+      collectionService,
+    );
+    expect(searchSheinCompetitors).toHaveBeenLastCalledWith({
+      keyword: "424446711",
+      sort: "recommend",
+      limit: 3,
+      forceCleanSession: true,
+    });
+    expect(suspectRefreshed.competitorPriceUsd).toBe(28.58);
+    expect(suspectRefreshed.aiScoreDetail?.gateFailures).toContain("GATE_PRICE_ANOMALY_REVIEW_REQUIRED");
+    const cachedAfterSuspect = await database.queryOne<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt FROM auto_selection_search_cache WHERE cache_key = $1`,
+      ["shein:skc:424446711"],
+    );
+    expect(cachedAfterSuspect?.cnt).toBe(0);
+
+    // Second refresh returns clean price -> clears gate and writes cache
+    nextPrice = 7.31;
+    nextSuspect = false;
+    const cleanRefreshed = await refreshAutoSelectionCandidatePrice(
+      database,
+      cand!.candidateId,
+      now,
+      collectionService,
+    );
+    expect(cleanRefreshed.competitorPriceUsd).toBe(7.31);
+    expect(cleanRefreshed.aiScoreDetail?.gateFailures).not.toContain("GATE_PRICE_ANOMALY_REVIEW_REQUIRED");
+    const cachedAfterClean = await database.queryOne<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt FROM auto_selection_search_cache WHERE cache_key = $1`,
+      ["shein:skc:424446711"],
+    );
+    expect(cachedAfterClean?.cnt).toBe(1);
+
+    // Manual override clears anomaly gate and removes SKC cache entry
+    const manualUpdated = await updateAutoSelectionCandidate(
+      database,
+      cand!.candidateId,
+      { competitorPriceUsd: 7.5 },
+      now,
+    );
+    expect(manualUpdated.competitorPriceUsd).toBe(7.5);
+    expect(manualUpdated.aiScoreDetail?.gateFailures).not.toContain("GATE_PRICE_ANOMALY_REVIEW_REQUIRED");
+    const cachedAfterManual = await database.queryOne<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt FROM auto_selection_search_cache WHERE cache_key = $1`,
+      ["shein:skc:424446711"],
+    );
+    expect(cachedAfterManual?.cnt).toBe(0);
   });
 });

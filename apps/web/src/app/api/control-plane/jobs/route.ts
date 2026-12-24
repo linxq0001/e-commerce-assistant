@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
 import {
   enqueueCloudQueueJob,
+  isControlPlaneConfigured,
   isControlPlaneServiceSchema,
-  isSupabaseControlPlaneConfigured,
   listCloudActiveWorkers,
   listCloudQueueJobs,
   readControlPlaneConfig,
@@ -10,11 +10,11 @@ import {
 
 export async function GET(request: Request) {
   const config = readControlPlaneConfig();
-  if (!isSupabaseControlPlaneConfigured(config)) {
+  if (!isControlPlaneConfigured(config)) {
     return NextResponse.json(
       {
-        code: "supabase_not_configured",
-        detail: "请先配置 NEXT_PUBLIC_SUPABASE_URL 与 SUPABASE_SERVICE_ROLE_KEY。",
+        code: "control_plane_not_configured",
+        detail: "微服务控制面地址未完整配置。",
       },
       { status: 503 },
     );
@@ -42,7 +42,7 @@ export async function GET(request: Request) {
   } catch (error) {
     return NextResponse.json(
       {
-        code: "supabase_queue_error",
+        code: "control_plane_queue_error",
         detail: error instanceof Error ? error.message : String(error),
       },
       { status: 502 },
@@ -52,11 +52,11 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   const config = readControlPlaneConfig();
-  if (!isSupabaseControlPlaneConfigured(config)) {
+  if (!isControlPlaneConfigured(config)) {
     return NextResponse.json(
       {
-        code: "supabase_not_configured",
-        detail: "请先配置 NEXT_PUBLIC_SUPABASE_URL 与 SUPABASE_SERVICE_ROLE_KEY。",
+        code: "control_plane_not_configured",
+        detail: "微服务控制面地址未完整配置。",
       },
       { status: 503 },
     );
@@ -108,7 +108,7 @@ export async function POST(request: Request) {
   } catch (error) {
     return NextResponse.json(
       {
-        code: "supabase_enqueue_error",
+        code: "control_plane_enqueue_error",
         detail: error instanceof Error ? error.message : String(error),
       },
       { status: 502 },

@@ -15,6 +15,7 @@ export default defineConfig([
     "**/dist/**",
     "**/coverage/**",
     "**/data/**",
+    ".run/**",
     ".scratch/**",
     "outputs/**",
     "product/**",

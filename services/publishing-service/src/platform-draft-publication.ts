@@ -23,7 +23,7 @@ import {
   type StoreOpenApiLookup,
 } from "./target-store.js";
 import { deriveVariantAxes } from "./publishing-claims.js";
-import { countDraftSkcs, evaluateComplianceIssues, evaluateDraftIssues, evaluateRequiredAiDraftFields, evaluateSheinAiReviewIssues, evaluateSheinAiAttributes, exceedsColorLimit, isGalleryMediaRole, issueFieldLabels, sheinAiReviewMode } from "./publishing-draft-readiness.js";
+import { applyAutoConfirmedAiAttributes, countDraftSkcs, evaluateComplianceIssues, evaluateDraftIssues, evaluateRequiredAiDraftFields, evaluateSheinAiReviewIssues, evaluateSheinAiAttributes, exceedsColorLimit, isGalleryMediaRole, issueFieldLabels, sheinAiReviewMode } from "./publishing-draft-readiness.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
 import { evaluateStorePublicationEligibility } from "./publication-history.js";
 import { readFirstListingQuote, type SelectionServiceConnection } from "./selection-service-client.js";
@@ -438,7 +438,10 @@ export async function loadPlatformDraftFieldSchema(
   const describe = (draft: Awaited<ReturnType<typeof getPlatformProduct>>) => {
     const currentFields = Object.fromEntries(Object.entries(draft.content.dynamicFields)
       .filter(([fieldId]) => fieldIds.has(fieldId)));
-    const dynamicFields = { ...platformDefaults, ...sourceMappedFields, ...currentFields, ...merchantDeclarations(draft.platform) };
+    const baseDynamicFields = { ...platformDefaults, ...sourceMappedFields, ...currentFields, ...merchantDeclarations(draft.platform) };
+    const dynamicFields = draft.platform === "shein-us-marketplace"
+      ? applyAutoConfirmedAiAttributes(baseDynamicFields, fieldRules, sheinAiReviewMode())
+      : baseDynamicFields;
     const schemaDraft = selectedCategoryId === draft.content.categoryId
       ? draft
       : {

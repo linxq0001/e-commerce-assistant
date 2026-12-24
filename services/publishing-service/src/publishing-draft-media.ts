@@ -1,12 +1,21 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, extname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import type { AsyncServiceDatabase } from "@commerce/service-runtime";
 import { inspectImage } from "@commerce/service-runtime";
 import { productMediaDir } from "@commerce/service-runtime";
+import {
+  readCollectedAssetBytes,
+  readCollectedProduct,
+  type CollectionServiceConnection,
+} from "./collection-service-import.js";
 import { getDraft, saveDraftRevision } from "./publishing-drafts.js";
 import type { DraftContent } from "./publishing-draft-readiness.js";
-import { generatedSkcMediaDirectory } from "./generated-skc-media.js";
+import {
+  generatedSkcMediaDirectory,
+  writeSolidSwatchImage,
+  writeSquareImageFromBytes,
+} from "./generated-skc-media.js";
 import {
   AI_GENERATED_MEDIA_PREFIX,
   MANUAL_DETAIL_MEDIA_PREFIX,
@@ -90,6 +99,24 @@ export async function addPlatformDraftDetailMedia(
   }
 }
 
+function resolveExistingMediaPath(assetRef: string, allowedDirs: string[]): string | undefined {
+  const resolvedPath = resolve(assetRef);
+  if (allowedDirs.some((allowedDir) => resolvedPath.startsWith(`${allowedDir}/`)) && existsSync(resolvedPath)) {
+    return resolvedPath;
+  }
+  const name = basename(assetRef);
+  if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\")) {
+    return undefined;
+  }
+  for (const allowedDir of allowedDirs) {
+    const candidate = join(allowedDir, name);
+    if (candidate.startsWith(`${allowedDir}/`) && existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
 export async function readPlatformDraftMediaFile(
   database: AsyncServiceDatabase,
   dataDir: string,
@@ -107,8 +134,8 @@ export async function readPlatformDraftMediaFile(
   const allowedDir = media.sourceResourceId.startsWith(AI_GENERATED_MEDIA_PREFIX)
     ? resolve(aiGeneratedMediaDirectory(dataDir, platformProductId))
     : resolve(platformDraftMediaDirectory(dataDir, platformProductId));
-  const resolvedPath = resolve(media.assetRef);
-  if (!resolvedPath.startsWith(`${allowedDir}/`)) {
+  const resolvedPath = resolveExistingMediaPath(media.assetRef, [allowedDir]);
+  if (!resolvedPath) {
     throw new PublishingRequestError("not_found", "The draft media file could not be read.", 404);
   }
   let bytes: Uint8Array;
@@ -128,6 +155,7 @@ export async function readPlatformDraftGeneratedMediaFile(
   platformProductId: string,
   colorValueId: string,
   slot: string,
+  collectionService?: CollectionServiceConnection,
 ): Promise<{ bytes: Uint8Array; contentType: string }> {
   const color = colorValueId.trim();
   if (!color || (slot !== "square" && slot !== "swatch")) {
@@ -139,23 +167,64 @@ export async function readPlatformDraftGeneratedMediaFile(
   if (!target?.assetRef) {
     throw new PublishingRequestError("not_found", "The generated SKC media does not exist.", 404);
   }
+  const generatedDir = resolve(generatedSkcMediaDirectory(dataDir, product.sourceProductId));
   const allowedDirs = [
-    resolve(generatedSkcMediaDirectory(dataDir, product.sourceProductId)),
+    generatedDir,
     resolve(aiGeneratedMediaDirectory(dataDir, platformProductId)),
   ];
-  const resolvedPath = resolve(target.assetRef);
-  if (!allowedDirs.some((allowedDir) => resolvedPath.startsWith(`${allowedDir}/`))) {
-    throw new PublishingRequestError("not_found", "The generated SKC media could not be read.", 404);
+  const resolvedPath = resolveExistingMediaPath(target.assetRef, allowedDirs);
+  if (resolvedPath) {
+    let bytes: Uint8Array;
+    try {
+      bytes = readFileSync(resolvedPath);
+    } catch {
+      throw new PublishingRequestError("not_found", "The generated SKC media could not be read.", 404);
+    }
+    const extension = extname(resolvedPath).toLowerCase();
+    const contentType = extension === ".png" ? "image/png" : extension === ".webp" ? "image/webp" : "image/jpeg";
+    return { bytes, contentType };
   }
-  let bytes: Uint8Array;
-  try {
-    bytes = readFileSync(resolvedPath);
-  } catch {
-    throw new PublishingRequestError("not_found", "The generated SKC media could not be read.", 404);
+
+  if (slot === "swatch" && target.color) {
+    const written = await writeSolidSwatchImage(generatedDir, color, target.color, target.sourceResourceId);
+    return { bytes: readFileSync(written.assetRef), contentType: "image/png" };
   }
-  const extension = extname(resolvedPath).toLowerCase();
-  const contentType = extension === ".png" ? "image/png" : extension === ".webp" ? "image/webp" : "image/jpeg";
-  return { bytes, contentType };
+
+  if (slot === "square" && collectionService) {
+    let resourceRef = product.content.media.find((item) =>
+      item.sourceResourceId === target.sourceResourceId
+      && item.sourceAssetRef
+      && !item.sourceAssetRef.startsWith("ai-generated-media/")
+      && !item.sourceAssetRef.startsWith("platform-draft-media/"))?.sourceAssetRef;
+    if (!resourceRef) {
+      try {
+        const collected = await readCollectedProduct(collectionService, product.sourceProductId);
+        resourceRef = collected.resources.find((item) => item.resourceId === target.sourceResourceId)?.resourceRef;
+      } catch {
+        resourceRef = undefined;
+      }
+    }
+    if (resourceRef) {
+      try {
+        const sourceBytes = await readCollectedAssetBytes(
+          collectionService,
+          product.sourceProductId,
+          resourceRef,
+        );
+        const generated = await writeSquareImageFromBytes(
+          generatedDir,
+          color,
+          sourceBytes,
+          basename(target.assetRef),
+        );
+        return { bytes: generated.bytes, contentType: "image/jpeg" };
+      } catch {
+        // Fall through to 404 when source asset fetch or crop fails.
+      }
+    }
+  }
+
+  throw new PublishingRequestError("not_found", "The generated SKC media could not be read.", 404);
 }
 
 export async function readPlatformDraftAiMediaFile(
@@ -171,8 +240,8 @@ export async function readPlatformDraftAiMediaFile(
     throw new PublishingRequestError("not_found", "The AI generated media file does not exist.", 404);
   }
   const allowedDir = resolve(aiGeneratedMediaDirectory(dataDir, platformProductId));
-  const resolvedPath = resolve(candidate.assetRef);
-  if (!resolvedPath.startsWith(`${allowedDir}/`)) {
+  const resolvedPath = resolveExistingMediaPath(candidate.assetRef, [allowedDir]);
+  if (!resolvedPath) {
     throw new PublishingRequestError("not_found", "The AI generated media file could not be read.", 404);
   }
   let bytes: Uint8Array;

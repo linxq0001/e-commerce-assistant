@@ -88,6 +88,36 @@ export function evaluateSheinAiReviewIssues(
   return issues;
 }
 
+type DynamicFieldRecord = NonNullable<DraftContent["dynamicFields"]>;
+
+export function isEligibleAutoConfirmAiAttribute(
+  field: { value?: unknown; confidence?: unknown },
+  rule: NonNullable<RuleContent["fields"]>[number],
+): boolean {
+  const optionIds = fieldOptionIds(field.value);
+  return (field.confidence === "high" || field.confidence === "medium")
+    && optionIds.length > 0 && optionIds.every((id) => rule.options?.includes(id))
+    && !isComplianceField(rule.id, rule.label, rule.labelEn);
+}
+
+/** 在 auto 模式下把存量草稿中符合条件的高/中置信度 AI 候选属性投影为系统已自动确认，保留未通过项供前端展示。 */
+export function applyAutoConfirmedAiAttributes<T extends DynamicFieldRecord>(
+  fields: T | undefined,
+  rules: RuleContent,
+  mode: "auto" | "manual",
+): T {
+  const resolved = { ...fields } as T;
+  if (mode !== "auto") return resolved;
+  for (const rule of rules.fields ?? []) {
+    const field = resolved[rule.id];
+    if (!field || field.source !== "ai_suggestion") continue;
+    if (isEligibleAutoConfirmAiAttribute(field, rule)) {
+      (resolved as DynamicFieldRecord)[rule.id] = { ...field, source: "auto_confirmed" };
+    }
+  }
+  return resolved;
+}
+
 export function evaluateSheinAiAttributes(
   fields: DraftContent["dynamicFields"],
   rules: RuleContent,
@@ -104,11 +134,7 @@ export function evaluateSheinAiAttributes(
       issues.push(`field:${rule.id}:ai-review`);
       continue;
     }
-    const optionIds = fieldOptionIds(field.value);
-    const eligible = (field.confidence === "high" || field.confidence === "medium")
-      && optionIds.length > 0 && optionIds.every((id) => rule.options?.includes(id))
-      && !isComplianceField(rule.id, rule.label, rule.labelEn);
-    if (eligible) {
+    if (isEligibleAutoConfirmAiAttribute(field, rule)) {
       resolved[rule.id] = { ...field, source: "auto_confirmed" };
     } else {
       delete resolved[rule.id];
@@ -362,7 +388,7 @@ export function evaluateComplianceIssues(
 }
 
 export function isComplianceField(fieldId: string, label?: string, labelEn?: string): boolean {
-  return /material|certif|brand|origin|responsible|ean|upc|barcode|材质|危险品|产地|认证|品牌/i
+  return /certif|brand|origin|responsible|ean|upc|barcode|危险品|产地|认证|品牌/i
     .test(`${fieldId} ${label ?? ""} ${labelEn ?? ""}`);
 }
 

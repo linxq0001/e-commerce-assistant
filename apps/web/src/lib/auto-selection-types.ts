@@ -220,7 +220,8 @@ export type HardGateCode =
   | "GATE_BAG_SPEC_REVIEW_REQUIRED"
   | "GATE_RISK_REVIEW_REQUIRED"
   | "GATE_IMAGE_DUPLICATE_REVIEW_REQUIRED"
-  | "GATE_PRICE_REVIEW_REQUIRED";
+  | "GATE_PRICE_REVIEW_REQUIRED"
+  | "GATE_PRICE_ANOMALY_REVIEW_REQUIRED";
 
 export type TrafficLightDecision = "green" | "yellow" | "red";
 

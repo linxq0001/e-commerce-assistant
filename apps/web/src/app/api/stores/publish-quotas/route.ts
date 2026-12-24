@@ -1,11 +1,11 @@
-import { storeServiceFetch } from "@/lib/store-service-client";
+import { sheinOpenApiServiceFetch } from "@/lib/store-service-client";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
   const { search } = new URL(request.url);
   try {
-    const response = await storeServiceFetch(
+    const response = await sheinOpenApiServiceFetch(
       `/v1/stores/publish-quotas${search}`,
       { method: "GET" },
     );

@@ -12,6 +12,7 @@ import {
   filterCompetitorCandidate,
   isOffSeasonProduct,
   isOffSeasonShoe,
+  isSuspiciouslyHighCompetitorPrice,
   rankSupplierMatches,
   resolveRejectionCooldownDays,
   resolveSupplierEffectiveCostInputs,
@@ -797,5 +798,12 @@ describe("auto selection rules", () => {
     });
     expect(bagScore.deductions.some((d) => d.includes("41-43"))).toBe(false);
     expect(bagScore.largeSizesCovered).toEqual([]);
+  });
+
+  test("flags suspiciously high competitor price relative to category price band", () => {
+    expect(isSuspiciouslyHighCompetitorPrice(28.58, { p25: 12.1, p50: 15.18, sampleSize: 64 })).toBe(true);
+    expect(isSuspiciouslyHighCompetitorPrice(18.0, { p25: 12.1, p50: 15.18, sampleSize: 64 })).toBe(false);
+    expect(isSuspiciouslyHighCompetitorPrice(28.58, { p25: 12.1, p50: 15.18, sampleSize: 5 })).toBe(false);
+    expect(isSuspiciouslyHighCompetitorPrice(28.58, null)).toBe(false);
   });
 });

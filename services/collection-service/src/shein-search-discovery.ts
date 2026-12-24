@@ -15,6 +15,7 @@ export interface SheinSearchInput {
   sort?: "newest" | "recommend" | "bestselling";
   page?: number;
   limit?: number;
+  forceCleanSession?: boolean;
 }
 
 export interface SheinSearchCompetitor {
@@ -29,6 +30,7 @@ export interface SheinSearchCompetitor {
   retailPriceUsd?: number;
   discountPercent?: number;
   isPromotion?: boolean;
+  priceSuspect?: boolean;
   channel?: SheinDiscoveryChannel;
   reviewCount: number;
   salesCount?: number | null;
@@ -37,6 +39,56 @@ export interface SheinSearchCompetitor {
   mainImageUrl: string;
   imageDhash?: string | null;
   isNewArrival: boolean;
+}
+
+export const SHEIN_RISK_COOKIE_NAMES = new Set([
+  "AT",
+  "armorUuid",
+  "smidV2",
+  "sessionID_shein",
+  "ndp_session_id",
+]);
+
+const SHEIN_CLOUDFLARE_COOKIE_NAMES = new Set(["cf_clearance", "__cf_bm"]);
+
+export async function clearSheinRiskCookies(
+  context: BrowserContext,
+  includeCloudflare = false,
+): Promise<void> {
+  if (typeof context.cookies !== "function" || typeof context.clearCookies !== "function") {
+    return;
+  }
+  const existing = await context.cookies();
+  const kept = existing.filter((cookie) => {
+    const domain = (cookie.domain ?? "").toLowerCase();
+    const isShein = domain.includes("shein.com");
+    if (!isShein) return true;
+    if (SHEIN_RISK_COOKIE_NAMES.has(cookie.name)) return false;
+    if (includeCloudflare && SHEIN_CLOUDFLARE_COOKIE_NAMES.has(cookie.name)) return false;
+    return true;
+  });
+  await context.clearCookies();
+  if (kept.length > 0 && typeof context.addCookies === "function") {
+    await context.addCookies(kept);
+  }
+}
+
+export function hasSheinPriceInconsistency(
+  metaPriceUsd: number | null,
+  displayPriceUsd: number | null,
+): boolean {
+  if (
+    metaPriceUsd === null ||
+    displayPriceUsd === null ||
+    !Number.isFinite(metaPriceUsd) ||
+    !Number.isFinite(displayPriceUsd) ||
+    metaPriceUsd <= 0 ||
+    displayPriceUsd <= 0
+  ) {
+    return false;
+  }
+  const diffRatio = Math.abs(metaPriceUsd - displayPriceUsd) / Math.min(metaPriceUsd, displayPriceUsd);
+  return diffRatio > 0.002;
 }
 
 export function buildSheinSearchUrl(
@@ -133,6 +185,9 @@ export function parseSheinSearchItemsFromPayload(
         ? (rec.salePrice as Record<string, unknown>).usdAmount ?? (rec.salePrice as Record<string, unknown>).amount
         : rec.priceUsd ?? rec.sale_price ?? rec.price,
     );
+    const metaPriceUsd = parseUsdNumber(rec.meta_price ?? rec.metaPriceUsd);
+    const priceSuspect =
+      Boolean(rec.priceSuspect) || hasSheinPriceInconsistency(metaPriceUsd, priceUsd);
     const retailPriceUsd = parseUsdNumber(
       rec.retailPrice && typeof rec.retailPrice === "object"
         ? (rec.retailPrice as Record<string, unknown>).usdAmount ?? (rec.retailPrice as Record<string, unknown>).amount
@@ -204,6 +259,7 @@ export function parseSheinSearchItemsFromPayload(
       ...(retailPriceUsd !== null && retailPriceUsd > priceUsd ? { retailPriceUsd } : {}),
       ...(discountPercent !== undefined && discountPercent > 0 ? { discountPercent } : {}),
       ...(isPromotion ? { isPromotion: true } : {}),
+      ...(priceSuspect ? { priceSuspect: true } : {}),
       ...(options?.channel ? { channel: options.channel } : {}),
       reviewCount,
       ...(salesCount !== null ? { salesCount } : {}),
@@ -227,6 +283,9 @@ export async function searchSheinCompetitors(
   const limit = Math.max(1, Math.min(100, Math.trunc(input.limit ?? 25)));
   const targetUrl = buildSheinDiscoveryUrl({ ...input, keyword, channel });
 
+  if (input.forceCleanSession) {
+    await clearSheinRiskCookies(context, true);
+  }
   const page = await context.newPage();
   try {
     try {
@@ -239,6 +298,7 @@ export async function searchSheinCompetitors(
     }
     await page.waitForTimeout(1500);
     if (await isSheinAuthOrChallengePage(page)) {
+      await clearSheinRiskCookies(context, false);
       throw new SourceLoginRequiredError("shein", page.url() || targetUrl);
     }
 
@@ -290,6 +350,8 @@ export async function searchSheinCompetitors(
           (Array.isArray(ldProduct?.image) ? ldProduct.image[0] : ldProduct?.image) ??
           document.querySelector(".product-intro__main img, img[src*='ltwebstatic']")?.getAttribute("src") ??
           "";
+        const detailMetaPrice =
+          document.querySelector('meta[property="product:price:amount"]')?.getAttribute("content") ?? "";
         if (detailPrice && detailTitle && detailImage) {
           return [{
             goods_id: detail?.goods_id ?? detailIdMatch[1],
@@ -298,6 +360,7 @@ export async function searchSheinCompetitors(
             goods_name: detailTitle,
             detail_url: location.href,
             salePrice: { usdAmount: detailPrice },
+            ...(detailMetaPrice ? { meta_price: detailMetaPrice } : {}),
             retailPrice: detail?.retailPrice ? { usdAmount: detail.retailPrice.usdAmount ?? detail.retailPrice.amount } : undefined,
             comment_num: detail?.comment_num ?? ldProduct?.aggregateRating?.reviewCount ?? 0,
             sales_num: detail?.sales_num ?? detail?.sold_num ?? detail?.salesNum ?? detail?.salesCount ?? detail?.sold ?? undefined,

@@ -1,6 +1,9 @@
 import { lstat, mkdir, readlink, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { resolvePinnedChromiumVersion } from "@commerce/service-runtime";
+import {
+  launchManagedCloakBrowserContext,
+  resolvePinnedChromiumVersion,
+} from "@commerce/service-runtime";
 import { launchPersistentContext } from "cloakbrowser";
 import type { BrowserContext, Page } from "playwright-core";
 import {
@@ -76,14 +79,18 @@ export function createBrowserContextBoundary(dataDir: string): BrowserContextBou
       await mkdir(profileDirectory, { recursive: true });
       await cleanupStaleProfileLock(profileDirectory, system);
       try {
-        return await launchPersistentContext({
-          userDataDir: profileDirectory,
-          headless: !visible,
-          args: [`--fingerprint=${fingerprintSeeds[system]}`],
-          browserVersion: resolvePinnedChromiumVersion(),
-          releaseChannel: "stable",
-          humanize: true,
-        });
+        return await launchManagedCloakBrowserContext(
+          () =>
+            launchPersistentContext({
+              userDataDir: profileDirectory,
+              headless: !visible,
+              args: [`--fingerprint=${fingerprintSeeds[system]}`],
+              browserVersion: resolvePinnedChromiumVersion(),
+              releaseChannel: "stable",
+              humanize: true,
+            }),
+          { owner: `logistics:${system}` },
+        );
       } catch (error) {
         if (isProfileLockLaunchError(error)) {
           throw new LogisticsProfileInUseError(

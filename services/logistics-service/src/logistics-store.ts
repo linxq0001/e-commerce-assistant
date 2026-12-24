@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
+import { buildInboundWorkbookBytes } from "./inbound-excel.js";
 import { buildHistoricalColorSlugMap } from "./shopmell-product-matcher.js";
 import type {
   LogisticsInboundExport,
@@ -184,6 +185,7 @@ export async function migrateLogistics(database: AsyncServiceDatabase): Promise<
   await ensureColumn(database, "logistics_inbound_exports", "logistics_refreshed_at", "TEXT");
   await ensureColumn(database, "logistics_inbound_export_orders", "purchase_order_no", "TEXT");
   await ensureColumn(database, "logistics_inbound_exports", "deleted_at", "TEXT");
+  await ensureColumn(database, "logistics_inbound_exports", "file_content", "BYTEA");
   await ensureColumn(database, "logistics_bind_runs", "fulfill_summary", "TEXT");
   const seedConnection = `
     INSERT INTO logistics_connections (system, status)
@@ -664,16 +666,18 @@ export async function createInboundExport(
   const exportId = randomUUID();
   const timestamp = now.toISOString();
   const rowsJson = JSON.stringify(input.rows);
+  const fileContent = Buffer.from(buildInboundWorkbookBytes(input.rows));
   await database.execute(`
     INSERT INTO logistics_inbound_exports (
       export_id, run_id, file_name, file_path, row_count, rows_json,
-      import_status, import_detail, created_at, imported_at, updated_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, 'generated', NULL, $7, NULL, $8)
+      file_content, import_status, import_detail, created_at, imported_at, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'generated', NULL, $8, NULL, $9)
     ON CONFLICT (run_id) DO UPDATE SET
       file_name = excluded.file_name,
       file_path = excluded.file_path,
       row_count = excluded.row_count,
       rows_json = excluded.rows_json,
+      file_content = excluded.file_content,
       import_status = 'generated',
       import_detail = NULL,
       imported_at = NULL,
@@ -685,6 +689,7 @@ export async function createInboundExport(
     input.filePath,
     input.rows.length,
     rowsJson,
+    fileContent,
     timestamp,
     timestamp,
   ]);
@@ -737,6 +742,49 @@ export async function getInboundExport(
     runId: row.runId,
     fileName: row.fileName,
     filePath: row.filePath,
+    rowCount: row.rowCount,
+    rows: parseExportRows(row.rowsJson),
+    importStatus: row.importStatus,
+    importDetail: row.importDetail,
+    createdAt: row.createdAt,
+    importedAt: row.importedAt,
+    logisticsRefreshedAt: row.logisticsRefreshedAt,
+  };
+}
+
+export async function getInboundExportContent(
+  database: AsyncDatabaseQueryable,
+  exportId: string,
+): Promise<(LogisticsInboundExport & { filePath: string; fileContent: Buffer | null }) | undefined> {
+  const row = await database.queryOne<{
+    exportId: string;
+    runId: string;
+    fileName: string;
+    filePath: string;
+    fileContent: Buffer | Uint8Array | null;
+    rowCount: number;
+    rowsJson: string;
+    importStatus: LogisticsInboundExportStatus;
+    importDetail: string | null;
+    createdAt: string;
+    importedAt: string | null;
+    logisticsRefreshedAt: string | null;
+  }>(`
+    SELECT export_id AS "exportId", run_id AS "runId", file_name AS "fileName",
+      file_path AS "filePath", file_content AS "fileContent",
+      row_count AS "rowCount", rows_json AS "rowsJson",
+      import_status AS "importStatus", import_detail AS "importDetail",
+      created_at AS "createdAt", imported_at AS "importedAt",
+      logistics_refreshed_at AS "logisticsRefreshedAt"
+    FROM logistics_inbound_exports WHERE export_id = $1 AND deleted_at IS NULL
+  `, [exportId]);
+  if (!row) return undefined;
+  return {
+    exportId: row.exportId,
+    runId: row.runId,
+    fileName: row.fileName,
+    filePath: row.filePath,
+    fileContent: row.fileContent ? Buffer.from(row.fileContent) : null,
     rowCount: row.rowCount,
     rows: parseExportRows(row.rowsJson),
     importStatus: row.importStatus,
@@ -907,16 +955,19 @@ export async function updateInboundExportRows(
   refreshedAt: Date,
   now: Date,
 ): Promise<void> {
+  const fileContent = Buffer.from(buildInboundWorkbookBytes(rows));
   await database.execute(`
     UPDATE logistics_inbound_exports
     SET rows_json = $1,
       row_count = $2,
-      logistics_refreshed_at = $3,
-      updated_at = $4
-    WHERE export_id = $5 AND deleted_at IS NULL
+      file_content = $3,
+      logistics_refreshed_at = $4,
+      updated_at = $5
+    WHERE export_id = $6 AND deleted_at IS NULL
   `, [
     JSON.stringify(rows),
     rows.length,
+    fileContent,
     refreshedAt.toISOString(),
     now.toISOString(),
     exportId,
@@ -930,15 +981,18 @@ export async function updateInboundExportContent(
   now: Date,
 ): Promise<void> {
   const timestamp = now.toISOString();
+  const fileContent = Buffer.from(buildInboundWorkbookBytes(rows));
   await database.execute(`
     UPDATE logistics_inbound_exports
     SET rows_json = $1,
       row_count = $2,
-      updated_at = $3
-    WHERE export_id = $4 AND deleted_at IS NULL
+      file_content = $3,
+      updated_at = $4
+    WHERE export_id = $5 AND deleted_at IS NULL
   `, [
     JSON.stringify(rows),
     rows.length,
+    fileContent,
     timestamp,
     exportId,
   ]);

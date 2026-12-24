@@ -1,7 +1,7 @@
 import { createHash, randomInt, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { inspectImage, productMediaDir } from "@commerce/service-runtime";
 import type { PlatformDraftRecord } from "./platform-products.js";
 import { PublishingRequestError } from "./target-store.js";
@@ -15,6 +15,7 @@ const types: [string, RegExp][] = [
   ["高跟鞋", /高跟|细跟|粗跟|pump|heel/i], ["平底单鞋", /平底|单鞋|芭蕾|flat/i],
   ["通用", /通用/],
 ];
+export const padCategories = types.map(([name]) => name);
 const root = (dir: string) => join(productMediaDir(dir, "publishing"), "pad-library");
 function save(file: string, value: unknown) {
   const tmp = file + randomUUID();
@@ -28,7 +29,36 @@ export function libraryPath(dir: string, path?: string): string {
     mkdirSync(root(dir), { recursive: true });
     save(file, path);
   }
-  return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : join(homedir(), "Documents/images/垫图库");
+  if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8"));
+  const configured = process.env.PUBLISHING_PAD_LIBRARY_DIR?.trim();
+  return configured || join(homedir(), "Documents/images/垫图库");
+}
+
+export function uploadPadImage(
+  dir: string,
+  input: { category: string; filename: string; bytes: Uint8Array },
+) {
+  const category = input.category.trim();
+  if (!padCategories.includes(category)) {
+    throw new PublishingRequestError("invalid_request", `不支持的垫图分类：${category}`, 400);
+  }
+  let info: { width: number; height: number; mimeType: string };
+  try {
+    info = inspectImage(input.bytes);
+  } catch {
+    throw new PublishingRequestError("invalid_request", "请上传有效的 PNG/JPG/WebP 垫图文件。", 400);
+  }
+  const safeName = basename(input.filename.trim());
+  if (!safeName || !/\.(png|jpe?g|webp)$/i.test(safeName)) {
+    throw new PublishingRequestError("invalid_request", "垫图文件名必须以 .png/.jpg/.jpeg/.webp 结尾。", 400);
+  }
+  const targetDir = join(libraryPath(dir), category);
+  mkdirSync(targetDir, { recursive: true });
+  const targetFile = join(targetDir, safeName);
+  const tmp = `${targetFile}.${randomUUID()}.tmp`;
+  writeFileSync(tmp, input.bytes);
+  renameSync(tmp, targetFile);
+  return { category, name: safeName, ...info };
 }
 
 type Pad = { category: string; name: string; assetRef: string; width: number; height: number; mimeType: string };

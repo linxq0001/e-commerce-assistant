@@ -294,7 +294,9 @@ export async function createCollectionBatch(
       );
       for (const input of parsed.urls) {
         if (input.url) {
-          await insertCollectionItem(tx, batchId, input.original, input.url, timestamp);
+          await insertCollectionItem(tx, batchId, input.original, input.url, timestamp, {
+            ...(parsed.force ? { force: true } : {}),
+          });
         } else {
           await tx.execute(
             `
@@ -327,6 +329,7 @@ export async function insertCollectionItem(
   submittedUrl: string,
   url: NormalizedSourceUrl,
   timestamp: string,
+  options?: { force?: boolean },
 ): Promise<boolean> {
   const existing = url.productId
     ? await database.queryOne<{ sourceProductId: string }>(
@@ -353,7 +356,7 @@ export async function insertCollectionItem(
       submittedUrl,
       url.canonicalUrl,
       url.productId ?? null,
-      existing ? "duplicate" : "queued",
+      existing && !options?.force ? "duplicate" : "queued",
       existing?.sourceProductId ?? null,
       timestamp,
       timestamp,
@@ -385,6 +388,42 @@ export async function getCollectionBatch(database: AsyncServiceDatabase, batchId
     `,
     [batchId],
   );
+  return formatCollectionBatch(batch, items);
+}
+
+export async function getCollectionBatches(database: AsyncServiceDatabase, batchIds: string[]) {
+  if (!batchIds.length) return [];
+  const [batches, items] = await Promise.all([
+    database.query(`
+      SELECT batch_id AS "batchId", kind, status, discovered_count AS "discoveredCount",
+        capped, discovery_status AS "discoveryStatus", created_at AS "createdAt",
+        discovery_error_code AS "discoveryErrorCode", discovery_error_detail AS "discoveryErrorDetail",
+        updated_at AS "updatedAt"
+      FROM collection_batches WHERE batch_id = ANY($1::text[])
+    `, [batchIds]),
+    database.query(`
+      SELECT batch_id AS "batchId", item_id AS "itemId", platform, submitted_url AS "submittedUrl",
+        canonical_url AS "canonicalUrl", platform_product_id AS "productId",
+        status, retry_count AS "retryCount", error_code AS "errorCode",
+        error_detail AS "errorDetail", source_product_id AS "sourceProductId"
+      FROM collection_items WHERE batch_id = ANY($1::text[])
+      ORDER BY batch_id, created_at, ctid
+    `, [batchIds]),
+  ]);
+  const itemsByBatch = new Map<string, Record<string, unknown>[]>();
+  for (const { batchId, ...item } of items) {
+    const group = itemsByBatch.get(batchId as string) ?? [];
+    group.push(item);
+    itemsByBatch.set(batchId as string, group);
+  }
+  const byId = new Map(batches.map((batch) => [batch.batchId as string, batch]));
+  return batchIds.flatMap((id) => {
+    const batch = byId.get(id);
+    return batch ? [formatCollectionBatch(batch, itemsByBatch.get(id) ?? [])] : [];
+  });
+}
+
+function formatCollectionBatch(batch: Record<string, unknown>, items: Record<string, unknown>[]) {
   const counts = {
     queued: 0,
     collecting: 0,
@@ -479,13 +518,16 @@ export async function cancelCollectionItem(
 }
 
 function parseBatchRequest(body: unknown):
-  | { kind: "details"; urls: Array<{ original: string; url?: NormalizedSourceUrl }> }
+  | { kind: "details"; urls: Array<{ original: string; url?: NormalizedSourceUrl }>; force?: boolean }
   | { kind: "list"; url: NormalizedSourceUrl } {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new CollectionRequestError("invalid_request", "Provide a JSON collection request.", 400);
   }
-  const request = body as { urls?: unknown; listUrl?: unknown };
+  const request = body as { urls?: unknown; listUrl?: unknown; force?: unknown };
   if (Array.isArray(request.urls) && request.listUrl === undefined) {
+    if (request.force !== undefined && typeof request.force !== "boolean") {
+      throw new CollectionRequestError("invalid_request", "force must be a boolean.", 400);
+    }
     if (request.urls.length === 0 || request.urls.length > 100) {
       throw new CollectionRequestError("invalid_request", "Provide between 1 and 100 product URLs.", 400);
     }
@@ -496,7 +538,7 @@ function parseBatchRequest(body: unknown):
       const url = normalizeSourceUrl(input, "detail");
       return { original: input, ...(url ? { url } : {}) };
     });
-    return { kind: "details", urls };
+    return { kind: "details", urls, ...(request.force ? { force: true } : {}) };
   }
   if (typeof request.listUrl === "string" && request.urls === undefined) {
     const url = normalizeSourceUrl(request.listUrl, "list");

@@ -66,7 +66,12 @@ export async function createCollectionWorker(
     if (closed || running) return false;
     running = true;
     try {
-      if (await processCloudCollectionJobs(database, { now: now() })) {
+      if (await processCloudCollectionJobs(database, {
+        now: now(),
+        dataDir: options.dataDir,
+        browserSessions,
+        adapters,
+      })) {
         return true;
       }
       if (await recoverPersistedLoginBlockedWork(

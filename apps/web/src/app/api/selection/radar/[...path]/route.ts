@@ -1,12 +1,4 @@
 import { NextResponse, type NextRequest } from "next/server";
-import {
-  enqueueCloudQueueJob,
-  readControlPlaneConfig,
-} from "@/lib/cloud-control-plane";
-import {
-  classifyCloudRadarCommand,
-  shouldUseCloudQueue,
-} from "@/lib/cloud-business-dispatch";
 import { selectionServiceFetch } from "@/lib/selection-service-client";
 
 async function proxyRadar(
@@ -20,53 +12,6 @@ async function proxyRadar(
 
   const hasBody = !["GET", "HEAD"].includes(request.method.toUpperCase());
   const bodyText = hasBody ? await request.text() : undefined;
-
-  const config = readControlPlaneConfig();
-  if (shouldUseCloudQueue(config)) {
-    const classification = classifyCloudRadarCommand(request.method, subPath);
-    if (classification.async) {
-      let parsedBody: unknown = undefined;
-      if (bodyText?.trim()) {
-        try {
-          parsedBody = JSON.parse(bodyText);
-        } catch {
-          parsedBody = bodyText;
-        }
-      }
-      try {
-        const job = await enqueueCloudQueueJob(
-          {
-            service: "selection",
-            kind: "selection.radar_command",
-            payload: {
-              method: request.method.toUpperCase(),
-              path: targetPath,
-              ...(parsedBody !== undefined ? { body: parsedBody } : {}),
-            },
-            requiredCapabilities: classification.requiredCapabilities,
-          },
-          { config },
-        );
-        return NextResponse.json(
-          {
-            queued: true,
-            jobId: job.jobId,
-            status: job.status,
-            requiredCapabilities: job.requiredCapabilities,
-          },
-          { status: 202 },
-        );
-      } catch (error) {
-        return NextResponse.json(
-          {
-            code: "supabase_enqueue_error",
-            detail: error instanceof Error ? error.message : String(error),
-          },
-          { status: 502 },
-        );
-      }
-    }
-  }
 
   try {
     const init: RequestInit = { method: request.method };

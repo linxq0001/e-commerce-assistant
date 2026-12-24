@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { enqueuePersistedJob, sendJson, sendProblem, type AsyncLocalServiceExtension } from "@commerce/service-runtime";
 import { CLOUD_COLLECTION_CONNECT_JOB_KIND } from "./cloud-job-consumer.js";
 import { SourceLoginRequiredError, sourcePlatforms, type SourcePlatform } from "./browser-session.js";
@@ -35,7 +36,11 @@ import {
   listSharedProducts,
   listSharedProductSummaries,
 } from "./shared-product-store.js";
-import { readOrFetchCollectedResource } from "./collected-product-store.js";
+import {
+  CollectionValidationError,
+  readOrFetchCollectedResource,
+  writeCollectedMediaBlob,
+} from "./collected-product-store.js";
 import {
   CollectionBackupError,
   createCollectionBackup,
@@ -69,6 +74,60 @@ export function createCollectionServiceExtension(
     extendOpenApi: extendCollectionOpenApi,
     handleRequest: async (request, response, database) => {
       const url = new URL(request.url ?? "/", "http://collection-service.local");
+      if (request.method === "POST" && url.pathname === "/v1/internal/media-cache") {
+        const expectedInternal = process.env.INTERNAL_API_TOKEN?.trim() ?? "";
+        if (expectedInternal) {
+          const header = request.headers["x-internal-token"];
+          const raw = Array.isArray(header) ? header[0] : header;
+          const valid = typeof raw === "string"
+            && raw.length > 0
+            && Buffer.byteLength(raw) === Buffer.byteLength(expectedInternal)
+            && timingSafeEqual(Buffer.from(raw), Buffer.from(expectedInternal));
+          if (!valid) {
+            sendProblem(response, {
+              type: "urn:commerce-assistant:problem:internal-authentication-required",
+              title: "Internal authentication required",
+              status: 401,
+              code: "internal_authentication_required",
+              detail: "Provide a valid internal API token for this endpoint.",
+              retryable: false,
+            });
+            return true;
+          }
+        }
+        try {
+          const body = await readRequestJson(request, 50 * 1024 * 1024) as {
+            storagePath?: unknown;
+            base64?: unknown;
+            items?: Array<{ storagePath?: unknown; base64?: unknown }>;
+          } | null;
+          const items = Array.isArray(body?.items)
+            ? body.items
+            : body && typeof body.storagePath === "string" && typeof body.base64 === "string"
+              ? [{ storagePath: body.storagePath, base64: body.base64 }]
+              : [];
+          if (items.length === 0) {
+            throw new CollectionRequestError("invalid_request", "Provide media items to cache.", 400);
+          }
+          const paths: string[] = [];
+          for (const item of items) {
+            if (typeof item?.storagePath !== "string" || typeof item?.base64 !== "string" || !item.base64) {
+              throw new CollectionRequestError("invalid_request", "Each item requires storagePath and base64.", 400);
+            }
+            const bytes = Buffer.from(item.base64, "base64");
+            const stored = writeCollectedMediaBlob(dependencies.dataDir, item.storagePath, bytes);
+            paths.push(stored.storagePath);
+          }
+          sendJson(response, 200, { uploaded: paths.length, paths });
+        } catch (error) {
+          if (error instanceof CollectionValidationError) {
+            sendCollectionError(response, new CollectionRequestError("invalid_request", error.message, 400));
+          } else {
+            sendCollectionError(response, error);
+          }
+        }
+        return true;
+      }
       const route = matchCollectionRoute(request.method, url.pathname);
       if (!route) return false;
       if (route.id === "listCollectionConnections") {

@@ -1,5 +1,6 @@
 import { publishingServiceFetch } from "@/lib/publishing-service-client";
 import { publishingActionRedirect } from "@/lib/publishing-route-response";
+import { seeOtherRedirect } from "@/lib/route-redirect";
 import { readRuleDrivenDynamicFields } from "@/lib/rule-driven-dynamic-field-form";
 
 export async function POST(request: Request, { params }: { params: Promise<{ platformProductId: string }> }) {
@@ -97,7 +98,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ pla
   const redirect = new URL(safeReturnPath, request.url);
   if (returnPlatform) redirect.searchParams.set("platform", returnPlatform);
   redirect.searchParams.set("success", "发布草稿已保存");
-  return Response.redirect(redirect, 303);
+  return seeOtherRedirect(redirect);
 }
 
 function parseMediaSelection(value: FormDataEntryValue | null): Array<{ sourceResourceId: string }> | undefined {

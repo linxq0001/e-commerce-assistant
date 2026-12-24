@@ -642,7 +642,8 @@ export type HardGateCode =
   | "GATE_BAG_SPEC_REVIEW_REQUIRED"
   | "GATE_RISK_REVIEW_REQUIRED"
   | "GATE_IMAGE_DUPLICATE_REVIEW_REQUIRED"
-  | "GATE_PRICE_REVIEW_REQUIRED";
+  | "GATE_PRICE_REVIEW_REQUIRED"
+  | "GATE_PRICE_ANOMALY_REVIEW_REQUIRED";
 
 export type TrafficLightDecision = "green" | "yellow" | "red";
 
@@ -674,6 +675,23 @@ export interface ShoeTypePriceBand {
   p25: number;
   p50: number;
   sampleSize: number;
+}
+
+export function isSuspiciouslyHighCompetitorPrice(
+  priceUsd: number,
+  band: ShoeTypePriceBand | null,
+): boolean {
+  if (
+    !band ||
+    band.sampleSize < 10 ||
+    !Number.isFinite(band.p50) ||
+    band.p50 <= 0 ||
+    !Number.isFinite(priceUsd) ||
+    priceUsd <= 0
+  ) {
+    return false;
+  }
+  return priceUsd > Math.max(band.p50 * 1.8, band.p50 + 12);
 }
 
 export interface CandidateProfitSandbox {

@@ -1,12 +1,14 @@
 import { createAsyncLocalService, type LocalService, type LocalServiceOptions } from "@commerce/service-runtime";
-import { createBrowserContextBoundary, createBrowserLogisticsAutomation } from "./browser-automation.js";
 import { logisticsServiceDefinition } from "./definition.js";
-import { resolveShopmellVisible } from "./browser-automation.js";
-import { createLogisticsServiceExtension } from "./logistics-routes.js";
-import { createShopmellProductWriter } from "./shopmell-product-creation.js";
+import {
+  createLogisticsServiceExtension,
+  parseLogisticsServiceMode,
+  type LogisticsServiceMode,
+} from "./logistics-routes.js";
 import type { LogisticsAutomation, ProcurementLogisticsClient } from "./logistics-types.js";
 
 export interface LogisticsServiceOptions extends LocalServiceOptions {
+  mode?: LogisticsServiceMode;
   automation?: LogisticsAutomation;
   logisticsClient?: ProcurementLogisticsClient;
   now?: () => Date;
@@ -18,20 +20,50 @@ export interface LogisticsService extends LocalService {
   tickLogisticsRefresh(): Promise<boolean>;
 }
 
-export async function createLogisticsService(options: LogisticsServiceOptions): Promise<LogisticsService> {
-  let shopmellHeadless = !resolveShopmellVisible();
-  const automation = options.automation ?? createBrowserLogisticsAutomation(
-    createBrowserContextBoundary(options.dataDir),
-    {
-      isShopmellVisible: () => !shopmellHeadless,
-      productWriter: createShopmellProductWriter(options.dataDir),
+function createCloudLogisticsAutomation(): LogisticsAutomation {
+  return {
+    async connect() {
+      return "needs_login";
     },
-  );
+    async collectMiaoshou() {
+      throw new Error("Local browser execution is required for Miaoshou browser collection.");
+    },
+  };
+}
+
+export async function createLogisticsService(options: LogisticsServiceOptions): Promise<LogisticsService> {
+  const mode = options.mode ?? parseLogisticsServiceMode();
+  let shopmellHeadless = true;
+  let automation: LogisticsAutomation;
+
+  if (options.automation) {
+    automation = options.automation;
+  } else if (mode === "cloud") {
+    automation = createCloudLogisticsAutomation();
+  } else {
+    const [
+      { createBrowserContextBoundary, createBrowserLogisticsAutomation, resolveShopmellVisible },
+      { createShopmellProductWriter },
+    ] = await Promise.all([
+      import("./browser-automation.js"),
+      import("./shopmell-product-creation.js"),
+    ]);
+    shopmellHeadless = !resolveShopmellVisible();
+    automation = createBrowserLogisticsAutomation(
+      createBrowserContextBoundary(options.dataDir),
+      {
+        isShopmellVisible: () => !shopmellHeadless,
+        productWriter: createShopmellProductWriter(options.dataDir),
+      },
+    );
+  }
+
   const now = options.now ?? (() => new Date());
   const extension = createLogisticsServiceExtension(
     automation,
     now,
     {
+      mode,
       dataDir: options.dataDir,
       onShopmellHeadlessChange: (next) => {
         shopmellHeadless = next;
@@ -41,8 +73,10 @@ export async function createLogisticsService(options: LogisticsServiceOptions): 
     },
   );
   const service = await createAsyncLocalService(logisticsServiceDefinition, options, extension);
-  const pollIntervalMs = options.schedulerPollIntervalMs
-    ?? parseNonNegativeInt(process.env.LOGISTICS_SCHEDULER_POLL_INTERVAL_MS, 30_000);
+  const pollIntervalMs = mode === "cloud"
+    ? 0
+    : (options.schedulerPollIntervalMs
+      ?? parseNonNegativeInt(process.env.LOGISTICS_SCHEDULER_POLL_INTERVAL_MS, 30_000));
   let closed = false;
   const poller = pollIntervalMs > 0
     ? setInterval(() => {

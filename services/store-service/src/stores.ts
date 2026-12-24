@@ -14,7 +14,7 @@ export class StoreRequestError extends Error {
   constructor(
     readonly code: string,
     message: string,
-    readonly status: 400 | 404 | 409 | 422,
+    readonly status: 400 | 401 | 404 | 409 | 422 | 501,
     readonly details: Record<string, unknown> = {},
   ) {
     super(message);
@@ -60,6 +60,11 @@ export async function migrateStores(database: AsyncServiceDatabase): Promise<voi
       secret_key TEXT NOT NULL,
       environment TEXT NOT NULL CHECK (environment IN ('prod', 'test')),
       authorized_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS ziniao_store_cache (
+      external_store_id TEXT PRIMARY KEY,
+      external_store_name TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
     INSERT INTO browser_settings (singleton_id, active_provider, updated_at)
@@ -487,4 +492,65 @@ export function storeProfileDirectory(dataDir: string, platform: StorePlatform, 
 export function fingerprintSeed(platformStoreId: string): number {
   const digest = createHash("sha256").update(`shein:${platformStoreId}`).digest();
   return 100_000 + (digest.readUInt32BE(0) % 900_000);
+}
+
+export interface CachedZiniaoStore {
+  externalStoreId: string;
+  name: string;
+  updatedAt: string;
+}
+
+export async function syncZiniaoStoreCache(
+  database: AsyncServiceDatabase,
+  items: ReadonlyArray<{ externalStoreId: string; name: string }>,
+  now: Date,
+): Promise<void> {
+  const timestamp = now.toISOString();
+  await database.transaction(async (tx) => {
+    await tx.execute("DELETE FROM ziniao_store_cache");
+    for (const item of items) {
+      await tx.execute(
+        `
+          INSERT INTO ziniao_store_cache (external_store_id, external_store_name, updated_at)
+          VALUES ($1, $2, $3)
+          ON CONFLICT (external_store_id) DO UPDATE SET
+            external_store_name = excluded.external_store_name,
+            updated_at = excluded.updated_at
+        `,
+        [item.externalStoreId, item.name, timestamp],
+      );
+    }
+  });
+}
+
+export async function listCachedZiniaoStores(
+  database: AsyncDatabaseQueryable,
+): Promise<CachedZiniaoStore[]> {
+  return await database.query<CachedZiniaoStore & Record<string, unknown>>(
+    `
+      SELECT
+        external_store_id AS "externalStoreId",
+        external_store_name AS name,
+        updated_at AS "updatedAt"
+      FROM ziniao_store_cache
+      ORDER BY external_store_name ASC
+    `,
+  );
+}
+
+export async function findCachedZiniaoStore(
+  database: AsyncDatabaseQueryable,
+  externalStoreId: string,
+): Promise<CachedZiniaoStore | undefined> {
+  return await database.queryOne<CachedZiniaoStore & Record<string, unknown>>(
+    `
+      SELECT
+        external_store_id AS "externalStoreId",
+        external_store_name AS name,
+        updated_at AS "updatedAt"
+      FROM ziniao_store_cache
+      WHERE external_store_id = $1
+    `,
+    [externalStoreId],
+  );
 }

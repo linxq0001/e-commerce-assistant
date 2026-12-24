@@ -1525,6 +1525,112 @@ describe("publication lifecycle", () => {
     }
     expect(steps.filter((step) => step === "automatic_submission")).toHaveLength(3);
   });
+
+  test("marks automatic_submission business rejections (submission_rejected) as failed rather than result_unknown", async () => {
+    const { adapter } = durableStepAdapter();
+    const run = adapter.runPublicationStep!;
+    adapter.readRules = async () => ({ ...rules(), parserVersion: "shein-openapi-rules-1" });
+    adapter.runPublicationStep = async (input) => {
+      if (input.step === "automatic_submission") {
+        return {
+          state: "submission_rejected" as const,
+          verified: false,
+          reason: "SHEIN publishOrEdit response is missing spu_name. (供应信息: 卖家SKU重复)",
+        };
+      }
+      const result = await run(input);
+      if (result.binding) result.binding = { ...result.binding, externalStoreId: "openapi", targetId: "openapi:shop" };
+      return result;
+    };
+    const harness = await startHarness(adapter);
+    const shop = await addPlatformStore(harness.baseUrl, "open-rej", "shein-us-marketplace");
+    const [draft] = await readyPlatformDrafts(harness.baseUrl, "shein-us-marketplace", ["open-rej-prod"], "open-rej");
+    const response = await request(harness.baseUrl, `/v1/platform-drafts/${draft!.platformProductId}/publish`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "open-rej-confirm" },
+      body: JSON.stringify({ storeIds: [shop], confirmed: true, revisionId: draft!.revisionId }),
+    });
+    expect(response.status).toBe(202);
+    const id = (await response.json() as { items: Array<{ attemptId: string }> }).items[0]!.attemptId;
+
+    await harness.worker.runOnce();
+    expect(await attempt(harness.baseUrl, id)).toMatchObject({
+      status: "failed",
+      platformReason: "SHEIN publishOrEdit response is missing spu_name. (供应信息: 卖家SKU重复)",
+    });
+  });
+
+  test("records per-step timestamps in a single OpenAPI runOnce and preserves monotonic seq order on identical occurredAt", async () => {
+    const { adapter } = durableStepAdapter();
+    const run = adapter.runPublicationStep!;
+    let tick = Date.parse("2026-12-24T10:00:00Z");
+    adapter.readRules = async () => ({ ...rules(), parserVersion: "shein-openapi-rules-1" });
+    adapter.runPublicationStep = async (input) => {
+      if (input.step === "automatic_submission") {
+        return { state: "platform_processing", verified: true, platformProductId: "spu-seq-1" };
+      }
+      const result = await run(input);
+      if (result.binding) result.binding = { ...result.binding, externalStoreId: "openapi", targetId: "openapi:shop" };
+      return result;
+    };
+    const harness = await startHarness(adapter, { now: () => new Date((tick += 1_000)) });
+    const shop = await addPlatformStore(harness.baseUrl, "open-seq", "shein-us-marketplace");
+    const [draft] = await readyPlatformDrafts(harness.baseUrl, "shein-us-marketplace", ["open-seq-prod"], "open-seq");
+    const response = await request(harness.baseUrl, `/v1/platform-drafts/${draft!.platformProductId}/publish`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": "open-seq-confirm" },
+      body: JSON.stringify({ storeIds: [shop], confirmed: true, revisionId: draft!.revisionId }),
+    });
+    const attemptId = (await response.json() as { items: Array<{ attemptId: string }> }).items[0]!.attemptId;
+
+    await harness.worker.runOnce();
+    const tasksBody = await (await request(harness.baseUrl, "/v1/publication-tasks")).json() as {
+      items: Array<{
+        attemptId: string;
+        events: Array<{ action: string; step?: string; occurredAt: string }>;
+      }>;
+    };
+    const task = tasksBody.items.find((item) => item.attemptId === attemptId)!;
+    const stepEvents = task.events.filter((e) => e.action === "publication_step_completed" || e.action === "browser_submission_recorded");
+    expect(stepEvents.map((e) => e.step)).toEqual([
+      "editor_binding",
+      "basic_information",
+      "attributes",
+      "variants",
+      "sales_package_data",
+      "media_upload",
+      "sku_verification",
+      "automatic_submission",
+    ]);
+    // 单次 runOnce 内不同步骤应各自记录递增时间戳，而不是共享同一秒。
+    expect(new Set(stepEvents.map((e) => e.occurredAt)).size).toBe(stepEvents.length);
+
+    // 即使多条事件共享同一 occurred_at（再加一次模拟 VACUUM 行迁移后的倒序 ctid），仍按 seq 单调顺序输出。
+    const db = await openAsyncServiceDatabase(publishingServiceDefinition, { dataDir: harness.dataDir });
+    try {
+      const sameTime = "2026-12-24T10:05:00.000Z";
+      await db.execute("UPDATE publishing_operations SET occurred_at = $1 WHERE target_id = $2", [sameTime, attemptId]);
+      const sameTimeBody = await (await request(harness.baseUrl, "/v1/publication-tasks")).json() as {
+        items: Array<{ attemptId: string; events: Array<{ action: string; step?: string }> }>;
+      };
+      const sameTimeEvents = sameTimeBody.items
+        .find((item) => item.attemptId === attemptId)!
+        .events
+        .filter((e) => e.action === "publication_step_completed" || e.action === "browser_submission_recorded");
+      expect(sameTimeEvents.map((e) => e.step)).toEqual([
+        "editor_binding",
+        "basic_information",
+        "attributes",
+        "variants",
+        "sales_package_data",
+        "media_upload",
+        "sku_verification",
+        "automatic_submission",
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });
 
 /** 草稿修订体的最小形状：能原样回传，也能读出绑定的包装值。 */

@@ -3,6 +3,10 @@ import {
   resolvePostgresConnectionConfig,
   type DatabaseConnectionMode,
 } from "./database-config.js";
+import {
+  createRemoteHttpServiceDatabase,
+  resolveRemoteHttpDbConfig,
+} from "./http-db-rpc.js";
 import { normalizeCapabilities } from "./job-queue.js";
 import type { LocalServiceDefinition, LocalWorkerOptions } from "./types.js";
 
@@ -33,6 +37,10 @@ export interface ActiveWorkerInfo {
   serviceName: string | null;
 }
 
+export interface RegisteredWorkerInfo extends ActiveWorkerInfo {
+  online: boolean;
+}
+
 export async function migrateAsyncLocalService(
   definition: LocalServiceDefinition,
   options: LocalWorkerOptions,
@@ -61,12 +69,31 @@ async function openAsyncServiceDatabaseWithMode(
   mode: DatabaseConnectionMode,
   migrate?: (database: AsyncServiceDatabase) => Promise<void> | void,
 ): Promise<AsyncServiceDatabase> {
+  if (mode === "runtime" && !options.databaseUrl?.trim()) {
+    const remoteConfig = resolveRemoteHttpDbConfig(definition, process.env);
+    if (remoteConfig) {
+      const remoteDb = createRemoteHttpServiceDatabase(remoteConfig);
+      console.info(JSON.stringify({
+        event: "service_database_ready",
+        service: definition.serviceName,
+        dialect: "postgresql",
+        mode: "remote-http",
+        target: remoteConfig.target,
+        sourceEnv: remoteConfig.sourceEnv,
+      }));
+      return remoteDb;
+    }
+  }
+
   const config = resolvePostgresConnectionConfig(definition, options, process.env, mode);
   const { Pool: PgPool } = await import("pg");
   const pool = new PgPool({
     connectionString: config.sanitizedConnectionString,
     max: config.isTestDatabase ? 2 : 10,
     ...(config.isTestDatabase ? { idleTimeoutMillis: 500, allowExitOnIdle: true } : {}),
+    ...(config.isSessionPooler && mode === "runtime" && !config.isTestDatabase
+      ? { min: 1, idleTimeoutMillis: 60_000 }
+      : {}),
     ...(config.ssl ? { ssl: config.ssl } : {}),
     ...(config.schema && !config.isTransactionPooler
       ? { options: `-c search_path=${config.schema},public` }
@@ -348,10 +375,10 @@ async function initializeAsyncDatabase(database: AsyncDatabaseQueryable): Promis
   `);
 }
 
-export async function listActiveWorkers(
+export async function listRegisteredWorkers(
   database: AsyncDatabaseQueryable,
   maxAgeMs = 15_000,
-): Promise<ActiveWorkerInfo[]> {
+): Promise<RegisteredWorkerInfo[]> {
   const rows = await database.query<{
     workerId: string;
     heartbeatAt: string;
@@ -370,31 +397,39 @@ export async function listActiveWorkers(
   `);
 
   const now = Date.now();
-  return rows
-    .filter((row) => {
-      const parsed = Date.parse(row.heartbeatAt);
-      return Number.isFinite(parsed) && now - parsed <= maxAgeMs;
-    })
-    .map((row) => {
-      let capabilities: string[] = [];
-      if (row.capabilitiesJson) {
-        try {
-          const parsed = JSON.parse(row.capabilitiesJson);
-          if (Array.isArray(parsed)) {
-            capabilities = normalizeCapabilities(parsed.map(String));
-          }
-        } catch {
-          capabilities = [];
+  return rows.map((row) => {
+    const parsed = Date.parse(row.heartbeatAt);
+    const online = Number.isFinite(parsed) && now - parsed <= maxAgeMs;
+    let capabilities: string[] = [];
+    if (row.capabilitiesJson) {
+      try {
+        const parsedCaps = JSON.parse(row.capabilitiesJson);
+        if (Array.isArray(parsedCaps)) {
+          capabilities = normalizeCapabilities(parsedCaps.map(String));
         }
+      } catch {
+        capabilities = [];
       }
-      return {
-        workerId: row.workerId,
-        heartbeatAt: row.heartbeatAt,
-        capabilities,
-        hostname: row.hostname ?? null,
-        serviceName: row.serviceName ?? null,
-      };
-    });
+    }
+    return {
+      workerId: row.workerId,
+      heartbeatAt: row.heartbeatAt,
+      capabilities,
+      hostname: row.hostname ?? null,
+      serviceName: row.serviceName ?? null,
+      online,
+    };
+  });
+}
+
+export async function listActiveWorkers(
+  database: AsyncDatabaseQueryable,
+  maxAgeMs = 15_000,
+): Promise<ActiveWorkerInfo[]> {
+  const workers = await listRegisteredWorkers(database, maxAgeMs);
+  return workers
+    .filter((worker) => worker.online)
+    .map(({ online: _online, ...worker }) => worker);
 }
 
 export async function getAsyncWorkerStatus(

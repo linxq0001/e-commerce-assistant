@@ -1,6 +1,8 @@
 import { openAsyncServiceDatabase, type AsyncServiceDatabase } from "@commerce/service-runtime";
 import { afterEach, describe, expect, it, test, vi } from "vitest";
 import {
+  applyAutoConfirmedAiAttributes,
+  evaluateComplianceIssues,
   evaluateRequiredAiDraftFields,
   evaluateSheinAiAttributes,
   evaluateSheinAiReviewIssues,
@@ -114,29 +116,63 @@ describe("SHEIN draft review", () => {
     fields: [
       { id: "toe", required: true, options: ["round"] },
       { id: "closure", required: true, options: ["zip"] },
-      { id: "fabric", labelEn: "Material", required: true, options: ["cotton"] },
+      { id: "origin", labelEn: "Country of Origin", required: true, options: ["cn"] },
+      { id: "upper_material", label: "鞋面材质", labelEn: "Upper Material", required: true, options: ["mesh", "pu"] },
       { id: "occasion", required: false, options: ["casual"] },
       { id: "style", required: false, options: ["classic"] },
       { id: "heel", required: false, options: ["block"] },
     ],
   };
 
-  it("adopts legal high and medium values, skips optional exceptions and flags required attributes", () => {
+  it("adopts legal high and medium values including material, skips optional exceptions and flags compliance/required gaps", () => {
     const result = evaluateSheinAiAttributes({
       toe: { source: "ai_suggestion", confidence: "medium", value: "round" },
       closure: { source: "auto_confirmed", confidence: "high", value: "other" },
-      fabric: { source: "ai_suggestion", confidence: "high", value: "cotton" },
+      origin: { source: "ai_suggestion", confidence: "high", value: "cn" },
+      upper_material: { source: "ai_suggestion", confidence: "high", value: "mesh" },
       occasion: { source: "ai_suggestion", confidence: "low", value: "casual" },
       style: { source: "ai_suggestion", confidence: "high", value: "classic" },
       heel: { source: "ai_suggestion", confidence: "high", value: "unknown" },
     }, rules, "auto");
 
-    expect(Object.keys(result.fields)).toEqual(["toe", "style"]);
+    expect(Object.keys(result.fields)).toEqual(["toe", "upper_material", "style"]);
     expect(result.fields.toe?.source).toBe("auto_confirmed");
+    expect(result.fields.upper_material?.source).toBe("auto_confirmed");
     expect(result.fields.style?.source).toBe("auto_confirmed");
-    expect(result.issues).toEqual(["field:closure:ai-review", "field:fabric:ai-review"]);
+    expect(result.issues).toEqual(["field:closure:ai-review", "field:origin:ai-review"]);
     expect(evaluateRequiredAiDraftFields(result.fields, rules))
-      .toEqual(["field:closure:required", "field:fabric:required"]);
+      .toEqual(["field:closure:required", "field:origin:required"]);
+    expect(evaluateComplianceIssues(result.fields, rules)).toEqual([]);
+  });
+
+  it("requires manual confirmation for material when confidence is low or review mode is manual", () => {
+    const lowConfidence = evaluateSheinAiAttributes({
+      upper_material: { source: "ai_suggestion", confidence: "low", value: "mesh" },
+    }, rules, "auto");
+    expect(lowConfidence.fields.upper_material).toBeUndefined();
+    expect(lowConfidence.issues).toEqual(["field:upper_material:ai-review"]);
+
+    const manualMode = evaluateSheinAiAttributes({
+      upper_material: { source: "ai_suggestion", confidence: "high", value: "mesh" },
+    }, rules, "manual");
+    expect(manualMode.issues).toEqual(["field:upper_material:ai-review"]);
+  });
+
+  it("projects eligible material AI suggestions to auto_confirmed without dropping low-confidence or compliance fields", () => {
+    const input = {
+      upper_material: { source: "ai_suggestion", confidence: "high", value: "mesh" },
+      occasion: { source: "ai_suggestion", confidence: "low", value: "casual" },
+      origin: { source: "ai_suggestion", confidence: "high", value: "cn" },
+    };
+    const autoProjected = applyAutoConfirmedAiAttributes(input, rules, "auto");
+    expect(autoProjected).toEqual({
+      upper_material: { source: "auto_confirmed", confidence: "high", value: "mesh" },
+      occasion: { source: "ai_suggestion", confidence: "low", value: "casual" },
+      origin: { source: "ai_suggestion", confidence: "high", value: "cn" },
+    });
+
+    const manualProjected = applyAutoConfirmedAiAttributes(input, rules, "manual");
+    expect(manualProjected).toEqual(input);
   });
 
   it("honors store overrides and requires manual confirmation in strict mode", () => {
@@ -148,7 +184,7 @@ describe("SHEIN draft review", () => {
     expect(sheinAiReviewMode("store-3")).toBe("manual");
     expect(evaluateSheinAiAttributes({
       toe: { source: "auto_confirmed", confidence: "high", value: "round" },
-      fabric: { source: "manual_confirmed", value: "cotton" },
+      origin: { source: "manual_confirmed", value: "cn" },
     }, rules, "manual").issues).toEqual(["field:toe:ai-review"]);
 
     const content = {

@@ -156,6 +156,7 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
                   maxItems: 100,
                   items: { type: "string", format: "uri" },
                 },
+                force: { type: "boolean" },
               },
             },
             {
@@ -167,6 +168,20 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
         }),
       },
     ),
+  );
+  setOperation(
+    paths,
+    "lookupCollectionBatches",
+    operation("lookupCollectionBatches", {
+      "200": { description: "Matching collection batches returned." },
+      "400": { description: "Batch IDs are invalid." },
+    }, {
+      requestBody: jsonBody({
+        type: "object",
+        required: ["batchIds"],
+        properties: { batchIds: { type: "array", maxItems: 200, items: { type: "string" } } },
+      }),
+    }),
   );
   setOperation(
     paths,

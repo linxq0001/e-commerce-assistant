@@ -11,6 +11,26 @@ x-env-file: &default-env-file
     required: false
 
 services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    mem_limit: 1024m
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-commerce}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-commerce}
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+    volumes:
+      - ./docker/postgres/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-commerce}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - eca-cloud
+    logging: *default-logging
+
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
@@ -27,6 +47,8 @@ services:
     depends_on:
       - web
       - store-service-cloud
+      - collection-service
+      - logistics-service
     networks:
       - eca-cloud
     logging: *default-logging
@@ -54,9 +76,9 @@ services:
       PUBLISHING_SERVICE_URL: ${PUBLISHING_SERVICE_URL:-http://publishing-service:4102}
       SELECTION_SERVICE_URL: ${SELECTION_SERVICE_URL:-http://selection-service:4103}
       STORE_SERVICE_URL: ${STORE_SERVICE_URL:-http://store-service-cloud:4104}
-      LOGISTICS_SERVICE_URL: http://logistics-service:4107
-      SETTLEMENT_SERVICE_URL: http://settlement-service:4105
-      MAINTENANCE_SERVICE_URL: http://maintenance-service:4106
+      LOGISTICS_SERVICE_URL: ${LOGISTICS_SERVICE_URL:-http://logistics-service:4107}
+      SETTLEMENT_SERVICE_URL: ${SETTLEMENT_SERVICE_URL:-http://settlement-service:4105}
+      MAINTENANCE_SERVICE_URL: ${MAINTENANCE_SERVICE_URL:-http://maintenance-service:4106}
       SHEIN_OPENAPI_SERVICE_URL: http://store-service-cloud:4104
     depends_on:
       - collection-service
@@ -86,8 +108,13 @@ services:
       COLLECTION_SERVICE_PORT: "4101"
       COLLECTION_DATA_DIR: /app/data/collection-service
       COLLECTION_SERVICE_MODE: cloud
-      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      COLLECTION_SERVICE_DATABASE_URL: ${COLLECTION_SERVICE_DATABASE_URL:-postgresql://${POSTGRES_USER:-commerce}:${POSTGRES_PASSWORD:-commerce}@postgres:5432/collection}
+      ENABLE_INTERNAL_DB_RPC: ${ENABLE_INTERNAL_DB_RPC:-true}
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-none}
       SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
     volumes:
       - collection_data:/app/data/collection-service
     networks:
@@ -110,16 +137,21 @@ services:
       SELECTION_SERVICE_PORT: "4103"
       SELECTION_DATA_DIR: /app/data/selection-service
       SELECTION_SERVICE_MODE: cloud
+      SELECTION_SERVICE_DATABASE_URL: ${SELECTION_SERVICE_DATABASE_URL:-postgresql://${POSTGRES_USER:-commerce}:${POSTGRES_PASSWORD:-commerce}@postgres:5432/selection}
       COLLECTION_SERVICE_URL: ${COLLECTION_SERVICE_URL:-http://collection-service:4101}
       PUBLISHING_SERVICE_URL: ${PUBLISHING_SERVICE_URL:-http://publishing-service:4102}
       STORE_SERVICE_URL: ${STORE_SERVICE_URL:-http://store-service-cloud:4104}
       SHEIN_OPENAPI_SERVICE_URL: http://store-service-cloud:4104
-      SETTLEMENT_SERVICE_URL: http://settlement-service:4105
-      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      SETTLEMENT_SERVICE_URL: ${SETTLEMENT_SERVICE_URL:-http://settlement-service:4105}
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-none}
       SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
     depends_on:
-      - collection-service
-      - store-service-cloud
+      postgres:
+        condition: service_healthy
+      collection-service:
+        condition: service_started
+      store-service-cloud:
+        condition: service_started
     volumes:
       - selection_data:/app/data/selection-service
     networks:
@@ -141,17 +173,64 @@ services:
       SERVICE_HOST: 0.0.0.0
       PUBLISHING_SERVICE_PORT: "4102"
       PUBLISHING_DATA_DIR: /app/data/publishing-service
+      PUBLISHING_PAD_LIBRARY_DIR: /app/data/publishing-service/pad-library
       PUBLISHING_SERVICE_MODE: cloud
+      PUBLISHING_SERVICE_DATABASE_URL: ${PUBLISHING_SERVICE_DATABASE_URL:-postgresql://${POSTGRES_USER:-commerce}:${POSTGRES_PASSWORD:-commerce}@postgres:5432/publishing}
       STORE_SERVICE_URL: ${STORE_SERVICE_URL:-http://store-service-cloud:4104}
       SHEIN_OPENAPI_SERVICE_URL: http://store-service-cloud:4104
       COLLECTION_SERVICE_URL: ${COLLECTION_SERVICE_URL:-http://collection-service:4101}
       SELECTION_SERVICE_URL: ${SELECTION_SERVICE_URL:-http://selection-service:4103}
-      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-none}
       SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
     depends_on:
-      - store-service-cloud
-      - collection-service
-      - selection-service
+      postgres:
+        condition: service_healthy
+      store-service-cloud:
+        condition: service_started
+      collection-service:
+        condition: service_started
+      selection-service:
+        condition: service_started
+    volumes:
+      - publishing_data:/app/data/publishing-service
+    networks:
+      - eca-cloud
+    logging: *default-logging
+
+  publishing-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.cloud
+      target: runner-service
+      args:
+        SERVICE_NAME: publishing-service
+    command: ["node", "dist/worker.js"]
+    restart: unless-stopped
+    mem_limit: 768m
+    env_file: *default-env-file
+    environment:
+      NODE_ENV: production
+      PUBLISHING_DATA_DIR: /app/data/publishing-service
+      PUBLISHING_PAD_LIBRARY_DIR: /app/data/publishing-service/pad-library
+      PUBLISHING_SERVICE_MODE: cloud
+      PUBLISHING_SERVICE_DATABASE_URL: ${PUBLISHING_SERVICE_DATABASE_URL:-postgresql://${POSTGRES_USER:-commerce}:${POSTGRES_PASSWORD:-commerce}@postgres:5432/publishing}
+      STORE_SERVICE_URL: ${STORE_SERVICE_URL:-http://store-service-cloud:4104}
+      SHEIN_OPENAPI_SERVICE_URL: http://store-service-cloud:4104
+      COLLECTION_SERVICE_URL: ${COLLECTION_SERVICE_URL:-http://collection-service:4101}
+      SELECTION_SERVICE_URL: ${SELECTION_SERVICE_URL:-http://selection-service:4103}
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-none}
+      SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      publishing-service:
+        condition: service_started
+      store-service-cloud:
+        condition: service_started
+      collection-service:
+        condition: service_started
+      selection-service:
+        condition: service_started
     volumes:
       - publishing_data:/app/data/publishing-service
     networks:
@@ -174,8 +253,13 @@ services:
       STORE_SERVICE_PORT: "4104"
       STORE_DATA_DIR: /app/data/store-service
       STORE_SERVICE_MODE: cloud
-      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      STORE_SERVICE_DATABASE_URL: ${STORE_SERVICE_DATABASE_URL:-postgresql://${POSTGRES_USER:-commerce}:${POSTGRES_PASSWORD:-commerce}@postgres:5432/store}
+      ENABLE_INTERNAL_DB_RPC: ${ENABLE_INTERNAL_DB_RPC:-true}
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-none}
       SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
     volumes:
       - store_data:/app/data/store-service
     networks:
@@ -198,8 +282,13 @@ services:
       LOGISTICS_SERVICE_PORT: "4107"
       LOGISTICS_DATA_DIR: /app/data/logistics-service
       LOGISTICS_SERVICE_MODE: cloud
-      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      LOGISTICS_SERVICE_DATABASE_URL: ${LOGISTICS_SERVICE_DATABASE_URL:-postgresql://${POSTGRES_USER:-commerce}:${POSTGRES_PASSWORD:-commerce}@postgres:5432/logistics}
+      ENABLE_INTERNAL_DB_RPC: ${ENABLE_INTERNAL_DB_RPC:-true}
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-none}
       SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
     volumes:
       - logistics_data:/app/data/logistics-service
     networks:
@@ -221,13 +310,18 @@ services:
       SERVICE_HOST: 0.0.0.0
       SETTLEMENT_SERVICE_PORT: "4105"
       SETTLEMENT_DATA_DIR: /app/data/settlement-service
+      SETTLEMENT_SERVICE_DATABASE_URL: ${SETTLEMENT_SERVICE_DATABASE_URL:-postgresql://${POSTGRES_USER:-commerce}:${POSTGRES_PASSWORD:-commerce}@postgres:5432/settlement}
       SELECTION_SERVICE_URL: ${SELECTION_SERVICE_URL:-http://selection-service:4103}
       SHEIN_OPENAPI_SERVICE_URL: http://store-service-cloud:4104
-      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-none}
       SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
     depends_on:
-      - store-service-cloud
-      - selection-service
+      postgres:
+        condition: service_healthy
+      store-service-cloud:
+        condition: service_started
+      selection-service:
+        condition: service_started
     volumes:
       - settlement_data:/app/data/settlement-service
     networks:
@@ -249,11 +343,15 @@ services:
       SERVICE_HOST: 0.0.0.0
       MAINTENANCE_SERVICE_PORT: "4106"
       MAINTENANCE_DATA_DIR: /app/data/maintenance-service
+      MAINTENANCE_SERVICE_DATABASE_URL: ${MAINTENANCE_SERVICE_DATABASE_URL:-postgresql://${POSTGRES_USER:-commerce}:${POSTGRES_PASSWORD:-commerce}@postgres:5432/maintenance}
       SHEIN_OPENAPI_SERVICE_URL: http://store-service-cloud:4104
-      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-none}
       SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
     depends_on:
-      - store-service-cloud
+      postgres:
+        condition: service_healthy
+      store-service-cloud:
+        condition: service_started
     volumes:
       - maintenance_data:/app/data/maintenance-service
     networks:
@@ -265,6 +363,7 @@ networks:
     driver: bridge
 
 volumes:
+  postgres_data:
   caddy_data:
   caddy_config:
   store_data:

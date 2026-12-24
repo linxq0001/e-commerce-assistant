@@ -7,6 +7,7 @@ import {
   BatchMatrix,
   PlatformDraftBatchDialog,
   batchPublishLimits,
+  parseBatchPublishResponse,
   type BatchDraft,
 } from "../../src/components/platform-draft-batch-dialog.js";
 import { PlatformDraftCopyActions } from "../../src/components/platform-draft-copy-actions.js";
@@ -113,6 +114,31 @@ describe("batch publishing dialog", () => {
     expect(published).toContain("已启动");
     expect(published).toContain("attempt-1");
     expect(published).toContain('href="/publishing"');
+  });
+
+  test("treats cloud 202 queued batch publish response as queued instead of store check failure", () => {
+    expect(parseBatchPublishResponse(true, {
+      queued: true,
+      jobId: "job-1",
+      status: "queued",
+    })).toEqual({
+      kind: "queued",
+      jobId: "job-1",
+    });
+
+    expect(parseBatchPublishResponse(true, {
+      items: [{ draftId: "draft-1", revisionId: "revision-1", storeId: "store-a", ok: true, issues: [], attemptId: "att-1" }],
+      summary: { started: 1, blocked: 0, total: 1 },
+    })).toEqual({
+      kind: "done",
+      items: [{ draftId: "draft-1", revisionId: "revision-1", storeId: "store-a", ok: true, issues: [], attemptId: "att-1" }],
+      summary: { started: 1, blocked: 0, total: 1 },
+    });
+
+    expect(parseBatchPublishResponse(false, { code: "store_quota_insufficient" })).toEqual({
+      kind: "error",
+      message: "店铺剩余可发布 SKC 额度不足，不可发布。",
+    });
   });
 });
 

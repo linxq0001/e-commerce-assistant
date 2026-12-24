@@ -1,5 +1,6 @@
 import { publishingActionRedirect } from "@/lib/publishing-route-response";
 import { publishingServiceFetch } from "@/lib/publishing-service-client";
+import { seeOtherRedirect } from "@/lib/route-redirect";
 
 export async function POST(
   request: Request,
@@ -9,7 +10,7 @@ export async function POST(
   const form = await request.formData();
   const media = form.get("media");
   if (!(media instanceof File)) {
-    return Response.redirect(new URL("/publishing?error=请选择替代图片", request.url), 303);
+    return seeOtherRedirect("/publishing?error=请选择替代图片");
   }
   const response = await publishingServiceFetch(
     `/v1/drafts/${encodeURIComponent(draftId)}/media`,

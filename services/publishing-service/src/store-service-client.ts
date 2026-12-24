@@ -5,6 +5,8 @@ import type { FirstListingBrowser } from "./first-listing-workflow.js";
 export interface StoreServiceConnection {
   baseUrl: string;
   token: string;
+  openApiBaseUrl?: string;
+  internalToken?: string;
 }
 
 export const storeConnectionRecoveryStatuses = [
@@ -80,13 +82,40 @@ const stateReadTimeoutMs = Number(process.env.STORE_SERVICE_STATE_TIMEOUT_MS ?? 
 const recoveryStartTimeoutMs = Number(process.env.STORE_SERVICE_START_TIMEOUT_MS ?? 15_000);
 
 export function createStoreServiceClient(connection: StoreServiceConnection): StoreServiceClient {
-  const request = async (path: string, init: RequestInit = {}) => {
+  const localBaseUrl = connection.baseUrl.replace(/\/$/, "");
+  const openApiBaseUrl = connection.openApiBaseUrl?.trim().replace(/\/$/, "") || localBaseUrl;
+  const internalHeaders = connection.internalToken
+    ? { "x-internal-token": connection.internalToken }
+    : {};
+  const request = async (
+    path: string,
+    init: RequestInit = {},
+    target: "local" | "openapi" | "hybrid" = "local",
+  ) => {
+    const call = async (base: string) => fetch(`${base}${path}`, {
+      ...init,
+      headers: {
+        authorization: `Bearer ${connection.token}`,
+        ...internalHeaders,
+        ...init.headers,
+      },
+    });
     try {
-      return await fetch(`${connection.baseUrl.replace(/\/$/, "")}${path}`, {
-        ...init,
-        headers: { authorization: `Bearer ${connection.token}`, ...init.headers },
-      });
-    } catch {
+      if (target === "local") {
+        return await call(localBaseUrl);
+      }
+      if (target === "openapi") {
+        return await call(openApiBaseUrl);
+      }
+      const primary = await call(openApiBaseUrl);
+      if (primary.status === 501 && openApiBaseUrl !== localBaseUrl) {
+        return await call(localBaseUrl);
+      }
+      return primary;
+    } catch (error) {
+      if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+        throw new PublishingRequestError("store_service_timeout", "The store service request timed out.", 409);
+      }
       throw new PublishingRequestError("store_service_unavailable", "The store service could not be reached.", 409);
     }
   };
@@ -117,7 +146,7 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
       headers: { "content-type": "application/json" },
       signal: AbortSignal.timeout(120_000),
       body: JSON.stringify({ target, action, quoteCents }),
-    });
+    }, "hybrid");
     if (!response.ok) await throwStoreProblem(response, "first_listing_browser_unavailable", "未能读取 SHEIN 首次上架页面。", 409);
     return response.json();
   };
@@ -125,7 +154,7 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
     async verifyFirstListingWarehouse(storeId) {
       const response = await request(`/v1/stores/${encodeURIComponent(storeId)}/first-listing/warehouse`, {
         method: "POST", signal: AbortSignal.timeout(30_000),
-      });
+      }, "hybrid");
       if (!response.ok) await throwStoreProblem(response, "first_listing_warehouse_unverified", "未能验证店铺的 JFK 仓库。", 409);
       return (await response.json() as { exists?: boolean }).exists === true;
     },
@@ -136,7 +165,7 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
       const response = await request(`/v1/stores/publish-quotas?${params.toString()}`, {
         method: "GET",
         signal: AbortSignal.timeout(stateReadTimeoutMs),
-      });
+      }, "openapi");
       if (!response.ok) return [];
       const body = await response.json().catch(() => ({})) as { items?: unknown };
       return Array.isArray(body.items) ? body.items as StorePublishQuotaSnapshot[] : [];
@@ -147,7 +176,7 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
       const response = await request(`/v1/stores/publish-quotas?${params.toString()}`, {
         method: "GET",
         signal: AbortSignal.timeout(stateReadTimeoutMs),
-      });
+      }, "openapi");
       if (!response.ok) return undefined;
       const body = await response.json().catch(() => ({})) as { items?: unknown };
       if (!Array.isArray(body.items)) return undefined;
@@ -157,7 +186,7 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
       const response = await request(`/v1/stores/${encodeURIComponent(storeId)}/publish-quota/refresh`, {
         method: "POST",
         signal: AbortSignal.timeout(stateReadTimeoutMs),
-      });
+      }, "openapi");
       if (!response.ok) return undefined;
       return await response.json().catch(() => undefined) as StorePublishQuotaSnapshot | undefined;
     },
@@ -165,7 +194,7 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
       await request(`/v1/stores/${encodeURIComponent(storeId)}/publish-quota/consume`, {
         method: "POST",
         signal: AbortSignal.timeout(stateReadTimeoutMs),
-      }).catch(() => undefined);
+      }, "openapi").catch(() => undefined);
     },
     observeFirstListing: async (storeId, target) => await firstListing(storeId, target) as FirstListingObservation | null,
     applyFirstListing: async (storeId, target, action, quoteCents) => {
@@ -177,7 +206,7 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
         method: "POST",
         headers: { "content-type": "application/json", "idempotency-key": idempotencyKey },
         body: JSON.stringify({ ...(body as Record<string, unknown>), storeId }),
-      });
+      }, "openapi");
       if (!response.ok) {
         return await throwStoreProblem(
           response,
@@ -189,7 +218,7 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
       return await response.json() as { storeId: string; idempotent: boolean };
     },
     async deleteStore(storeId) {
-      const response = await request(`/v1/stores/${encodeURIComponent(storeId)}`, { method: "DELETE" });
+      const response = await request(`/v1/stores/${encodeURIComponent(storeId)}`, { method: "DELETE" }, "openapi");
       if (response.status === 404) return;
       if (!response.ok) {
         await throwStoreProblem(
@@ -205,7 +234,7 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ status }),
-      });
+      }, "openapi");
       // A legacy store that never reached the store service has nothing to update.
       if (response.status === 404) return;
       if (!response.ok) {

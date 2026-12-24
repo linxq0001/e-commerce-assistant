@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import {
+  isControlPlaneConfigured,
   isControlPlaneServiceSchema,
-  isSupabaseControlPlaneConfigured,
   readControlPlaneConfig,
   resumeCloudPausedJob,
 } from "@/lib/cloud-control-plane";
@@ -11,11 +11,11 @@ export async function POST(
   context: { params: Promise<{ jobId: string }> },
 ) {
   const config = readControlPlaneConfig();
-  if (!isSupabaseControlPlaneConfigured(config)) {
+  if (!isControlPlaneConfigured(config)) {
     return NextResponse.json(
       {
-        code: "supabase_not_configured",
-        detail: "请先配置 NEXT_PUBLIC_SUPABASE_URL 与 SUPABASE_SERVICE_ROLE_KEY。",
+        code: "control_plane_not_configured",
+        detail: "微服务控制面地址未完整配置。",
       },
       { status: 503 },
     );
@@ -54,7 +54,7 @@ export async function POST(
   } catch (error) {
     return NextResponse.json(
       {
-        code: "supabase_resume_error",
+        code: "control_plane_resume_error",
         detail: error instanceof Error ? error.message : String(error),
       },
       { status: 502 },

@@ -1,6 +1,7 @@
 import { validPadGroups } from "@commerce/publishing-contracts";
 import { prepareUploadImage } from "./shein-upload-image.js";
 import { createHash, createDecipheriv, createHmac, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, extname } from "node:path";
 import type {
@@ -141,6 +142,8 @@ export interface SheinOpenApiPublicationStepInput {
   mediaReceipts?: Record<string, string>;
   mediaBatchSize?: number;
   imageHashByKey?: Record<string, string>;
+  inlineMedia?: Record<string, string>;
+  hadCacheProgress?: boolean;
   storeId: string;
   platformStoreId: string;
   attemptId: string;
@@ -187,7 +190,7 @@ export interface SheinOpenApiClient {
   readCategories(credentials: SheinOpenApiStoreCredentials): Promise<StoreCategoryCatalog>;
   suggestCategories(
     credentials: SheinOpenApiStoreCredentials,
-    input: { url?: string; imagePath?: string; productInfo?: string },
+    input: { url?: string; imagePath?: string; imageBase64?: string; imageFileName?: string; productInfo?: string },
   ): Promise<SheinCategorySuggestion[]>;
   readRules(
     credentials: SheinOpenApiStoreCredentials,
@@ -255,7 +258,7 @@ export interface SheinOpenApiClient {
   ): Promise<"submitted" | "not_applied" | "unknown">;
   uploadPic(
     credentials: SheinOpenApiStoreCredentials,
-    input: { filePath: string; imageType: SheinUploadPicImageType; fileName?: string },
+    input: { filePath?: string; fileBuffer?: Buffer; imageType: SheinUploadPicImageType; fileName?: string },
   ): Promise<SheinUploadPicResult>;
   transformPic(
     credentials: SheinOpenApiStoreCredentials,
@@ -767,17 +770,19 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
 
   async function uploadPic(
     credentials: SheinOpenApiStoreCredentials,
-    input: { filePath: string; imageType: SheinUploadPicImageType; fileName?: string },
+    input: { filePath?: string; fileBuffer?: Buffer; imageType: SheinUploadPicImageType; fileName?: string },
     prepare = false,
   ): Promise<SheinUploadPicResult> {
     const filePath = clean(input.filePath);
-    if (!filePath) {
+    if (!input.fileBuffer && !filePath) {
       throw new StoreRequestError("invalid_request", "Image filePath is required.", 400);
     }
-    const original = await readFile(filePath);
+    const original = input.fileBuffer ?? await readFile(filePath);
     const image = prepare ? await prepareUploadImage(original, input.imageType) : undefined;
     const fileBuffer = image?.data ?? original;
-    const resolvedName = image ? `product.${image.extension}` : clean(input.fileName) || basename(filePath) || "image.jpg";
+    const resolvedName = image
+      ? `product.${image.extension}`
+      : clean(input.fileName) || (filePath ? basename(filePath) : "") || "image.jpg";
     const formData = new FormData();
     formData.append("image_type", String(input.imageType));
     formData.append("file", new Blob([new Uint8Array(fileBuffer)], { type: inferImageMimeType(resolvedName) }), resolvedName);
@@ -940,7 +945,8 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
         ...extractErrors(data.fail_reason ?? data.failReason ?? data.message ?? data.msg ?? data.reason),
         ...(cleanedTopMsg && !/^(ok|success)$/i.test(cleanedTopMsg) ? [cleanedTopMsg] : []),
       ])];
-      if (details.length === 0) {
+      const hasBusinessErrors = details.length > 0;
+      if (!hasBusinessErrors) {
         const sanitizeForDiagnostics = (value: unknown, depth = 0): unknown => {
           if (value === null || value === undefined || typeof value !== "object") return value;
           if (depth >= 5) return Array.isArray(value) ? `[Array(${value.length})]` : "[Object]";
@@ -960,7 +966,7 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
         details.push(...[tracePart, `infoType=${infoType}`, snippet].filter(Boolean));
       }
       throw new StoreRequestError(
-        "shein_openapi_invalid_response",
+        hasBusinessErrors ? "shein_openapi_rejected" : "shein_openapi_invalid_response",
         details.length
           ? `SHEIN publishOrEdit response is missing spu_name. (${details.join("; ")})`
           : "SHEIN publishOrEdit response is missing spu_name.",
@@ -996,6 +1002,8 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
     staged: StagedOpenApiPublication,
     batchSize = 0,
     imageHashByKey?: Record<string, string>,
+    inlineMedia?: Record<string, string>,
+    hadCacheProgress = false,
   ): Promise<{ mismatches: string[]; firstListingPads: FirstListingPad[]; firstListingGalleries: FirstListingTarget["galleries"] }> {
     const tasks = collectPublicationMediaTasks(staged.content);
     if (!tasks.length) {
@@ -1010,10 +1018,15 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
     const uploadSingleTask = async (task: (typeof tasks)[number]): Promise<string> => {
       for (let retry = 0; ; retry++) {
         try {
+          const inlineBase64 = inlineMedia?.[task.assetRef];
           return /^https?:\/\//i.test(task.assetRef)
             ? isSheinHostedImageUrl(task.assetRef) ? task.assetRef
               : (await transformPic(credentials, { originalUrl: task.assetRef, imageType: task.imageType })).imageUrl
-            : (await uploadPic(credentials, { filePath: task.assetRef, imageType: task.imageType }, prepare)).imageUrl;
+            : (await uploadPic(credentials, {
+                filePath: task.assetRef,
+                ...(inlineBase64 ? { fileBuffer: Buffer.from(inlineBase64, "base64") } : {}),
+                imageType: task.imageType,
+              }, prepare)).imageUrl;
         } catch (error) {
           const status = error instanceof StoreRequestError ? Number(error.details.status) : 0;
           const rateLimited = error instanceof StoreRequestError && error.code === "shein_openapi_rejected"
@@ -1047,12 +1060,17 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
       const url = await uploadSingleTask(task);
       staged.uploadedUrls.set(cacheKey, url);
     };
+    const isTaskAvailable = (task: (typeof tasks)[number]) =>
+      inlineMedia === undefined
+      || /^https?:\/\//i.test(task.assetRef)
+      || Boolean(inlineMedia[task.assetRef])
+      || existsSync(task.assetRef);
     if (batchSize > 1) {
       const pendingByKey = new Map<string, (typeof tasks)[number]>();
       const selectedHashes = new Set<string>();
       for (const task of tasks) {
         const key = mediaUploadKey(task);
-        if (staged.uploadedUrls.has(key) || pendingByKey.has(key)) continue;
+        if (staged.uploadedUrls.has(key) || pendingByKey.has(key) || !isTaskAvailable(task)) continue;
         const hashKey = imageHashByKey?.[key];
         if (hashKey && selectedHashes.has(hashKey)) {
           pendingByKey.set(key, task);
@@ -1063,13 +1081,24 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
         if (hashKey) selectedHashes.add(hashKey);
         if (!imageHashByKey && pendingByKey.size >= batchSize) break;
       }
-      await Promise.all([...pendingByKey.values()].map(uploadTask));
+      if (pendingByKey.size > 0) {
+        await Promise.all([...pendingByKey.values()].map(uploadTask));
+      } else if (!hadCacheProgress) {
+        const firstMissing = tasks.find((task) => !staged.uploadedUrls.has(mediaUploadKey(task)));
+        if (firstMissing) await uploadTask(firstMissing);
+      }
     } else {
+      let uploadedAny = false;
       for (const task of tasks) {
         const cacheKey = mediaUploadKey(task);
-        if (staged.uploadedUrls.has(cacheKey)) continue;
+        if (staged.uploadedUrls.has(cacheKey) || !isTaskAvailable(task)) continue;
         await uploadTask(task);
+        uploadedAny = true;
         if (batchSize === 1) break;
+      }
+      if (!uploadedAny && !hadCacheProgress) {
+        const firstMissing = tasks.find((task) => !staged.uploadedUrls.has(mediaUploadKey(task)));
+        if (firstMissing) await uploadTask(firstMissing);
       }
     }
     const receipts = computeFirstListingMediaReceipts(staged.content, staged.uploadedUrls);
@@ -1135,12 +1164,24 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
     if (!forceRefresh && cached && cached.expiresAt > now()) {
       return cached;
     }
-    const info = await postBusinessApi<{ data?: unknown[] }>(
-      credentials,
-      "/open-api/goods/query-category-tree",
-      {},
-      { language: "zh-cn" },
-    );
+    let info: { data?: unknown[] } | undefined;
+    for (let retry = 0; ; retry++) {
+      try {
+        info = await postBusinessApi<{ data?: unknown[] }>(
+          credentials,
+          "/open-api/goods/query-category-tree",
+          {},
+          { language: "zh-cn" },
+        );
+        break;
+      } catch (error) {
+        const status = error instanceof StoreRequestError ? Number(error.details.status) : 0;
+        const transient = error instanceof StoreRequestError
+          && (error.code === "shein_openapi_network_error" || status === 408 || status === 429 || status >= 500);
+        if (!transient || retry >= 2) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 200 * 2 ** retry));
+      }
+    }
     const { catalog, byId } = flattenSheinCategoryTree(info?.data);
     if (!catalog.categories.length) {
       throw new StoreRequestError(
@@ -1475,10 +1516,14 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
       if (imageUrl && !/^https?:\/\//i.test(imageUrl)) {
         imageUrl = "";
       }
-      if (!imageUrl && clean(input.imagePath)) {
+      const imageBase64 = clean(input.imageBase64);
+      const imagePath = clean(input.imagePath);
+      if (!imageUrl && (imageBase64 || imagePath)) {
         try {
           const uploaded = await uploadPic(credentials, {
-            filePath: clean(input.imagePath),
+            ...(imagePath ? { filePath: imagePath } : {}),
+            ...(imageBase64 ? { fileBuffer: Buffer.from(imageBase64, "base64") } : {}),
+            ...(clean(input.imageFileName) ? { fileName: clean(input.imageFileName) } : {}),
             imageType: 1,
           });
           imageUrl = uploaded.imageUrl;
@@ -2315,6 +2360,8 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
             staged,
             input.mediaReceipts !== undefined ? batchSize : 0,
             input.imageHashByKey,
+            input.inlineMedia,
+            Boolean(input.hadCacheProgress),
           );
         } catch (error) {
           const detail = error instanceof StoreRequestError ? error.message : "本地图片不可读或上传中断，请检查文件。";

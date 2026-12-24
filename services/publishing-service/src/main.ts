@@ -14,7 +14,16 @@ if (!token) {
 }
 
 const storeService = process.env.STORE_SERVICE_URL && process.env.STORE_SERVICE_TOKEN
-  ? { baseUrl: process.env.STORE_SERVICE_URL, token: process.env.STORE_SERVICE_TOKEN }
+  ? {
+      baseUrl: process.env.STORE_SERVICE_URL,
+      token: process.env.STORE_SERVICE_TOKEN,
+      ...(process.env.SHEIN_OPENAPI_SERVICE_URL?.trim()
+        ? { openApiBaseUrl: process.env.SHEIN_OPENAPI_SERVICE_URL.trim() }
+        : {}),
+      ...(process.env.INTERNAL_API_TOKEN?.trim()
+        ? { internalToken: process.env.INTERNAL_API_TOKEN.trim() }
+        : {}),
+    }
   : undefined;
 const categoryAi = createPlatformDraftAi();
 

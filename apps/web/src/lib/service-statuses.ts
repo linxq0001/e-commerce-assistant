@@ -1,5 +1,3 @@
-import { readCloudflareAccessHeaders } from "./tunnel-auth-headers";
-
 export type ServiceAvailability =
   | { status: "available" }
   | { status: "unavailable"; reason: string };
@@ -73,11 +71,10 @@ async function probeService(
       `${connection.baseUrl.replace(/\/$/, "")}/v1/health`,
       {
         headers: {
-          ...readCloudflareAccessHeaders(),
           authorization: `Bearer ${connection.token}`,
         },
         cache: "no-store",
-        signal: AbortSignal.timeout(1_500),
+        signal: AbortSignal.timeout(process.env.DEPLOYMENT_MODE === "cloud" ? 6_000 : 1_500),
       },
     );
 

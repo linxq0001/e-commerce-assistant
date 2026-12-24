@@ -1,4 +1,10 @@
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { basename } from "node:path";
+import {
+  launchManagedCloakBrowserContext,
+  resolvePinnedChromiumVersion,
+} from "@commerce/service-runtime";
 import { launchPersistentContext } from "cloakbrowser";
 import type { BrowserContext, Page } from "playwright-core";
 import {
@@ -32,14 +38,19 @@ interface ActiveStoreSession {
 
 export function createCloakPublishingBrowserSessions(): PublishingBrowserSessionBoundary {
   return {
-    openPersistentContext: ({ profileDirectory, fingerprintSeed, visible }) => launchPersistentContext({
-      userDataDir: profileDirectory,
-      headless: !visible,
-      args: [`--fingerprint=${fingerprintSeed}`],
-      browserVersion: "145.0.7632.109.2",
-      releaseChannel: "stable",
-      humanize: true,
-    }),
+    openPersistentContext: ({ profileDirectory, fingerprintSeed, visible }) =>
+      launchManagedCloakBrowserContext(
+        () =>
+          launchPersistentContext({
+            userDataDir: profileDirectory,
+            headless: !visible,
+            args: [`--fingerprint=${fingerprintSeed}`],
+            browserVersion: resolvePinnedChromiumVersion(),
+            releaseChannel: "stable",
+            humanize: true,
+          }),
+        { owner: "publishing:shein" },
+      ),
   };
 }
 
@@ -54,15 +65,51 @@ export function createProductionPublishingAdapters(storeService?: StoreServiceCo
 export function createStoreServicePublishingAdapter(
   connection: StoreServiceConnection,
 ): PublishingPlatformAdapter {
-  const request = async (path: string, init: RequestInit = {}) => {
-    try {
-      return await fetch(`${connection.baseUrl.replace(/\/$/, "")}${path}`, {
-        ...init,
-        headers: { authorization: `Bearer ${connection.token}`, ...init.headers },
-      });
-    } catch {
-      throw new Error("The store service could not be reached.");
+  const localBaseUrl = connection.baseUrl.replace(/\/$/, "");
+  const openApiBaseUrl = connection.openApiBaseUrl?.trim().replace(/\/$/, "") || localBaseUrl;
+  const internalHeaders = connection.internalToken
+    ? { "x-internal-token": connection.internalToken }
+    : {};
+  const request = async (
+    path: string,
+    init: RequestInit = {},
+    target: "local" | "openapi" | "hybrid" = "local",
+    retryable = false,
+  ) => {
+    const call = async (base: string) => fetch(`${base}${path}`, {
+      ...init,
+      headers: {
+        authorization: `Bearer ${connection.token}`,
+        ...internalHeaders,
+        ...init.headers,
+      },
+    });
+    const runOnce = async () => {
+      if (target === "local") return await call(localBaseUrl);
+      if (target === "openapi") return await call(openApiBaseUrl);
+      const primary = await call(openApiBaseUrl);
+      if (primary.status === 501 && openApiBaseUrl !== localBaseUrl) {
+        return await call(localBaseUrl);
+      }
+      return primary;
+    };
+    const maxAttempts = retryable ? 3 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const response = await runOnce();
+        if (retryable && [502, 503, 504].includes(response.status) && attempt < maxAttempts - 1) {
+          await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
+          continue;
+        }
+        return response;
+      } catch {
+        if (!retryable || attempt >= maxAttempts - 1) {
+          throw new Error("The store service could not be reached.");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
+      }
     }
+    throw new Error("The store service could not be reached.");
   };
   // provider 切换期间的 409 是可重试的资源等待，不是填表差异或提交结果未知。
   const providerBusy = async (
@@ -105,7 +152,7 @@ export function createStoreServicePublishingAdapter(
           ...(input.scope ? { scope: input.scope } : {}),
           ...(input.categoryLabel ? { categoryLabel: input.categoryLabel } : {}),
         }),
-      });
+      }, "hybrid", true);
       if (!response.ok) {
         const problem = await response.json().catch(() => ({})) as { code?: string; detail?: string };
         const status = response.status === 400 || response.status === 404 ||
@@ -123,7 +170,7 @@ export function createStoreServicePublishingAdapter(
     readCategoryCatalog: async (input) => {
       const response = await request(`/v1/stores/${encodeURIComponent(input.storeId)}/category-catalog`, {
         method: "POST",
-      });
+      }, "hybrid", true);
       if (!response.ok) {
         const problem = await response.json().catch(() => ({})) as { code?: string; detail?: string };
         throw new PublishingRequestError(
@@ -139,15 +186,29 @@ export function createStoreServicePublishingAdapter(
       >;
     },
     suggestCategories: async (input) => {
+      let imageBase64: string | undefined;
+      let imageFileName: string | undefined;
+      const imagePath = input.imagePath?.trim();
+      if (imagePath && !/^https?:\/\//i.test(imagePath) && shouldInlineLocalMedia(openApiBaseUrl, localBaseUrl)) {
+        try {
+          const buffer = await readFile(imagePath);
+          imageBase64 = buffer.toString("base64");
+          imageFileName = basename(imagePath);
+        } catch {
+          // Missing local files fall back to server error reporting or productInfo.
+        }
+      }
       const response = await request(`/v1/stores/${encodeURIComponent(input.storeId)}/category-suggestions`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           ...(input.url ? { url: input.url } : {}),
           ...(input.imagePath ? { imagePath: input.imagePath } : {}),
+          ...(imageBase64 ? { imageBase64 } : {}),
+          ...(imageFileName ? { imageFileName } : {}),
           ...(input.productInfo ? { productInfo: input.productInfo } : {}),
         }),
-      });
+      }, "openapi", true);
       if (!response.ok) {
         const problem = await response.json().catch(() => ({})) as { code?: string; detail?: string };
         throw new PublishingRequestError(
@@ -164,27 +225,53 @@ export function createStoreServicePublishingAdapter(
       return Array.isArray(body.items) ? body.items : [];
     },
     runPublicationStep: async (input) => {
-      const response = await request(
-        `/v1/stores/${encodeURIComponent(input.storeId)}/publication-steps/${encodeURIComponent(input.step)}`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            attemptId: input.attemptId,
-            openApiTarget: input.openApiTarget,
-            mediaReceipts: input.mediaReceipts,
-            ...(input.mediaBatchSize !== undefined ? { mediaBatchSize: input.mediaBatchSize } : {}),
-            reviewBatch: input.reviewBatch,
-            categoryId: input.categoryId,
-            content: input.content,
-            submissionMode: input.submissionMode,
-            revisionId: input.revisionId,
-            productCode: input.productCode,
-            ...(input.platformProductId ? { platformProductId: input.platformProductId } : {}),
-            ...(input.submittedAt ? { submittedAt: input.submittedAt } : {}),
-          }),
-        },
-      );
+      const retryableStep = input.step !== "automatic_submission";
+      const remoteMedia = input.step === "media_upload" && shouldInlineLocalMedia(openApiBaseUrl, localBaseUrl)
+        ? await prepareRemoteMediaPayload(input.content, input.mediaReceipts, input.mediaBatchSize)
+        : undefined;
+      let response: Response;
+      try {
+        response = await request(
+          `/v1/stores/${encodeURIComponent(input.storeId)}/publication-steps/${encodeURIComponent(input.step)}`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              attemptId: input.attemptId,
+              openApiTarget: input.openApiTarget,
+              mediaReceipts: input.mediaReceipts,
+              ...(input.mediaBatchSize !== undefined ? { mediaBatchSize: input.mediaBatchSize } : {}),
+              ...(remoteMedia ? { inlineMedia: remoteMedia.inlineMedia, inlineImageHashes: remoteMedia.inlineImageHashes } : {}),
+              reviewBatch: input.reviewBatch,
+              categoryId: input.categoryId,
+              content: input.content,
+              submissionMode: input.submissionMode,
+              revisionId: input.revisionId,
+              productCode: input.productCode,
+              ...(input.platformProductId ? { platformProductId: input.platformProductId } : {}),
+              ...(input.submittedAt ? { submittedAt: input.submittedAt } : {}),
+            }),
+          },
+          "hybrid",
+          retryableStep,
+        );
+      } catch {
+        if (retryableStep) {
+          return {
+            state: "resource_timeout",
+            verified: false,
+            reason: "The store service could not be reached.",
+          };
+        }
+        throw new Error("The store service could not be reached.");
+      }
+      if (retryableStep && [502, 503, 504].includes(response.status)) {
+        return {
+          state: "resource_timeout",
+          verified: false,
+          reason: "The store service could not be reached.",
+        };
+      }
       if (response.ok) {
         return await response.json() as Awaited<
           ReturnType<NonNullable<PublishingPlatformAdapter["runPublicationStep"]>>
@@ -217,6 +304,12 @@ export function createStoreServicePublishingAdapter(
         // 任务停顿原因必须是稳定错误码：界面按码本地化，不解析服务端英文原文。
         return { state: "connection_required", verified: false, reason: problem.code };
       }
+      if (retryableStep && problem.code === "shein_openapi_network_error") {
+        return { state: "resource_timeout", verified: false, reason };
+      }
+      if (input.step === "automatic_submission" && problem.code === "shein_openapi_rejected") {
+        return { state: "submission_rejected", verified: false, reason };
+      }
       return { state: "mismatch", verified: false, mismatches: [reason] };
     },
     fillAndVerify: async (input) => {
@@ -231,7 +324,7 @@ export function createStoreServicePublishingAdapter(
           ...(input.revisionId ? { revisionId: input.revisionId } : {}),
           ...(input.productCode ? { productCode: input.productCode } : {}),
         }),
-      });
+      }, "hybrid");
       if (response.ok) return await response.json() as Awaited<ReturnType<PublishingPlatformAdapter["fillAndVerify"]>>;
       const busy = await providerBusy(response);
       if (busy) return { ...busy, verified: false };
@@ -255,11 +348,18 @@ export function createStoreServicePublishingAdapter(
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ attemptId: input.attemptId ?? `legacy-${input.storeId}` }),
-      });
+      }, "hybrid");
       if (!response.ok) {
         const busy = await providerBusy(response);
         if (busy) return busy;
-        return { state: "result_unknown", reason: "The store service submission result is unknown." };
+        const problem = await response.json().catch(() => ({})) as { code?: unknown; detail?: unknown };
+        const reason = typeof problem.detail === "string" && problem.detail.trim()
+          ? problem.detail.trim()
+          : "The store service submission result is unknown.";
+        if (problem.code === "shein_openapi_rejected") {
+          return { state: "rejected", reason };
+        }
+        return { state: "result_unknown", reason };
       }
       return await response.json() as Awaited<ReturnType<PublishingPlatformAdapter["submit"]>>;
     },
@@ -273,7 +373,7 @@ export function createStoreServicePublishingAdapter(
           title: input.title,
           ...(input.submittedAt ? { submittedAt: input.submittedAt } : {}),
         }),
-      });
+      }, "hybrid");
       if (!response.ok) return { state: "not_found" };
       return await response.json() as Awaited<ReturnType<PublishingPlatformAdapter["syncStatus"]>>;
     },
@@ -380,6 +480,159 @@ async function activeContext(
   });
   activeSessions.set(storeId, { context, profileDirectory });
   return context;
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1" || normalized === "[::1]";
+}
+
+function shouldInlineLocalMedia(openApiBaseUrl: string, localBaseUrl: string): boolean {
+  if (openApiBaseUrl !== localBaseUrl) return true;
+  try {
+    return !isLoopbackHostname(new URL(openApiBaseUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+const MAX_REMOTE_INLINE_MEDIA_BYTES = 3 * 1024 * 1024;
+
+function cleanString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function asObjectRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function mediaDedupeKey(assetRef: string): string {
+  const segment = basename(assetRef.replace(/\\/g, "/"));
+  return /^[0-9a-f]{64}\.[a-z0-9]+$/i.test(segment) ? `hash:${segment.toLowerCase()}` : assetRef;
+}
+
+function collectRemoteMediaTasks(content: unknown): Array<{ assetRef: string; receiptKey: string }> {
+  const record = asObjectRecord(content);
+  const rawMedia = Array.isArray(record.media) ? record.media.map(asObjectRecord) : [];
+  if (Array.isArray(record.firstListingPadResourceIds)) {
+    const pads = record.firstListingPadResourceIds.map(cleanString);
+    const rank = (item: Record<string, unknown>) => {
+      const index = pads.indexOf(cleanString(item.sourceResourceId));
+      return index < 0 ? pads.length : index;
+    };
+    rawMedia.sort((a, b) => rank(a) - rank(b));
+  }
+  const generatedColors = Array.isArray(asObjectRecord(record.generatedSkcMedia).colors)
+    ? (asObjectRecord(record.generatedSkcMedia).colors as unknown[]).map(asObjectRecord)
+    : [];
+  const rawAxes = Array.isArray(record.variantAxes) ? record.variantAxes.map(asObjectRecord) : [];
+  const axes = rawAxes.map((axis) => {
+    const rawValues = Array.isArray(axis.values) ? axis.values.map(asObjectRecord) : [];
+    return {
+      axisCode: cleanString(axis.axisCode),
+      platformAttributeLabel: cleanString(axis.platformAttributeLabel),
+      sourceName: cleanString(axis.sourceName),
+      values: rawValues.map((val) => cleanString(val.valueId)).filter(Boolean),
+    };
+  }).filter((axis) => Boolean(axis.axisCode));
+  const colorAxis = axes.find((axis) => axis.axisCode === "color" || /颜色|color/i.test(axis.platformAttributeLabel || axis.sourceName))
+    ?? axes[0];
+
+  const colorOrder = new Set<string>();
+  if (colorAxis && Array.isArray(record.skus)) {
+    const selectedColors = new Set(
+      record.skus
+        .map(asObjectRecord)
+        .filter((sku) => sku.enabled === true)
+        .flatMap((sku) => (Array.isArray(sku.selections) ? sku.selections : []).map(asObjectRecord))
+        .filter((sel) => cleanString(sel.axisCode) === colorAxis.axisCode)
+        .map((sel) => cleanString(sel.valueId))
+        .filter(Boolean),
+    );
+    for (const valueId of colorAxis.values) {
+      if (selectedColors.has(valueId)) colorOrder.add(valueId);
+    }
+  } else {
+    for (const valueId of colorAxis?.values ?? []) colorOrder.add(valueId);
+    for (const item of rawMedia) colorOrder.add(cleanString(item.colorValueId));
+    for (const gen of generatedColors) colorOrder.add(cleanString(gen.colorValueId));
+    colorOrder.delete("");
+  }
+
+  const tasks: Array<{ assetRef: string; receiptKey: string }> = [];
+  const pushTask = (imageType: number, assetRef: string, sourceResourceId?: string) => {
+    if (!assetRef || /^https?:\/\//i.test(assetRef)) return;
+    const baseKey = `${imageType}:${assetRef}`;
+    const key = sourceResourceId?.startsWith("library:") ? `${baseKey}:${sourceResourceId}` : baseKey;
+    tasks.push({
+      assetRef,
+      receiptKey: createHash("sha256").update(key).digest("hex"),
+    });
+  };
+  for (const colorValueId of colorOrder) {
+    const colorMedia = rawMedia.filter((item) => cleanString(item.colorValueId) === colorValueId);
+    const detailItems = colorMedia.filter((item) => {
+      const role = cleanString(item.sourceRole).toLowerCase();
+      return role !== "swatch" && role !== "square" && Boolean(cleanString(item.assetRef));
+    });
+    const seenRefs = new Set<string>();
+    let sort = 1;
+    for (const item of detailItems) {
+      const assetRef = cleanString(item.assetRef);
+      const dedupeKey = mediaDedupeKey(assetRef);
+      const sourceResourceId = cleanString(item.sourceResourceId) || undefined;
+      if (!assetRef || (seenRefs.has(dedupeKey) && !sourceResourceId?.startsWith("library:"))) continue;
+      seenRefs.add(dedupeKey);
+      pushTask(sort === 1 ? 1 : 2, assetRef, sourceResourceId);
+      sort += 1;
+    }
+    const gen = generatedColors.find((entry) => cleanString(entry.colorValueId) === colorValueId);
+    const squareRef = cleanString(asObjectRecord(gen?.square).assetRef);
+    if (squareRef) pushTask(5, squareRef);
+    const swatchRef = cleanString(asObjectRecord(gen?.swatch).assetRef);
+    if (swatchRef) pushTask(6, swatchRef);
+  }
+  return tasks;
+}
+
+async function prepareRemoteMediaPayload(
+  content: unknown,
+  mediaReceipts?: Record<string, string>,
+  requestedBatchSize?: number,
+): Promise<{ inlineMedia: Record<string, string>; inlineImageHashes: Record<string, string> }> {
+  const tasks = collectRemoteMediaTasks(content);
+  const inlineMedia: Record<string, string> = {};
+  const inlineImageHashes: Record<string, string> = {};
+  const uniqueRefs = [...new Set(tasks.map((task) => task.assetRef))];
+  const buffers = new Map<string, Buffer>();
+  await Promise.all(uniqueRefs.map(async (assetRef) => {
+    try {
+      const buffer = await readFile(assetRef);
+      buffers.set(assetRef, buffer);
+      inlineImageHashes[assetRef] = createHash("sha256").update(buffer).digest("hex");
+    } catch {
+      // Unreadable files stay omitted so the remote service reports the exact failing task.
+    }
+  }));
+  const envBatch = Number(process.env.SHEIN_OPENAPI_MEDIA_BATCH_SIZE);
+  const rawBatch = requestedBatchSize ?? (Number.isFinite(envBatch) && envBatch >= 1 ? envBatch : 4);
+  const batchSize = typeof rawBatch === "number" && Number.isFinite(rawBatch) && rawBatch >= 1
+    ? Math.min(2, Math.trunc(rawBatch))
+    : 2;
+  let totalBytes = 0;
+  let selectedCount = 0;
+  for (const task of tasks) {
+    if (mediaReceipts?.[task.receiptKey]) continue;
+    if (inlineMedia[task.assetRef]) continue;
+    const buffer = buffers.get(task.assetRef);
+    if (!buffer) continue;
+    if (selectedCount >= batchSize) break;
+    if (selectedCount > 0 && totalBytes + buffer.length > MAX_REMOTE_INLINE_MEDIA_BYTES) break;
+    inlineMedia[task.assetRef] = buffer.toString("base64");
+    totalBytes += buffer.length;
+    selectedCount += 1;
+  }
+  return { inlineMedia, inlineImageHashes };
 }
 
 export function fingerprintSeed(platformStoreId: string): number {

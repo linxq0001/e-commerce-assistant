@@ -393,9 +393,14 @@ export async function getSharedProductResource(
   sourceProductId: string,
   resourceRef: string,
 ) {
-  return await database.queryOne<{ storagePath: string; mimeType: string; kind: "image" | "video" }>(
+  return await database.queryOne<{
+    storagePath: string;
+    mimeType: string;
+    kind: "image" | "video";
+    sourceUrl: string | null;
+  }>(
     `
-      SELECT storage_path AS "storagePath", mime_type AS "mimeType", kind
+      SELECT storage_path AS "storagePath", mime_type AS "mimeType", kind, source_url AS "sourceUrl"
       FROM collected_resources
       WHERE source_product_id = $1 AND resource_ref = $2
     `,

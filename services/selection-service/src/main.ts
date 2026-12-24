@@ -20,6 +20,9 @@ const service = await createSelectionService({
   collectionService: createCollectionServiceClient({
     baseUrl: process.env.COLLECTION_SERVICE_URL ?? "http://127.0.0.1:4101",
     token: collectionToken,
+    ...(process.env.COLLECTION_BATCH_LOOKUP_URL?.trim()
+      ? { batchLookupBaseUrl: process.env.COLLECTION_BATCH_LOOKUP_URL.trim() }
+      : {}),
   }),
   ...(publishingToken ? {
     publishingService: createPublishingServiceClient({
@@ -31,6 +34,12 @@ const service = await createSelectionService({
     storeService: createStoreServiceClient({
       baseUrl: process.env.STORE_SERVICE_URL ?? "http://127.0.0.1:4104",
       token: storeToken,
+      ...(process.env.SHEIN_OPENAPI_SERVICE_URL?.trim()
+        ? { openApiBaseUrl: process.env.SHEIN_OPENAPI_SERVICE_URL.trim() }
+        : {}),
+      ...(process.env.INTERNAL_API_TOKEN?.trim()
+        ? { internalToken: process.env.INTERNAL_API_TOKEN.trim() }
+        : {}),
     }),
   } : {}),
   ...(settlementToken ? {

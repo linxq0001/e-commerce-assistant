@@ -7,7 +7,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { productMediaDir, type AsyncServiceDatabase } from "@commerce/service-runtime";
 import type {
   CapturedMediaCandidate,
@@ -289,6 +289,13 @@ export async function persistCollectedProduct(
     },
     input.now,
   );
+  if (process.env.COLLECTION_SERVICE_REMOTE_DB_URL?.trim()) {
+    const files = [...currentPaths].map((storagePath) => ({
+      storagePath,
+      body: readFileSync(join(mediaDir, storagePath)),
+    }));
+    await syncCollectedMediaToRemote(files);
+  }
   return { sourceProductId, duplicate: false };
 }
 
@@ -313,8 +320,153 @@ function productValues(product: CollectedProduct) {
   ];
 }
 
+export function writeCollectedMediaBlob(
+  dataDir: string,
+  storagePath: string,
+  body: Uint8Array,
+): { storagePath: string; byteSize: number } {
+  const trimmed = storagePath.trim();
+  if (!trimmed || trimmed.includes("\\") || trimmed.startsWith("/") || !trimmed.startsWith("resources/")) {
+    throw new CollectionValidationError("invalid_storage_path", "Invalid media storage path.");
+  }
+  const mediaDir = resolve(productMediaDir(dataDir));
+  const finalPath = resolve(mediaDir, trimmed);
+  if (!finalPath.startsWith(mediaDir + sep)) {
+    throw new CollectionValidationError("invalid_storage_path", "Invalid media storage path.");
+  }
+  if (!existsSync(finalPath)) {
+    mkdirSync(dirname(finalPath), { recursive: true });
+    const temporaryPath = join(mediaDir, "staging", randomUUID());
+    mkdirSync(dirname(temporaryPath), { recursive: true });
+    writeFileSync(temporaryPath, body);
+    try {
+      renameSync(temporaryPath, finalPath);
+    } catch (error) {
+      rmSync(temporaryPath, { force: true });
+      if (!existsSync(finalPath)) throw error;
+    }
+  }
+  return { storagePath: trimmed, byteSize: body.byteLength };
+}
+
+export async function syncCollectedMediaToRemote(
+  files: Array<{ storagePath: string; body: Uint8Array }>,
+  options: {
+    baseUrl?: string;
+    token?: string;
+    internalToken?: string;
+    fetchImpl?: typeof fetch;
+  } = {},
+): Promise<number> {
+  if (files.length === 0) return 0;
+  const resolvedBaseUrl = options.baseUrl?.trim()
+    || process.env.COLLECTION_SERVICE_REMOTE_DB_URL?.trim()
+    || "";
+  if (!resolvedBaseUrl) return 0;
+
+  const endpoint = `${resolvedBaseUrl.replace(/\/+$/, "")}/v1/internal/media-cache`;
+  const token = options.token ?? process.env.COLLECTION_SERVICE_TOKEN?.trim() ?? "";
+  const internalToken = options.internalToken ?? process.env.INTERNAL_API_TOKEN?.trim() ?? "";
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  const maxBatchBytes = 12 * 1024 * 1024;
+  let uploaded = 0;
+  let batch: Array<{ storagePath: string; base64: string }> = [];
+  let batchBytes = 0;
+
+  const flush = async () => {
+    if (batch.length === 0) return;
+    const response = await fetchImpl(endpoint, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(internalToken ? { "x-internal-token": internalToken } : {}),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ items: batch }),
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new CollectionValidationError(
+        "remote_media_sync_failed",
+        `Failed to upload collected media to server (${response.status}): ${detail.slice(0, 200)}`,
+      );
+    }
+    uploaded += batch.length;
+    batch = [];
+    batchBytes = 0;
+  };
+
+  for (const file of files) {
+    if (batch.length >= 20 || (batch.length > 0 && batchBytes + file.body.byteLength > maxBatchBytes)) {
+      await flush();
+    }
+    batch.push({
+      storagePath: file.storagePath,
+      base64: Buffer.from(file.body).toString("base64"),
+    });
+    batchBytes += file.body.byteLength;
+  }
+  await flush();
+  return uploaded;
+}
+
 export function readCollectedResource(dataDir: string, storagePath: string): Uint8Array {
   return readFileSync(join(productMediaDir(dataDir), storagePath));
+}
+
+export async function readOrFetchCollectedResource(
+  dataDir: string,
+  storagePath: string,
+  sourceUrl?: string | null,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Uint8Array> {
+  try {
+    return readCollectedResource(dataDir, storagePath);
+  } catch (readError) {
+    const trimmedUrl = sourceUrl?.trim();
+    let parsedUrl: URL;
+    try {
+      if (!trimmedUrl) throw readError;
+      parsedUrl = new URL(trimmedUrl);
+    } catch {
+      throw readError;
+    }
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      throw readError;
+    }
+
+    const response = await fetchImpl(parsedUrl.href, {
+      signal: AbortSignal.timeout(15_000),
+      headers: {
+        "user-agent":
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        accept: "image/*,video/*,*/*;q=0.8",
+      },
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to fetch collected resource (${response.status}).`);
+    }
+    const body = new Uint8Array(await response.arrayBuffer());
+    if (body.byteLength === 0) {
+      throw new Error("Fetched collected resource is empty.");
+    }
+
+    const mediaDir = resolve(productMediaDir(dataDir));
+    const finalPath = resolve(mediaDir, storagePath);
+    if (finalPath !== mediaDir && finalPath.startsWith(`${mediaDir}${sep}`) && !existsSync(finalPath)) {
+      const temporaryPath = join(mediaDir, "staging", randomUUID());
+      try {
+        mkdirSync(dirname(finalPath), { recursive: true });
+        mkdirSync(dirname(temporaryPath), { recursive: true });
+        writeFileSync(temporaryPath, body);
+        renameSync(temporaryPath, finalPath);
+      } catch {
+        rmSync(temporaryPath, { force: true });
+      }
+    }
+    return body;
+  }
 }
 
 function validateCapturedProduct(captured: CapturedProduct): void {

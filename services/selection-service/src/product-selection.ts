@@ -1249,7 +1249,55 @@ export async function listProductSelections(
     `,
     [...filterParameters, limit, offset],
   );
-  const items = await Promise.all(rows.map(async (row) => mapRow(database, row, directory, await readBatch(collectionService, row.collectionBatchId))));
+  const selectionIds = rows.map((row) => row.selectionId);
+  const [settings, plans] = await Promise.all([
+    database.query<ProductSelectionForwarderSettings & { selectionId: string } & Record<string, unknown>>(`
+      SELECT settings.selection_id AS "selectionId", settings.forwarder_id AS "forwarderId",
+        settings.supplier_price_cny AS "supplierPriceCny", settings.shipping_cost_cny AS "shippingCostCny",
+        settings.weight_kg AS "weightKg", settings.pricing_quote_usd AS "quoteUsd",
+        settings.pricing_discount_rate AS "marketingDiscountRate"
+      FROM product_selection_forwarder_settings settings
+      JOIN forwarders ON forwarders.forwarder_id = settings.forwarder_id
+      WHERE settings.selection_id = ANY($1::text[])
+      ORDER BY settings.selection_id, forwarders.created_at, forwarders.forwarder_id
+    `, [selectionIds]),
+    database.query<{
+      selectionId: string; planId: string; forwarderId: string; name: string;
+      quoteUsd: number; discountRate: number; isCurrent: number;
+    }>(`
+      SELECT selection_id AS "selectionId", plan_id AS "planId", forwarder_id AS "forwarderId",
+        name, quote_usd AS "quoteUsd", discount_rate AS "discountRate", is_current AS "isCurrent"
+      FROM product_selection_pricing_plans WHERE selection_id = ANY($1::text[])
+      ORDER BY selection_id, is_current DESC, name, plan_id
+    `, [selectionIds]),
+  ]);
+  const settingsBySelection = new Map<string, ProductSelectionForwarderSettings[]>();
+  for (const { selectionId, ...setting } of settings) {
+    const group = settingsBySelection.get(selectionId) ?? [];
+    group.push(setting);
+    settingsBySelection.set(selectionId, group);
+  }
+  const plansBySelection = new Map<string, Awaited<ReturnType<typeof readPricingPlans>>>();
+  for (const { selectionId, ...plan } of plans) {
+    const group = plansBySelection.get(selectionId) ?? [];
+    group.push({ ...plan, isCurrent: plan.isCurrent === 1 });
+    plansBySelection.set(selectionId, group);
+  }
+  const batchIds = [...new Set(rows.flatMap((row) => row.collectionBatchId ? [row.collectionBatchId] : []))];
+  const bulkBatches = batchIds.length && collectionService?.getBatches
+    ? await collectionService.getBatches(batchIds)
+    : undefined;
+  const batchesById = bulkBatches ? new Map(bulkBatches.map((batch) => [batch.batchId, batch])) : undefined;
+  const items: Awaited<ReturnType<typeof mapRow>>[] = [];
+  for (let offset = 0; offset < rows.length; offset += 8) {
+    const group = rows.slice(offset, offset + 8);
+    items.push(...await Promise.all(group.map(async (row) => mapRow(
+      database, row, directory, batchesById
+        ? (row.collectionBatchId ? batchesById.get(row.collectionBatchId) : undefined)
+        : await readBatch(collectionService, row.collectionBatchId),
+      { forwarderSettings: settingsBySelection.get(row.selectionId) ?? [], pricingPlans: plansBySelection.get(row.selectionId) ?? [] },
+    ))));
+  }
   return { items, page: { limit, offset, total } };
 }
 
@@ -1263,16 +1311,21 @@ export async function startProductSelectionCollection(
   selectionId: string,
   now: Date,
   collectionService: CollectionServiceClient,
+  options?: { force?: boolean },
 ) {
   const selection = await readSelectionRow(database, selectionId);
   if (!selection) throw new SelectionRequestError("not_found", "The product selection does not exist.", 404);
+  const force = options?.force === true;
   if (selection.collectionBatchId) {
     const existing = await getProductSelection(database, selectionId, collectionService);
-    if (existing?.collection.sourceProductId || ["queued", "collecting"].includes(existing?.collection.itemStatus ?? "") || ["queued", "collecting"].includes(existing?.collection.batchStatus ?? "")) return existing;
+    const inFlight = ["queued", "collecting"].includes(existing?.collection.itemStatus ?? "")
+      || ["queued", "collecting"].includes(existing?.collection.batchStatus ?? "");
+    if (inFlight || (!force && existing?.collection.sourceProductId)) return existing;
   }
   const { batchId } = await collectionService.createBatch(
     [selection.supplierProductUrl],
     selection.collectionBatchId ? `product-selection:${selectionId}:${now.getTime()}` : `product-selection:${selectionId}`,
+    force ? { force: true } : undefined,
   );
   await database.execute(
     "UPDATE product_selections SET collection_batch_id = $1, updated_at = $2 WHERE selection_id = $3",
@@ -1431,7 +1484,13 @@ async function readSelectionRow(database: AsyncDatabaseQueryable, selectionId: s
   );
 }
 
-async function mapRow(database: AsyncDatabaseQueryable, row: ProductSelectionRow, directory: ForwarderDirectory, batch?: CollectionBatch) {
+async function mapRow(
+  database: AsyncDatabaseQueryable,
+  row: ProductSelectionRow,
+  directory: ForwarderDirectory,
+  batch?: CollectionBatch,
+  prefetched?: { forwarderSettings: ProductSelectionForwarderSettings[]; pricingPlans: Awaited<ReturnType<typeof readPricingPlans>> },
+) {
   const item = batch?.items[0];
   const input: ProductSelectionInput = {
     category: row.category,
@@ -1465,8 +1524,8 @@ async function mapRow(database: AsyncDatabaseQueryable, row: ProductSelectionRow
     ...evaluation,
     forwarderId: row.forwarderId,
     forwarder: toForwarderSummary(resolveEffectiveForwarder(directory, row.forwarderId)),
-    forwarderSettings: await readForwarderSettings(database, row.selectionId),
-    pricingPlans: await readPricingPlans(database, row.selectionId),
+    forwarderSettings: prefetched?.forwarderSettings ?? await readForwarderSettings(database, row.selectionId),
+    pricingPlans: prefetched?.pricingPlans ?? await readPricingPlans(database, row.selectionId),
     forwarderComparison: buildForwarderComparison(row, directory),
     marketingPricing: row.pricingQuoteUsd !== null && row.pricingDiscountRate !== null
       ? calculateMarketingPricing(evaluation, row.pricingQuoteUsd, row.pricingDiscountRate)

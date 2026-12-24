@@ -23,6 +23,22 @@ afterEach(async () => {
 });
 
 describe("durable collection flow", () => {
+  test("looks up multiple batches and rejects invalid lookup requests", async () => {
+    const harness = await startHarness();
+    const response = await createBatch(harness.baseUrl, "lookup-batch", { urls: ["https://detail.1688.com/offer/1001.html"] });
+    const { batchId } = await response.json() as { batchId: string };
+    const lookup = await request(harness.baseUrl, "/v1/collection-batches/lookup", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ batchIds: [batchId, "missing"] }),
+    });
+    expect(lookup.status).toBe(200);
+    const body = await lookup.json() as { items: Array<{ batchId: string }> };
+    expect(body.items.map((batch) => batch.batchId)).toEqual([batchId]);
+    const invalid = await request(harness.baseUrl, "/v1/collection-batches/lookup", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ batchIds: [1] }),
+    });
+    expect(invalid.status).toBe(400);
+  });
   test("does not start another worker cycle while a capture is pending", async () => {
     const harness = await startHarness();
     await connectAll(harness.baseUrl);

@@ -1,0 +1,82 @@
+# Nginx 反向代理参考模板（适配宿主机 nginx/1.24.0 + Docker Compose 内部端口或本机容器映射）
+# 将 <YOUR_CLOUD_DOMAIN> 替换为解析到 43.133.218.253 的域名，并配合 Certbot/TLS 证书使用。
+server {
+    listen 80;
+    listen 443 ssl http2;
+    server_name <YOUR_CLOUD_DOMAIN>;
+
+    # ssl_certificate     /etc/letsencrypt/live/<YOUR_CLOUD_DOMAIN>/fullchain.pem;
+    # ssl_certificate_key /etc/letsencrypt/live/<YOUR_CLOUD_DOMAIN>/privkey.pem;
+
+    # 允许本地爬取节点批量上传采集图片 / 垫图（最大 50MB）
+    client_max_body_size 50m;
+
+    # --- 内部节点接口（剥离 /internal/<service> 前缀，转发至对应后端，由 Bearer + X-Internal-Token 鉴权） ---
+    location /internal/store/ {
+        proxy_pass http://127.0.0.1:4104/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 180s;
+    }
+
+    location /internal/collection/ {
+        proxy_pass http://127.0.0.1:4101/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 180s;
+    }
+
+    location /internal/publishing/ {
+        proxy_pass http://127.0.0.1:4102/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 180s;
+    }
+
+    location /internal/selection/ {
+        proxy_pass http://127.0.0.1:4103/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 180s;
+    }
+
+    location /internal/settlement/ {
+        proxy_pass http://127.0.0.1:4105/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 180s;
+    }
+
+    location /internal/maintenance/ {
+        proxy_pass http://127.0.0.1:4106/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 180s;
+    }
+
+    location /internal/logistics/ {
+        proxy_pass http://127.0.0.1:4107/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 180s;
+    }
+
+    # --- 统一前端控制台与 SHEIN OAuth 回调 ---
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 180s;
+    }
+}

@@ -1,5 +1,6 @@
 import { publishingActionRedirect } from "@/lib/publishing-route-response";
 import { publishingServiceFetch } from "@/lib/publishing-service-client";
+import { seeOtherRedirect } from "@/lib/route-redirect";
 import { readRuleDrivenDynamicFields } from "@/lib/rule-driven-dynamic-field-form";
 
 export async function POST(
@@ -84,7 +85,7 @@ export async function POST(
       }
     }
   } catch {
-    return Response.redirect(new URL("/publishing?error=草稿内容格式无效", request.url), 303);
+    return seeOtherRedirect("/publishing?error=草稿内容格式无效");
   }
   const response = await publishingServiceFetch(
     `/v1/drafts/${encodeURIComponent(draftId)}/revisions`,

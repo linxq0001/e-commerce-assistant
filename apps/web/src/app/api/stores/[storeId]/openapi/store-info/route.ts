@@ -1,4 +1,4 @@
-import { storeServiceFetch } from "@/lib/store-service-client";
+import { sheinOpenApiServiceFetch } from "@/lib/store-service-client";
 
 export const dynamic = "force-dynamic";
 
@@ -8,7 +8,7 @@ export async function POST(
 ) {
   const { storeId } = await context.params;
   try {
-    const response = await storeServiceFetch(
+    const response = await sheinOpenApiServiceFetch(
       `/v1/stores/${encodeURIComponent(storeId)}/openapi/store-info`,
       { method: "POST" },
     );

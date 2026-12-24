@@ -35,6 +35,33 @@ type BatchItem = {
   attemptId?: string;
 };
 
+type BatchSummary = { started: number; blocked: number; total: number };
+
+export type ParsedBatchPublishResponse =
+  | { kind: "queued"; jobId: string }
+  | { kind: "done"; items: BatchItem[]; summary: BatchSummary }
+  | { kind: "error"; message: string };
+
+export function parseBatchPublishResponse(ok: boolean, body: unknown): ParsedBatchPublishResponse {
+  const result = body && typeof body === "object" && !Array.isArray(body)
+    ? body as {
+        queued?: unknown;
+        jobId?: unknown;
+        items?: BatchItem[];
+        summary?: BatchSummary;
+        code?: string;
+        detail?: string;
+      }
+    : {};
+  if (ok && result.queued === true) {
+    return { kind: "queued", jobId: typeof result.jobId === "string" && result.jobId ? result.jobId : "queued" };
+  }
+  if (ok && Array.isArray(result.items) && result.summary) {
+    return { kind: "done", items: result.items, summary: result.summary };
+  }
+  return { kind: "error", message: publicationFailureLabel(result.code, result.detail) };
+}
+
 /**
  * 批量发布四阶段：复核商品与选店铺 → 批量预检 → 明确确认 → 逐组合结果。
  * 预检不会创建任何任务，只有点“确认批量发布”才构成发布授权。
@@ -58,7 +85,8 @@ export function PlatformDraftBatchDialog({
   const [checkedIds, setSelectedStoreIds] = useState<string[]>([]);
   const [stage, setStage] = useState<"review" | "preflight" | "done">("review");
   const [results, setResults] = useState<BatchItem[]>([]);
-  const [summary, setSummary] = useState<{ started: number; blocked: number; total: number } | null>(null);
+  const [summary, setSummary] = useState<BatchSummary | null>(null);
+  const [queuedJobId, setQueuedJobId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const blocks = usePublicationBlocks(drafts.map((draft) => draft.draftId));
@@ -137,19 +165,22 @@ export function PlatformDraftBatchDialog({
     setError("");
     try {
       const response = await callBatch("/api/publishing/platform-drafts/batch-publish", true);
-      const result = await response.json() as {
-        items?: BatchItem[];
-        summary?: { started: number; blocked: number; total: number };
-        code?: string;
-        detail?: string;
-      };
-      if (!response.ok || !result.items || !result.summary) {
-        setError(publicationFailureLabel(result.code, result.detail));
+      const rawBody = await response.json().catch(() => ({}));
+      const parsed = parseBatchPublishResponse(response.ok, rawBody);
+      if (parsed.kind === "queued") {
+        setQueuedJobId(parsed.jobId);
+        setSummary(null);
+        setStage("done");
         return;
       }
-      setResults(result.items);
-      setSummary(result.summary);
-      setStage("done");
+      if (parsed.kind === "done") {
+        setResults(parsed.items);
+        setSummary(parsed.summary);
+        setQueuedJobId(null);
+        setStage("done");
+        return;
+      }
+      setError(parsed.message);
     } catch {
       setError("请求中断，无法确认是否已创建任务。请到发布管理查看，再用同一批请求重试。");
     } finally {
@@ -297,7 +328,10 @@ export function PlatformDraftBatchDialog({
           stage={stage === "done" ? "done" : "preflight"}
         /> : null}
 
-        {stage === "done" && summary?.started === 0 ? <p role="alert" className="mt-4 text-sm text-red-700">没有创建发布任务，请检查各店铺的失败提示。</p>
+        {stage === "done" && queuedJobId ? <p role="status" className="mt-4 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)] p-3 text-sm text-[var(--status-success-text)]">
+          已提交批量发布队列（共 {readyCombinations} 个可发布组合），后台正在创建并执行发布任务，可立即关闭弹窗。
+          <Link href="/publishing" className="ml-2 font-medium underline">到发布管理查看进度</Link>
+        </p> : stage === "done" && summary?.started === 0 ? <p role="alert" className="mt-4 text-sm text-red-700">没有创建发布任务，请检查各店铺的失败提示。</p>
           : stage === "done" && summary ? <p role="status" className="mt-4 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)] p-3 text-sm text-[var(--status-success-text)]">
           已启动 {summary.started} 个发布任务，未启动 {summary.blocked} 个。提交至平台后将自动转入后台核价与上架，可立即关闭弹窗继续处理下一批。
           <Link href="/publishing" className="ml-2 font-medium underline">到发布管理查看进度</Link>
@@ -311,7 +345,9 @@ export function PlatformDraftBatchDialog({
             ? "预检通过后才能确认发布"
             : stage === "preflight"
               ? `预检通过 ${readyCombinations} / ${results.length} 个组合`
-              : summary ? `已启动 ${summary.started}，未启动 ${summary.blocked}，共 ${summary.total} 个组合` : ""}
+              : queuedJobId
+                ? `已加入后台发布队列（${readyCombinations} 个组合）`
+                : summary ? `已启动 ${summary.started}，未启动 ${summary.blocked}，共 ${summary.total} 个组合` : ""}
         </p>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" type="button" disabled={busy} onClick={() => dialogRef.current?.close()}>

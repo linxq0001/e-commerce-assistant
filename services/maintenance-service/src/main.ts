@@ -14,6 +14,12 @@ const service = await createMaintenanceService({
   storeGateway: {
     baseUrl: process.env.STORE_SERVICE_URL ?? "http://127.0.0.1:4104",
     token: storeToken,
+    ...(process.env.SHEIN_OPENAPI_SERVICE_URL?.trim()
+      ? { openApiBaseUrl: process.env.SHEIN_OPENAPI_SERVICE_URL.trim() }
+      : {}),
+    ...(process.env.INTERNAL_API_TOKEN?.trim()
+      ? { internalToken: process.env.INTERNAL_API_TOKEN.trim() }
+      : {}),
   },
 });
 

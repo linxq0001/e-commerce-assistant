@@ -24,6 +24,7 @@ export interface SheinSearchCompetitorItem {
   retailPriceUsd?: number;
   discountPercent?: number;
   isPromotion?: boolean;
+  priceSuspect?: boolean;
   channel?: SheinDiscoveryChannel;
   reviewCount: number;
   salesCount?: number | null;
@@ -83,8 +84,9 @@ export class CollectionProfileBusyError extends Error {
 export class CollectionCompetitorImageUnavailableError extends Error {}
 
 export interface CollectionServiceClient {
-  createBatch(urls: string[], idempotencyKey: string): Promise<{ batchId: string }>;
+  createBatch(urls: string[], idempotencyKey: string, options?: { force?: boolean }): Promise<{ batchId: string }>;
   getBatch(batchId: string): Promise<CollectionBatch | undefined>;
+  getBatches?(batchIds: string[]): Promise<CollectionBatch[] | undefined>;
   searchSheinCompetitors?(input: {
     keyword?: string;
     channel?: SheinDiscoveryChannel;
@@ -95,6 +97,7 @@ export interface CollectionServiceClient {
     sort?: "newest" | "recommend" | "bestselling";
     page?: number;
     limit?: number;
+    forceCleanSession?: boolean;
   }): Promise<SheinSearchCompetitorItem[]>;
   search1688ByImage?(input: {
     imageUrl: string;
@@ -137,15 +140,16 @@ export interface PublishingServiceConnection {
 export interface CollectionServiceConnection {
   baseUrl: string;
   token: string;
+  batchLookupBaseUrl?: string;
 }
 
 export function createCollectionServiceClient(
   connection: CollectionServiceConnection,
 ): CollectionServiceClient {
   const baseUrl = connection.baseUrl.replace(/\/$/, "");
-  const request = async (path: string, init: RequestInit = {}) => {
+  const request = async (path: string, init: RequestInit = {}, requestBaseUrl = baseUrl) => {
     try {
-      return await fetch(`${baseUrl}${path}`, {
+      return await fetch(`${requestBaseUrl}${path}`, {
         ...init,
         headers: {
           authorization: `Bearer ${connection.token}`,
@@ -170,14 +174,14 @@ export function createCollectionServiceClient(
   };
 
   return {
-    async createBatch(urls, idempotencyKey) {
+    async createBatch(urls, idempotencyKey, options) {
       const response = await request("/v1/collection-batches", {
         method: "POST",
         headers: {
           "content-type": "application/json",
           "idempotency-key": idempotencyKey,
         },
-        body: JSON.stringify({ urls }),
+        body: JSON.stringify(options?.force ? { urls, force: true } : { urls }),
       });
       if (!response.ok) {
         throw new SelectionRequestError(
@@ -208,6 +212,19 @@ export function createCollectionServiceClient(
         );
       }
       return await response.json() as CollectionBatch;
+    },
+
+    async getBatches(batchIds) {
+      const response = await request("/v1/collection-batches/lookup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ batchIds }),
+      }, connection.batchLookupBaseUrl?.replace(/\/$/, "") || baseUrl);
+      if (response.status === 404 || response.status === 405) return undefined;
+      if (!response.ok) throw new SelectionRequestError("collection_service_unavailable", "The collection service could not read collection batches.", 409);
+      const body = await response.json() as { items?: CollectionBatch[] };
+      if (!Array.isArray(body.items)) throw new SelectionRequestError("collection_service_unavailable", "The collection service returned invalid batches.", 409);
+      return body.items;
     },
 
     async searchSheinCompetitors(input) {

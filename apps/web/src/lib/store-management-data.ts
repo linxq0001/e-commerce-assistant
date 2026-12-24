@@ -17,11 +17,10 @@ export interface StoreManagementSnapshot {
   ziniao: { available: boolean; stores: ZiniaoStoreOption[]; diagnostic?: string };
 }
 
-export async function loadStoreManagementSnapshot(): Promise<StoreManagementSnapshot> {
-  const [data, browserSettings, ziniao, publishingState] = await Promise.all([
+export async function loadStoreManagementData(): Promise<Omit<StoreManagementSnapshot, "ziniao">> {
+  const [data, browserSettings, publishingState] = await Promise.all([
     loadManagedStores(),
     loadBrowserSettings(),
-    loadZiniaoStores(),
     loadPublishingStoreState(),
   ]);
   const publishingByStore = new Map(publishingState.stores.map((store) => [store.storeId, store]));
@@ -38,7 +37,11 @@ export async function loadStoreManagementSnapshot(): Promise<StoreManagementSnap
     available: data.available,
     publishingAvailable: publishingState.available,
     stores,
-    ziniao,
     ...(browserSettings ? { browserSettings } : {}),
   };
+}
+
+export async function loadStoreManagementSnapshot(): Promise<StoreManagementSnapshot> {
+  const [data, ziniao] = await Promise.all([loadStoreManagementData(), loadZiniaoStores()]);
+  return { ...data, ziniao };
 }

@@ -107,6 +107,29 @@ describe("product selection web route handlers", () => {
     );
   });
 
+  test("forwards JSON force options when triggering collection from the product image", async () => {
+    selectionServiceFetch.mockResolvedValue(new Response("{}", { status: 202 }));
+
+    const response = await collectSelection(
+      new Request("http://web.local/api/collection/product-selections/selection-1/collect", {
+        method: "POST",
+        headers: { accept: "application/json", "content-type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      }),
+      { params: Promise.resolve({ selectionId: "selection-1" }) },
+    );
+
+    expect(response.status).toBe(202);
+    expect(selectionServiceFetch).toHaveBeenCalledWith(
+      "/v1/product-selections/selection-1/collection",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      },
+    );
+  });
+
   test("answers the in-place dialog with JSON instead of a redirect", async () => {
     selectionServiceFetch.mockResolvedValue(new Response("{}", { status: 201 }));
     const request = new Request(

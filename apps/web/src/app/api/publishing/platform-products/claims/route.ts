@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { publishingServiceFetch } from "@/lib/publishing-service-client";
 import { publishingActionRedirect } from "@/lib/publishing-route-response";
+import { seeOtherRedirect } from "@/lib/route-redirect";
 
 export async function POST(request: Request) {
   const form = await request.formData();
@@ -17,5 +18,5 @@ export async function POST(request: Request) {
   const returnPlatform = String(form.get("returnPlatform") ?? "");
   if (returnPlatform) redirect.searchParams.set("platform", returnPlatform);
   redirect.searchParams.set("success", "商品已领取，发布草稿已生成");
-  return Response.redirect(redirect, 303);
+  return seeOtherRedirect(redirect);
 }

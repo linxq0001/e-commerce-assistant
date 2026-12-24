@@ -21,6 +21,14 @@ export function ProductImage({
   const [collectedImage, setCollectedImage] = useState<SelectionProductImage | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [completed, setCompleted] = useState(false);
+  const [failedImageKey, setFailedImageKey] = useState<string | null>(null);
+  const [imageVersion, setImageVersion] = useState(0);
+
+  const displayedImage = collectedImage ?? image;
+  const currentImageKey = displayedImage
+    ? `${displayedImage.sourceProductId}:${displayedImage.resourceRef}:${imageVersion}`
+    : null;
+  const imageError = Boolean(currentImageKey && failedImageKey === currentImageKey);
 
   useEffect(() => {
     if (!collecting || !selectionId) return;
@@ -35,14 +43,23 @@ export function ProductImage({
           collection?: { sourceProductId?: string | null; itemStatus?: string | null; batchStatus?: string | null; errorDetail?: string | null };
         };
         if (cancelled) return;
-        if (item.collection?.sourceProductId) {
+        const status = item.collection?.itemStatus ?? item.collection?.batchStatus ?? "";
+        if (status === "queued" || status === "collecting") {
+          timeout = window.setTimeout(poll, 2_000);
+          return;
+        }
+        if (
+          item.collection?.sourceProductId
+          && !["failed", "cancelled", "completed_with_errors", "needs_login", "interrupted"].includes(status)
+        ) {
           setCollectedImage(item.image ?? null);
+          setFailedImageKey(null);
+          setImageVersion((version) => version + 1);
           setCompleted(true);
           setCollecting(false);
           return;
         }
-        const status = item.collection?.itemStatus ?? item.collection?.batchStatus;
-        if (["failed", "cancelled", "completed_with_errors", "succeeded", "duplicate", "needs_login", "interrupted"].includes(status ?? "")) {
+        if (["failed", "cancelled", "completed_with_errors", "succeeded", "duplicate", "needs_login", "interrupted"].includes(status)) {
           setCollecting(false);
           setCollectionError(status === "needs_login" ? "请先在采集服务重新连接来源账号。" : item.collection?.errorDetail ?? "采集失败，请点击图片重试。");
           return;
@@ -68,9 +85,11 @@ export function ProductImage({
     setCollectionError(null);
     setSubmitting(true);
     try {
+      const force = Boolean(sourceProductId || imageError);
       const response = await fetch(`/api/collection/product-selections/${encodeURIComponent(selectionId)}/collect`, {
         method: "POST",
-        headers: { accept: "application/json" },
+        headers: { accept: "application/json", "content-type": "application/json" },
+        body: JSON.stringify({ force }),
       });
       if (response.ok) {
         setCollecting(true);
@@ -85,9 +104,8 @@ export function ProductImage({
     }
   }
 
-  const displayedImage = collectedImage ?? image;
-  if (!displayedImage) {
-    const label = submitting ? "提交中" : collecting ? "采集中" : collectionError ? "采集失败" : completed || sourceProductId ? "暂无图片" : "待采集";
+  if (!displayedImage || imageError || collecting || submitting) {
+    const label = submitting ? "提交中" : collecting ? "采集中" : collectionError ? "采集失败" : imageError ? "未采集" : completed || sourceProductId ? "暂无图片" : "待采集";
     const placeholder = <span className={`grid size-16 place-items-center rounded-md border border-dashed px-1 text-center text-[11px] ${collectionError ? "border-rose-300 bg-rose-50 text-rose-700" : "border-stone-300 bg-stone-50 text-stone-500"}`}>{label}</span>;
     if (!selectionId) return placeholder;
     return (
@@ -97,7 +115,7 @@ export function ProductImage({
           onClick={() => void restartCollection()}
           disabled={collecting || submitting}
           aria-label={collecting ? "正在采集商品信息" : "重新采集商品信息"}
-          title={collectionError ?? "点击重新采集商品信息"}
+          title={collectionError ?? "点击自动采集商品信息"}
           className="rounded-md outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:cursor-wait"
         >
           {placeholder}
@@ -116,8 +134,9 @@ export function ProductImage({
       </div>
     );
   }
+  const cacheBust = imageVersion > 0 ? `&v=${imageVersion}` : "";
   // eslint-disable-next-line @next/next/no-img-element -- local authenticated media uses a resource query string.
-  return <img src={`/api/collection/shared-products/${encodeURIComponent(displayedImage.sourceProductId)}/assets?ref=${encodeURIComponent(displayedImage.resourceRef)}`} alt={displayedImage.alt} width={64} height={64} className="size-16 rounded-md border border-[#e2cfd0] object-cover" />;
+  return <img src={`/api/collection/shared-products/${encodeURIComponent(displayedImage.sourceProductId)}/assets?ref=${encodeURIComponent(displayedImage.resourceRef)}${cacheBust}`} alt={displayedImage.alt} width={64} height={64} onError={() => setFailedImageKey(currentImageKey)} className="size-16 rounded-md border border-[#e2cfd0] object-cover" />;
 }
 
 export function PublishStoreDialog({

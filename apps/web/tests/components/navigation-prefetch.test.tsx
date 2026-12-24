@@ -3,10 +3,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const renderedLinks = vi.hoisted(() => [] as Array<{ href: string; prefetch: boolean | undefined }>);
+const linkStatus = vi.hoisted(() => ({ pending: false }));
 
 vi.mock("next/link", async () => {
   const { createElement } = await import("react");
   return {
+    useLinkStatus: () => linkStatus,
     default: ({
       children,
       href,
@@ -31,6 +33,7 @@ import { OrderProfitNav } from "../../src/components/order-profit-nav.js";
 describe("navigation prefetch", () => {
   beforeEach(() => {
     renderedLinks.length = 0;
+    linkStatus.pending = false;
   });
 
   test("does not prefetch every module from the global navigation", () => {
@@ -53,5 +56,10 @@ describe("navigation prefetch", () => {
       "/orders/imports",
     ]);
     expect(renderedLinks.every(({ prefetch }) => prefetch === false)).toBe(true);
+  });
+
+  test("shows navigation feedback while the destination is loading", () => {
+    linkStatus.pending = true;
+    expect(renderToStaticMarkup(<AppNavigation />)).toContain("正在打开工作区");
   });
 });

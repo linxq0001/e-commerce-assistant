@@ -22,11 +22,24 @@ export async function migrateStoreImageCache(database: AsyncServiceDatabase): Pr
   `);
 }
 
-export async function computeTaskImageHash(assetRef: string): Promise<string | null> {
+const MAX_INLINE_MEDIA_BYTES = 8 * 1024 * 1024;
+
+export async function computeTaskImageHash(
+  assetRef: string,
+  inlineMedia?: Record<string, string>,
+  inlineImageHashes?: Record<string, string>,
+): Promise<string | null> {
   const trimmed = assetRef.trim();
   if (!trimmed) return null;
   if (/^https?:\/\//i.test(trimmed)) {
     return createHash("sha256").update(`url:${trimmed}`).digest("hex");
+  }
+  const providedHash = inlineImageHashes?.[trimmed]?.trim();
+  if (providedHash) return providedHash;
+  const inlineBase64 = inlineMedia?.[trimmed]?.trim();
+  if (inlineBase64) {
+    const buffer = Buffer.from(inlineBase64, "base64");
+    return createHash("sha256").update(buffer).digest("hex");
   }
   try {
     const buffer = await readFile(trimmed);
@@ -34,6 +47,42 @@ export async function computeTaskImageHash(assetRef: string): Promise<string | n
   } catch {
     return null;
   }
+}
+
+export async function buildInlineMediaPayload(
+  tasks: Array<{ assetRef: string; receiptKey: string }>,
+  mediaReceipts: Record<string, string> | undefined,
+  batchSize: number,
+): Promise<{ inlineMedia: Record<string, string>; inlineImageHashes: Record<string, string> }> {
+  const inlineMedia: Record<string, string> = {};
+  const inlineImageHashes: Record<string, string> = {};
+  const localTasks = tasks.filter((task) => task.assetRef && !/^https?:\/\//i.test(task.assetRef));
+  const uniqueRefs = [...new Set(localTasks.map((task) => task.assetRef))];
+  const buffers = new Map<string, Buffer>();
+  await Promise.all(uniqueRefs.map(async (assetRef) => {
+    try {
+      const buffer = await readFile(assetRef);
+      buffers.set(assetRef, buffer);
+      inlineImageHashes[assetRef] = createHash("sha256").update(buffer).digest("hex");
+    } catch {
+      // Unreadable files stay omitted so the cloud step reports the exact failing task.
+    }
+  }));
+  const limit = Math.max(1, Math.min(8, Math.trunc(batchSize)));
+  let totalBytes = 0;
+  let selectedCount = 0;
+  for (const task of localTasks) {
+    if (mediaReceipts?.[task.receiptKey]) continue;
+    if (inlineMedia[task.assetRef]) continue;
+    const buffer = buffers.get(task.assetRef);
+    if (!buffer) continue;
+    if (selectedCount >= limit) break;
+    if (selectedCount > 0 && totalBytes + buffer.length > MAX_INLINE_MEDIA_BYTES) break;
+    inlineMedia[task.assetRef] = buffer.toString("base64");
+    totalBytes += buffer.length;
+    selectedCount += 1;
+  }
+  return { inlineMedia, inlineImageHashes };
 }
 
 export async function lookupStoreImageUrls(

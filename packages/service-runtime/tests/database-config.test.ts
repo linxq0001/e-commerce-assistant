@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
   normalizeServiceSchemaName,
@@ -45,10 +48,23 @@ describe("resolvePostgresConnectionConfig", () => {
     );
     expect(runtimeCfg.sourceEnv).toBe("DATABASE_URL");
     expect(runtimeCfg.isTransactionPooler).toBe(true);
+    expect(runtimeCfg.isSessionPooler).toBe(false);
     expect(runtimeCfg.isSharedDatabaseUrl).toBe(true);
     expect(runtimeCfg.schema).toBe("collection");
     expect(runtimeCfg.ssl).toEqual({ rejectUnauthorized: false });
     expect(runtimeCfg.sanitizedConnectionString).not.toContain("pgbouncer=true");
+  });
+
+  test("recognizes the Supabase session pooler without treating a local connection as one", () => {
+    const options = { dataDir: "/tmp/collection" };
+    const DATABASE_URL = "postgresql://postgres.ref:secret@aws-0-us-west-1.pooler.supabase.com:5432/postgres";
+    const cfg = resolvePostgresConnectionConfig(collectionDef, options, { DATABASE_URL });
+    expect(cfg.isSessionPooler).toBe(true);
+    expect(cfg.isTransactionPooler).toBe(false);
+    expect(cfg.schema).toBe("collection");
+    expect(resolvePostgresConnectionConfig(collectionDef, options, {
+      DATABASE_URL: "postgresql://commerce:commerce@127.0.0.1:5432/collection",
+    }).isSessionPooler).toBe(false);
   });
 
   test("preserves per-service *_DATABASE_URL behavior without forced schema isolation", () => {
@@ -85,6 +101,44 @@ describe("resolvePostgresConnectionConfig", () => {
     );
     expect(cfg.schema).toBe("custom_collection");
     expect(cfg.ssl).toEqual({ rejectUnauthorized: true });
+    expect(cfg.sanitizedConnectionString).not.toContain("sslmode=verify-full");
+  });
+
+  test("loads CA certificate from PGSSLROOTCERT or sslrootcert for verify-ca", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pg-ca-test-"));
+    const certPath = join(dir, "ca.crt");
+    const pem = "-----BEGIN CERTIFICATE-----\nMIIFakeCert\n-----END CERTIFICATE-----\n";
+    writeFileSync(certPath, pem, "utf8");
+    try {
+      const envCfg = resolvePostgresConnectionConfig(
+        collectionDef,
+        { dataDir: "/tmp/collection" },
+        {
+          COLLECTION_SERVICE_DATABASE_URL:
+            "postgresql://commerce:commerce@43.133.218.253:15432/collection?sslmode=verify-ca",
+          PGSSLROOTCERT: certPath,
+        },
+        "runtime",
+      );
+      expect(envCfg.ssl).toMatchObject({ rejectUnauthorized: true, ca: pem });
+      expect(typeof envCfg.ssl?.checkServerIdentity).toBe("function");
+      expect(envCfg.sanitizedConnectionString).not.toContain("sslmode=");
+
+      const urlCfg = resolvePostgresConnectionConfig(
+        collectionDef,
+        { dataDir: "/tmp/collection" },
+        {
+          COLLECTION_SERVICE_DATABASE_URL:
+            `postgresql://commerce:commerce@43.133.218.253:15432/collection?sslmode=verify-ca&sslrootcert=${encodeURIComponent(certPath)}`,
+        },
+        "runtime",
+      );
+      expect(urlCfg.ssl).toMatchObject({ rejectUnauthorized: true, ca: pem });
+      expect(typeof urlCfg.ssl?.checkServerIdentity).toBe("function");
+      expect(urlCfg.sanitizedConnectionString).not.toContain("sslrootcert=");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("rejects invalid schema identifier characters", () => {

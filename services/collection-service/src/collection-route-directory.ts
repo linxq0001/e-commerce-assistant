@@ -2,6 +2,7 @@ export const collectionRoutes = [
   ["listCollectionConnections", "GET", "/v1/collection-connections"],
   ["connectCollectionSource", "POST", "/v1/collection-connections/{platform}"],
   ["createCollectionBatch", "POST", "/v1/collection-batches"],
+  ["lookupCollectionBatches", "POST", "/v1/collection-batches/lookup"],
   ["listCollectionBatches", "GET", "/v1/collection-batches"],
   ["getCollectionBatch", "GET", "/v1/collection-batches/{batchId}"],
   ["retryCollectionItem", "POST", "/v1/collection-items/{itemId}/retry"],

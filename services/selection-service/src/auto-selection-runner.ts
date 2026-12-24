@@ -3,6 +3,7 @@ import {
   applyCategorySearchAnchor,
   computeCandidateRankScore,
   evaluateCandidateHardGates,
+  isSuspiciouslyHighCompetitorPrice,
   rankSupplierMatches,
   supplierPreferenceScore,
   resolveSupplierEffectiveCostInputs,
@@ -14,12 +15,14 @@ import {
   CHANNEL_SEARCH_CACHE_TTL_MS,
   candidateSelectColumns,
   closeRemainingSourcesAsSkipped,
+  deleteSearchCacheKey,
   describeAutoSelectionSource,
   evaluateCandidateFunnel,
   getAutoSelectionRun,
   hydrateSkcPricesFromHistory,
   ingestCompetitorSeeds,
   loadHistoricalSupplierRisk,
+  loadShoeTypePriceBand,
   loadStrategyPackForCategory,
   mapCandidateRow,
   readSupplierDetailCacheBatch,
@@ -50,7 +53,11 @@ import {
   type CollectionServiceClient,
   type SheinSearchCompetitorItem,
 } from "./collection-service-client.js";
-import { autoSelectionStressedMargin, evaluateAutoSelectionWithForwarder } from "./product-selection.js";
+import {
+  autoSelectionStressedMargin,
+  evaluateAutoSelectionWithForwarder,
+  requestForwarder,
+} from "./product-selection.js";
 import { resolveStrategyCoreSizes, type CategoryStrategyPack } from "./radar/strategy-packs.js";
 import { SelectionRequestError } from "./selection-errors.js";
 
@@ -759,6 +766,185 @@ export async function reSourceAutoSelectionCandidate(
   return enriched!;
 }
 
+export async function refreshAutoSelectionCandidatePrice(
+  database: AsyncServiceDatabase,
+  candidateId: string,
+  now: Date,
+  collectionService: CollectionServiceClient,
+  vlmReviewer?: SelectionVlmReviewer | null,
+): Promise<AutoSelectionCandidateRecord> {
+  if (!collectionService.searchSheinCompetitors) {
+    throw new SelectionRequestError(
+      "collection_service_unavailable",
+      "SHEIN search endpoint is not configured.",
+      409,
+    );
+  }
+  const row = await database.queryOne<AutoSelectionCandidateRow>(
+    `SELECT ${candidateSelectColumns} FROM auto_selection_candidates WHERE candidate_id = $1`,
+    [candidateId],
+  );
+  if (!row) {
+    throw new SelectionRequestError("not_found", "The auto selection candidate does not exist.", 404);
+  }
+  const candidate = mapCandidateRow(row);
+  if (candidate.reviewStatus === "promoted") {
+    throw new SelectionRequestError("candidate_already_promoted", "Promoted candidates cannot be refreshed.", 409);
+  }
+  const run = await getAutoSelectionRun(database, candidate.runId);
+  if (!run) {
+    throw new SelectionRequestError("not_found", "The parent auto selection run does not exist.", 404);
+  }
+  const skc = candidate.competitorProductId.trim();
+  const skcCacheKey = `shein:skc:${skc.toLowerCase()}`;
+  await deleteSearchCacheKey(database, skcCacheKey);
+
+  const skcItems = await collectionService.searchSheinCompetitors({
+    keyword: skc,
+    sort: "recommend",
+    limit: 3,
+    forceCleanSession: true,
+  });
+  const matched = pickMatchingSheinProductForSkc(skc, candidate.competitorTitle, skcItems);
+  if (!matched || !(matched.priceUsd > 0)) {
+    throw new SelectionRequestError(
+      "not_found",
+      "未能在 SHEIN 美区查到该商品实时售价，请稍后重试或手动修改售价。",
+      404,
+    );
+  }
+
+  const competitorPriceUsd = matched.priceUsd;
+  const competitorReviewCount = Math.max(candidate.competitorReviewCount, matched.reviewCount);
+  const competitorProductUrl = matched.canonicalUrl || candidate.competitorProductUrl;
+  const productRelationId = matched.productRelationId ?? candidate.productRelationId;
+
+  const strategyPack = await loadStrategyPackForCategory(
+    database,
+    candidate.category,
+    run.config.strategyId,
+    run.config.categoryScope,
+  );
+  const activeMatch = candidate.supplierMatches[candidate.selectedSupplierIndex];
+  let evaluation = candidate.evaluation;
+  let recommended = candidate.recommended;
+  let rankScore = candidate.rankScore;
+  let aiScore = candidate.aiScore;
+  let aiScoreDetail = candidate.aiScoreDetail;
+
+  if (
+    activeMatch &&
+    candidate.supplierProductUrl &&
+    candidate.supplierPriceCny !== null &&
+    candidate.weightKg !== null
+  ) {
+    const forwarder = await requestForwarder(
+      database,
+      candidate.forwarderId ? { forwarderId: candidate.forwarderId } : {},
+    );
+    evaluation = evaluateAutoSelectionWithForwarder({
+      category: candidate.category,
+      productCode: candidate.productCode || candidate.supplierProductId || candidate.competitorProductId,
+      supplierProductUrl: candidate.supplierProductUrl,
+      supplierPriceCny: candidate.supplierPriceCny,
+      shippingCostCny: candidate.shippingCostCny ?? 0,
+      weightKg: candidate.weightKg,
+      competitorProductUrl: toSupportedSheinDetailUrl(competitorProductUrl),
+      competitorPriceUsd,
+      ...(forwarder?.forwarderId ? { forwarderId: forwarder.forwarderId } : {}),
+    }, forwarder);
+    const competitorItem = {
+      productId: candidate.competitorProductId,
+      canonicalUrl: competitorProductUrl,
+      title: candidate.competitorTitle,
+      priceUsd: competitorPriceUsd,
+      reviewCount: competitorReviewCount,
+      salesCount: candidate.competitorSalesCount,
+      salesText: candidate.competitorSalesText,
+      listedAt: candidate.competitorListedAt,
+      ...(candidate.sourceKeyword === "channel:bestsellers" ? { channel: "bestsellers" as const } : {}),
+      mainImageUrl: candidate.competitorImageUrl,
+      isNewArrival: candidate.competitorIsNewArrival,
+    };
+    rankScore = computeCandidateRankScore({
+      evaluation,
+      competitor: competitorItem,
+      supplier: activeMatch,
+      maxMoq: run.config.maxMoq,
+      keywordRankingType: candidate.keywordRankingType,
+    });
+    const resolvedVlm = vlmReviewer !== undefined ? vlmReviewer : null;
+    const funnel = await evaluateCandidateFunnel(database, {
+      category: candidate.category,
+      strategyPack,
+      supplierPriceCny: candidate.supplierPriceCny,
+      shippingCostCny: candidate.shippingCostCny ?? 0,
+      weightKg: candidate.weightKg,
+      shoeType: candidate.shoeType ?? "other",
+      forwarder,
+      evaluation,
+      competitor: competitorItem,
+      supplier: activeMatch,
+      maxMoq: run.config.maxMoq,
+      keywordRankingType: candidate.keywordRankingType,
+      rankSignal: candidate.rankSignal,
+      ...(candidate.aiScoreDetail?.vlm ? { existingVlm: candidate.aiScoreDetail.vlm } : {}),
+      vlmReviewer: resolvedVlm,
+      enableVlmReview: run.config.enableVlmReview !== false,
+      riskReviewRequired: candidate.riskReviewRequired,
+      imageDuplicateReviewRequired: candidate.imageDuplicateReviewRequired,
+      priceEstimated: false,
+      priceSuspect: matched.priceSuspect === true,
+      enableSeasonGate: run.config.enableSeasonGate !== false,
+      now,
+    });
+    aiScore = funnel.breakdown.totalScore;
+    aiScoreDetail = funnel.breakdown;
+    recommended = funnel.recommended;
+  }
+
+  const isAnomalous =
+    matched.priceSuspect === true ||
+    aiScoreDetail?.gateFailures.includes("GATE_PRICE_ANOMALY_REVIEW_REQUIRED") === true;
+  if (!isAnomalous && skcItems.length > 0) {
+    const band = await loadShoeTypePriceBand(database, candidate.shoeType, candidate.category);
+    if (!isSuspiciouslyHighCompetitorPrice(matched.priceUsd, band)) {
+      await writeSearchCache(database, skcCacheKey, skcItems, now, SEARCH_CACHE_TTL_MS);
+    }
+  }
+
+  await database.execute(
+    `
+      UPDATE auto_selection_candidates
+      SET competitor_price_usd = $1, price_estimated = 0,
+          competitor_review_count = $2, competitor_product_url = $3,
+          product_relation_id = $4, evaluation_json = $5,
+          recommended = $6, rank_score = $7, ai_score = $8,
+          ai_score_detail_json = $9, updated_at = $10
+      WHERE candidate_id = $11
+    `,
+    [
+      competitorPriceUsd,
+      competitorReviewCount,
+      competitorProductUrl,
+      productRelationId,
+      evaluation ? JSON.stringify(evaluation) : null,
+      recommended ? 1 : 0,
+      rankScore,
+      aiScore,
+      aiScoreDetail ? JSON.stringify(aiScoreDetail) : null,
+      now.toISOString(),
+      candidateId,
+    ],
+  );
+  const refreshed = await database.queryOne<AutoSelectionCandidateRow>(
+    `SELECT ${candidateSelectColumns} FROM auto_selection_candidates WHERE candidate_id = $1`,
+    [candidateId],
+  );
+  const [enriched] = await attachActiveSelectionPricingPlans(database, [mapCandidateRow(refreshed!)]);
+  return enriched!;
+}
+
 async function sourceAndEvaluateCandidate(
   database: AsyncServiceDatabase,
   run: AutoSelectionRunRecord,
@@ -787,6 +973,7 @@ async function sourceAndEvaluateCandidate(
     let competitorProductUrl = candidate.competitorProductUrl;
     let productRelationId = candidate.productRelationId;
     let priceEstimated = candidate.priceEstimated;
+    let competitorPriceSuspect = false;
 
     // 仅对缺失真实售价的候选按需回查，优先使用历史快照/缓存价格
     if (priceEstimated && candidate.competitorProductId) {
@@ -801,6 +988,7 @@ async function sourceAndEvaluateCandidate(
       } else {
         const skcCacheKey = `shein:skc:${candidate.competitorProductId.trim().toLowerCase()}`;
         let skcItems = await readValidSearchCache(database, skcCacheKey, now);
+        let fetchedFreshSkc = false;
         if (!skcItems && collectionService.searchSheinCompetitors) {
           try {
             skcItems = await collectionService.searchSheinCompetitors({
@@ -808,9 +996,7 @@ async function sourceAndEvaluateCandidate(
               sort: "recommend",
               limit: 3,
             });
-            if (skcItems.length > 0) {
-              await writeSearchCache(database, skcCacheKey, skcItems, now, SEARCH_CACHE_TTL_MS);
-            }
+            fetchedFreshSkc = true;
           } catch (lookupError) {
             if (
               lookupError instanceof CollectionDiscoveryAuthError ||
@@ -832,6 +1018,18 @@ async function sourceAndEvaluateCandidate(
           competitorProductUrl = matched.canonicalUrl || competitorProductUrl;
           productRelationId = matched.productRelationId ?? productRelationId;
           priceEstimated = false;
+          competitorPriceSuspect = matched.priceSuspect === true;
+        }
+        if (fetchedFreshSkc && skcItems && skcItems.length > 0) {
+          const band = await loadShoeTypePriceBand(database, candidate.shoeType, candidate.category);
+          const suspicious =
+            matched !== null &&
+            (matched.priceSuspect === true || isSuspiciouslyHighCompetitorPrice(matched.priceUsd, band));
+          if (suspicious) {
+            await deleteSearchCacheKey(database, skcCacheKey);
+          } else {
+            await writeSearchCache(database, skcCacheKey, skcItems, now, SEARCH_CACHE_TTL_MS);
+          }
         }
       }
     }
@@ -1136,6 +1334,7 @@ async function sourceAndEvaluateCandidate(
         riskReviewRequired: candidate.riskReviewRequired,
         imageDuplicateReviewRequired: candidate.imageDuplicateReviewRequired,
         priceEstimated,
+        priceSuspect: competitorPriceSuspect,
         enableVlmReview: run.config.enableVlmReview !== false,
         enableSeasonGate: run.config.enableSeasonGate !== false,
         vlmReviewer: context.vlmReviewer,

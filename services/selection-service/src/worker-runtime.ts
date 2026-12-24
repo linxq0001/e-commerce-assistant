@@ -38,12 +38,29 @@ export async function createSelectionWorker(options: SelectionWorkerOptions): Pr
   );
   const now = options.now ?? (() => new Date());
   let closed = false;
+  let cloudRunning = false;
   let publishingRunning = false;
   let radarRunning = false;
   let autoSelectionRunning = false;
   const runOnce = async () => {
     if (closed) return false;
     const currentNow = now();
+    const runCloud = async (): Promise<boolean> => {
+      if (cloudRunning || closed) return false;
+      cloudRunning = true;
+      try {
+        return await processCloudSelectionJobs(database, {
+          now: currentNow,
+          radarDeps: {
+            now: () => currentNow,
+            collectionService: options.collectionService,
+            ...(options.storeService ? { storeService: options.storeService } : {}),
+          },
+        });
+      } finally {
+        cloudRunning = false;
+      }
+    };
     const runPublishing = async (): Promise<boolean> => {
       if (publishingRunning || closed) return false;
       publishingRunning = true;
@@ -97,14 +114,7 @@ export async function createSelectionWorker(options: SelectionWorkerOptions): Pr
       }
     };
     const [cloudAdvanced, publishingAdvanced, radarAdvanced, autoSelectionAdvanced] = await Promise.all([
-      processCloudSelectionJobs(database, {
-        now: currentNow,
-        radarDeps: {
-          now: () => currentNow,
-          collectionService: options.collectionService,
-          ...(options.storeService ? { storeService: options.storeService } : {}),
-        },
-      }),
+      runCloud(),
       runPublishing(),
       runRadar(),
       runAutoSelection(),

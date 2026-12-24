@@ -2,18 +2,22 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  enqueuePersistedJob,
   sendJson,
   sendProblem,
   type AsyncLocalServiceExtension,
   type AsyncServiceDatabase,
 } from "@commerce/service-runtime";
+import { buildInboundWorkbookBytes } from "./inbound-excel.js";
 import {
   createBindRun,
+  createRefreshRun,
   createSyncRun,
   deleteInboundExport,
   finishBindRun,
   getBindRun,
   getInboundExport,
+  getInboundExportContent,
   getLogisticsSettings,
   getRefreshRun,
   getSyncRun,
@@ -59,6 +63,23 @@ import {
 } from "./logistics-types.js";
 import { createManualInboundExport } from "./manual-inbound-export.js";
 
+export type LogisticsServiceMode = "cloud" | "local" | "all";
+
+export function parseLogisticsServiceMode(raw = process.env.LOGISTICS_SERVICE_MODE): LogisticsServiceMode {
+  const normalized = raw?.trim().toLowerCase();
+  if (!normalized) return "all";
+  if (normalized === "cloud" || normalized === "local" || normalized === "all") {
+    return normalized;
+  }
+  throw new Error(`Invalid LOGISTICS_SERVICE_MODE "${raw}". Expected "cloud", "local", or "all".`);
+}
+
+export const CLOUD_LOGISTICS_CONNECT_JOB_KIND = "logistics.connect_system";
+export const CLOUD_LOGISTICS_SYNC_JOB_KIND = "logistics.sync_run";
+export const CLOUD_LOGISTICS_REFRESH_JOB_KIND = "logistics.refresh_run";
+export const CLOUD_LOGISTICS_BIND_JOB_KIND = "logistics.bind_run";
+export const CLOUD_LOGISTICS_IMPORT_JOB_KIND = "logistics.import_inbound";
+
 export interface LogisticsController {
   trigger(trigger: SyncTrigger): Promise<{ runId: string; reused: boolean }>;
   triggerDirectImport(exportId: string): Promise<
@@ -82,12 +103,14 @@ export function createLogisticsServiceExtension(
   now: () => Date,
   options: {
     dataDir?: string;
+    mode?: LogisticsServiceMode;
     logisticsClient?: ProcurementLogisticsClient;
     refreshIntervalMs?: number;
     defaultShopmellHeadless?: boolean;
     onShopmellHeadlessChange?: (shopmellHeadless: boolean) => void;
   } = {},
 ): AsyncLocalServiceExtension & { controller: LogisticsController } {
+  const mode = options.mode ?? parseLogisticsServiceMode();
   let database: AsyncServiceDatabase | undefined;
   let closed = false;
   const active = new Set<string>();
@@ -149,91 +172,7 @@ export function createLogisticsServiceExtension(
           resolve();
           return;
         }
-        void (async () => {
-          if (!(await startBindRun(database, bindId, now()))) return;
-          if (!automation.bindShopmellOrderProducts) {
-            await finishBindRun(
-              database,
-              bindId,
-              "failed",
-              { totalItemCount: 0, boundCount: 0, alreadyBoundCount: 0, failedCount: 0, skippedCount: 0 },
-              now(),
-              "当前环境未配置 ShopMell 订单商品绑定能力。",
-            );
-            return;
-          }
-          try {
-            const baseOptions = orderNos && orderNos.length > 0 ? { orderNos } : {};
-            const historicalColorSlugs = await loadHistoricalColorSlugMap(database);
-            const bindOptions = Object.keys(baseOptions).length > 0 || historicalColorSlugs.size > 0
-              ? {
-                  ...baseOptions,
-                  ...(historicalColorSlugs.size > 0 ? { historicalColorSlugs } : {}),
-                }
-              : undefined;
-            const execBindAndFulfill = async () => {
-              if (automation.runShopmellOrdersSession && automation.onlineFulfillShopmellOrders) {
-                return automation.runShopmellOrdersSession(async (session) => {
-                  const items = await session.bindOrderProducts(bindOptions);
-                  const readyOrders = selectFullyBoundOrders(items);
-                  const fulfillResult = readyOrders.length > 0 && session.onlineFulfillOrders
-                    ? await session.onlineFulfillOrders({ orderNos: readyOrders })
-                    : undefined;
-                  return { items, fulfillResult };
-                });
-              }
-              const items = await automation.bindShopmellOrderProducts!(bindOptions);
-              const readyOrders = selectFullyBoundOrders(items);
-              const fulfillResult = readyOrders.length > 0 && automation.onlineFulfillShopmellOrders
-                ? await automation.onlineFulfillShopmellOrders({ orderNos: readyOrders })
-                : undefined;
-              return { items, fulfillResult };
-            };
-            const { items, fulfillResult } = await execBindAndFulfill();
-            await markConnection(database, "shopmell", "connected", now());
-            const counts = await recordBindResults(database, bindId, items, now());
-            const fulfillErrors = fulfillResult?.failedItems ?? [];
-            const hasBindErrors = counts.failedCount > 0 || counts.skippedCount > 0;
-            const status = hasBindErrors || fulfillErrors.length > 0
-              ? "completed_with_errors"
-              : "completed";
-            const errorParts: string[] = [];
-            if (hasBindErrors) errorParts.push("部分商品绑定未完成。");
-            if (fulfillErrors.length > 0) {
-              errorParts.push(`线上履行失败：${fulfillErrors.map((f) => `${f.orderNo}(${f.detail})`).join("；")}`);
-            }
-            await finishBindRun(
-              database,
-              bindId,
-              status,
-              counts,
-              now(),
-              errorParts.length > 0 ? errorParts.join(" ") : undefined,
-              fulfillResult?.detail,
-            );
-          } catch (error) {
-            if (error instanceof LogisticsLoginRequiredError) {
-              await markConnection(database, error.system, "needs_login", now());
-              await finishBindRun(
-                database,
-                bindId,
-                "needs_login",
-                { totalItemCount: 0, boundCount: 0, alreadyBoundCount: 0, failedCount: 0, skippedCount: 0 },
-                now(),
-                error.message,
-              );
-            } else {
-              await finishBindRun(
-                database,
-                bindId,
-                "failed",
-                { totalItemCount: 0, boundCount: 0, alreadyBoundCount: 0, failedCount: 0, skippedCount: 0 },
-                now(),
-                error instanceof Error ? error.message : "ShopMell 订单商品绑定失败。",
-              );
-            }
-          }
-        })()
+        void executeBindRun(database, bindId, automation, now, orderNos)
           .catch(() => undefined)
           .finally(() => {
             activeBind.delete(bindId);
@@ -254,23 +193,7 @@ export function createLogisticsServiceExtension(
           resolve();
           return;
         }
-        void (async () => {
-          try {
-            const result = await automation.importShopmellInboundExcel!(filePath);
-            await markConnection(database, "shopmell", "connected", now());
-            await markInboundExportStatus(database, exportId, "imported", result.detail, now());
-          } catch (error) {
-            if (error instanceof LogisticsLoginRequiredError) {
-              await markConnection(database, error.system, "needs_login", now());
-              await markInboundExportStatus(database, exportId, "import_failed", error.message, now());
-            } else if (error instanceof LogisticsProfileInUseError) {
-              await markInboundExportStatus(database, exportId, "import_failed", error.message, now());
-            } else {
-              const detail = error instanceof Error ? error.message : "ShopMell 建立入库单失败。";
-              await markInboundExportStatus(database, exportId, "import_failed", detail, now());
-            }
-          }
-        })()
+        void executeDirectImport(database, exportId, filePath, automation, now)
           .catch(() => undefined)
           .finally(() => {
             activeImport.delete(exportId);
@@ -285,12 +208,23 @@ export function createLogisticsServiceExtension(
     async trigger(trigger) {
       if (!database) throw new Error("物流服务数据库尚未就绪。");
       const created = await createSyncRun(database, trigger, now());
-      schedule(created.runId);
+      if (mode === "cloud") {
+        if (!created.reused) {
+          await enqueuePersistedJob(database, {
+            kind: CLOUD_LOGISTICS_SYNC_JOB_KIND,
+            payload: { runId: created.runId },
+            requiredCapabilities: ["shopmell"],
+            now: now(),
+          });
+        }
+      } else {
+        schedule(created.runId);
+      }
       return created;
     },
     async triggerDirectImport(exportId) {
       if (!database) throw new Error("物流服务数据库尚未就绪。");
-      if (!automation.importShopmellInboundExcel) {
+      if (mode !== "cloud" && !automation.importShopmellInboundExcel) {
         return { ok: false, reason: "not_supported" };
       }
       const record = await getInboundExport(database, exportId);
@@ -305,23 +239,56 @@ export function createLogisticsServiceExtension(
         database,
         exportId,
         "importing",
-        "正在打开 ShopMell 上传 Excel 建立入库单…",
+        mode === "cloud"
+          ? "已提交云端任务队列，等待本地 ShopMell Worker 建立入库单…"
+          : "正在打开 ShopMell 上传 Excel 建立入库单…",
         now(),
       );
       if (!claimed) return { ok: false, reason: "import_in_progress" };
       const updated = (await getInboundExport(database, exportId))!;
-      scheduleDirectImport(exportId, record.filePath);
+      if (mode === "cloud") {
+        await enqueuePersistedJob(database, {
+          kind: CLOUD_LOGISTICS_IMPORT_JOB_KIND,
+          payload: { exportId },
+          requiredCapabilities: ["shopmell"],
+          now: now(),
+        });
+      } else {
+        scheduleDirectImport(exportId, record.filePath);
+      }
       return { ok: true, export: updated };
     },
     async retryNode(runId, nodeKey) {
       if (!database) throw new Error("物流服务数据库尚未就绪。");
       const prepared = await prepareRetrySyncRun(database, runId, nodeKey, now());
       if (prepared.ok) {
-        schedule(prepared.runId, prepared.nodeKey);
+        if (mode === "cloud") {
+          await enqueuePersistedJob(database, {
+            kind: CLOUD_LOGISTICS_SYNC_JOB_KIND,
+            payload: { runId: prepared.runId, startFromNodeKey: prepared.nodeKey },
+            requiredCapabilities: ["shopmell"],
+            now: now(),
+          });
+        } else {
+          schedule(prepared.runId, prepared.nodeKey);
+        }
       }
       return prepared;
     },
-    triggerRefresh(trigger = "manual") {
+    async triggerRefresh(trigger = "manual") {
+      if (!database) throw new Error("物流服务数据库尚未就绪。");
+      if (mode === "cloud") {
+        const created = await createRefreshRun(database, trigger, now());
+        if (!created.reused) {
+          await enqueuePersistedJob(database, {
+            kind: CLOUD_LOGISTICS_REFRESH_JOB_KIND,
+            payload: { refreshId: created.refreshId },
+            requiredCapabilities: ["shopmell"],
+            now: now(),
+          });
+        }
+        return created;
+      }
       return refreshController.trigger(trigger);
     },
     async triggerBind(bindOptions) {
@@ -332,7 +299,22 @@ export function createLogisticsServiceExtension(
         now(),
         bindOptions?.exportId,
       );
-      scheduleBind(created.bindId, bindOptions?.orderNos);
+      if (mode === "cloud") {
+        if (!created.reused) {
+          await enqueuePersistedJob(database, {
+            kind: CLOUD_LOGISTICS_BIND_JOB_KIND,
+            payload: {
+              bindId: created.bindId,
+              ...(bindOptions?.exportId ? { exportId: bindOptions.exportId } : {}),
+              ...(bindOptions?.orderNos ? { orderNos: bindOptions.orderNos } : {}),
+            },
+            requiredCapabilities: ["shopmell"],
+            now: now(),
+          });
+        }
+      } else {
+        scheduleBind(created.bindId, bindOptions?.orderNos);
+      }
       return created;
     },
     tickRefresh() {
@@ -429,6 +411,27 @@ export function createLogisticsServiceExtension(
         const system = decodeURIComponent(connection[1]!) as LogisticsSystem;
         if (!logisticsSystems.includes(system)) {
           sendProblemResponse(response, 404, "not_found", "不支持该物流系统。");
+          return true;
+        }
+        if (mode === "cloud") {
+          if (system === "miaoshou" && logisticsClient.mode === "openapi") {
+            await markConnection(opened, "miaoshou", "connected", now());
+            sendJson(response, 200, { system, status: "connected" });
+            return true;
+          }
+          const job = await enqueuePersistedJob(opened, {
+            kind: CLOUD_LOGISTICS_CONNECT_JOB_KIND,
+            payload: { system },
+            requiredCapabilities: [system === "shopmell" ? "shopmell" : "miaoshou"],
+            now: now(),
+          });
+          sendJson(response, 202, {
+            queued: true,
+            jobId: job.jobId,
+            system,
+            status: "queued",
+            requiredCapabilities: job.requiredCapabilities,
+          });
           return true;
         }
         try {
@@ -620,7 +623,7 @@ export function createLogisticsServiceExtension(
         return true;
       }
       if (url.pathname === "/v1/bind-runs" && request.method === "POST") {
-        if (!automation.bindShopmellOrderProducts) {
+        if (mode !== "cloud" && !automation.bindShopmellOrderProducts) {
           sendProblemResponse(response, 500, "not_supported", "当前环境未配置 ShopMell 订单商品绑定能力。");
           return true;
         }
@@ -650,22 +653,23 @@ export function createLogisticsServiceExtension(
       }
       const downloadMatch = /^\/v1\/inbound-exports\/([^/]+)\/download$/.exec(url.pathname);
       if (request.method === "GET" && downloadMatch) {
-        const record = await getInboundExport(opened, decodeURIComponent(downloadMatch[1]!));
+        const record = await getInboundExportContent(opened, decodeURIComponent(downloadMatch[1]!));
         if (!record) {
           sendProblemResponse(response, 404, "not_found", "找不到对应的建单 Excel 记录。");
           return true;
         }
+        let bytes: Uint8Array | undefined;
         try {
-          const bytes = await readFile(record.filePath);
-          response.writeHead(200, {
-            "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "content-disposition": `attachment; filename="${encodeURIComponent(record.fileName)}"`,
-            "content-length": String(bytes.byteLength),
-          });
-          response.end(bytes);
+          bytes = await readFile(record.filePath);
         } catch {
-          sendProblemResponse(response, 404, "file_missing", "建单 Excel 文件不存在或已被清理。");
+          bytes = record.fileContent ?? buildInboundWorkbookBytes(record.rows);
         }
+        response.writeHead(200, {
+          "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "content-disposition": `attachment; filename="${encodeURIComponent(record.fileName)}"`,
+          "content-length": String(bytes.byteLength),
+        });
+        response.end(bytes);
         return true;
       }
       const bindMatch = /^\/v1\/inbound-exports\/([^/]+)\/bind$/.exec(url.pathname);
@@ -680,7 +684,7 @@ export function createLogisticsServiceExtension(
           sendProblemResponse(response, 409, "already_imported", "该入库单已导入 ShopMell，不再进行商品绑定。", false);
           return true;
         }
-        if (!automation.bindShopmellOrderProducts) {
+        if (mode !== "cloud" && !automation.bindShopmellOrderProducts) {
           sendProblemResponse(response, 500, "not_supported", "当前环境未配置 ShopMell 订单商品绑定能力。");
           return true;
         }
@@ -698,6 +702,23 @@ export function createLogisticsServiceExtension(
       const importMatch = /^\/v1\/inbound-exports\/([^/]+)\/import$/.exec(url.pathname);
       if (request.method === "POST" && importMatch) {
         const exportId = decodeURIComponent(importMatch[1]!);
+        if (mode === "cloud") {
+          const triggered = await controller.triggerDirectImport(exportId);
+          if (!triggered.ok) {
+            if (triggered.reason === "not_found") {
+              sendProblemResponse(response, 404, "not_found", "找不到对应的建单 Excel 记录。");
+            } else if (triggered.reason === "already_imported") {
+              sendProblemResponse(response, 409, "already_imported", "该入库单已导入 ShopMell，无需重复导入。", false);
+            } else if (triggered.reason === "import_in_progress") {
+              sendProblemResponse(response, 409, "import_in_progress", "该建单任务正在导入 ShopMell，请稍候。", true);
+            } else {
+              sendProblemResponse(response, 500, "not_supported", "当前环境未配置 ShopMell Excel 导入能力。");
+            }
+            return true;
+          }
+          sendJson(response, 202, { export: triggered.export, queued: true });
+          return true;
+        }
         const record = await getInboundExport(opened, exportId);
         if (!record) {
           sendProblemResponse(response, 404, "not_found", "找不到对应的建单 Excel 记录。");
@@ -792,4 +813,120 @@ function selectFullyBoundOrders(items: Array<{ orderNo: string; status: string }
   return [...byOrder.entries()]
     .filter(([, entry]) => entry.ok && entry.count > 0)
     .map(([orderNo]) => orderNo);
+}
+
+export async function executeBindRun(
+  database: AsyncServiceDatabase,
+  bindId: string,
+  automation: LogisticsAutomation,
+  now: () => Date,
+  orderNos?: string[],
+): Promise<void> {
+  if (!(await startBindRun(database, bindId, now()))) return;
+  if (!automation.bindShopmellOrderProducts) {
+    await finishBindRun(
+      database,
+      bindId,
+      "failed",
+      { totalItemCount: 0, boundCount: 0, alreadyBoundCount: 0, failedCount: 0, skippedCount: 0 },
+      now(),
+      "当前环境未配置 ShopMell 订单商品绑定能力。",
+    );
+    return;
+  }
+  try {
+    const baseOptions = orderNos && orderNos.length > 0 ? { orderNos } : {};
+    const historicalColorSlugs = await loadHistoricalColorSlugMap(database);
+    const bindOptions = Object.keys(baseOptions).length > 0 || historicalColorSlugs.size > 0
+      ? {
+          ...baseOptions,
+          ...(historicalColorSlugs.size > 0 ? { historicalColorSlugs } : {}),
+        }
+      : undefined;
+    const execBindAndFulfill = async () => {
+      if (automation.runShopmellOrdersSession && automation.onlineFulfillShopmellOrders) {
+        return automation.runShopmellOrdersSession(async (session) => {
+          const items = await session.bindOrderProducts(bindOptions);
+          const readyOrders = selectFullyBoundOrders(items);
+          const fulfillResult = readyOrders.length > 0 && session.onlineFulfillOrders
+            ? await session.onlineFulfillOrders({ orderNos: readyOrders })
+            : undefined;
+          return { items, fulfillResult };
+        });
+      }
+      const items = await automation.bindShopmellOrderProducts!(bindOptions);
+      const readyOrders = selectFullyBoundOrders(items);
+      const fulfillResult = readyOrders.length > 0 && automation.onlineFulfillShopmellOrders
+        ? await automation.onlineFulfillShopmellOrders({ orderNos: readyOrders })
+        : undefined;
+      return { items, fulfillResult };
+    };
+    const { items, fulfillResult } = await execBindAndFulfill();
+    await markConnection(database, "shopmell", "connected", now());
+    const counts = await recordBindResults(database, bindId, items, now());
+    const fulfillErrors = fulfillResult?.failedItems ?? [];
+    const hasBindErrors = counts.failedCount > 0 || counts.skippedCount > 0;
+    const status = hasBindErrors || fulfillErrors.length > 0
+      ? "completed_with_errors"
+      : "completed";
+    const errorParts: string[] = [];
+    if (hasBindErrors) errorParts.push("部分商品绑定未完成。");
+    if (fulfillErrors.length > 0) {
+      errorParts.push(`线上履行失败：${fulfillErrors.map((f) => `${f.orderNo}(${f.detail})`).join("；")}`);
+    }
+    await finishBindRun(
+      database,
+      bindId,
+      status,
+      counts,
+      now(),
+      errorParts.length > 0 ? errorParts.join(" ") : undefined,
+      fulfillResult?.detail,
+    );
+  } catch (error) {
+    if (error instanceof LogisticsLoginRequiredError) {
+      await markConnection(database, error.system, "needs_login", now());
+      await finishBindRun(
+        database,
+        bindId,
+        "needs_login",
+        { totalItemCount: 0, boundCount: 0, alreadyBoundCount: 0, failedCount: 0, skippedCount: 0 },
+        now(),
+        error.message,
+      );
+    } else {
+      await finishBindRun(
+        database,
+        bindId,
+        "failed",
+        { totalItemCount: 0, boundCount: 0, alreadyBoundCount: 0, failedCount: 0, skippedCount: 0 },
+        now(),
+        error instanceof Error ? error.message : "ShopMell 订单商品绑定失败。",
+      );
+    }
+  }
+}
+
+export async function executeDirectImport(
+  database: AsyncServiceDatabase,
+  exportId: string,
+  filePath: string,
+  automation: LogisticsAutomation,
+  now: () => Date,
+): Promise<void> {
+  try {
+    const result = await automation.importShopmellInboundExcel!(filePath);
+    await markConnection(database, "shopmell", "connected", now());
+    await markInboundExportStatus(database, exportId, "imported", result.detail, now());
+  } catch (error) {
+    if (error instanceof LogisticsLoginRequiredError) {
+      await markConnection(database, error.system, "needs_login", now());
+      await markInboundExportStatus(database, exportId, "import_failed", error.message, now());
+    } else if (error instanceof LogisticsProfileInUseError) {
+      await markInboundExportStatus(database, exportId, "import_failed", error.message, now());
+    } else {
+      const detail = error instanceof Error ? error.message : "ShopMell 建立入库单失败。";
+      await markInboundExportStatus(database, exportId, "import_failed", detail, now());
+    }
+  }
 }

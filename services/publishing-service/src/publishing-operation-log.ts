@@ -10,6 +10,7 @@ export async function migratePublishingOperationLog(database: AsyncServiceDataba
   await database.exec(`
     CREATE TABLE IF NOT EXISTS publishing_operations (
       operation_id TEXT PRIMARY KEY,
+      seq BIGSERIAL,
       action TEXT NOT NULL,
       target_type TEXT NOT NULL,
       target_id TEXT NOT NULL,
@@ -21,6 +22,7 @@ export async function migratePublishingOperationLog(database: AsyncServiceDataba
     CREATE INDEX IF NOT EXISTS publishing_operations_time_idx
       ON publishing_operations(occurred_at DESC);
   `);
+  await addAsyncColumnIfMissing(database, "publishing_operations", "seq", "BIGSERIAL");
   await addAsyncColumnIfMissing(database, "publishing_operations", "service", "TEXT NOT NULL DEFAULT 'publishing'");
   await addAsyncColumnIfMissing(database, "publishing_operations", "result", "TEXT NOT NULL DEFAULT 'succeeded'");
 }
@@ -86,7 +88,7 @@ export async function listPublishingOperations(
   const limit = filters.limit ?? 100;
   values.push(Number.isFinite(limit) ? Math.min(500, Math.max(1, limit)) : 100);
   const limitParam = values.length;
-  const rowOrder = "ctid";
+  const rowOrder = "seq";
   const rows = await database.query<{
     operationId: string;
     service: string;

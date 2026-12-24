@@ -1,7 +1,11 @@
-import { sendJson, sendProblem, type AsyncLocalServiceExtension } from "@commerce/service-runtime";
+import { enqueuePersistedJob, sendJson, sendProblem, type AsyncLocalServiceExtension } from "@commerce/service-runtime";
+import { CLOUD_SELECTION_RADAR_JOB_KIND } from "./cloud-job-consumer.js";
 import type { CollectionServiceClient, PublishingServiceClient } from "./collection-service-client.js";
 import type { StoreServiceClient } from "./store-service-client.js";
-import { reSourceAutoSelectionCandidate } from "./auto-selection-runner.js";
+import {
+  refreshAutoSelectionCandidatePrice,
+  reSourceAutoSelectionCandidate,
+} from "./auto-selection-runner.js";
 import {
   cancelAutoSelectionRun,
   createAutoSelectionRun,
@@ -46,6 +50,29 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
     handleRequest: async (request, response, database) => {
       const url = new URL(request.url ?? "/", "http://selection-service.local");
       if (url.pathname.startsWith("/v2/radar/")) {
+        const cloudCap = isCloudSelectionMode()
+          ? classifyAsyncRadarCommand(request.method ?? "GET", url.pathname)
+          : undefined;
+        if (cloudCap) {
+          const body = await readRequestJson(request);
+          const job = await enqueuePersistedJob(database, {
+            kind: CLOUD_SELECTION_RADAR_JOB_KIND,
+            payload: {
+              method: "POST",
+              path: `${url.pathname}${url.search}`,
+              body,
+            },
+            requiredCapabilities: cloudCap,
+            now: dependencies.now(),
+          });
+          sendJson(response, 202, {
+            queued: true,
+            jobId: job.jobId,
+            status: job.status,
+            requiredCapabilities: job.requiredCapabilities,
+          });
+          return true;
+        }
         return await handleRadarRequest(request, response, database, url, {
           now: dependencies.now,
           collectionService: dependencies.collectionService,
@@ -207,11 +234,13 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
       }
       if (route.id === "collectProductSelection") {
         try {
+          const body = await readRequestJson(request).catch(() => ({})) as { force?: unknown };
           const result = await startProductSelectionCollection(
             database,
             decodeURIComponent(route.parameters.selectionId!),
             dependencies.now(),
             dependencies.collectionService,
+            { force: body?.force === true },
           );
           sendJson(response, 202, result);
         } catch (error) { sendSelectionError(response, error); }
@@ -440,6 +469,29 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
         }
         return true;
       }
+      if (route.id === "refreshAutoSelectionCandidatePrice") {
+        try {
+          const item = await refreshAutoSelectionCandidatePrice(
+            database,
+            decodeURIComponent(route.parameters.candidateId!),
+            dependencies.now(),
+            dependencies.collectionService,
+          );
+          sendJson(response, 200, { item });
+        } catch (error) {
+          if (error instanceof CollectionDiscoveryAuthError) {
+            sendJson(response, 409, {
+              code: "source_auth_required",
+              platform: error.platform,
+              recoveryUrl: error.recoveryUrl,
+              detail: error.message,
+            });
+            return true;
+          }
+          sendSelectionError(response, error);
+        }
+        return true;
+      }
       if (route.id === "promoteAutoSelectionCandidate") {
         try {
           const body = await readRequestJson(request).catch(() => ({}));
@@ -487,4 +539,24 @@ export function createSelectionServiceExtension(dependencies: SelectionServiceEx
       return false;
     },
   };
+}
+
+function isCloudSelectionMode(): boolean {
+  const mode = (process.env.SELECTION_SERVICE_MODE ?? process.env.DEPLOYMENT_MODE ?? "").trim().toLowerCase();
+  return mode === "cloud";
+}
+
+function classifyAsyncRadarCommand(method: string, pathname: string): string[] | undefined {
+  if (method.toUpperCase() !== "POST") return undefined;
+  const subPath = pathname.replace(/^\/v2\/radar\/+/, "").replace(/\/+$/, "").toLowerCase();
+  if (subPath === "signals/refresh" || subPath === "watchlist/inspect") {
+    return ["ziniao"];
+  }
+  if (subPath === "niches/dispatch" || subPath === "runs/pull") {
+    return ["1688", "shein"];
+  }
+  if (subPath === "runs/push") {
+    return ["shein"];
+  }
+  return undefined;
 }

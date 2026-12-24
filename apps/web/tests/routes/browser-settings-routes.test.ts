@@ -55,6 +55,17 @@ describe("browser setting web routes", () => {
     expect(location).toContain("已被其他店铺占用");
     expect(location).not.toContain("This proxy is already assigned");
   });
+
+  test("redirects with a relative path when invoked behind a localhost upstream origin", async () => {
+    storeServiceFetch.mockResolvedValueOnce(new Response("{}", { status: 200 }));
+    const response = await switchProvider(formRequest("http://localhost:3005/api/settings/browser-provider", {
+      activeProvider: "ziniao",
+    }));
+    expect(response.status).toBe(303);
+    const location = response.headers.get("location") ?? "";
+    expect(decodeURIComponent(location)).toMatch(/^\/settings\?success=/);
+    expect(location).not.toContain("localhost:3005");
+  });
 });
 
 function formRequest(url: string, values: Record<string, string>) {

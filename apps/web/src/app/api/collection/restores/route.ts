@@ -1,5 +1,6 @@
 import { collectionServiceFetch } from "@/lib/collection-service-client";
 import { collectionActionRedirect } from "@/lib/collection-route-response";
+import { seeOtherRedirect } from "@/lib/route-redirect";
 
 export const runtime = "nodejs";
 
@@ -23,5 +24,5 @@ export async function POST(request: Request) {
   if (!response.ok) return collectionActionRedirect(request.url, response);
   const url = new URL("/collection", request.url);
   url.searchParams.set("notice", "采集备份已恢复；请重新连接三个来源平台。");
-  return Response.redirect(url, 303);
+  return seeOtherRedirect(url);
 }

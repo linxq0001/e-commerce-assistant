@@ -111,6 +111,97 @@ describe("SHEIN publishing browser adapter", () => {
     }
   });
 
+  test("maps transient shein_openapi_network_error on retryable steps to resource_timeout and submission rejections to submission_rejected", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(problemResponse("shein_openapi_network_error", "fetch failed"))
+      .mockResolvedValueOnce(problemResponse(
+        "shein_openapi_rejected",
+        "SHEIN publishOrEdit response is missing spu_name. (供应信息: 卖家SKU重复)",
+      ));
+    try {
+      const adapter = createStoreServicePublishingAdapter({
+        baseUrl: "http://127.0.0.1:4104",
+        token: "store-secret",
+      });
+      const stepBase = {
+        attemptId: "attempt-openapi",
+        storeId: "store-a",
+        platformStoreId: "GS10001",
+        profileDirectory: "/profiles/store-a",
+        categoryId: "2859",
+        content: {},
+        maxPages: 2 as const,
+        submissionMode: "automatic" as const,
+        revisionId: "revision-a",
+        productCode: "PRODUCT-A",
+      };
+      await expect(adapter.runPublicationStep!({
+        ...stepBase,
+        step: "sku_verification",
+      })).resolves.toMatchObject({
+        state: "resource_timeout",
+        verified: false,
+        reason: "fetch failed",
+      });
+
+      await expect(adapter.runPublicationStep!({
+        ...stepBase,
+        step: "automatic_submission",
+      })).resolves.toMatchObject({
+        state: "submission_rejected",
+        verified: false,
+        reason: "SHEIN publishOrEdit response is missing spu_name. (供应信息: 卖家SKU重复)",
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  test("maps shein_openapi_rejected from submit() to rejected and other failures to result_unknown", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(problemResponse(
+        "shein_openapi_rejected",
+        "剩余发品额度不足！本次新增【3】个SKC，剩余可发【1】个SKC。可先保存草稿，有额度后再发布。",
+      ))
+      .mockResolvedValueOnce(problemResponse(
+        "shein_openapi_network_error",
+        "fetch failed",
+      ));
+    try {
+      const adapter = createStoreServicePublishingAdapter({
+        baseUrl: "http://127.0.0.1:4104",
+        token: "store-secret",
+      });
+      await expect(adapter.submit({
+        attemptId: "attempt-quota",
+        storeId: "store-a",
+        platformStoreId: "GS10001",
+        profileDirectory: "/profiles/store-a",
+        revisionId: "revision-a",
+        productCode: "PRODUCT-A",
+        maxPages: 2,
+      })).resolves.toEqual({
+        state: "rejected",
+        reason: "剩余发品额度不足！本次新增【3】个SKC，剩余可发【1】个SKC。可先保存草稿，有额度后再发布。",
+      });
+
+      await expect(adapter.submit({
+        attemptId: "attempt-net",
+        storeId: "store-a",
+        platformStoreId: "GS10001",
+        profileDirectory: "/profiles/store-a",
+        revisionId: "revision-a",
+        productCode: "PRODUCT-A",
+        maxPages: 2,
+      })).resolves.toEqual({
+        state: "result_unknown",
+        reason: "fetch failed",
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   test("keeps the requested store profile open at the login URL after verifying the store ID", async () => {
     const page = fakePage("https://www.geiwohuo.com/#/oversea-home", "卖家中心 GS10001");
     const context = fakeContext(page);

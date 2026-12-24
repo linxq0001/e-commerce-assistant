@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { publishingServiceFetch } from "@/lib/publishing-service-client";
 import { publishingActionRedirect } from "@/lib/publishing-route-response";
+import { seeOtherRedirect } from "@/lib/route-redirect";
 
 export async function POST(request: Request) {
   const form = await request.formData();
@@ -32,5 +33,5 @@ export async function POST(request: Request) {
       ? `认领完成：${succeeded} 个成功，${failures.length} 个失败（${failures.map(({ code }) => code ?? "unknown").join("、")}）`
       : `认领完成：${succeeded} 个目标已创建或复用`,
   );
-  return Response.redirect(url, 303);
+  return seeOtherRedirect(url);
 }

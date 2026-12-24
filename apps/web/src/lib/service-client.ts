@@ -1,5 +1,4 @@
 import "server-only";
-import { readCloudflareAccessHeaders } from "./tunnel-auth-headers";
 
 export interface ServiceConnectionConfig {
   baseUrl: string;
@@ -34,11 +33,12 @@ export function serviceFetch(
   const timeoutMs = isRead
     ? (descriptor.defaultReadTimeoutMs ?? 30_000)
     : (descriptor.defaultWriteTimeoutMs ?? 180_000);
+  const internalToken = process.env.INTERNAL_API_TOKEN?.trim();
   return fetch(`${connection.baseUrl}${path}`, {
     ...init,
     headers: {
-      ...readCloudflareAccessHeaders(),
       authorization: `Bearer ${connection.token}`,
+      ...(internalToken ? { "x-internal-token": internalToken } : {}),
       ...init?.headers,
     },
     cache: "no-store",

@@ -2,14 +2,17 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { sendProblem } from "@commerce/service-runtime";
 import { CollectionRequestError } from "./collection-store.js";
 
-export async function readRequestJson(request: IncomingMessage): Promise<unknown> {
+export async function readRequestJson(
+  request: IncomingMessage,
+  maxBytes = 1_000_000,
+): Promise<unknown> {
   const chunks: Buffer[] = [];
   let byteSize = 0;
   for await (const chunk of request) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     chunks.push(buffer);
     byteSize += buffer.byteLength;
-    if (byteSize > 1_000_000) {
+    if (byteSize > maxBytes) {
       throw new CollectionRequestError("invalid_request", "The request body is too large.", 400);
     }
   }

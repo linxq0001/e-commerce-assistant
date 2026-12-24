@@ -153,6 +153,13 @@ describe("product selection workspace", () => {
     const html = renderToStaticMarkup(<ProductImage sourceProductId={null} selectionId="selection-1" />);
     expect(html).toContain('aria-label="重新采集商品信息"');
     expect(html).toContain("重新采集商品信息");
+    expect(html).toContain("待采集");
+  });
+
+  test("renders a clickable placeholder when a collected product has no image", () => {
+    const html = renderToStaticMarkup(<ProductImage sourceProductId="source-1" selectionId="selection-1" />);
+    expect(html).toContain('aria-label="重新采集商品信息"');
+    expect(html).toContain("暂无图片");
   });
 
   test("keeps an incomplete save in place and identifies the missing links", () => {

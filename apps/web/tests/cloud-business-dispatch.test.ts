@@ -4,28 +4,16 @@ import {
   inferCollectionCapabilities,
   shouldUseCloudQueue,
 } from "../src/lib/cloud-business-dispatch";
-import { readCloudflareAccessHeaders } from "../src/lib/tunnel-auth-headers";
+import { readControlPlaneConfig } from "../src/lib/cloud-control-plane";
 
 describe("cloud business dispatch helpers", () => {
-  test("enables cloud queue only in cloud mode with Supabase configured", () => {
+  test("enables cloud queue only in cloud mode with control plane configured", () => {
     expect(
-      shouldUseCloudQueue({
-        deploymentMode: "local",
-        publicAppUrl: null,
-        supabaseUrl: "supabase-mock",
-        supabaseServiceRoleKey: "srv-key",
-        accessToken: null,
-      }),
+      shouldUseCloudQueue(readControlPlaneConfig({ DEPLOYMENT_MODE: "local" })),
     ).toBe(false);
 
     expect(
-      shouldUseCloudQueue({
-        deploymentMode: "cloud",
-        publicAppUrl: null,
-        supabaseUrl: "supabase-mock",
-        supabaseServiceRoleKey: "srv-key",
-        accessToken: null,
-      }),
+      shouldUseCloudQueue(readControlPlaneConfig({ DEPLOYMENT_MODE: "cloud" })),
     ).toBe(true);
   });
 
@@ -57,19 +45,5 @@ describe("cloud business dispatch helpers", () => {
     });
     expect(classifyCloudRadarCommand("GET", "signals/refresh")).toEqual({ async: false });
     expect(classifyCloudRadarCommand("POST", "strategy-packs")).toEqual({ async: false });
-  });
-
-  test("attaches Cloudflare Access Service Token headers only when both values are set", () => {
-    expect(readCloudflareAccessHeaders({})).toEqual({});
-    expect(readCloudflareAccessHeaders({ CF_ACCESS_CLIENT_ID: "id-only" })).toEqual({});
-    expect(
-      readCloudflareAccessHeaders({
-        CF_ACCESS_CLIENT_ID: "cf-id",
-        CF_ACCESS_CLIENT_SECRET: "cf-secret",
-      }),
-    ).toEqual({
-      "CF-Access-Client-Id": "cf-id",
-      "CF-Access-Client-Secret": "cf-secret",
-    });
   });
 });

@@ -192,6 +192,32 @@ async function writeSquareImage(
   return undefined;
 }
 
+export async function writeSquareImageFromBytes(
+  directory: string,
+  colorValueId: string,
+  sourceBytes: Uint8Array,
+  fileName?: string,
+): Promise<{ path: string; bytes: Uint8Array }> {
+  const safeName = fileName && !fileName.includes("/") && !fileName.includes("\\")
+    && fileName !== "." && fileName !== ".." && /^[a-zA-Z0-9._-]+$/.test(fileName)
+    ? fileName
+    : `${safeSegment(colorValueId)}-square.jpg`;
+  const { width, height } = orientedSize(await sharp(sourceBytes).metadata());
+  const edge = Math.min(width, height, SQUARE_MAX_EDGE);
+  if (!edge) {
+    throw new Error("Source image has invalid dimensions.");
+  }
+  mkdirSync(directory, { recursive: true });
+  const data = await sharp(sourceBytes)
+    .rotate()
+    .resize({ width: edge, height: edge, fit: "cover", position: "center" })
+    .jpeg({ quality: 90 })
+    .toBuffer();
+  const path = join(directory, safeName);
+  writeAtomic(path, data);
+  return { path, bytes: new Uint8Array(data) };
+}
+
 export async function writeSolidSwatchImage(
   directory: string,
   colorValueId: string,

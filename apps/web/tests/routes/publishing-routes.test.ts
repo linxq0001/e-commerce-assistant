@@ -557,7 +557,7 @@ describe("publishing web route handlers", () => {
       { params: Promise.resolve({ storeId: "store-1" }) },
     );
     expect(modeResponse.status).toBe(303);
-    expect(new URL(modeResponse.headers.get("location")!).pathname).toBe("/stores");
+    expect(new URL(modeResponse.headers.get("location")!, "http://web.local").pathname).toBe("/stores");
 
     publishingServiceFetch.mockResolvedValueOnce(Response.json({ storeId: "store-1" }));
     const defaultsResponse = await saveDefaults(
@@ -567,7 +567,7 @@ describe("publishing web route handlers", () => {
       { params: Promise.resolve({ storeId: "store-1" }) },
     );
     expect(defaultsResponse.status).toBe(303);
-    expect(new URL(defaultsResponse.headers.get("location")!).pathname).toBe("/stores");
+    expect(new URL(defaultsResponse.headers.get("location")!, "http://web.local").pathname).toBe("/stores");
 
     publishingServiceFetch.mockResolvedValueOnce(Response.json({ draftId: "draft-1", copyGeneration: { status: "pending_confirmation" } }));
     const polled = await getPlatformDraft(

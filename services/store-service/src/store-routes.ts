@@ -1,6 +1,7 @@
+import { timingSafeEqual } from "node:crypto";
 import { validPadGroups } from "@commerce/publishing-contracts";
 import { isPublicationStep, type BrowserExecutionIdentity, type FirstListingAction, type FirstListingTarget } from "@commerce/publishing-contracts";
-import { sendJson, sendProblem, type AsyncLocalServiceExtension, type AsyncServiceDatabase } from "@commerce/service-runtime";
+import { enqueuePersistedJob, sendJson, sendProblem, type AsyncLocalServiceExtension, type AsyncServiceDatabase } from "@commerce/service-runtime";
 import type {
   BrowserActionResult,
   BrowserProvider,
@@ -17,6 +18,7 @@ import {
   type SheinOpenApiClient,
 } from "./shein-openapi.js";
 import {
+  buildInlineMediaPayload,
   computeTaskImageHash,
   imageCacheBucketForType,
   lookupStoreImageUrls,
@@ -31,9 +33,9 @@ import {
   syncStaleStorePublishQuotas,
 } from "./store-publish-quotas.js";
 import {
-  createStore, deleteStore, deleteStoreOpenApiCredentials, getActiveBrowserProvider,
+  createStore, deleteStore, deleteStoreOpenApiCredentials, findCachedZiniaoStore, getActiveBrowserProvider,
   getBrowserSettings, getStore, getStoreBrowserBinding, getStoreOpenApiCredentials,
-  invalidateConnectedStores, listStores, migrateStores, saveStoreOpenApiCredentials,
+  invalidateConnectedStores, listCachedZiniaoStores, listStores, migrateStores, saveStoreOpenApiCredentials,
   setActiveBrowserProvider, setStoreBrowserBinding, setStoreConnectionStatus, setStoreProxyUrl,
   storeProfileDirectory, StoreRequestError,
 } from "./stores.js";
@@ -50,12 +52,29 @@ import {
   type StoreConnectionRecoveryOptions,
 } from "./store-recovery.js";
 
+export type StoreServiceMode = "cloud" | "local" | "all";
+
+export function parseStoreServiceMode(raw?: string): StoreServiceMode {
+  const normalized = raw?.trim().toLowerCase();
+  if (!normalized) return "all";
+  if (normalized === "cloud" || normalized === "local" || normalized === "all") {
+    return normalized;
+  }
+  throw new Error(
+    `Invalid STORE_SERVICE_MODE "${raw}". Expected "cloud", "local", or "all".`,
+  );
+}
+
 interface Dependencies {
+  mode: StoreServiceMode;
   dataDir: string;
-  adapters: StoreAdapters;
-  providerAdapters: Partial<Record<BrowserProvider, StoreAdapters>>;
+  adapters?: Partial<StoreAdapters>;
+  providerAdapters: Partial<Record<BrowserProvider, Partial<StoreAdapters>>>;
   now: () => Date;
   sheinOpenApi?: SheinOpenApiClient;
+  serviceToken?: string;
+  internalApiToken?: string;
+  cloudStoreServiceUrl?: string;
   recovery?: StoreConnectionRecoveryOptions;
   /** 发起恢复后是否立刻跑一次检查；测试关掉它以便手动驱动调度。 */
   kickRecoveryOnStart?: boolean;
@@ -68,54 +87,162 @@ export interface StoreServiceExtension extends AsyncLocalServiceExtension {
   tickPublishQuotas: () => Promise<number>;
 }
 
+const PUBLIC_INTERNAL_AUTH_EXEMPT_PATHS = new Set([
+  "/v1/openapi/shein/callback",
+]);
+
+function hasValidInternalToken(
+  headerValue: string | string[] | undefined,
+  expected: string,
+): boolean {
+  const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
+  if (typeof raw !== "string" || !raw) return false;
+  const provided = Buffer.from(raw);
+  const target = Buffer.from(expected);
+  return provided.length === target.length && timingSafeEqual(provided, target);
+}
+
+function localExecutionRequired(pathname: string): StoreRequestError {
+  return new StoreRequestError(
+    "local_execution_required",
+    `Route ${pathname} requires the local execution plane (STORE_SERVICE_MODE=local or all).`,
+    501,
+  );
+}
+
+function cloudExecutionRequired(pathname: string): StoreRequestError {
+  return new StoreRequestError(
+    "cloud_execution_required",
+    `Route ${pathname} requires the cloud OpenAPI service (configure CLOUD_STORE_SERVICE_URL or run with STORE_SERVICE_MODE=cloud/all).`,
+    501,
+  );
+}
+
+export const CLOUD_STORE_CONNECT_JOB_KIND = "store.connect";
+export const CLOUD_STORE_CONFIRM_AUTH_JOB_KIND = "store.confirm_authorization";
+export const CLOUD_STORE_MARKET_ANALYSIS_JOB_KIND = "store.market_analysis";
+
+function isPureLocalRoute(method: string | undefined, pathname: string): boolean {
+  if (method === "POST" && /^\/v1\/stores\/[^/]+\/publishing-page$/.test(pathname)) return true;
+  return false;
+}
+
+function isPureCloudRoute(method: string | undefined, pathname: string): boolean {
+  if (method === "GET" && pathname === "/v1/stores/publish-quotas") return true;
+  if (method === "POST" && /^\/v1\/stores\/[^/]+\/publish-quota\/(consume|refresh)$/.test(pathname)) return true;
+  if (method === "GET" && /^\/v1\/stores\/[^/]+\/openapi\/authorize-url$/.test(pathname)) return true;
+  if (method === "POST" && /^\/v1\/stores\/[^/]+\/openapi\/exchange-token$/.test(pathname)) return true;
+  if ((method === "PUT" || method === "DELETE") && /^\/v1\/stores\/[^/]+\/openapi\/credentials$/.test(pathname)) return true;
+  if (method === "POST" && /^\/v1\/stores\/[^/]+\/openapi\/store-info$/.test(pathname)) return true;
+  if (method === "POST" && /^\/v1\/stores\/[^/]+\/category-suggestions$/.test(pathname)) return true;
+  return false;
+}
+
+async function forwardToCloudStoreService(
+  dependencies: Dependencies,
+  request: { method?: string | undefined; headers: Record<string, string | string[] | undefined> } & AsyncIterable<Buffer | string>,
+  response: Parameters<typeof sendJson>[0],
+  url: URL,
+  preReadBody?: unknown,
+): Promise<boolean> {
+  const cloudBase = dependencies.cloudStoreServiceUrl?.trim().replace(/\/$/, "");
+  if (!cloudBase) {
+    throw cloudExecutionRequired(url.pathname);
+  }
+  const method = (request.method ?? "GET").toUpperCase();
+  const headers: Record<string, string> = {};
+  const authHeader = request.headers.authorization;
+  if (typeof authHeader === "string" && authHeader) {
+    headers.authorization = authHeader;
+  } else if (dependencies.serviceToken) {
+    headers.authorization = `Bearer ${dependencies.serviceToken}`;
+  }
+  if (dependencies.internalApiToken) {
+    headers["x-internal-token"] = dependencies.internalApiToken;
+  }
+  const contentType = request.headers["content-type"];
+  if (typeof contentType === "string" && contentType) {
+    headers["content-type"] = contentType;
+  }
+  let body: string | undefined;
+  if (method !== "GET" && method !== "HEAD") {
+    if (preReadBody !== undefined) {
+      headers["content-type"] = "application/json";
+      body = JSON.stringify(preReadBody);
+    } else {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString("utf8");
+      if (raw.length > 0) body = raw;
+    }
+  }
+  const upstream = await fetch(`${cloudBase}${url.pathname}${url.search}`, {
+    method,
+    headers,
+    ...(body !== undefined ? { body } : {}),
+  });
+  const text = await upstream.text();
+  const upstreamContentType = upstream.headers.get("content-type") ?? "application/json; charset=utf-8";
+  response.writeHead(upstream.status, { "content-type": upstreamContentType });
+  response.end(text);
+  return true;
+}
+
 export function createStoreServiceExtension(dependencies: Dependencies): StoreServiceExtension {
   const lanes = createStoreLaneQueue();
   // 数据库由 createAsyncLocalService 内部创建后回传，迁移阶段把它固定下来供后台调度使用。
   let recoveryDatabase: AsyncServiceDatabase | undefined;
-  const availableProviders = (): BrowserProvider[] => [
-    ...(dependencies.providerAdapters.cloak ? ["cloak" as const] : []),
-    ...(dependencies.providerAdapters.ziniao ? ["ziniao" as const] : []),
-  ];
-  const recoveries = createStoreConnectionRecoveryRunner({
-    database: () => recoveryDatabase,
-    lanes,
-    now: dependencies.now,
-    resolveBrowser: async (storeId) => {
-      if (!recoveryDatabase) throw new StoreRequestError("not_found", "The store does not exist.", 404);
-      const store = await getStore(recoveryDatabase, storeId);
-      const provider = await getActiveBrowserProvider(recoveryDatabase);
-      const adapter = providerAdapter(dependencies, provider, store.platform);
-      const binding = provider === "ziniao"
-        ? await requireBinding(recoveryDatabase, store.storeId, provider)
-        : undefined;
-      return {
-        adapter,
-        input: {
-          storeId: store.storeId,
-          platformStoreId: store.platformStoreId,
-          profileDirectory: storeProfileDirectory(dependencies.dataDir, store.platform, store.platformStoreId),
-          visible: true,
-          ...(store.proxyUrl ? { proxyUrl: store.proxyUrl } : {}),
-          ...(binding ? {
-            externalStoreId: binding.externalStoreId,
-            externalStoreName: binding.externalStoreName,
-          } : {}),
-        },
-      };
-    },
-    ...dependencies.recovery,
-  });
+  const availableProviders = (): BrowserProvider[] =>
+    dependencies.mode === "cloud"
+      ? ["cloak", "ziniao"]
+      : [
+          ...(dependencies.providerAdapters.cloak ? ["cloak" as const] : []),
+          ...(dependencies.providerAdapters.ziniao ? ["ziniao" as const] : []),
+        ];
+  const recoveries = dependencies.mode === "cloud"
+    ? undefined
+    : createStoreConnectionRecoveryRunner({
+      database: () => recoveryDatabase,
+      lanes,
+      now: dependencies.now,
+      resolveBrowser: async (storeId) => {
+        if (!recoveryDatabase) throw new StoreRequestError("not_found", "The store does not exist.", 404);
+        const store = await getStore(recoveryDatabase, storeId);
+        const provider = await getActiveBrowserProvider(recoveryDatabase);
+        const adapter = providerAdapter(dependencies, provider, store.platform);
+        const binding = provider === "ziniao"
+          ? await requireBinding(recoveryDatabase, store.storeId, provider)
+          : undefined;
+        return {
+          adapter,
+          input: {
+            storeId: store.storeId,
+            platformStoreId: store.platformStoreId,
+            profileDirectory: storeProfileDirectory(dependencies.dataDir, store.platform, store.platformStoreId),
+            visible: true,
+            ...(store.proxyUrl ? { proxyUrl: store.proxyUrl } : {}),
+            ...(binding ? {
+              externalStoreId: binding.externalStoreId,
+              externalStoreName: binding.externalStoreName,
+            } : {}),
+          },
+        };
+      },
+      ...dependencies.recovery,
+    });
   return {
-    tickRecoveries: recoveries.tick,
-    tickPublishQuotas: async () => {
-      if (!recoveryDatabase || !dependencies.sheinOpenApi) return 0;
-      const db = recoveryDatabase;
-      return syncStaleStorePublishQuotas(db, async (storeId) => {
-        const api = await storeApi(dependencies, db, storeId);
-        if (!api) return null;
-        return api.client.queryPublishQuota(api.credentials);
-      }, dependencies.now());
-    },
+    tickRecoveries: recoveries ? recoveries.tick : async () => false,
+    tickPublishQuotas: dependencies.mode === "local"
+      ? async () => 0
+      : async () => {
+        if (!recoveryDatabase || !dependencies.sheinOpenApi) return 0;
+        const db = recoveryDatabase;
+        return syncStaleStorePublishQuotas(db, async (storeId) => {
+          const api = await storeApi(dependencies, db, storeId);
+          if (!api) return null;
+          return api.client.queryPublishQuota(api.credentials);
+        }, dependencies.now());
+      },
     migrateDatabase: async (database) => {
       await migrateStores(database);
       await migrateStoreRecoveries(database);
@@ -125,17 +252,32 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
     },
     extendOpenApi: (document) => {
       const paths = document.paths as Record<string, unknown>;
+      const includeCloud = dependencies.mode !== "local";
+      const includeLocal = dependencies.mode !== "cloud";
       paths["/v1/stores"] = { get: { operationId: "listStores", responses: { "200": { description: "Stores" } } }, post: { operationId: "createStore", responses: { "201": { description: "Created" } } } };
-      paths["/v1/stores/publish-quotas"] = { get: { operationId: "listStorePublishQuotas", responses: { "200": { description: "Store publish quotas" } } } };
-      paths["/v1/stores/{storeId}/publish-quota/consume"] = { post: { operationId: "consumeStorePublishQuota", responses: { "200": { description: "Consumed store publish quota" } } } };
-      paths["/v1/stores/{storeId}/publish-quota/refresh"] = { post: { operationId: "refreshStorePublishQuota", responses: { "200": { description: "Refreshed store publish quota" } } } };
-      paths["/v1/stores/{storeId}/connect"] = { post: { operationId: "connectStore", responses: { "200": { description: "Connected" } } } };
+      paths["/v1/stores/{storeId}/connection-status"] = { put: { operationId: "recordStoreConnectionStatus", responses: { "200": { description: "Connection status recorded" } } } };
+      if (includeCloud) {
+        paths["/v1/stores/publish-quotas"] = { get: { operationId: "listStorePublishQuotas", responses: { "200": { description: "Store publish quotas" } } } };
+        paths["/v1/stores/{storeId}/publish-quota/consume"] = { post: { operationId: "consumeStorePublishQuota", responses: { "200": { description: "Consumed store publish quota" } } } };
+        paths["/v1/stores/{storeId}/publish-quota/refresh"] = { post: { operationId: "refreshStorePublishQuota", responses: { "200": { description: "Refreshed store publish quota" } } } };
+        paths["/v1/stores/{storeId}/category-suggestions"] = { post: { operationId: "suggestStoreCategories", responses: { "200": { description: "Platform category suggestions" } } } };
+        paths["/v1/stores/{storeId}/openapi/authorize-url"] = { get: { operationId: "getStoreOpenApiAuthorizeUrl", responses: { "200": { description: "SHEIN OpenAPI authorize URL" } } } };
+        paths["/v1/stores/{storeId}/openapi/exchange-token"] = { post: { operationId: "exchangeStoreOpenApiTempToken", responses: { "200": { description: "SHEIN OpenAPI credentials saved" } } } };
+        paths["/v1/stores/{storeId}/openapi/credentials"] = {
+          put: { operationId: "saveStoreOpenApiCredentials", responses: { "200": { description: "SHEIN OpenAPI credentials saved" } } },
+          delete: { operationId: "deleteStoreOpenApiCredentials", responses: { "200": { description: "SHEIN OpenAPI credentials deleted" } } },
+        };
+        paths["/v1/stores/{storeId}/openapi/store-info"] = { post: { operationId: "queryStoreOpenApiInfo", responses: { "200": { description: "SHEIN OpenAPI store info" } } } };
+      }
+      if (includeLocal) {
+        paths["/v1/stores/{storeId}/publishing-page"] = { post: { operationId: "openStorePublishingPage", responses: { "200": { description: "Publishing page opened" } } } };
+      }
+      paths["/v1/stores/{storeId}/connect"] = { post: { operationId: "connectStore", responses: { "200": { description: "Connected" }, "202": { description: "Connect queued" } } } };
       paths["/v1/stores/{storeId}/connection-recoveries"] = { post: { operationId: "startStoreConnectionRecovery", responses: { "202": { description: "Connection recovery started or reused" } } } };
       paths["/v1/stores/{storeId}/connection-recovery"] = {
         get: { operationId: "getStoreConnectionRecovery", responses: { "200": { description: "Current connection recovery" } } },
         delete: { operationId: "cancelStoreConnectionRecovery", responses: { "200": { description: "Connection recovery cancelled" } } },
       };
-      paths["/v1/stores/{storeId}/connection-status"] = { put: { operationId: "recordStoreConnectionStatus", responses: { "200": { description: "Connection status recorded" } } } };
       paths["/v1/stores/{storeId}/proxy"] = { put: { operationId: "setStoreProxy", responses: { "200": { description: "Store proxy saved" } } } };
       paths["/v1/browser-settings"] = {
         get: { operationId: "getBrowserSettings", responses: { "200": { description: "Browser settings" } } },
@@ -143,34 +285,43 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
       };
       paths["/v1/browser-providers/ziniao/stores"] = { get: { operationId: "listZiniaoStores", responses: { "200": { description: "Bindable Ziniao stores" } } } };
       paths["/v1/stores/{storeId}/browser-bindings/ziniao"] = { put: { operationId: "bindZiniaoStore", responses: { "200": { description: "Ziniao binding saved" } } } };
+      paths["/v1/stores/{storeId}/market-analysis/keywords"] = { post: { operationId: "fetchSheinMarketKeywords", responses: { "200": { description: "SHEIN market analysis keywords" }, "202": { description: "Queued" } } } };
+      paths["/v1/stores/{storeId}/market-analysis/trending-products"] = { post: { operationId: "fetchSheinTrendingProducts", responses: { "200": { description: "SHEIN market analysis trending products" }, "202": { description: "Queued" } } } };
+      paths["/v1/stores/{storeId}/browser-authorizations/{challengeId}/confirm"] = { post: { operationId: "confirmStoreBrowserAuthorization", responses: { "200": { description: "Browser authorization result" }, "202": { description: "Queued" } } } };
       paths["/v1/stores/{storeId}/rules"] = { post: { operationId: "readStoreRules", responses: { "200": { description: "Platform rules" } } } };
       paths["/v1/stores/{storeId}/category-catalog"] = { post: { operationId: "readStoreCategoryCatalog", responses: { "200": { description: "Platform category catalog" } } } };
-      paths["/v1/stores/{storeId}/category-suggestions"] = { post: { operationId: "suggestStoreCategories", responses: { "200": { description: "Platform category suggestions" } } } };
       paths["/v1/stores/{storeId}/maintenance/online-products"] = { post: { operationId: "listOnlineProducts", responses: { "200": { description: "Online products" } } } };
       paths["/v1/stores/{storeId}/maintenance/online-products/{spu}"] = { post: { operationId: "readOnlineProduct", responses: { "200": { description: "Online product state" } } } };
       paths["/v1/stores/{storeId}/maintenance/online-products/{spu}/cn46"] = { post: { operationId: "submitCn46Backfill", responses: { "200": { description: "CN46 maintenance result" } } } };
-      paths["/v1/stores/{storeId}/openapi/authorize-url"] = { get: { operationId: "getStoreOpenApiAuthorizeUrl", responses: { "200": { description: "SHEIN OpenAPI authorize URL" } } } };
-      paths["/v1/stores/{storeId}/openapi/exchange-token"] = { post: { operationId: "exchangeStoreOpenApiTempToken", responses: { "200": { description: "SHEIN OpenAPI credentials saved" } } } };
-      paths["/v1/stores/{storeId}/openapi/credentials"] = {
-        put: { operationId: "saveStoreOpenApiCredentials", responses: { "200": { description: "SHEIN OpenAPI credentials saved" } } },
-        delete: { operationId: "deleteStoreOpenApiCredentials", responses: { "200": { description: "SHEIN OpenAPI credentials deleted" } } },
-      };
-      paths["/v1/stores/{storeId}/openapi/store-info"] = { post: { operationId: "queryStoreOpenApiInfo", responses: { "200": { description: "SHEIN OpenAPI store info" } } } };
       paths["/v1/stores/{storeId}/commerce/orders"] = { post: { operationId: "readStoreOrders", responses: { "200": { description: "Store order page" } } } };
       paths["/v1/stores/{storeId}/commerce/returns"] = { post: { operationId: "readStoreReturns", responses: { "200": { description: "Store return page" } } } };
-      paths["/v1/stores/{storeId}/market-analysis/keywords"] = { post: { operationId: "fetchSheinMarketKeywords", responses: { "200": { description: "SHEIN market analysis keywords" } } } };
-      paths["/v1/stores/{storeId}/market-analysis/trending-products"] = { post: { operationId: "fetchSheinTrendingProducts", responses: { "200": { description: "SHEIN market analysis trending products" } } } };
       paths["/v1/stores/{storeId}/publication-form"] = { post: { operationId: "fillStorePublicationForm", responses: { "200": { description: "Form result" } } } };
       paths["/v1/stores/{storeId}/publication-steps/{step}"] = { post: { operationId: "runStorePublicationStep", responses: { "200": { description: "Publication step result" } } } };
       paths["/v1/stores/{storeId}/publication-submit"] = { post: { operationId: "submitStorePublication", responses: { "200": { description: "Submission result" } } } };
       paths["/v1/stores/{storeId}/publication-status"] = { post: { operationId: "syncStorePublicationStatus", responses: { "200": { description: "Publication status" } } } };
       paths["/v1/stores/{storeId}/first-listing"] = { post: { operationId: "runStoreFirstListing", responses: { "200": { description: "First listing observation or action outcome" } } } };
       paths["/v1/stores/{storeId}/first-listing/warehouse"] = { post: { operationId: "verifyFirstListingWarehouse", responses: { "200": { description: "Warehouse availability" } } } };
-      paths["/v1/stores/{storeId}/browser-authorizations/{challengeId}/confirm"] = { post: { operationId: "confirmStoreBrowserAuthorization", responses: { "200": { description: "Browser authorization result" } } } };
     },
     handleRequest: async (request, response, database) => {
       const url = new URL(request.url ?? "/", "http://store-service.local");
       try {
+        if (
+          dependencies.internalApiToken
+          && !PUBLIC_INTERNAL_AUTH_EXEMPT_PATHS.has(url.pathname)
+          && !hasValidInternalToken(request.headers["x-internal-token"], dependencies.internalApiToken)
+        ) {
+          throw new StoreRequestError(
+            "internal_token_required",
+            "Provide a valid X-Internal-Token header.",
+            401,
+          );
+        }
+        if (dependencies.mode === "cloud" && isPureLocalRoute(request.method, url.pathname)) {
+          throw localExecutionRequired(url.pathname);
+        }
+        if (dependencies.mode === "local" && isPureCloudRoute(request.method, url.pathname)) {
+          return await forwardToCloudStoreService(dependencies, request, response, url);
+        }
         if (request.method === "GET" && url.pathname === "/v1/stores") {
           const recoveries = new Map(
             (await listDisplayableStoreConnectionRecoveries(database)).map((recovery) => [recovery.storeId, recovery]),
@@ -179,7 +330,9 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           sendJson(response, 200, {
             items: stores.map((store) => ({
               ...store,
-              openApiReady: Boolean(store.openApi && store.openApi.environment === dependencies.sheinOpenApi?.env),
+              openApiReady: dependencies.sheinOpenApi
+                ? Boolean(store.openApi && store.openApi.environment === dependencies.sheinOpenApi.env)
+                : Boolean(store.openApi),
               connectionRecovery: store.connectionStatus === "connected"
                 ? null
                 : (recoveries.get(store.storeId) ?? null),
@@ -250,6 +403,26 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         }
         if (request.method === "PUT" && url.pathname === "/v1/browser-settings") {
           const body = await readJson(request) as { activeProvider?: unknown };
+          if (dependencies.mode === "cloud") {
+            const previousProvider = await getActiveBrowserProvider(database);
+            const settings = await setActiveBrowserProvider(
+              database, body.activeProvider, availableProviders(), dependencies.now(),
+            );
+            if (previousProvider !== settings.activeProvider) {
+              const activeRecoveries = await listActiveStoreConnectionRecoveries(database);
+              for (const recovery of activeRecoveries) {
+                await stopStoreConnectionRecovery(
+                  database,
+                  recovery.storeId,
+                  dependencies.now(),
+                  "browser_provider_switched",
+                );
+              }
+              await invalidateConnectedStores(database);
+            }
+            sendJson(response, 200, settings);
+            return true;
+          }
           // 探测目标 provider 的可用性属于机器级动作，先做，避免占用准入屏障。
           if (body.activeProvider === "ziniao") {
             const adapter = dependencies.providerAdapters.ziniao?.["shein-us-marketplace"];
@@ -289,6 +462,13 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           return true;
         }
         if (request.method === "GET" && url.pathname === "/v1/browser-providers/ziniao/stores") {
+          if (dependencies.mode === "cloud") {
+            const cached = await listCachedZiniaoStores(database);
+            sendJson(response, 200, {
+              items: cached.map(({ externalStoreId, name }) => ({ externalStoreId, name })),
+            });
+            return true;
+          }
           const adapter = dependencies.providerAdapters.ziniao?.["shein-us-marketplace"];
           if (!adapter?.listExternalStores) {
             throw new StoreRequestError("browser_provider_unavailable", "Ziniao is unavailable.", 409);
@@ -307,10 +487,26 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         if (request.method === "POST" && connect) {
           const store = await getStore(database, decodeURIComponent(connect[1]!));
           const provider = await getActiveBrowserProvider(database);
-          const adapter = providerAdapter(dependencies, provider, store.platform);
           const binding = provider === "ziniao"
             ? await requireBinding(database, store.storeId, provider)
             : undefined;
+          if (dependencies.mode === "cloud") {
+            const job = await enqueuePersistedJob(database, {
+              kind: CLOUD_STORE_CONNECT_JOB_KIND,
+              payload: { storeId: store.storeId },
+              requiredCapabilities: [provider === "ziniao" ? "ziniao" : "cloak"],
+              now: dependencies.now(),
+            });
+            sendJson(response, 202, {
+              queued: true,
+              jobId: job.jobId,
+              storeId: store.storeId,
+              status: job.status,
+              requiredCapabilities: job.requiredCapabilities,
+            });
+            return true;
+          }
+          const adapter = providerAdapter(dependencies, provider, store.platform);
           const status = await lanes.run(store.storeId, () => adapter.connect({
             storeId: store.storeId,
             platformStoreId: store.platformStoreId,
@@ -352,7 +548,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           // 人工登录要花多久都不影响响应，也不依赖这个请求是否还开着。
           const { recovery, reused } = await startStoreConnectionRecovery(database, storeId, dependencies.now());
           // 立刻检查一次：可见店铺窗口马上打开，而响应仍然不等人工登录。
-          if (dependencies.kickRecoveryOnStart !== false) {
+          if (recoveries && dependencies.kickRecoveryOnStart !== false) {
             void recoveries.tick().catch(() => undefined);
           }
           sendJson(response, 202, { ...recovery, reused });
@@ -404,7 +600,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             if (activeProvider === "cloak" && previous.connectionStatus === "connected") {
               await setStoreConnectionStatus(database, storeId, "needs_login");
             }
-            if (await nudgeActiveStoreConnectionRecovery(database, storeId, dependencies.now())
+            if (recoveries && await nudgeActiveStoreConnectionRecovery(database, storeId, dependencies.now())
               && dependencies.kickRecoveryOnStart !== false) {
               void recoveries.tick().catch(() => undefined);
             }
@@ -419,13 +615,18 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           if (typeof body.externalStoreId !== "string" || !body.externalStoreId.trim()) {
             throw new StoreRequestError("invalid_request", "Choose a Ziniao store.", 400);
           }
-          const adapter = dependencies.providerAdapters.ziniao?.["shein-us-marketplace"];
-          if (!adapter?.listExternalStores) {
-            throw new StoreRequestError("browser_provider_unavailable", "Ziniao is unavailable.", 409);
+          let external: { externalStoreId: string; name: string } | undefined;
+          if (dependencies.mode === "cloud") {
+            external = await findCachedZiniaoStore(database, body.externalStoreId.trim());
+          } else {
+            const adapter = dependencies.providerAdapters.ziniao?.["shein-us-marketplace"];
+            if (!adapter?.listExternalStores) {
+              throw new StoreRequestError("browser_provider_unavailable", "Ziniao is unavailable.", 409);
+            }
+            external = (await adapter.listExternalStores()).find(
+              (item) => item.externalStoreId === body.externalStoreId,
+            );
           }
-          const external = (await adapter.listExternalStores()).find(
-            (item) => item.externalStoreId === body.externalStoreId,
-          );
           if (!external) {
             throw new StoreRequestError("browser_store_not_found", "The Ziniao store does not exist.", 404);
           }
@@ -483,6 +684,10 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           if (body.categoryLabel !== undefined && typeof body.categoryLabel !== "string") {
             throw new StoreRequestError("invalid_request", "Category label must be a string.", 400);
           }
+          if (dependencies.mode === "local") {
+            const creds = await getStoreOpenApiCredentials(database, store.storeId);
+            if (creds) return await forwardToCloudStoreService(dependencies, request, response, url, body);
+          }
           const api = await storeApi(dependencies, database, store.storeId);
           if (api) {
             const { client, credentials } = api;
@@ -496,6 +701,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           if (body.apiOnly === true) {
             throw new StoreRequestError("shein_openapi_authorization_required", "请先在店铺管理中完成 SHEIN API 授权。", 409);
           }
+          if (dependencies.mode === "cloud") throw localExecutionRequired(url.pathname);
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           requireBrowserAction(adapter, "readRules");
           sendJson(response, 200, await lanes.run(store.storeId, () => adapter.readRules({
@@ -508,12 +714,17 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         const categoryCatalog = /^\/v1\/stores\/([^/]+)\/category-catalog$/.exec(url.pathname);
         if (request.method === "POST" && categoryCatalog) {
           const store = await getStore(database, decodeURIComponent(categoryCatalog[1]!));
+          if (dependencies.mode === "local") {
+            const creds = await getStoreOpenApiCredentials(database, store.storeId);
+            if (creds) return await forwardToCloudStoreService(dependencies, request, response, url);
+          }
           const api = await storeApi(dependencies, database, store.storeId);
           if (api) {
             const { client, credentials } = api;
             sendJson(response, 200, await client.readCategories(credentials));
             return true;
           }
+          if (dependencies.mode === "cloud") throw localExecutionRequired(url.pathname);
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           requireBrowserAction(adapter, "readCategories");
           sendJson(response, 200, await lanes.run(store.storeId, () => adapter.readCategories(input)));
@@ -527,11 +738,13 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             throw new StoreRequestError("openapi_not_authorized", "This store has no SHEIN OpenAPI credentials.", 409);
           }
           const body = await readJson(request) as {
-            url?: unknown; imagePath?: unknown; productInfo?: unknown;
+            url?: unknown; imagePath?: unknown; imageBase64?: unknown; imageFileName?: unknown; productInfo?: unknown;
           };
           const items = await api.client.suggestCategories(api.credentials, {
             ...(typeof body.url === "string" ? { url: body.url } : {}),
             ...(typeof body.imagePath === "string" ? { imagePath: body.imagePath } : {}),
+            ...(typeof body.imageBase64 === "string" ? { imageBase64: body.imageBase64 } : {}),
+            ...(typeof body.imageFileName === "string" ? { imageFileName: body.imageFileName } : {}),
             ...(typeof body.productInfo === "string" ? { productInfo: body.productInfo } : {}),
           });
           sendJson(response, 200, { items });
@@ -540,12 +753,17 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         const onlineProducts = /^\/v1\/stores\/([^/]+)\/maintenance\/online-products$/.exec(url.pathname);
         if (request.method === "POST" && onlineProducts) {
           const store = await getStore(database, decodeURIComponent(onlineProducts[1]!));
+          if (dependencies.mode === "local") {
+            const creds = await getStoreOpenApiCredentials(database, store.storeId);
+            if (creds) return await forwardToCloudStoreService(dependencies, request, response, url);
+          }
           const api = await storeApi(dependencies, database, store.storeId);
           if (api) {
             const { client, credentials } = api;
             sendJson(response, 200, await client.listOnlineProducts(credentials));
             return true;
           }
+          if (dependencies.mode === "cloud") throw localExecutionRequired(url.pathname);
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, true);
           requireBrowserAction(adapter, "listOnlineProducts");
           sendJson(response, 200, await lanes.run(
@@ -640,6 +858,10 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           if (body.cursor !== undefined && typeof body.cursor !== "string") {
             throw new StoreRequestError("invalid_request", "Cursor must be a string.", 400);
           }
+          if (dependencies.mode === "local") {
+            const creds = await getStoreOpenApiCredentials(database, store.storeId);
+            if (creds) return await forwardToCloudStoreService(dependencies, request, response, url, body);
+          }
           const api = await storeApi(dependencies, database, store.storeId);
           if (api) {
             const { client, credentials } = api;
@@ -657,6 +879,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             );
             return true;
           }
+          if (dependencies.mode === "cloud") throw localExecutionRequired(url.pathname);
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           const query = { ...input, from, to, ...(body.cursor ? { cursor: body.cursor } : {}) };
           try {
@@ -679,6 +902,22 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         if (request.method === "POST" && marketKeywords) {
           const store = await getStore(database, decodeURIComponent(marketKeywords[1]!));
           const query = parseMarketAnalysisQuery(await readJson(request));
+          if (dependencies.mode === "cloud") {
+            const job = await enqueuePersistedJob(database, {
+              kind: CLOUD_STORE_MARKET_ANALYSIS_JOB_KIND,
+              payload: { storeId: store.storeId, analysisKind: "keywords", query },
+              requiredCapabilities: ["ziniao"],
+              now: dependencies.now(),
+            });
+            sendJson(response, 202, {
+              queued: true,
+              jobId: job.jobId,
+              storeId: store.storeId,
+              status: job.status,
+              requiredCapabilities: job.requiredCapabilities,
+            });
+            return true;
+          }
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           requireBrowserAction(adapter, "fetchSheinMarketKeywords");
           try {
@@ -698,6 +937,22 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         if (request.method === "POST" && marketTrending) {
           const store = await getStore(database, decodeURIComponent(marketTrending[1]!));
           const query = parseMarketAnalysisQuery(await readJson(request));
+          if (dependencies.mode === "cloud") {
+            const job = await enqueuePersistedJob(database, {
+              kind: CLOUD_STORE_MARKET_ANALYSIS_JOB_KIND,
+              payload: { storeId: store.storeId, analysisKind: "trending_products", query },
+              requiredCapabilities: ["ziniao"],
+              now: dependencies.now(),
+            });
+            sendJson(response, 202, {
+              queued: true,
+              jobId: job.jobId,
+              storeId: store.storeId,
+              status: job.status,
+              requiredCapabilities: job.requiredCapabilities,
+            });
+            return true;
+          }
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           requireBrowserAction(adapter, "fetchSheinTrendingProducts");
           try {
@@ -719,12 +974,17 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           const spu = nonEmptyRouteValue(onlineProduct[2], "SPU");
           const body = await readJson(request) as { itemCode?: unknown };
           const itemCode = nonEmptyString(body.itemCode, "Item code");
+          if (dependencies.mode === "local") {
+            const creds = await getStoreOpenApiCredentials(database, store.storeId);
+            if (creds) return await forwardToCloudStoreService(dependencies, request, response, url, body);
+          }
           const api = await storeApi(dependencies, database, store.storeId);
           if (api) {
             const { client, credentials } = api;
             sendJson(response, 200, await client.readOnlineProduct(credentials, { spu, itemCode }));
             return true;
           }
+          if (dependencies.mode === "cloud") throw localExecutionRequired(url.pathname);
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, true);
           requireBrowserAction(adapter, "readOnlineProduct");
           sendJson(response, 200, await lanes.run(
@@ -737,13 +997,19 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         if (request.method === "POST" && cn46Backfill) {
           const store = await getStore(database, decodeURIComponent(cn46Backfill[1]!));
           const spu = nonEmptyRouteValue(cn46Backfill[2], "SPU");
-          const plan = parseCn46BackfillPlan(await readJson(request), spu);
+          const rawBody = await readJson(request);
+          const plan = parseCn46BackfillPlan(rawBody, spu);
+          if (dependencies.mode === "local") {
+            const creds = await getStoreOpenApiCredentials(database, store.storeId);
+            if (creds) return await forwardToCloudStoreService(dependencies, request, response, url, rawBody);
+          }
           const api = await storeApi(dependencies, database, store.storeId);
           if (api) {
             const { client, credentials } = api;
             sendJson(response, 200, await lanes.run(store.storeId, () => client.submitCn46Backfill(credentials, plan)));
             return true;
           }
+          if (dependencies.mode === "cloud") throw localExecutionRequired(url.pathname);
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, true);
           requireBrowserAction(adapter, "submitCn46Backfill");
           sendJson(response, 200, await lanes.run(
@@ -761,7 +1027,9 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           }
           const body = await readJson(request) as {
             attemptId?: unknown; categoryId?: unknown; content?: unknown; submissionMode?: unknown;
-            revisionId?: unknown; productCode?: unknown; platformProductId?: unknown; submittedAt?: unknown; openApiTarget?: unknown; reviewBatch?: { id: string; spus: string[] }; mediaReceipts?: Record<string, string>;
+            revisionId?: unknown; productCode?: unknown; platformProductId?: unknown; submittedAt?: unknown; openApiTarget?: unknown;
+            reviewBatch?: { id: string; spus: string[] }; mediaReceipts?: Record<string, string>; mediaBatchSize?: unknown;
+            inlineMedia?: unknown; inlineImageHashes?: unknown;
           };
           if (typeof body.attemptId !== "string" || typeof body.categoryId !== "string" ||
             typeof body.revisionId !== "string" || typeof body.productCode !== "string" ||
@@ -771,6 +1039,34 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
               "Publication attempt, revision, product, category and mode are required.",
               400,
             );
+          }
+          const inlineMedia = parseStringRecord(body.inlineMedia);
+          const inlineImageHashes = parseStringRecord(body.inlineImageHashes);
+          const envMediaBatch = Number(process.env.SHEIN_OPENAPI_MEDIA_BATCH_SIZE);
+          const requestedMediaBatch = typeof body.mediaBatchSize === "number" && Number.isFinite(body.mediaBatchSize)
+            ? body.mediaBatchSize
+            : envMediaBatch;
+          const mediaBatchSize = Number.isFinite(requestedMediaBatch) && requestedMediaBatch >= 1
+            ? Math.min(8, Math.trunc(requestedMediaBatch))
+            : 4;
+          if (dependencies.mode === "local") {
+            const creds = await getStoreOpenApiCredentials(database, store.storeId);
+            if (creds) {
+              let forwardedBody: Record<string, unknown> = body as Record<string, unknown>;
+              if (step === "media_upload" && inlineMedia === undefined) {
+                const tasks = collectPublicationMediaTasks(body.content).map((task) => ({
+                  assetRef: task.assetRef,
+                  receiptKey: receiptId(mediaUploadKey(task)),
+                }));
+                const inlinePayload = await buildInlineMediaPayload(tasks, body.mediaReceipts, mediaBatchSize);
+                forwardedBody = {
+                  ...forwardedBody,
+                  inlineMedia: inlinePayload.inlineMedia,
+                  inlineImageHashes: inlineImageHashes ?? inlinePayload.inlineImageHashes,
+                };
+              }
+              return await forwardToCloudStoreService(dependencies, request, response, url, forwardedBody);
+            }
           }
           const api = await storeApi(dependencies, database, store.storeId);
           if (body.openApiTarget !== undefined && (!api || body.openApiTarget !== `openapi:${api.credentials.openKeyId}`)) {
@@ -795,7 +1091,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
               if (step === "media_upload") {
                 const tasks = collectPublicationMediaTasks(body.content);
                 const computed = await Promise.all(tasks.map(async (task) => {
-                  const imageHash = await computeTaskImageHash(task.assetRef);
+                  const imageHash = await computeTaskImageHash(task.assetRef, inlineMedia, inlineImageHashes);
                   if (!imageHash) return null;
                   const key = mediaUploadKey(task);
                   return { key, receiptKey: receiptId(key), imageHash, imageType: task.imageType };
@@ -817,16 +1113,16 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
                   }
                 }
               }
-              const envMediaBatch = Number(process.env.SHEIN_OPENAPI_MEDIA_BATCH_SIZE);
-              const mediaBatchSize = Number.isFinite(envMediaBatch) && envMediaBatch >= 1
-                ? Math.min(8, Math.trunc(envMediaBatch))
-                : 4;
+              const hadCacheProgress = step === "media_upload"
+                && Object.keys(effectiveReceipts ?? {}).length > Object.keys(body.mediaReceipts ?? {}).length;
               const openApiResult = await client.runPublicationStep(credentials, {
                 ...(body.openApiTarget && typeof body.reviewBatch?.id === "string" && Array.isArray(body.reviewBatch.spus)
                   && body.reviewBatch.spus.every(spu => typeof spu === "string") ? { reviewBatch: body.reviewBatch } : {}),
                 ...(effectiveReceipts ? { mediaReceipts: effectiveReceipts } : {}),
                 ...(step === "media_upload" ? { mediaBatchSize } : {}),
                 ...(imageHashByKey ? { imageHashByKey } : {}),
+                ...(step === "media_upload" && inlineMedia !== undefined ? { inlineMedia } : {}),
+                ...(hadCacheProgress ? { hadCacheProgress: true } : {}),
                 storeId: store.storeId,
                 platformStoreId: store.platformStoreId,
                 attemptId: body.attemptId,
@@ -876,6 +1172,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
               return true;
             }
           }
+          if (dependencies.mode === "cloud") throw localExecutionRequired(url.pathname);
           const { adapter, input } = await resolveBrowserAction(
             dependencies, database, store, step === "manual_review",
           );
@@ -932,6 +1229,10 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             (body.submissionMode !== "manual" && body.submissionMode !== "automatic")) {
             throw new StoreRequestError("invalid_request", "Publication attempt, category and mode are required.", 400);
           }
+          if (dependencies.mode === "local") {
+            const creds = await getStoreOpenApiCredentials(database, store.storeId);
+            if (creds) return await forwardToCloudStoreService(dependencies, request, response, url, body);
+          }
           const api = await storeApi(dependencies, database, store.storeId);
           if (api) {
             const { client, credentials } = api;
@@ -946,6 +1247,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             }));
             return true;
           }
+          if (dependencies.mode === "cloud") throw localExecutionRequired(url.pathname);
           const { adapter, input } = await resolveBrowserAction(
             dependencies, database, store, body.submissionMode === "manual",
           );
@@ -967,6 +1269,10 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           const body = await readJson(request) as { attemptId?: unknown };
           if (typeof body.attemptId !== "string") {
             throw new StoreRequestError("invalid_request", "Publication attempt ID is required.", 400);
+          }
+          if (dependencies.mode === "local") {
+            const creds = await getStoreOpenApiCredentials(database, store.storeId);
+            if (creds) return await forwardToCloudStoreService(dependencies, request, response, url, body);
           }
           const api = await storeApi(dependencies, database, store.storeId);
           if (api) {
@@ -993,6 +1299,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
               throw error;
             }
           }
+          if (dependencies.mode === "cloud") throw localExecutionRequired(url.pathname);
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           requireBrowserAction(adapter, "submit");
           sendJson(response, 200, await lanes.run(store.storeId, () => adapter.submit({
@@ -1006,22 +1313,33 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           if (store.platform !== "shein-us-marketplace") {
             throw new StoreRequestError("first_listing_store_invalid", "The store is not a SHEIN US store.", 409);
           }
-          const api = await storeApi(dependencies, database, store.storeId);
-          if (firstListing[2] && api) {
-            const { client, credentials } = api;
-            const warehouses = await client.listWarehouses(credentials);
-            sendJson(response, 200, {
-              exists: warehouses.some((warehouse) => warehouse.warehouseName === "零界限-美东JFK"),
-            });
-            return true;
-          }
           if (firstListing[2]) {
+            if (dependencies.mode === "local") {
+              const creds = await getStoreOpenApiCredentials(database, store.storeId);
+              if (creds) return await forwardToCloudStoreService(dependencies, request, response, url);
+            }
+            const api = await storeApi(dependencies, database, store.storeId);
+            if (api) {
+              const { client, credentials } = api;
+              const warehouses = await client.listWarehouses(credentials);
+              sendJson(response, 200, {
+                exists: warehouses.some((warehouse) => warehouse.warehouseName === "零界限-美东JFK"),
+              });
+              return true;
+            }
+            if (dependencies.mode === "cloud") throw localExecutionRequired(url.pathname);
             const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
             requireBrowserAction(adapter, "verifyFirstListingWarehouse");
             sendJson(response, 200, { exists: await lanes.run(store.storeId, () => adapter.verifyFirstListingWarehouse(input)) });
             return true;
           }
-          const { target, action, quoteCents } = parseFirstListing(await readJson(request));
+          const rawBody = await readJson(request);
+          const { target, action, quoteCents } = parseFirstListing(rawBody);
+          if (dependencies.mode === "local") {
+            const creds = await getStoreOpenApiCredentials(database, store.storeId);
+            if (creds) return await forwardToCloudStoreService(dependencies, request, response, url, rawBody);
+          }
+          const api = await storeApi(dependencies, database, store.storeId);
           if (target.openApiTarget !== undefined && (!api || target.openApiTarget !== `openapi:${api.credentials.openKeyId}`)) {
             throw new StoreRequestError("store_identity_mismatch", "首次上架的店铺授权已变更，请核对后再继续。", 409);
           }
@@ -1034,6 +1352,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             sendJson(response, 200, result);
             return true;
           }
+          if (dependencies.mode === "cloud") throw localExecutionRequired(url.pathname);
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           if (action) {
             requireBrowserAction(adapter, "applyFirstListing");
@@ -1055,6 +1374,10 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
           }
           const storeSkus = body.storeSkus.filter((sku): sku is string => typeof sku === "string");
           const title = body.title;
+          if (dependencies.mode === "local") {
+            const creds = await getStoreOpenApiCredentials(database, store.storeId);
+            if (creds) return await forwardToCloudStoreService(dependencies, request, response, url, body);
+          }
           const api = await storeApi(dependencies, database, store.storeId);
           if (api) {
             const { client, credentials } = api;
@@ -1066,6 +1389,7 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
             }));
             return true;
           }
+          if (dependencies.mode === "cloud") throw localExecutionRequired(url.pathname);
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           requireBrowserAction(adapter, "syncStatus");
           sendJson(response, 200, await lanes.run(store.storeId, () => adapter.syncStatus({
@@ -1080,10 +1404,28 @@ export function createStoreServiceExtension(dependencies: Dependencies): StoreSe
         const authorization = /^\/v1\/stores\/([^/]+)\/browser-authorizations\/([^/]+)\/confirm$/.exec(url.pathname);
         if (request.method === "POST" && authorization) {
           const store = await getStore(database, decodeURIComponent(authorization[1]!));
+          const challengeId = decodeURIComponent(authorization[2]!);
+          if (dependencies.mode === "cloud") {
+            const job = await enqueuePersistedJob(database, {
+              kind: CLOUD_STORE_CONFIRM_AUTH_JOB_KIND,
+              payload: { storeId: store.storeId, challengeId },
+              requiredCapabilities: ["ziniao"],
+              now: dependencies.now(),
+            });
+            sendJson(response, 202, {
+              queued: true,
+              jobId: job.jobId,
+              storeId: store.storeId,
+              challengeId,
+              status: job.status,
+              requiredCapabilities: job.requiredCapabilities,
+            });
+            return true;
+          }
           const { adapter, input } = await resolveBrowserAction(dependencies, database, store, false);
           requireBrowserAction(adapter, "confirmAuthorization");
           sendJson(response, 200, await lanes.run(store.storeId, () => adapter.confirmAuthorization({
-            ...input, challengeId: decodeURIComponent(authorization[2]!),
+            ...input, challengeId,
           })));
           return true;
         }
@@ -1176,6 +1518,17 @@ function parseFirstListing(value: unknown) {
     throw new StoreRequestError("invalid_request", "Provide a valid SHEIN first listing target and action.", 400);
   }
   return { target, action, quoteCents };
+}
+
+function parseStringRecord(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const result: Record<string, string> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === "string" && item.length > 0) {
+      result[key] = item;
+    }
+  }
+  return result;
 }
 
 async function readJson(request: AsyncIterable<Buffer | string>): Promise<unknown> {
@@ -1281,6 +1634,7 @@ function positiveNumber(value: unknown): value is number {
 }
 
 async function storeApi(dependencies: Dependencies, database: AsyncServiceDatabase, storeId: string) {
+  if (dependencies.mode === "local") return;
   const credentials = await getStoreOpenApiCredentials(database, storeId);
   if (!credentials) return;
   const client = requireSheinOpenApiClient(dependencies);

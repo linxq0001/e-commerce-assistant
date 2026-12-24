@@ -2,11 +2,14 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
+import { close, listen } from "../../../tests/support/http-service.js";
 import { createPng } from "../../../tests/support/media-fixtures.js";
-import { libraryPad, libraryPath } from "../src/pad-library.js";
+import { libraryPad, libraryPath, uploadPadImage } from "../src/pad-library.js";
 import type { PlatformProductContent } from "../src/platform-products.js";
 import { prepareLibraryMedia } from "../src/platform-draft-publication.js";
 import { hasOrderedPadReceipts } from "../src/publication-lifecycle.js";
+import { unavailablePublishingAdapters } from "../src/publishing-browser.js";
+import { createPublishingService } from "../src/service.js";
 
 test("图库恢复后自动补图，按分类轮换，删除原文件不影响草稿副本", ({ onTestFinished }) => {
   vi.stubEnv("PRODUCT_MEDIA_DIR", "");
@@ -102,4 +105,59 @@ test("prepareLibraryMedia 计入 main/gallery 并按 64 位 SHA-256 去重后控
   }, { assetRef: "/tmp/pad.png", width: 1200, height: 1200 }, 11);
   expect(trimmedResult.ids).toHaveLength(3);
   expect(trimmedResult.media).toHaveLength(11);
+});
+
+test("支持通过 PUBLISHING_PAD_LIBRARY_DIR 与 HTTP 接口上传垫图并被草稿直接读取", async ({ onTestFinished }) => {
+  const dir = mkdtempSync(join(tmpdir(), "pads-http-"));
+  const customPadDir = join(dir, "server-pad-library");
+  vi.stubEnv("PRODUCT_MEDIA_DIR", "");
+  vi.stubEnv("PUBLISHING_PAD_LIBRARY_DIR", customPadDir);
+  const service = await createPublishingService({
+    dataDir: dir,
+    token: "pub-secret",
+    adapters: unavailablePublishingAdapters(),
+  });
+  const baseUrl = await listen(service.server);
+  onTestFinished(async () => {
+    await close(service.server);
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  });
+
+  expect(libraryPath(dir)).toBe(customPadDir);
+  expect(() => uploadPadImage(dir, {
+    category: "不存在分类",
+    filename: "bad.png",
+    bytes: createPng(1000, 1000),
+  })).toThrow(/不支持的垫图分类/);
+
+  const uploadRes = await fetch(`${baseUrl}/v1/pad-library/upload`, {
+    method: "POST",
+    headers: {
+      authorization: "Bearer pub-secret",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      category: "凉鞋",
+      filename: "../sandal-pad.png",
+      base64: Buffer.from(createPng(1024, 1024)).toString("base64"),
+    }),
+  });
+  expect(uploadRes.status).toBe(201);
+  expect(await uploadRes.json()).toMatchObject({
+    category: "凉鞋",
+    name: "sandal-pad.png",
+    width: 1024,
+    height: 1024,
+    mimeType: "image/png",
+  });
+
+  const picked = libraryPad(dir, {
+    draftId: "draft-sandal-1",
+    platform: "shein-us-marketplace",
+    content: { sourceTitle: "夏季凉鞋" } as PlatformProductContent,
+  });
+  expect(picked.category).toBe("凉鞋");
+  expect(picked.pad?.name).toBe("sandal-pad.png");
 });

@@ -45,7 +45,7 @@ import { enqueueDraftCopyJob } from "./draft-copy-job.js";
 import type { VisualStyleTagsResult } from "./draft-copy-vision.js";
 import { enqueueCategoryResolutionJob } from "./category-resolution-job.js";
 import { getDraft, saveStoreSnapshotRevision } from "./publishing-drafts.js";
-import { evaluateRequiredAiDraftFields, evaluateSheinAiAttributes, evaluateSheinAiReviewIssues, exceedsColorLimit, isGalleryMediaRole, issueFieldLabels, sheinAiReviewMode, type DraftContent, type RuleContent } from "./publishing-draft-readiness.js";
+import { applyAutoConfirmedAiAttributes, evaluateRequiredAiDraftFields, evaluateSheinAiAttributes, evaluateSheinAiReviewIssues, exceedsColorLimit, isGalleryMediaRole, issueFieldLabels, sheinAiReviewMode, type DraftContent, type RuleContent } from "./publishing-draft-readiness.js";
 import { PublishingRequestError } from "./target-store.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
 
@@ -1356,6 +1356,7 @@ function presentPlatformDraft<T extends { platformProductId?: unknown; platform?
     ?? draft.content.copyGeneration;
   const validationIssues = evaluatePlatformDraftIssues(draft.content, draft.platform);
   let fieldLabels: Record<string, string> | undefined;
+  let content = draft.content;
   if (draft.platform === "shein-us-marketplace") {
     const mode = sheinAiReviewMode();
     validationIssues.push(...evaluateSheinAiReviewIssues(draft.content, copyGeneration, mode));
@@ -1368,6 +1369,12 @@ function presentPlatformDraft<T extends { platformProductId?: unknown; platform?
           !issue.endsWith(":required") || !review.issues.includes(issue.replace(/:required$/, ":ai-review"))));
       }
       fieldLabels = issueFieldLabels(rules, validationIssues);
+      if (mode === "auto") {
+        content = {
+          ...draft.content,
+          dynamicFields: applyAutoConfirmedAiAttributes(draft.content.dynamicFields, rules, mode),
+        };
+      }
     } else if (mode === "manual") {
       for (const [id, field] of Object.entries(draft.content.dynamicFields)) {
         if (field.source === "ai_suggestion" || field.source === "auto_confirmed") validationIssues.push(`field:${id}:ai-review`);
@@ -1376,6 +1383,7 @@ function presentPlatformDraft<T extends { platformProductId?: unknown; platform?
   }
   return {
     ...draft,
+    content,
     draftId: String(draft.platformProductId ?? ""),
     status: validationIssues.length ? "needs_input" as const : "ready" as const,
     validationIssues,

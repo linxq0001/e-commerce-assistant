@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import type { BrowserContext } from "playwright-core";
-import { sendJson, sendProblem, type AsyncServiceDatabase } from "@commerce/service-runtime";
+import {
+  isCloakSessionLimitError,
+  sendJson,
+  sendProblem,
+  type AsyncServiceDatabase,
+} from "@commerce/service-runtime";
 import {
   collectionProfileDirectory,
   sourcePlatforms,
@@ -18,6 +23,20 @@ export interface CollectionProfileDependencies {
   dataDir: string;
   browserSessions: BrowserSessionBoundary;
   now: () => Date;
+  sessionLimitRetryDelaysMs?: number[];
+}
+
+const DEFAULT_POST_HANDSHAKE_SESSION_LIMIT_RETRY_DELAYS_MS = [3_000, 5_000, 8_000, 10_000];
+
+function resolvePostHandshakeRetryDelays(override?: number[]): number[] {
+  if (override) return override;
+  const raw = process.env.CLOAK_POST_HANDSHAKE_RETRY_DELAYS_MS?.trim();
+  if (!raw) return DEFAULT_POST_HANDSHAKE_SESSION_LIMIT_RETRY_DELAYS_MS;
+  const parsed = raw
+    .split(",")
+    .map((item) => Number(item.trim()))
+    .filter((value) => Number.isFinite(value) && value >= 0);
+  return parsed.length > 0 ? parsed : DEFAULT_POST_HANDSHAKE_SESSION_LIMIT_RETRY_DELAYS_MS;
 }
 
 export interface CollectionConnectionDependencies extends CollectionProfileDependencies {
@@ -292,24 +311,49 @@ export async function withCollectionProfile<T>(
       if (context) void Promise.resolve(context.close()).catch(() => undefined);
     },
   );
+  const retryDelaysMs = resolvePostHandshakeRetryDelays(dependencies.sessionLimitRetryDelaysMs);
   try {
     if (prepare && !(await prepare())) return { acquired: true, opened: false };
-    context = await dependencies.browserSessions.openPersistentContext({
-      platform,
-      profileDirectory: collectionProfileDirectory(
-        dependencies.dataDir,
-        platform,
-      ),
-      visible,
-    });
-    if (leaseLost) throw new Error(`The ${platform} profile lease was lost.`);
-    const value = await work(context, leaseOwner);
-    if (leaseLost) throw new Error(`The ${platform} profile lease was lost.`);
-    return {
-      acquired: true,
-      opened: true,
-      value,
-    };
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        context = await dependencies.browserSessions.openPersistentContext({
+          platform,
+          profileDirectory: collectionProfileDirectory(
+            dependencies.dataDir,
+            platform,
+          ),
+          visible,
+        });
+        if (leaseLost) throw new Error(`The ${platform} profile lease was lost.`);
+        const value = await work(context, leaseOwner);
+        if (leaseLost) throw new Error(`The ${platform} profile lease was lost.`);
+        return {
+          acquired: true,
+          opened: true,
+          value,
+        };
+      } catch (error) {
+        await context?.close().catch(() => undefined);
+        context = undefined;
+        if (leaseLost || !isCloakSessionLimitError(error) || attempt >= retryDelaysMs.length) {
+          throw error;
+        }
+        const delayMs = retryDelaysMs[attempt]!;
+        console.warn(
+          JSON.stringify({
+            event: "collection_cloak_session_limit_retry",
+            platform,
+            attempt: attempt + 1,
+            delayMs,
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        );
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+        if (leaseLost) throw new Error(`The ${platform} profile lease was lost.`);
+      }
+    }
   } finally {
     try {
       await context?.close();

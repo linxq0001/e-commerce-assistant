@@ -125,7 +125,7 @@ async function projectTasks(
   rows: Array<Record<string, unknown>>,
 ): Promise<PublicationTask[]> {
   if (!rows.length) return [];
-  const orderColumn = "ctid";
+  const orderColumn = "seq";
   const attemptIds = rows.map((row) => String(row.attemptId));
   const evidence = new Map<string, Map<string, string>>();
   const events = new Map<string, PublicationTask["events"]>();

@@ -1,24 +1,29 @@
 import { spawn } from "node:child_process";
-import { buildServiceEnvironment, superviseChildren } from "./local-environment.mjs";
+import {
+  buildServiceEnvironment,
+  listRemoteServices,
+  selectLocalDevCommands,
+  superviseChildren,
+} from "./local-environment.mjs";
 
-const sharedEnvironment = buildServiceEnvironment();
+const localScraperOnly = process.argv.includes("--local-scraper") || process.env.LOCAL_SCRAPER_ONLY === "true";
+const sharedEnvironment = buildServiceEnvironment({
+  preserveExistingTokensAndUrls: true,
+  localScraperOnly,
+});
+const commands = selectLocalDevCommands(sharedEnvironment, { localScraperOnly });
+const remotes = listRemoteServices(sharedEnvironment);
 
-const commands = [
-  ["run", "dev", "--workspace", "@commerce/collection-service"],
-  ["run", "worker", "--workspace", "@commerce/collection-service"],
-  ["run", "dev", "--workspace", "@commerce/selection-service"],
-  ["run", "worker", "--workspace", "@commerce/selection-service"],
-  ["run", "dev", "--workspace", "@commerce/store-service"],
-  ["run", "dev", "--workspace", "@commerce/publishing-service"],
-  ["run", "worker", "--workspace", "@commerce/publishing-service"],
-  ["run", "dev", "--workspace", "@commerce/settlement-service"],
-  ["run", "dev", "--workspace", "@commerce/maintenance-service"],
-  ["run", "dev", "--workspace", "@commerce/logistics-service"],
-  ["run", "dev", "--workspace", "@commerce/web"],
-];
+console.log(JSON.stringify({
+  event: "dev_startup_topology",
+  localScraperOnly,
+  storeServiceMode: sharedEnvironment.STORE_SERVICE_MODE ?? "all",
+  localProcesses: commands.map((cmd) => cmd.name),
+  remoteServices: remotes,
+}));
 
-const children = commands.map((args) =>
-  spawn("npm", args, {
+const children = commands.map((command) =>
+  spawn("npm", command.args, {
     env: sharedEnvironment,
     stdio: "inherit",
   }),

@@ -5,7 +5,7 @@ import { openAsyncServiceDatabase, type AsyncServiceDatabase } from "@commerce/s
 import { afterEach, describe, expect, test } from "vitest";
 import { collectionServiceDefinition } from "../src/definition.js";
 import { persistCollectedProduct, readCollectedResource } from "../src/collected-product-store.js";
-import { createCollectionBatch, getCollectionBatch, migrateCollectionStore } from "../src/collection-store.js";
+import { createCollectionBatch, getCollectionBatch, getCollectionBatches, migrateCollectionStore } from "../src/collection-store.js";
 import { getSharedProduct } from "../src/shared-product-store.js";
 
 const databases: AsyncServiceDatabase[] = [];
@@ -25,6 +25,16 @@ afterEach(async () => {
 });
 
 describe("collection store schema", () => {
+  test("reads multiple batches with the same status and item order as individual reads", async () => {
+    const database = await openTestCollectionDb();
+    await migrateCollectionStore(database);
+    const first = await createCollectionBatch(database, { urls: ["https://detail.1688.com/offer/1001.html"] }, "bulk-first", new Date());
+    const second = await createCollectionBatch(database, { urls: ["https://detail.1688.com/offer/1002.html"] }, "bulk-second", new Date());
+    await database.execute("UPDATE collection_items SET status='failed' WHERE batch_id=$1", [first.batchId]);
+    const expected = await Promise.all([getCollectionBatch(database, first.batchId), getCollectionBatch(database, second.batchId)]);
+    expect(await getCollectionBatches(database, [first.batchId, "missing", second.batchId])).toEqual(expected);
+    expect(await getCollectionBatches(database, [])).toEqual([]);
+  });
   test("reads progress while another connection holds a write transaction", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "collection-progress-lock-"));
     dataDirectories.push(dataDir);
@@ -331,5 +341,63 @@ describe("collection store schema", () => {
       weightGrams: 500,
       dimensionsCm: { length: 30, width: 21, height: 12 },
     }));
+  });
+
+  test("queues an already-collected product with source_product_id preserved when force is true", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "collection-force-"));
+    dataDirectories.push(dataDir);
+    const database = await openTestCollectionDb(dataDir);
+    await migrateCollectionStore(database);
+
+    const stored = await persistCollectedProduct(database, dataDir, {
+      platform: "1688",
+      submittedUrl: "https://detail.1688.com/offer/1009.html",
+      parserVersion: "test-parser",
+      now: new Date("2026-08-30T00:00:00.000Z"),
+      captured: {
+        productId: "1009",
+        canonicalUrl: "https://detail.1688.com/offer/1009.html",
+        title: { language: "zh-CN", text: "已采集商品" },
+        attributes: [],
+        variants: {
+          axes: [{ code: "source-450", name: "尺码", values: [{ valueId: "450-1", label: "36" }] }],
+          skus: [{ sourceSkuId: "1009-36", enabled: true, selections: [{ axisCode: "source-450", valueId: "450-1" }] }],
+        },
+        priceCandidates: [],
+        mediaCandidates: [{
+          url: "https://images.example/main.jpg",
+          role: "main",
+          width: 1200,
+          height: 1200,
+          mimeType: "image/jpeg",
+          body: new Uint8Array([0xff, 0xd8, 1]),
+        }],
+        rawEvidence: new Uint8Array([1]),
+      },
+    });
+
+    const normal = await createCollectionBatch(
+      database,
+      { urls: ["https://detail.1688.com/offer/1009.html"] },
+      "normal-recollect",
+      new Date("2026-08-30T01:00:00.000Z"),
+    );
+    const normalBatch = await getCollectionBatch(database, normal.batchId);
+    expect(normalBatch?.items[0]).toMatchObject({
+      status: "duplicate",
+      sourceProductId: stored.sourceProductId,
+    });
+
+    const forced = await createCollectionBatch(
+      database,
+      { urls: ["https://detail.1688.com/offer/1009.html"], force: true },
+      "force-recollect",
+      new Date("2026-08-30T01:01:00.000Z"),
+    );
+    const forcedBatch = await getCollectionBatch(database, forced.batchId);
+    expect(forcedBatch?.items[0]).toMatchObject({
+      status: "queued",
+      sourceProductId: stored.sourceProductId,
+    });
   });
 });

@@ -8,6 +8,7 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { FormField, inputControlClass, selectControlClass } from "@/components/ui/form-field";
 import { PageShell } from "@/components/ui/page-shell";
+import type { StoreManagementSnapshot } from "@/lib/store-management-data";
 import type { BrowserSettings, ManagedStore, ZiniaoStoreOption } from "@/lib/store-service-client";
 import {
   platformLabel,
@@ -35,6 +36,7 @@ export function StoreManagementWorkspace({
   publishingAvailable = true,
   browserSettings,
   ziniao = { available: false, stores: [] },
+  ziniaoRequest,
   success,
   error,
 }: {
@@ -42,6 +44,7 @@ export function StoreManagementWorkspace({
   publishingAvailable?: boolean;
   browserSettings?: BrowserSettings;
   ziniao?: { available: boolean; stores: ZiniaoStoreOption[]; diagnostic?: string };
+  ziniaoRequest?: Promise<StoreManagementSnapshot["ziniao"]>;
   success?: string;
   error?: string;
 }) {
@@ -53,10 +56,25 @@ export function StoreManagementWorkspace({
     publishingAvailable?: boolean;
     liveNotice?: string;
   } | undefined>();
+  const [resolvedZiniao, setResolvedZiniao] = useState<{
+    request: Promise<StoreManagementSnapshot["ziniao"]>;
+    value: StoreManagementSnapshot["ziniao"];
+  }>();
+  useEffect(() => {
+    if (!ziniaoRequest) return;
+    let active = true;
+    void ziniaoRequest.then((value) => {
+      if (active) setResolvedZiniao({ request: ziniaoRequest, value });
+    });
+    return () => { active = false; };
+  }, [ziniaoRequest]);
+
   const activePolled = polled?.baseStores === data.stores ? polled : undefined;
   const stores = activePolled?.stores ?? data.stores;
   const liveBrowserSettings = activePolled?.browserSettings ?? browserSettings;
-  const liveZiniao = activePolled?.ziniao ?? ziniao;
+  const initialZiniao = resolvedZiniao?.request === ziniaoRequest ? resolvedZiniao?.value : undefined;
+  const liveZiniao = activePolled?.ziniao ?? initialZiniao ?? ziniao;
+  const ziniaoLoading = Boolean(ziniaoRequest && !initialZiniao && !activePolled?.ziniao);
   const livePublishingAvailable = activePolled?.publishingAvailable ?? publishingAvailable;
   const liveNotice = activePolled?.liveNotice;
 
@@ -178,8 +196,8 @@ export function StoreManagementWorkspace({
                     <StatusBadge tone="info">
                       {activeProvider === "ziniao" ? "紫鸟 / ZClaw" : "CloakBrowser"}
                     </StatusBadge>
-                    <StatusBadge tone={liveZiniao.available ? "success" : "warning"}>
-                      紫鸟客户端：{liveZiniao.available ? `可用（${liveZiniao.stores.length} 家可绑定）` : "不可用"}
+                    <StatusBadge tone={ziniaoLoading ? "info" : liveZiniao.available ? "success" : "warning"}>
+                      紫鸟客户端：{ziniaoLoading ? "正在检查" : liveZiniao.available ? `可用（${liveZiniao.stores.length} 家可绑定）` : "不可用"}
                     </StatusBadge>
                   </div>
                   {!liveZiniao.available && liveZiniao.diagnostic ? (
@@ -224,7 +242,7 @@ export function StoreManagementWorkspace({
                         className={selectControlClass}
                       >
                         <option value="">
-                          {liveZiniao.available ? "暂不绑定（先创建店铺）" : "紫鸟不可用，将先创建店铺"}
+                          {ziniaoLoading ? "正在加载紫鸟店铺" : liveZiniao.available ? "暂不绑定（先创建店铺）" : "紫鸟不可用，将先创建店铺"}
                         </option>
                         {liveZiniao.stores.map((option) => {
                           const owner = boundZiniaoOwners.get(option.externalStoreId);
@@ -289,6 +307,7 @@ export function StoreManagementWorkspace({
                         store={store}
                         ziniaoStores={liveZiniao.stores}
                         ziniaoAvailable={liveZiniao.available}
+                        ziniaoLoading={ziniaoLoading}
                         ziniaoDiagnostic={liveZiniao.diagnostic}
                         boundZiniaoOwners={boundZiniaoOwners}
                         activeProvider={activeProvider}
@@ -315,6 +334,7 @@ function StoreCard({
   store,
   ziniaoStores,
   ziniaoAvailable,
+  ziniaoLoading,
   ziniaoDiagnostic,
   boundZiniaoOwners,
   activeProvider,
@@ -324,6 +344,7 @@ function StoreCard({
   store: ManagedStore;
   ziniaoStores: ZiniaoStoreOption[];
   ziniaoAvailable: boolean;
+  ziniaoLoading: boolean;
   ziniaoDiagnostic?: string | undefined;
   boundZiniaoOwners: Map<string, { storeId: string; storeName: string }>;
   activeProvider: "cloak" | "ziniao";
@@ -442,7 +463,7 @@ function StoreCard({
         </div>
         {!ziniaoAvailable ? (
           <p className="text-[11px] text-[var(--text-muted)]">
-            {ziniaoDiagnostic ? `紫鸟暂不可选：${ziniaoDiagnostic}` : "紫鸟客户端未就绪，启动紫鸟 / ZClaw 后刷新页面即可绑定。"}
+            {ziniaoLoading ? "正在加载紫鸟店铺…" : ziniaoDiagnostic ? `紫鸟暂不可选：${ziniaoDiagnostic}` : "紫鸟客户端未就绪，启动紫鸟 / ZClaw 后刷新页面即可绑定。"}
           </p>
         ) : null}
       </form>

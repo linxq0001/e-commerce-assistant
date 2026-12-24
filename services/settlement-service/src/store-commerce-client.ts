@@ -21,6 +21,8 @@ export interface StoreCommerceSource {
 export interface StoreCommerceConnection {
   baseUrl: string;
   token: string;
+  openApiBaseUrl?: string;
+  internalToken?: string;
 }
 
 export class StoreCommerceError extends Error {
@@ -30,13 +32,18 @@ export class StoreCommerceError extends Error {
 }
 
 export function createStoreCommerceClient(connection: StoreCommerceConnection): StoreCommerceSource {
+  const baseUrl = (connection.openApiBaseUrl?.trim() || connection.baseUrl).replace(/\/$/, "");
+  const internalHeaders = connection.internalToken
+    ? { "x-internal-token": connection.internalToken }
+    : {};
   const request = async (path: string, init?: RequestInit) => {
     let response: Response;
     try {
-      response = await fetch(`${connection.baseUrl.replace(/\/$/, "")}${path}`, {
+      response = await fetch(`${baseUrl}${path}`, {
         ...init,
         headers: {
           authorization: `Bearer ${connection.token}`,
+          ...internalHeaders,
           "content-type": "application/json",
           ...init?.headers,
         },

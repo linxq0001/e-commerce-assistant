@@ -29,6 +29,7 @@ export const selectionRoutes = [
   ["listAutoSelectionCandidates", "GET", "/v1/auto-selection/candidates"],
   ["updateAutoSelectionCandidate", "PATCH", "/v1/auto-selection/candidates/{candidateId}"],
   ["reSourceAutoSelectionCandidate", "POST", "/v1/auto-selection/candidates/{candidateId}/re-source"],
+  ["refreshAutoSelectionCandidatePrice", "POST", "/v1/auto-selection/candidates/{candidateId}/refresh-price"],
   ["promoteAutoSelectionCandidate", "POST", "/v1/auto-selection/candidates/{candidateId}/promote"],
   ["rejectAutoSelectionCandidate", "POST", "/v1/auto-selection/candidates/{candidateId}/reject"],
 ] as const;

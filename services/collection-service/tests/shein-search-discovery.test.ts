@@ -14,6 +14,8 @@ import { createCollectionService } from "../src/service.js";
 import {
   buildSheinDiscoveryUrl,
   buildSheinSearchUrl,
+  clearSheinRiskCookies,
+  hasSheinPriceInconsistency,
   parseSheinListedAt,
   parseSheinSalesCount,
   parseSheinSearchItemsFromPayload,
@@ -281,5 +283,66 @@ describe("shein search discovery & dHash", () => {
         page: 3,
       }),
     ).toBe("https://us.shein.com/Women-Dresses-c-1727.html?attr=1&sort=9&page=3");
+  });
+
+  test("flags priceSuspect when SSR meta price diverges from displayed salePrice", () => {
+    expect(hasSheinPriceInconsistency(28.73, 28.58)).toBe(true);
+    expect(hasSheinPriceInconsistency(7.31, 7.31)).toBe(false);
+    expect(hasSheinPriceInconsistency(null, 7.31)).toBe(false);
+
+    const parsed = parseSheinSearchItemsFromPayload([
+      {
+        goods_id: "424446711",
+        goods_name: "Square Toe Flip Flops",
+        salePrice: { usdAmount: "28.58" },
+        meta_price: "28.73",
+        goods_img: "https://img.ltwebstatic.com/flipflop.jpg",
+      },
+      {
+        goods_id: "424446712",
+        goods_name: "Normal Flip Flops",
+        salePrice: { usdAmount: "7.31" },
+        meta_price: "7.31",
+        goods_img: "https://img.ltwebstatic.com/flipflop2.jpg",
+      },
+    ]);
+    expect(parsed[0]?.priceSuspect).toBe(true);
+    expect(parsed[1]?.priceSuspect).toBeUndefined();
+  });
+
+  test("clearSheinRiskCookies strips SHEIN risk cookies and preserves others", async () => {
+    const store = [
+      { name: "AT", domain: "us.shein.com", value: "a" },
+      { name: "armorUuid", domain: ".shein.com", value: "b" },
+      { name: "smidV2", domain: ".shein.com", value: "c" },
+      { name: "sessionID_shein", domain: "us.shein.com", value: "d" },
+      { name: "ndp_session_id", domain: ".shein.com", value: "e" },
+      { name: "cf_clearance", domain: ".shein.com", value: "f" },
+      { name: "keep_shein", domain: ".shein.com", value: "g" },
+      { name: "armorUuid", domain: ".other.com", value: "h" },
+    ];
+    let current = [...store];
+    const mockContext = {
+      cookies: vi.fn(async () => current),
+      clearCookies: vi.fn(async () => {
+        current = [];
+      }),
+      addCookies: vi.fn(async (items: typeof store) => {
+        current.push(...items);
+      }),
+    } as unknown as BrowserContext;
+
+    await clearSheinRiskCookies(mockContext, false);
+    expect(current.map((c) => `${c.domain}:${c.name}`)).toEqual([
+      ".shein.com:cf_clearance",
+      ".shein.com:keep_shein",
+      ".other.com:armorUuid",
+    ]);
+
+    await clearSheinRiskCookies(mockContext, true);
+    expect(current.map((c) => `${c.domain}:${c.name}`)).toEqual([
+      ".shein.com:keep_shein",
+      ".other.com:armorUuid",
+    ]);
   });
 });

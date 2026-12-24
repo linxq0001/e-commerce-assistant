@@ -1,4 +1,7 @@
-import { resolvePinnedChromiumVersion } from "@commerce/service-runtime";
+import {
+  launchManagedCloakBrowserContext,
+  resolvePinnedChromiumVersion,
+} from "@commerce/service-runtime";
 import { launchPersistentContext } from "cloakbrowser";
 import { basename } from "node:path";
 import type { BrowserContext, Page } from "playwright-core";
@@ -440,18 +443,23 @@ interface ActiveSession {
 
 export function createCloakStoreBrowserSessions(): StoreBrowserSessions {
   return {
-    openPersistentContext: ({ profileDirectory, fingerprintSeed: seed, visible, proxyUrl }) => launchPersistentContext({
-      userDataDir: profileDirectory,
-      headless: !visible,
-      args: [`--fingerprint=${seed}`],
-      browserVersion: resolvePinnedChromiumVersion(),
-      releaseChannel: "stable",
-      humanize: true,
-      // 每个店铺一个固定的住宅 IP。geoip 让时区、语言和 WebRTC 出口跟着代理落地
-      // 区域走，否则指纹里的时区会和 IP 地区互相矛盾。
-      proxy: proxyUrl,
-      geoip: true,
-    }),
+    openPersistentContext: ({ profileDirectory, fingerprintSeed: seed, visible, proxyUrl }) =>
+      launchManagedCloakBrowserContext(
+        () =>
+          launchPersistentContext({
+            userDataDir: profileDirectory,
+            headless: !visible,
+            args: [`--fingerprint=${seed}`],
+            browserVersion: resolvePinnedChromiumVersion(),
+            releaseChannel: "stable",
+            humanize: true,
+            // 每个店铺一个固定的住宅 IP。geoip 让时区、语言和 WebRTC 出口跟着代理落地
+            // 区域走，否则指纹里的时区会和 IP 地区互相矛盾。
+            proxy: proxyUrl,
+            geoip: true,
+          }),
+        { owner: "store:shein" },
+      ),
   };
 }
 

@@ -63,16 +63,25 @@ export interface StoreServiceClient {
 export interface StoreServiceConnection {
   baseUrl: string;
   token: string;
+  openApiBaseUrl?: string;
+  internalToken?: string;
 }
 
 export function createStoreServiceClient(connection: StoreServiceConnection): StoreServiceClient {
   const baseUrl = connection.baseUrl.replace(/\/$/, "");
+  const openApiBaseUrl = connection.openApiBaseUrl?.trim().replace(/\/$/, "") || baseUrl;
+  const internalHeaders = connection.internalToken
+    ? { "x-internal-token": connection.internalToken }
+    : {};
   return {
     async listStores() {
       let response: Response;
       try {
-        response = await fetch(`${baseUrl}/v1/stores`, {
-          headers: { authorization: `Bearer ${connection.token}` },
+        response = await fetch(`${openApiBaseUrl}/v1/stores`, {
+          headers: {
+            authorization: `Bearer ${connection.token}`,
+            ...internalHeaders,
+          },
           cache: "no-store",
         });
       } catch {
@@ -106,6 +115,7 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
             headers: {
               authorization: `Bearer ${connection.token}`,
               "content-type": "application/json",
+              ...internalHeaders,
             },
             body: JSON.stringify(options),
             cache: "no-store",
@@ -141,6 +151,7 @@ export function createStoreServiceClient(connection: StoreServiceConnection): St
             headers: {
               authorization: `Bearer ${connection.token}`,
               "content-type": "application/json",
+              ...internalHeaders,
             },
             body: JSON.stringify(options),
             cache: "no-store",

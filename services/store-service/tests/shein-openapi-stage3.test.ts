@@ -74,6 +74,43 @@ describe("SHEIN OpenAPI Stage 3", () => {
     }
   });
 
+  test("发布缺少 SPU 时区分业务拒绝(shein_openapi_rejected)与结构异常(shein_openapi_invalid_response)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const rejectedClient = makeTestClient(vi.fn().mockResolvedValue(okJson({
+        code: "0",
+        traceId: "trace-sku-dup",
+        msg: "OK",
+        info: {
+          pre_valid_result: [
+            {
+              form_name: "供应信息",
+              messages: ["卖家SKU重复。卖家sku: SKU-1与SKC: sx1重复"],
+            },
+          ],
+        },
+      })));
+      await expect(rejectedClient.publishOrEdit(testCreds, { title: "test" })).rejects.toMatchObject({
+        code: "shein_openapi_rejected",
+        status: 409,
+        message: "SHEIN publishOrEdit response is missing spu_name. (供应信息: 卖家SKU重复。卖家sku: SKU-1与SKC: sx1重复)",
+      });
+
+      const invalidClient = makeTestClient(vi.fn().mockResolvedValue(okJson({
+        code: "0",
+        traceId: "trace-unknown-shape",
+        msg: "OK",
+        info: { unexpected: "value" },
+      })));
+      await expect(invalidClient.publishOrEdit(testCreds, { title: "test" })).rejects.toMatchObject({
+        code: "shein_openapi_invalid_response",
+        status: 409,
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   test("发布缺少 SPU 且包含 errorList 时将平台明细透传到错误消息中", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -904,4 +941,42 @@ test("queryPublishQuota 查询店铺可发布额度并解析返回值", async ()
   });
   expect(calls[0]?.url).toContain("/open-api/goods-publish-quotas/detail");
   expect(JSON.parse(calls[0]!.body)).toEqual({});
+});
+
+test("loadCategoryTree 在短暂 fetch failed 网络异常后自动重试并成功", async () => {
+  let attempts = 0;
+  const fetchMock = vi.fn(async (url) => {
+    expect(String(url)).toContain("/open-api/goods/query-category-tree");
+    attempts += 1;
+    if (attempts === 1) throw new TypeError("fetch failed");
+    return okJson({
+      code: "0",
+      info: {
+        data: [
+          {
+            category_id: 8735,
+            category_name: "Ballet Flats",
+            parent_category_id: 0,
+            product_type_id: 42,
+            last_category: true,
+          },
+        ],
+      },
+    });
+  }) as unknown as typeof fetch;
+
+  const client = makeTestClient(fetchMock);
+  const result = await client.runPublicationStep(testCreds, {
+    attemptId: "att-cat-retry",
+    platformStoreId: "GS0000001",
+    storeId: "store-1",
+    categoryId: "8735",
+    productCode: "ITEM-CAT-RETRY",
+    submissionMode: "automatic",
+    step: "attributes",
+    revisionId: "rev-1",
+    content: {},
+  });
+  expect(result).toMatchObject({ state: "verified", verified: true });
+  expect(attempts).toBe(2);
 });

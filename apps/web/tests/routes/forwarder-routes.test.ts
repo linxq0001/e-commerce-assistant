@@ -45,7 +45,7 @@ describe("forwarder web route handlers", () => {
     }));
 
     expect(response.status).toBe(303);
-    expect(response.headers.get("location")).toBe("http://web.local/forwarders?notice=%E8%B4%A7%E4%BB%A3%E6%8A%A5%E4%BB%B7%E5%B7%B2%E5%88%9B%E5%BB%BA%E3%80%82");
+    expect(response.headers.get("location")).toBe("/forwarders?notice=%E8%B4%A7%E4%BB%A3%E6%8A%A5%E4%BB%B7%E5%B7%B2%E5%88%9B%E5%BB%BA%E3%80%82");
     expect(selectionServiceFetch).toHaveBeenCalledWith("/v1/forwarders", expect.objectContaining({ method: "POST" }));
     const [, init] = selectionServiceFetch.mock.calls[0]!;
     expect(JSON.parse(String(init.body))).toEqual({

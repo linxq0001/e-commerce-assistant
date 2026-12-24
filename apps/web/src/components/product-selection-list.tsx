@@ -567,7 +567,7 @@ function SelectedProductRow({
             </header>
             <fieldset className="selection-editor-content min-w-0" disabled={savingCost}>
               <div className="flex items-center gap-3">
-                <ProductImage image={image} sourceProductId={item.collection.sourceProductId} />
+                <ProductImage image={image} sourceProductId={item.collection.sourceProductId} selectionId={item.selectionId} />
                 <div><p className="break-all font-mono text-sm font-semibold">{item.input.productCode}</p><p className="mt-1 text-xs text-[#835c71]">{categoryLabels[item.input.category]}</p></div>
               </div>
               <section aria-label="供货成本" className="min-w-0">

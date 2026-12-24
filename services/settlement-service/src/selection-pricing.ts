@@ -28,7 +28,7 @@ export function createSelectionPricingClient(connection: SelectionPricingConnect
   return {
     async listSelectionPricing(): Promise<SelectionPricing[]> {
       const items: SelectionPricing[] = [];
-      const signal = AbortSignal.timeout(10_000);
+      const signal = AbortSignal.timeout(20_000);
       const baseUrl = connection.baseUrl.replace(/\/$/, "");
       for (let page = 0; page < maximumPages; page += 1) {
         const params = new URLSearchParams({ limit: String(pageSize), offset: String(page * pageSize) });

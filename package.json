@@ -13,6 +13,7 @@
   },
   "scripts": {
     "dev": "node scripts/dev.mjs",
+    "dev:local-scraper": "node scripts/dev.mjs --local-scraper",
     "start": "node scripts/start.mjs",
     "build": "npm run build --workspace @commerce/collection-service && npm run build --workspace @commerce/selection-service && npm run build --workspace @commerce/store-service && npm run build --workspace @commerce/publishing-service && npm run build --workspace @commerce/settlement-service && npm run build --workspace @commerce/maintenance-service && npm run build --workspace @commerce/logistics-service && npm run build --workspace @commerce/web",
     "lint": "eslint .",

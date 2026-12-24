@@ -8,6 +8,14 @@ import { PublishingRequestError, withStoreTableLease } from "./target-store.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
 import { nextFirstListingCheckAt } from "./first-listing-schedule.js";
 
+const STALE_PENDING_ACTION_MS = 2 * 60 * 60_000;
+const IP_WHITELIST_BACKOFF_MS = 60 * 60_000;
+const MANUAL_RECOLOR_REVIEW_CHECK_INTERVAL_MS = 60 * 60_000;
+
+function isIpWhitelistError(reason: string): boolean {
+  return /IP is not in the whitelist/i.test(reason);
+}
+
 export type FirstListingStage = "awaiting_quote" | "awaiting_review" | "checking_recolor" | "awaiting_recolor" | "recolor_review"
   | "pricing" | "stock" | "ready_to_list" | "listed" | "rejected";
 
@@ -254,7 +262,10 @@ export async function scanFirstListingStore(
       JOIN target_stores s ON s.store_id = r.store_id
       WHERE r.store_id = $1 AND ${activeRun} AND s.connection_status = 'connected'
         AND ($2 = '' OR r.attempt_id = $2)
-        AND ($3 = 0 OR (r.manual_required = 0 AND (r.next_check_at IS NULL OR r.next_check_at <= $4)))
+        AND ($3 = 0 OR (
+          (r.manual_required = 0 AND (r.next_check_at IS NULL OR r.next_check_at <= $4))
+          OR (r.manual_required = 1 AND r.stage = 'recolor_review' AND r.next_check_at IS NOT NULL AND r.next_check_at <= $4)
+        ))
         AND ($5 = 1 OR (a.status <> 'result_unknown' AND r.stage <> 'awaiting_review'))
       ORDER BY CASE WHEN r.stage = 'awaiting_quote' THEN 0 ELSE 1 END, r.next_check_at, a.submitted_at, a.attempt_id
     `, [storeId, selected ?? "", Number(!!options.scheduled), now.toISOString(), Number(!!browser.review)]);
@@ -274,6 +285,7 @@ export async function scanFirstListingStore(
       row.batch = batch;
       row.mode = options.scheduled ? "自动" : "手动";
       const enteredAt = row.stageEnteredAt ?? row.submittedAt;
+      let stopStoreScan = false;
       await database.execute(`UPDATE first_listing_runs SET manual_required = 0,
         stage_entered_at = COALESCE(stage_entered_at, $1), next_check_at = $2, checked_at = $3
         WHERE attempt_id = $4`, [row.submittedAt, nextFirstListingCheckAt(row.stage, enteredAt, now, row.failures), now.toISOString(), row.attemptId]);
@@ -284,10 +296,19 @@ export async function scanFirstListingStore(
         const manual = error instanceof ListingConflict || (error instanceof PublishingRequestError &&
           ["first_listing_identity_missing", "store_identity_mismatch", "invalid_request"].includes(error.code));
         const reason = error instanceof PublishingRequestError ? error.message : "平台请求异常，稍后重新核实。";
+        const ipBlocked = isIpWhitelistError(reason);
+        const retryAt = manual
+          ? (row.stage === "recolor_review"
+              ? new Date(now.getTime() + MANUAL_RECOLOR_REVIEW_CHECK_INTERVAL_MS).toISOString()
+              : null)
+          : ipBlocked
+            ? new Date(now.getTime() + IP_WHITELIST_BACKOFF_MS).toISOString()
+            : nextFirstListingCheckAt(row.stage, enteredAt, now, row.failures + 1);
         await database.execute(`UPDATE first_listing_runs SET reason = $1, manual_required = $2, failures = failures + 1,
           next_check_at = $3, can_list = 0 WHERE attempt_id = $4`,
-        [reason, Number(manual), manual ? null : nextFirstListingCheckAt(row.stage, enteredAt, now, row.failures + 1), row.attemptId]);
+        [reason, Number(manual), retryAt, row.attemptId]);
         if (options.listAttemptId) throw error;
+        if (ipBlocked) stopStoreScan = true;
       } finally {
         now = browser.now?.() ?? now;
         const result = await database.queryOne<{ stage: string; reason: string | null; manual: number; entered: string; failures: number }>(
@@ -311,6 +332,7 @@ export async function scanFirstListingStore(
           }
         }
       }
+      if (stopStoreScan) break;
     }
     return { checked: rows.length };
   });
@@ -356,13 +378,37 @@ export async function resumeBlockedInitialStock(database: AsyncServiceDatabase, 
   }
 }
 
+/**
+ * 为存量处于复色审核阶段且已转人工（next_check_at 为空）的活跃任务补齐定时巡检时间。
+ */
+export async function scheduleManualRecolorReviews(database: AsyncServiceDatabase, now: Date): Promise<number> {
+  const updated = await database.execute(`
+    UPDATE first_listing_runs r
+    SET next_check_at = $1
+    FROM publication_attempts a, first_listing_stores c
+    WHERE a.attempt_id = r.attempt_id
+      AND c.store_id = r.store_id
+      AND c.enabled = 1
+      AND ${activeRun}
+      AND r.stage = 'recolor_review'
+      AND r.manual_required = 1
+      AND r.next_check_at IS NULL
+  `, [now.toISOString()]);
+  return updated.rowCount;
+}
+
 export async function processScheduledFirstListings(database: AsyncServiceDatabase, browser: FirstListingBrowser, now: Date) {
   const due = await database.query<{ storeId: string }>(`
     SELECT c.store_id AS "storeId" FROM first_listing_stores c
     JOIN target_stores s ON s.store_id = c.store_id
     JOIN first_listing_runs r ON r.store_id = c.store_id
     JOIN publication_attempts a ON a.attempt_id = r.attempt_id
-    WHERE c.enabled = 1 AND ${activeRun} AND r.manual_required = 0 AND (r.next_check_at IS NULL OR r.next_check_at <= $1) AND s.connection_status = 'connected'
+    WHERE c.enabled = 1 AND ${activeRun}
+      AND (
+        (r.manual_required = 0 AND (r.next_check_at IS NULL OR r.next_check_at <= $1))
+        OR (r.manual_required = 1 AND r.stage = 'recolor_review' AND r.next_check_at IS NOT NULL AND r.next_check_at <= $1)
+      )
+      AND s.connection_status = 'connected'
       AND NOT EXISTS (SELECT 1 FROM publication_attempts a WHERE a.store_id = c.store_id
         AND a.status IN ('filling', 'submitting', 'awaiting_manual_submit', 'awaiting_upload_authorization'))
     GROUP BY c.store_id ORDER BY MIN(COALESCE(r.next_check_at, a.created_at)), c.store_id LIMIT 10
@@ -452,6 +498,17 @@ async function legacyWriteRejected(database: AsyncDatabaseQueryable, row: RunRow
   if (row.pendingAction === "stock") return row.stage === "stock" && details.stage === "stock"
     && details.reason === "签名错误:请求头参数异常，未通过验签策略，请检查";
   return row.stage === "pricing" && details.stage === "pricing" && details.reason === "skc_info can not empty";
+}
+
+async function hasPendingActionSubmissionLog(database: AsyncDatabaseQueryable, row: RunRow): Promise<boolean> {
+  if (!row.pendingAction || !row.stageEnteredAt) return false;
+  const existing = await database.queryOne(`
+    SELECT 1 FROM publishing_operations
+    WHERE target_type = 'publication_attempt' AND target_id = $1
+      AND action = $2 AND occurred_at >= $3
+    LIMIT 1
+  `, [row.attemptId, `first_listing_${row.pendingAction}`, row.stageEnteredAt]);
+  return Boolean(existing);
 }
 
 async function processFirstListing(
@@ -590,6 +647,28 @@ async function processFirstListing(
     if (!stage) {
       if (row.pendingQuoteTicket && !tickets.some(t => t.id === row.pendingQuoteTicket)) throw new ListingConflict("未找到待确认的原议价单。");
       if (manualListing) throw new PublishingRequestError("first_listing_result_unknown", "上一次平台操作结果待核实。", 409);
+      const enteredMs = row.stageEnteredAt ? Date.parse(row.stageEnteredAt) : NaN;
+      if (
+        row.stage !== "recolor_review"
+        && row.pendingAction !== "stock"
+        && Number.isFinite(enteredMs)
+        && now.getTime() - enteredMs >= STALE_PENDING_ACTION_MS
+        && !(await hasPendingActionSubmissionLog(database, row))
+      ) {
+        const pendingAction = row.pendingAction;
+        await database.transaction(async (tx) => {
+          await writeFirstListingRun(tx, row.attemptId, now, {
+            pendingAction: null,
+            pendingQuoteTicket: null,
+            reason: "上次平台操作中断且超时未生效，已自动重置并重试。",
+          });
+          await recordPublishingOperation(tx, `first_listing_${pendingAction}`, "publication_attempt", row.attemptId,
+            { stage: row.stage, step: row.mode, outcome: "stale_reset" }, now, "failed");
+        });
+        return processFirstListing(
+          database, browser, storeId, { ...row, pendingAction: null, pendingQuoteTicket: null }, now, manualListing, view,
+        );
+      }
       const reason = row.pendingAction === "price"
         ? "尚未确认各尺码供货价已生效，仅回读核实，暂不补库存。"
         : "已请求平台操作，等待回读确认。";
@@ -627,14 +706,33 @@ async function processFirstListing(
     if (!await stillVisible()) return;
     outcome = await browser.applyFirstListing(storeId, actionTarget, decision.action, view.quoteCents);
   } catch (error) {
-    if (!(error instanceof PublishingRequestError) || !["price", "stock"].includes(decision.action)
-      || error.code !== `first_listing_${decision.action}_rejected`) throw error;
-    await database.transaction(async tx => {
-      await writeFirstListingRun(tx, row.attemptId, now, { pendingAction: null, reason: error.message });
-      await recordPublishingOperation(tx, `first_listing_${decision.action}`, "publication_attempt", row.attemptId,
-        { stage: row.stage, step: row.mode, reason: error.message }, now, "failed");
-    });
-    throw new ListingConflict(error.message);
+    if (error instanceof PublishingRequestError && (
+      error.code === "shein_openapi_rejected"
+      || error.code === `first_listing_${decision.action}_rejected`
+    )) {
+      await database.transaction(async (tx) => {
+        await writeFirstListingRun(tx, row.attemptId, now, {
+          pendingAction: null,
+          pendingQuoteTicket: null,
+          reason: error.message,
+        });
+        await recordPublishingOperation(tx, `first_listing_${decision.action}`, "publication_attempt", row.attemptId,
+          { stage: row.stage, step: row.mode, reason: error.message }, now, "failed");
+      });
+      throw new ListingConflict(error.message);
+    }
+    if (error instanceof PublishingRequestError && ["store_service_unavailable", "first_listing_store_invalid"].includes(error.code)) {
+      await database.transaction(async (tx) => {
+        await writeFirstListingRun(tx, row.attemptId, now, {
+          pendingAction: null,
+          pendingQuoteTicket: null,
+          reason: error.message,
+        });
+        await recordPublishingOperation(tx, `first_listing_${decision.action}`, "publication_attempt", row.attemptId,
+          { stage: row.stage, step: row.mode, reason: error.message, outcome: "not_applied" }, now, "failed");
+      });
+    }
+    throw error;
   }
   now = browser.now?.() ?? now;
   await recordPublishingOperation(database, `first_listing_${decision.action}`, "publication_attempt", row.attemptId,
@@ -649,10 +747,14 @@ async function processFirstListing(
     return;
   }
   if (outcome === "submitted" && decision.action === "recolor") {
-    await writeFirstListingRun(database, row.attemptId, now, { stage: "recolor_review" });
+    await writeFirstListingRun(database, row.attemptId, now, {
+      stage: "recolor_review",
+      reason: "已提交复色图片，等待平台审核。",
+    });
+    return;
   }
   await processFirstListing(database, browser, storeId, {
-    ...row, spu: view.spu, quoteCents: view.quoteCents ?? row.quoteCents, stage: decision.action === "recolor" && outcome === "submitted" ? "recolor_review" : row.stage,
+    ...row, spu: view.spu, quoteCents: view.quoteCents ?? row.quoteCents,
     pendingAction: decision.action, pendingQuoteTicket: ticket ?? null, stageEnteredAt: null,
   }, now, false);
 }

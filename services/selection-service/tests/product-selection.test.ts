@@ -1,5 +1,5 @@
 import { openAsyncServiceDatabase, type AsyncServiceDatabase } from "@commerce/service-runtime";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   createForwarder,
   readForwarderDirectory,
@@ -211,6 +211,67 @@ describe("product selection service", () => {
     expect(page.page.limit).toBe(200);
   });
 
+  test("loads forwarder settings and pricing plans in batches for selection pages", async () => {
+    const database = await createDatabase();
+    const first = await saveSelectedProduct(database, input({ productCode: "BATCH-1" }), "batch-1", new Date());
+    const second = await saveSelectedProduct(database, input({ productCode: "BATCH-2" }), "batch-2", new Date());
+    const expected = await Promise.all([
+      getProductSelection(database, first.item.selectionId),
+      getProductSelection(database, second.item.selectionId),
+    ]);
+    const query = vi.spyOn(database, "query");
+    const page = await listProductSelections(database, { limit: 200 });
+    expect(page.items).toHaveLength(2);
+    for (const item of page.items) {
+      const detail = expected.find((entry) => entry?.selectionId === item.selectionId);
+      expect(item.forwarderSettings).toEqual(detail?.forwarderSettings);
+      expect(item.pricingPlans).toEqual(detail?.pricingPlans);
+    }
+    expect(query.mock.calls.filter(([sql]) => sql.includes("FROM product_selection_forwarder_settings settings"))).toHaveLength(1);
+    expect(query.mock.calls.filter(([sql]) => sql.includes("FROM product_selection_pricing_plans"))).toHaveLength(1);
+  });
+
+  test("limits concurrent collection lookups when listing a large page", async () => {
+    const database = await createDatabase();
+    for (let index = 0; index < 12; index++) {
+      const saved = await saveSelectedProduct(database, input({ productCode: `CONCURRENT-${index}` }), `concurrent-${index}`, new Date());
+      await database.execute("UPDATE product_selections SET collection_batch_id = $1 WHERE selection_id = $2", [`batch-${index}`, saved.item.selectionId]);
+    }
+    let active = 0;
+    let maximum = 0;
+    const collection: CollectionServiceClient = {
+      createBatch: async () => ({ batchId: "unused" }),
+      getBatch: async (batchId) => {
+        active++;
+        maximum = Math.max(maximum, active);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        active--;
+        return { batchId, status: "completed", items: [] };
+      },
+    };
+    const page = await listProductSelections(database, { limit: 200 }, collection);
+    expect(page.items).toHaveLength(12);
+    expect(maximum).toBeLessThanOrEqual(8);
+  });
+
+  test("uses a bulk collection lookup when available", async () => {
+    const database = await createDatabase();
+    for (let index = 0; index < 2; index++) {
+      const saved = await saveSelectedProduct(database, input({ productCode: `BULK-${index}` }), `bulk-${index}`, new Date());
+      await database.execute("UPDATE product_selections SET collection_batch_id = $1 WHERE selection_id = $2", [`batch-${index}`, saved.item.selectionId]);
+    }
+    const getBatch = vi.fn(async () => undefined);
+    const getBatches = vi.fn(async (ids: string[]) => ids.map((batchId) => ({
+      batchId, status: "succeeded", items: [{ status: "succeeded", sourceProductId: `source-${batchId}` }],
+    })));
+    const page = await listProductSelections(database, { limit: 200 }, {
+      createBatch: async () => ({ batchId: "unused" }), getBatch, getBatches,
+    });
+    expect(getBatches).toHaveBeenCalledOnce();
+    expect(getBatch).not.toHaveBeenCalled();
+    expect(page.items.map((item) => item.collection.sourceProductId)).toEqual(expect.arrayContaining(["source-batch-0", "source-batch-1"]));
+  });
+
   test("lists the supplier product IDs of saved selections once each", async () => {
     const database = await createDatabase();
     expect(await listSelectedSupplierProductIds(database)).toEqual([]);
@@ -353,6 +414,44 @@ describe("product selection service", () => {
 
     expect(createCalls).toBe(2);
     expect(retried?.collection.batchId).toBe("batch-2");
+  });
+
+  test("forces re-collection for an already-collected selection while avoiding duplicate in-flight batches", async () => {
+    const database = await createDatabase();
+    const saved = await saveSelectedProduct(database, input(), "selection-force", new Date("2026-08-27T12:00:00Z"));
+    const createCalls: Array<{ urls: string[]; options?: { force?: boolean } }> = [];
+    let currentBatchStatus = "succeeded";
+    const client: CollectionServiceClient = {
+      async createBatch(urls, _idempotencyKey, options) {
+        createCalls.push({ urls, ...(options ? { options } : {}) });
+        currentBatchStatus = "queued";
+        return { batchId: `batch-${createCalls.length}` };
+      },
+      async getBatch(batchId) {
+        return {
+          batchId,
+          status: currentBatchStatus,
+          items: [{ status: currentBatchStatus, sourceProductId: "source-existing" }],
+        };
+      },
+    };
+
+    await startProductSelectionCollection(database, saved.item.selectionId, new Date("2026-08-27T12:00:00Z"), client);
+    currentBatchStatus = "succeeded";
+
+    const skipped = await startProductSelectionCollection(database, saved.item.selectionId, new Date("2026-08-27T12:01:00Z"), client);
+    expect(createCalls).toHaveLength(1);
+    expect(skipped?.collection.batchId).toBe("batch-1");
+
+    const forced = await startProductSelectionCollection(database, saved.item.selectionId, new Date("2026-08-27T12:02:00Z"), client, { force: true });
+    expect(createCalls).toHaveLength(2);
+    expect(createCalls[1]?.options).toEqual({ force: true });
+    expect(forced?.collection.batchId).toBe("batch-2");
+
+    // While queued/collecting, even force: true does not enqueue a duplicate batch.
+    const inFlight = await startProductSelectionCollection(database, saved.item.selectionId, new Date("2026-08-27T12:03:00Z"), client, { force: true });
+    expect(createCalls).toHaveLength(2);
+    expect(inFlight?.collection.batchId).toBe("batch-2");
   });
 
   test("adds the supplier shipping cost into the total cost", () => {

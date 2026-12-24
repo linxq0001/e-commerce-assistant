@@ -24,12 +24,13 @@ const database = new DatabaseSync(":memory:");
 database.exec("PRAGMA foreign_keys = ON;");
 migrateSettlement(database);
 const now = () => new Date("2026-09-19T21:00:00Z");
+const primaryStore = { storeId: "store-1", storeName: "女鞋-001" };
 
 const officialBytes = readFileSync(officialPath);
 const officialLines = parseOfficialOrderRows(readFirstWorksheetRows(officialBytes));
-const officialResult = importOfficialOrderLines(database, officialLines, "official.xlsx", contentDigest(officialBytes), now());
+const officialResult = importOfficialOrderLines(database, primaryStore, officialLines, "official.xlsx", contentDigest(officialBytes), now());
 console.log("官方订单导入:", officialResult.item.rowCount, "行");
-console.log("重复导入幂等:", importOfficialOrderLines(database, officialLines, "official.xlsx", contentDigest(officialBytes), now()).idempotent);
+console.log("重复导入幂等:", importOfficialOrderLines(database, primaryStore, officialLines, "official.xlsx", contentDigest(officialBytes), now()).idempotent);
 
 let ledgerRows = 0;
 for (const name of readdirSync(ledgerDirectory).filter((entry) => entry.includes("林小姐") && entry.endsWith(".xlsx")).sort()) {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { storeManagementProblemLabel } from "@/components/publishing-ui-labels";
 import { publishingServiceFetch } from "@/lib/publishing-service-client";
 import { publishingActionRedirect } from "@/lib/publishing-route-response";
+import { seeOtherRedirect } from "@/lib/route-redirect";
 
 async function readProblem(response: Response): Promise<{ code?: string; detail?: string }> {
   try {
@@ -20,17 +21,17 @@ export async function POST(request: Request) {
   const fromStoresPage = destination === "/stores";
   const form = await request.formData();
   if (form.get("platform") !== "shein-us-marketplace") {
-    return Response.redirect(new URL(`${destination}?error=目前仅支持添加%20SHEIN%20店铺。`, request.url), 303);
+    return seeOtherRedirect(`${destination}?error=目前仅支持添加%20SHEIN%20店铺。`);
   }
   const platformStoreId = String(form.get("platformStoreId") ?? "").trim();
   const proxyUrl = String(form.get("proxyUrl") ?? "").trim();
   const externalStoreId = String(form.get("externalStoreId") ?? "").trim();
   const activeProvider = String(form.get("activeProvider") ?? "").trim();
   if (!platformStoreId) {
-    return Response.redirect(new URL(`${destination}?error=请填写%20SHEIN%20店铺唯一%20ID。`, request.url), 303);
+    return seeOtherRedirect(`${destination}?error=请填写%20SHEIN%20店铺唯一%20ID。`);
   }
   if (activeProvider === "cloak" && !proxyUrl) {
-    return Response.redirect(new URL(`${destination}?error=当前为%20CloakBrowser%20模式，请填写固定美国住宅代理。`, request.url), 303);
+    return seeOtherRedirect(`${destination}?error=当前为%20CloakBrowser%20模式，请填写固定美国住宅代理。`);
   }
   const response = await publishingServiceFetch("/v1/target-stores", {
     method: "POST",
@@ -68,7 +69,7 @@ export async function POST(request: Request) {
       const url = new URL(destination, request.url);
       url.searchParams.set("success", "SHEIN 店铺已添加");
       url.searchParams.set("error", `紫鸟绑定未完成：${storeManagementProblemLabel(problem, { fromStoresPage })}`);
-      return Response.redirect(url, 303);
+      return seeOtherRedirect(url);
     }
   }
 
@@ -76,7 +77,7 @@ export async function POST(request: Request) {
   if (activeProvider === "ziniao" && !externalStoreId) {
     const url = new URL(destination, request.url);
     url.searchParams.set("success", "SHEIN 店铺已添加，请在店铺卡片中绑定紫鸟店铺后再点击「连接 / 登录」。");
-    return Response.redirect(url, 303);
+    return seeOtherRedirect(url);
   }
 
   const connected = await publishingServiceFetch(
@@ -88,7 +89,7 @@ export async function POST(request: Request) {
     const url = new URL(destination, request.url);
     url.searchParams.set("success", "SHEIN 店铺已添加");
     url.searchParams.set("error", storeManagementProblemLabel(problem, { fromStoresPage }));
-    return Response.redirect(url, 303);
+    return seeOtherRedirect(url);
   }
   const successMessage = connected.status === 202
     ? "SHEIN 店铺已添加，请在打开的专属窗口完成登录，验证成功后状态会自动更新"

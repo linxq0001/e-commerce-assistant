@@ -89,6 +89,7 @@ const HARD_GATE_LABELS: Record<HardGateCode, string> = {
   GATE_RISK_REVIEW_REQUIRED: "风险规则待核",
   GATE_IMAGE_DUPLICATE_REVIEW_REQUIRED: "相似主图待核",
   GATE_PRICE_REVIEW_REQUIRED: "竞品售价待核",
+  GATE_PRICE_ANOMALY_REVIEW_REQUIRED: "疑似风控异常价",
   GATE_PRICE_RESILIENCE: "抗核价缓冲不足",
   GATE_MOQ: "起批量超限",
   GATE_SIZE_GAP: "齐码率不足",
@@ -306,7 +307,7 @@ function formatDecisionBadge(detail?: CandidateScoreBreakdown | null): {
     code === "GATE_VISUAL_REVIEW_REQUIRED" || code === "GATE_NET_PROFIT" ||
     code === "GATE_PROFIT_REVIEW_REQUIRED" || code === "GATE_BAG_SPEC_REVIEW_REQUIRED" ||
     code === "GATE_RISK_REVIEW_REQUIRED" || code === "GATE_IMAGE_DUPLICATE_REVIEW_REQUIRED" ||
-    code === "GATE_PRICE_REVIEW_REQUIRED");
+    code === "GATE_PRICE_REVIEW_REQUIRED" || code === "GATE_PRICE_ANOMALY_REVIEW_REQUIRED");
   if (pendingVerification && (detail.gateFailures.length > 0 || detail.vlm.status !== "completed")) {
     return { label: `待复核 ${detail.totalScore}分`, tone: "warning" };
   }
@@ -1070,6 +1071,42 @@ export function AutoSelectionWorkspace({
         body.item.supplierProductUrl
           ? `已重新匹配到 1688 货源 #${body.item.supplierProductId} 并完成毛利评估。`
           : "已完成重新图搜，仍未找到可用 1688 货源，可尝试手动粘贴 1688 链接。",
+      );
+    } finally {
+      setActingCandidateId(null);
+    }
+  }, []);
+
+  const refreshCandidatePrice = useCallback(async (candidate: AutoSelectionCandidateRecord) => {
+    setActingCandidateId(candidate.candidateId);
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(candidate.candidateId)}/refresh-price`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      const body = await res.json().catch(() => ({})) as {
+        item?: AutoSelectionCandidateRecord;
+        detail?: string;
+        code?: string;
+      };
+      if (!res.ok || !body.item) {
+        setError(body.detail ?? "重新抓取美区售价失败。");
+        return;
+      }
+      setCandidates((prev) => prev.map((c) => (c.candidateId === body.item!.candidateId ? body.item! : c)));
+      setDraftEdits((prev) => {
+        const next = { ...prev };
+        delete next[candidate.candidateId];
+        return next;
+      });
+      const stillAnomalous = body.item.aiScoreDetail?.gateFailures?.includes("GATE_PRICE_ANOMALY_REVIEW_REQUIRED");
+      setNotice(
+        stillAnomalous
+          ? `已重新抓取美区售价：$${body.item.competitorPriceUsd.toFixed(2)}（仍疑似异常价，建议人工核对后手动改价）`
+          : `已重新抓取美区售价：$${body.item.competitorPriceUsd.toFixed(2)}`,
       );
     } finally {
       setActingCandidateId(null);
@@ -2816,6 +2853,10 @@ export function AutoSelectionWorkspace({
             onReject={(reason) => void rejectCandidate(currentRapidCandidate, reason)}
             onWatchlist={() => void enrollWatchlist(currentRapidCandidate)}
             onReSource={() => void reSourceCandidate(currentRapidCandidate)}
+            onRefreshPrice={() => void refreshCandidatePrice(currentRapidCandidate)}
+            onQuickSavePrice={(priceUsd) =>
+              void updateCandidateField(currentRapidCandidate, { competitorPriceUsd: priceUsd })
+            }
             onBindManualSupplier={(payload) => void updateCandidateField(currentRapidCandidate, payload)}
           />
         ) : (
@@ -3195,6 +3236,8 @@ function RapidCandidateCard({
   onReject,
   onWatchlist,
   onReSource,
+  onRefreshPrice,
+  onQuickSavePrice,
   onBindManualSupplier,
 }: {
   candidate: AutoSelectionCandidateRecord;
@@ -3229,6 +3272,8 @@ function RapidCandidateCard({
   onReject: (reason?: RejectionReason) => void;
   onWatchlist: () => void;
   onReSource: () => void;
+  onRefreshPrice: () => void;
+  onQuickSavePrice: (priceUsd: number) => void;
   onBindManualSupplier: (payload: {
     supplierProductUrl: string;
     supplierPriceCny: number;
@@ -3237,6 +3282,8 @@ function RapidCandidateCard({
   }) => void;
 }) {
   const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const [editingPrice, setEditingPrice] = useState(false);
+  const [quickPriceInput, setQuickPriceInput] = useState(String(candidate.competitorPriceUsd));
   const [manual1688Url, setManual1688Url] = useState("");
   const [manualPriceCny, setManualPriceCny] = useState("");
   const [manualShippingCny, setManualShippingCny] = useState("5");
@@ -3432,6 +3479,11 @@ function RapidCandidateCard({
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-[var(--text-secondary)]">SHEIN US 对标竞品</span>
             <div className="flex items-center gap-1.5">
+              {candidate.aiScoreDetail?.gateFailures?.includes("GATE_PRICE_ANOMALY_REVIEW_REQUIRED") && (
+                <span title="抓回的售价远高于同鞋型主流价格带或存在页面风控波动迹象，建议点击重新抓价或手动修正实际美区售价">
+                  <StatusBadge tone="danger">疑似异常价</StatusBadge>
+                </span>
+              )}
               {isEstimatedCompetitorPrice(candidate) && (
                 <span title="市场分析榜单未返回美区售价，且暂未查到美区实时售价，利润按参考价估算">
                   <StatusBadge tone="warning">参考价</StatusBadge>
@@ -3463,6 +3515,71 @@ function RapidCandidateCard({
                 {candidate.competitorTitle}
               </a>
               <div className="text-[var(--text-secondary)]">SHEIN 商品 ID：{candidate.competitorProductId}</div>
+              {candidate.reviewStatus !== "promoted" && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {editingPrice ? (
+                    <>
+                      <span className="text-[var(--text-secondary)]">$</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        value={quickPriceInput}
+                        onChange={(e) => setQuickPriceInput(e.target.value)}
+                        disabled={busy}
+                        aria-label="实际美区售价"
+                        className="h-7 w-24 rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 text-xs"
+                      />
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={busy || !(Number(quickPriceInput) > 0)}
+                        onClick={() => {
+                          const parsed = Number(quickPriceInput);
+                          if (!(parsed > 0)) return;
+                          setEditingPrice(false);
+                          onQuickSavePrice(parsed);
+                        }}
+                      >
+                        保存重算
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() => {
+                          setQuickPriceInput(String(candidate.competitorPriceUsd));
+                          setEditingPrice(false);
+                        }}
+                      >
+                        取消
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() => {
+                          setQuickPriceInput(String(candidate.competitorPriceUsd));
+                          setEditingPrice(true);
+                        }}
+                      >
+                        改价
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={onRefreshPrice}
+                      >
+                        重新抓价
+                      </Button>
+                    </>
+                  )}
+                </div>
+              )}
               {calc && candidate.currentPricingPlan && (
                 <div className="rounded border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-2 text-[11px] space-y-1">
                   <div className="font-medium text-[var(--text-primary)]">

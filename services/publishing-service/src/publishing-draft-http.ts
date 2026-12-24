@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
-import { libraryPad, libraryPath } from "./pad-library.js";
-import { sendJson, sendProblem } from "@commerce/service-runtime";
+import { libraryPad, libraryPath, uploadPadImage } from "./pad-library.js";
+import { enqueuePersistedJob, sendJson, sendProblem } from "@commerce/service-runtime";
+import { CLOUD_PUBLISHING_BATCH_JOB_KIND } from "./cloud-job-consumer.js";
 import {
   acceptAiSuggestion,
   createAiSuggestion,
@@ -60,6 +61,7 @@ import {
 } from "./publishing-draft-media.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
 import { syncTargetStoreConnections } from "./store-connection-recovery.js";
+import { PublishingRequestError } from "./target-store.js";
 import {
   readRequestJson,
   readRequestBody,
@@ -104,6 +106,30 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
     const idempotencyKey = request.headers["idempotency-key"];
     if (typeof idempotencyKey !== "string" || !idempotencyKey) {
       sendProblem(response, requestProblem("idempotency_key_required", "Provide Idempotency-Key.", 400));
+      return true;
+    }
+    const pubMode = (process.env.PUBLISHING_SERVICE_MODE ?? process.env.DEPLOYMENT_MODE ?? "").trim().toLowerCase();
+    if (pubMode === "cloud") {
+      let body: unknown;
+      try {
+        body = await readRequestJson(request);
+      } catch {
+        sendProblem(response, requestProblem("invalid_json", "Request body must be valid JSON.", 400));
+        return true;
+      }
+      const job = await enqueuePersistedJob(database, {
+        kind: CLOUD_PUBLISHING_BATCH_JOB_KIND,
+        payload: { idempotencyKey, body },
+        requiredCapabilities: ["shein"],
+        now: dependencies.now(),
+      });
+      sendJson(response, 202, {
+        queued: true,
+        jobId: job.jobId,
+        idempotencyKey,
+        status: job.status,
+        requiredCapabilities: job.requiredCapabilities,
+      });
       return true;
     }
     try {
@@ -156,6 +182,21 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
     try {
       const path = request.method === "POST" ? String((await readRequestJson(request) as { path?: string }).path ?? "").trim() : undefined;
       sendJson(response, 200, { path: libraryPath(dependencies.dataDir, path) });
+    } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  if (url.pathname === "/v1/pad-library/upload" && request.method === "POST") {
+    try {
+      const body = await readRequestJson(request) as { category?: unknown; filename?: unknown; base64?: unknown };
+      if (typeof body?.category !== "string" || typeof body?.filename !== "string" || typeof body?.base64 !== "string" || !body.base64) {
+        throw new PublishingRequestError("invalid_request", "请提供 category、filename 和 base64 图片内容。", 400);
+      }
+      const bytes = Buffer.from(body.base64, "base64");
+      sendJson(response, 201, uploadPadImage(dependencies.dataDir, {
+        category: body.category,
+        filename: body.filename,
+        bytes,
+      }));
     } catch (error) { sendPublishingError(response, error); }
     return true;
   }
@@ -249,6 +290,7 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
         draftId,
         url.searchParams.get("colorValueId") ?? "",
         url.searchParams.get("slot") ?? "",
+        dependencies.collectionService,
       );
       response.writeHead(200, {
         "content-type": file.contentType,

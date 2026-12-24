@@ -10,7 +10,7 @@
 | :--- | :--- | :--- |
 | `apps/web` | **云端**（VPS + Docker Compose + Caddy，或 Cloudflare Pages / Vercel） | 托管 Next.js 控制台（含最新 `auto-selection-workspace`、`selection-radar-workbench`、`image-lightbox` 及 API 路由）；将本地直连服务的同步抓取调用切换为写入 Supabase 任务表 + 状态轮询/Realtime；承接 SHEIN OAuth 回调。 |
 | **PostgreSQL / Storage** | **云端**（Supabase） | 替代本地 Docker PostgreSQL 18；各服务 `migrate.ts` 使用 5432 直连（`DIRECT_URL`）执行迁移，运行时业务连接统一走 6543 Transaction Pooler（`DATABASE_URL`）；SKC 生成图与商品媒体可同步存入 Supabase Storage / Cloudflare R2。 |
-| `services/store-service` | **本地执行面**（Mac + PM2） | **核心纠正**：包含 `ziniao-browser.ts`、`ziniao-cli.ts`、`ziniao-bound-page-runner.ts`、`store-browser.ts` 与 `shein-market-analysis.ts`，强依赖本机紫鸟桌面客户端会话，必须留在本地执行面（`shein-openapi.ts` 等纯 OpenAPI 能力后续可按需独立上云）。 |
+| `services/store-service` | **双模式拆分**（云端 `store-service-cloud` + 本地 `eca-store-service`） | 通过 `STORE_SERVICE_MODE=cloud \| local \| all`（默认 `all`）隔离：`cloud` 模式部署于 VPS 固定 IP（仅承载 SHEIN OpenAPI、OAuth 换 token、店铺元数据、配额与图片缓存，禁止初始化紫鸟/CloakBrowser）；`local` 模式留在 Mac + PM2（仅承载 `ziniao-*`、`store-browser*`、`store-lanes`、`store-recovery`、`shein-market-analysis` 等本机浏览器能力）。 |
 | `services/collection-service` | **本地执行面**（Mac + PM2） | 包含 `browser-session.ts`、`alibaba-image-search.ts`、`shein-search-discovery.ts` 与 `shein-image-urls.ts`，强依赖本地持久化浏览器 Profile 与住宅宽带 IP。 |
 | `services/selection-service`（Worker） | **本地执行面**（Mac + PM2） | 包含 `worker-runtime.ts`、`auto-selection-runner.ts` 与选品雷达 `shein-market-connector.ts`，长耗时轮询且强耦合本地 `collection-service` 与 `store-service`，留在本地轮询 Supabase 任务表。 |
 | `services/publishing-service` | **本地执行面**（Mac + PM2） | 包含 `worker-runtime.ts`、`publishing-browser.ts`、`generated-skc-media.ts`、`media-color-backfill.ts` 与 `platform-draft-publication.ts`，涉及长耗时生图/文案队列、本地媒体处理及店铺发布链路，留在本地监听 Supabase 草稿与作业队列。 |
@@ -41,3 +41,15 @@
 - [x] 已新增单人令牌鉴权保护（`apps/web/src/proxy.ts`）与 Supabase RLS 基线脚本（`docs/operations/supabase-rls-baseline.sql`），并支持通过 `NEXT_PUBLIC_APP_URL` 配置 SHEIN OAuth 云端 HTTPS 回调域名。
 - [x] 已补齐 VPS 云端部署编排文件（`Dockerfile.cloud`、`.dockerignore`、`docker-compose.cloud.yml`、`deploy/cloud/Caddyfile`），仅由 Caddy 暴露 80/443，并通过内部 `eca-cloud` 网络连接 `web`、`logistics-service`、`settlement-service` 与 `maintenance-service`；`packages/service-runtime` 已支持 `SERVICE_HOST=0.0.0.0` 容器监听覆盖。
 - [ ] 在 VPS（建议 2C 4G）上配置 `.env` 与 `CLOUD_DOMAIN` DNS 解析，执行 `docker compose -f docker-compose.cloud.yml up -d --build`（或备选部署 `apps/web` 到 Cloudflare Pages / Vercel），并在 SHEIN 开放平台后台将 OAuth 回调地址切换为云端 HTTPS 域名。
+
+## 4. `store-service` 双模式环境变量与路由约定
+
+| 环境变量 | 适用范围 | 说明 |
+| :--- | :--- | :--- |
+| `STORE_SERVICE_MODE` | `store-service` | `cloud`（VPS 云端 OpenAPI）、`local`（Mac 紫鸟/浏览器）、`all`（默认，本地单机全量兼容）。 |
+| `SHEIN_OPENAPI_SERVICE_URL` | `web`、`publishing-service`、`selection-service`、`settlement-service`、`maintenance-service` | SHEIN OpenAPI 类调用独立地址；未配置时自动回退到 `STORE_SERVICE_URL`。VPS 容器内指向 `http://store-service-cloud:4104`，本地 Mac 可指向 `https://<CLOUD_DOMAIN>/internal/store`。 |
+| `CLOUD_STORE_SERVICE_URL` | `store-service`（`local` 模式） | 本地 `store-service` 收到已授权 OpenAPI 的店铺请求时，透明转发到云端 `store-service-cloud`（未配置时返回 `501 cloud_execution_required`）。 |
+| `INTERNAL_API_TOKEN` | 云端 + 本地共享 | 云端 `store-service-cloud` 校验请求头 `X-Internal-Token`；各上游客户端配置后自动附带该头。 |
+
+- **Caddy 内部反代**：`deploy/cloud/Caddyfile` 将 `/internal/store/*`（剥离前缀）反代到 `store-service-cloud:4104`。
+- **SHEIN OAuth 回调路径**：`https://<CLOUD_DOMAIN>/stores/openapi/callback`（公网放行，`apps/web` 收到 `tempToken` 后通过内部网络调用 `store-service-cloud:4104/v1/stores/:storeId/openapi/exchange-token` 换取凭证）。

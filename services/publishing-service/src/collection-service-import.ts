@@ -117,3 +117,53 @@ export async function readCollectedProduct(
   }
   return product;
 }
+
+export async function readCollectedAssetBytes(
+  connection: CollectionServiceConnection | undefined,
+  sourceProductId: string,
+  resourceRef: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Uint8Array> {
+  if (!connection) {
+    throw new PublishingRequestError(
+      "collection_service_unavailable",
+      "The collection service connection is not configured.",
+      409,
+    );
+  }
+  if (!sourceProductId || sourceProductId.includes("/") || !resourceRef) {
+    throw new PublishingRequestError("invalid_request", "Source product ID and resource ref are required.", 400);
+  }
+  let response: Response;
+  try {
+    response = await fetchImpl(
+      `${connection.baseUrl.replace(/\/$/, "")}/v1/shared-products/${encodeURIComponent(sourceProductId)}/assets?ref=${encodeURIComponent(resourceRef)}`,
+      {
+        headers: { authorization: `Bearer ${connection.token}` },
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+  } catch {
+    throw new PublishingRequestError(
+      "collection_service_unavailable",
+      "The configured collection service could not be reached.",
+      409,
+    );
+  }
+  if (!response.ok) {
+    throw new PublishingRequestError(
+      "collected_product_media_missing",
+      "The collected product asset could not be read from the collection service.",
+      response.status === 404 ? 404 : 409,
+    );
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (!bytes.byteLength) {
+    throw new PublishingRequestError(
+      "collected_product_media_missing",
+      "The collected product asset is empty.",
+      404,
+    );
+  }
+  return bytes;
+}

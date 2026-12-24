@@ -13,6 +13,7 @@ import {
   evaluateCandidateHardGates,
   filterCompetitorCandidate,
   hammingDistanceHex64,
+  isSuspiciouslyHighCompetitorPrice,
   resolveRejectionCooldownDays,
   resolveSupplierEffectiveCostInputs,
   type AutoSelectionConfig,
@@ -1023,6 +1024,16 @@ export async function writeSearchCache(
         expires_at = excluded.expires_at
     `,
     [cacheKey, JSON.stringify(items), fetchedAt, expiresAt],
+  );
+}
+
+export async function deleteSearchCacheKey(
+  database: AsyncServiceDatabase,
+  cacheKey: string,
+): Promise<void> {
+  await database.execute(
+    `DELETE FROM auto_selection_search_cache WHERE cache_key = $1`,
+    [cacheKey],
   );
 }
 
@@ -2175,6 +2186,8 @@ export async function updateAutoSelectionCandidate(
   let productCode = candidate.productCode;
   let competitorPriceUsd = candidate.competitorPriceUsd;
   let priceEstimated = candidate.priceEstimated;
+  const priceManuallyVerified =
+    typeof rec.competitorPriceUsd === "number" && rec.competitorPriceUsd > 0;
   let sourcingError = candidate.sourcingError;
 
   const runRecord = await getAutoSelectionRun(database, candidate.runId);
@@ -2305,6 +2318,12 @@ export async function updateAutoSelectionCandidate(
   if (typeof rec.competitorPriceUsd === "number" && rec.competitorPriceUsd > 0) {
     competitorPriceUsd = rec.competitorPriceUsd;
     priceEstimated = false;
+    if (candidate.competitorProductId) {
+      await deleteSearchCacheKey(
+        database,
+        `shein:skc:${candidate.competitorProductId.trim().toLowerCase()}`,
+      );
+    }
   }
   const forwarderId = typeof rec.forwarderId === "string" && rec.forwarderId.trim()
     ? rec.forwarderId.trim()
@@ -2384,6 +2403,7 @@ export async function updateAutoSelectionCandidate(
         riskReviewRequired: candidate.riskReviewRequired,
         imageDuplicateReviewRequired: candidate.imageDuplicateReviewRequired,
         priceEstimated,
+        priceManuallyVerified: priceManuallyVerified || rec.priceManuallyVerified === true,
         enableSeasonGate: runRecord?.config.enableSeasonGate !== false,
         now,
       });
@@ -3150,6 +3170,8 @@ export async function evaluateCandidateFunnel(
     riskReviewRequired?: boolean;
     imageDuplicateReviewRequired?: boolean;
     priceEstimated?: boolean;
+    priceSuspect?: boolean;
+    priceManuallyVerified?: boolean;
     now: Date;
   },
 ): Promise<{ breakdown: CandidateScoreBreakdown; recommended: boolean }> {
@@ -3229,6 +3251,19 @@ export async function evaluateCandidateFunnel(
   if (input.priceEstimated) {
     breakdown.gateFailures.push("GATE_PRICE_REVIEW_REQUIRED");
     breakdown.deductions.push("竞品售价为估算值，需复核后再推荐");
+    breakdown.decision = "red";
+  }
+  if (
+    !input.priceEstimated &&
+    !input.priceManuallyVerified &&
+    (input.priceSuspect || isSuspiciouslyHighCompetitorPrice(input.competitor.priceUsd, shoeTypePriceBand))
+  ) {
+    breakdown.gateFailures.push("GATE_PRICE_ANOMALY_REVIEW_REQUIRED");
+    breakdown.deductions.push(
+      shoeTypePriceBand && shoeTypePriceBand.sampleSize >= 10
+        ? `竞品售价 $${input.competitor.priceUsd.toFixed(2)} 远高于同鞋型中位数 ($${shoeTypePriceBand.p50.toFixed(1)})，疑似 SHEIN 风控异常价，请核实或重新抓价`
+        : "竞品页面价格存在风控波动迹象，请核实美区实际售价",
+    );
     breakdown.decision = "red";
   }
 

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { LocalServiceDefinition, LocalWorkerOptions } from "./types.js";
 
@@ -6,6 +7,8 @@ export type DatabaseConnectionMode = "runtime" | "migrate";
 
 export interface ResolvedPostgresSslConfig {
   rejectUnauthorized: boolean;
+  ca?: string;
+  checkServerIdentity?: () => undefined;
 }
 
 export interface ResolvedPostgresConnectionConfig {
@@ -13,6 +16,7 @@ export interface ResolvedPostgresConnectionConfig {
   sanitizedConnectionString: string;
   schema?: string;
   isTransactionPooler: boolean;
+  isSessionPooler: boolean;
   isSharedDatabaseUrl: boolean;
   isTestDatabase: boolean;
   ssl?: ResolvedPostgresSslConfig;
@@ -93,6 +97,10 @@ export function resolvePostgresConnectionConfig(
 
   const parsed = parseConnectionUrl(connectionString);
   const isTransactionPooler = detectTransactionPooler(parsed);
+  const isSessionPooler =
+    parsed?.hostname.endsWith(".pooler.supabase.com") === true
+    && parsed.port === "5432"
+    && !isTransactionPooler;
   const ssl = resolveSslConfig(parsed, environment);
   const sanitizedConnectionString = stripUnsupportedQueryParams(connectionString, parsed);
 
@@ -114,6 +122,7 @@ export function resolvePostgresConnectionConfig(
     sanitizedConnectionString,
     ...(schema ? { schema } : {}),
     isTransactionPooler,
+    isSessionPooler,
     isSharedDatabaseUrl,
     isTestDatabase,
     ...(ssl ? { ssl } : {}),
@@ -151,14 +160,29 @@ function resolveSslConfig(
     ?? ""
   ).trim().toLowerCase();
 
+  const rootCertPath = (
+    parsed?.searchParams.get("sslrootcert")
+    ?? environment.PGSSLROOTCERT
+    ?? ""
+  ).trim();
+  const ca = rootCertPath ? readFileSync(resolve(rootCertPath), "utf8") : undefined;
+
   if (sslMode === "disable") {
     return undefined;
   }
-  if (sslMode === "verify-full" || sslMode === "verify-ca") {
-    return { rejectUnauthorized: true };
+  if (sslMode === "verify-full") {
+    return { rejectUnauthorized: true, ...(ca ? { ca } : {}) };
+  }
+  if (sslMode === "verify-ca") {
+    return {
+      rejectUnauthorized: true,
+      ...(ca ? { ca } : {}),
+      // PostgreSQL `verify-ca` validates the CA trust chain without requiring SAN/hostname matching.
+      checkServerIdentity: () => undefined,
+    };
   }
   if (sslMode === "require" || sslMode === "prefer" || sslMode === "no-verify") {
-    return { rejectUnauthorized: false };
+    return { rejectUnauthorized: false, ...(ca ? { ca } : {}) };
   }
 
   if (parsed && !LOCAL_HOSTS.has(parsed.hostname.toLowerCase())) {
@@ -166,7 +190,10 @@ function resolveSslConfig(
       parsed.hostname.endsWith(".supabase.co")
       || parsed.hostname.endsWith(".supabase.com")
     ) {
-      return { rejectUnauthorized: false };
+      return { rejectUnauthorized: false, ...(ca ? { ca } : {}) };
+    }
+    if (ca) {
+      return { rejectUnauthorized: true, ca };
     }
   }
 
@@ -181,10 +208,20 @@ function stripUnsupportedQueryParams(connectionString: string, parsed: URL | nul
     clone.searchParams.delete("pgbouncer");
     changed = true;
   }
+  if (clone.searchParams.has("sslrootcert")) {
+    clone.searchParams.delete("sslrootcert");
+    changed = true;
+  }
   // When we pass an explicit `ssl` object to `pg.Pool`, `sslmode` in the URL
   // can override `rejectUnauthorized` in newer `pg-connection-string` versions.
   const sslMode = clone.searchParams.get("sslmode")?.trim().toLowerCase();
-  if (sslMode === "require" || sslMode === "prefer" || sslMode === "no-verify") {
+  if (
+    sslMode === "require"
+    || sslMode === "prefer"
+    || sslMode === "no-verify"
+    || sslMode === "verify-ca"
+    || sslMode === "verify-full"
+  ) {
     clone.searchParams.delete("sslmode");
     changed = true;
   }

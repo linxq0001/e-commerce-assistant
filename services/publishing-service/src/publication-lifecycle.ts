@@ -856,13 +856,14 @@ export async function processPublicationBatch(
   adapters: PublishingAdapters,
   now: Date,
   owner: string = randomUUID(),
+  clock: () => Date = () => now,
 ): Promise<boolean> {
   await recoverInterruptedPublications(database, now);
   const claimed = await claimDuePublications(database, owner, now);
   if (!claimed.length) return false;
   // 一家店铺失败不能取消另一家店铺的状态持久化，所以按店铺分别收敛。
   const results = await Promise.allSettled(claimed.map((claim) =>
-    processClaimedPublication(database, dataDir, adapters, claim, owner, now)));
+    processClaimedPublication(database, dataDir, adapters, claim, owner, now, clock)));
   let progressed = false;
   for (let index = 0; index < results.length; index += 1) {
     const result = results[index]!;
@@ -874,7 +875,7 @@ export async function processPublicationBatch(
     await recordPublishingOperation(database, "publication_browser_failed", "publication_attempt", attemptId, {
       status: "failed",
       reason: errorMessage(result.reason),
-    }, now);
+    }, clock());
   }
   return progressed;
 }
@@ -910,6 +911,7 @@ async function processClaimedPublication(
   claim: ClaimedPublication,
   owner: string,
   now: Date,
+  clock: () => Date = () => now,
 ): Promise<boolean> {
   const attemptId = claim.attemptId;
   let release: ClaimRelease = {};
@@ -917,23 +919,24 @@ async function processClaimedPublication(
   try {
     for (let stepRuns = 0; stepRuns < 100; stepRuns += 1) {
       release = {};
+      const stepNow = clock();
       const context = await getAttemptContext(database, attemptId);
       if (context.connectionStatus !== "connected") {
         await setAttemptStatus(database, attemptId, "awaiting_connection", "Reconnect this store first.");
         return true;
       }
       if (context.currentStep === "automatic_submission") {
-        await runSubmissionStep(database, dataDir, adapters, context, now, (next) => {
+        await runSubmissionStep(database, dataDir, adapters, context, stepNow, (next) => {
           release = next;
         });
         break;
       }
       if (adapters[context.platform].runPublicationStep) {
-        await runDurableBrowserStep(database, dataDir, adapters, context, now, (next) => {
+        await runDurableBrowserStep(database, dataDir, adapters, context, stepNow, (next) => {
           release = next;
         });
       } else {
-        await runFormStep(database, dataDir, adapters, context, now, (next) => {
+        await runFormStep(database, dataDir, adapters, context, stepNow, (next) => {
           release = next;
         });
       }
@@ -950,10 +953,11 @@ async function processClaimedPublication(
     }
     return true;
   } catch (error) {
+    const failNow = clock();
     if (error instanceof PublishingRequestError && error.code === "store_profile_busy") {
       // 店铺档案租约是纵深防御；真正的排序由店铺通道和 claim 负责。
       await setAttemptStatus(database, attemptId, "queued", null);
-      release = defer(now, "waiting_for_store_lane");
+      release = defer(failNow, "waiting_for_store_lane");
       return true;
     }
     // 已经进入提交流程的失败可能是平台已经收单，只能记成结果未知。
@@ -962,13 +966,13 @@ async function processClaimedPublication(
     await recordPublishingOperation(database, "publication_browser_failed", "publication_attempt", attemptId, {
       status: failed,
       reason: errorMessage(error),
-    }, now);
+    }, failNow);
     return true;
   } finally {
     stopHeartbeat();
     await releasePublicationClaim(database, attemptId, owner, release);
     // claim 释放后才算安全停点：这里把挂起的暂停/结束请求落成稳定状态。
-    await settlePublicationControl(database, attemptId, now);
+    await settlePublicationControl(database, attemptId, clock());
   }
 }
 
@@ -1410,12 +1414,13 @@ async function runSubmissionStep(
     if (stepResult.state === "connection_required") {
       await setAttemptStatus(database, attemptId, "awaiting_connection", stepResult.reason);
     } else {
-      // 只有点击提交之前就能确定的失败（目标身份不一致）才算失败；其余异常可能发生在平台收单之后，
-      // 只能记成结果未知，不能被当成可重试的失败。
+      // 目标身份不一致或平台同步明确拒绝（未生成 SPU 的业务校验错误）可以直接定性为失败；
+      // 其余异常可能发生在平台收单之后，只能记成结果未知，不能被当成可重试的失败。
+      const confirmedFailed = stepResult.state === "identity_mismatch" || stepResult.state === "submission_rejected";
       await setAttemptStatus(
         database,
         attemptId,
-        stepResult.state === "identity_mismatch" ? "failed" : "result_unknown",
+        confirmedFailed ? "failed" : "result_unknown",
         stepResult.reason ?? ((stepResult.mismatches ?? []).join(", ") || "The automatic submission step failed."),
       );
     }

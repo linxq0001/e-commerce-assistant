@@ -262,6 +262,60 @@ describe("publication claim scheduling", () => {
     expect(await claimDuePublications(database, "worker-2", at("00:10:00")))
       .toEqual([{ attemptId: "claimed-submit", storeId: "store-a" }]);
   });
+
+  test("skips paused earlier same-store attempts when checking the store lane", async () => {
+    const database = await openDatabase();
+    await seedStore(database, "store-a");
+    await seedDraft(database, { storeId: "store-a", key: "a1" });
+    await seedDraft(database, { storeId: "store-a", key: "a2" });
+    await seedAttempt(database, {
+      attemptId: "paused-first",
+      storeId: "store-a",
+      key: "a1",
+      createdAt: "2026-09-14T00:00:01.000Z",
+      controlState: "paused",
+    });
+    await seedAttempt(database, {
+      attemptId: "second",
+      storeId: "store-a",
+      key: "a2",
+      createdAt: "2026-09-14T00:00:02.000Z",
+    });
+
+    expect(await getPublicationAttempt(database, "second")).toMatchObject({
+      status: "queued",
+      executionState: null,
+    });
+    const claimed = await claimDuePublications(database, "worker-1", at("00:00:10"));
+    expect(claimed.map((item) => item.attemptId)).toEqual(["second"]);
+  });
+
+  test("skips soft-removed earlier same-store attempts when checking the store lane", async () => {
+    const database = await openDatabase();
+    await seedStore(database, "store-a");
+    await seedDraft(database, { storeId: "store-a", key: "a1" });
+    await seedDraft(database, { storeId: "store-a", key: "a2" });
+    await seedAttempt(database, {
+      attemptId: "removed-first",
+      storeId: "store-a",
+      key: "a1",
+      createdAt: "2026-09-14T00:00:01.000Z",
+      historyRemovedAt: "2026-09-14T00:00:05.000Z",
+    });
+    await seedAttempt(database, {
+      attemptId: "second",
+      storeId: "store-a",
+      key: "a2",
+      createdAt: "2026-09-14T00:00:02.000Z",
+    });
+
+    expect(await getPublicationAttempt(database, "second")).toMatchObject({
+      status: "queued",
+      executionState: null,
+    });
+    const claimed = await claimDuePublications(database, "worker-1", at("00:00:10"));
+    expect(claimed.map((item) => item.attemptId)).toEqual(["second"]);
+  });
 });
 
 function at(time: string): Date {
@@ -325,14 +379,17 @@ async function seedAttempt(database: AsyncServiceDatabase, input: {
   heartbeatAt?: string | null;
   nextAttemptAt?: string | null;
   executionState?: string | null;
+  controlState?: string | null;
+  historyRemovedAt?: string | null;
 }): Promise<void> {
   const key = input.key ?? input.storeId;
   await database.execute(`
     INSERT INTO publication_attempts (
       attempt_id, draft_id, revision_id, store_id, idempotency_key, request_hash,
       submission_mode, status, created_at, current_step, execution_state,
+      control_state, history_removed_at,
       locked_by, locked_at, heartbeat_at, next_attempt_at
-    ) VALUES ($1, $2, $3, $4, $5, 'request-hash', 'manual', $6, $7, $8, $9, $10, $11, $12, $13)
+    ) VALUES ($1, $2, $3, $4, $5, 'request-hash', 'manual', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
   `, [
     input.attemptId,
     `draft-${key}`,
@@ -343,6 +400,8 @@ async function seedAttempt(database: AsyncServiceDatabase, input: {
     input.createdAt,
     input.currentStep ?? null,
     input.executionState ?? null,
+    input.controlState ?? null,
+    input.historyRemovedAt ?? null,
     input.lockedBy ?? null,
     input.lockedAt ?? null,
     input.heartbeatAt ?? null,
