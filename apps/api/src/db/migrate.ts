@@ -7,6 +7,7 @@ import { migrateCollectionConnections } from "../modules/collection/connections.
 import { migrateCollectionStore } from "../modules/collection/store.js";
 import { migrateLogistics } from "../modules/logistics/store.js";
 import { migrateMaintenance } from "../modules/maintenance/store.js";
+import { migrateProductSelections } from "../modules/selection/product-selection.js";
 import { migrateSettlement } from "../modules/settlement/store.js";
 import { migrateStore } from "../modules/store/migrate.js";
 
@@ -80,6 +81,7 @@ export async function runAllMigrations(pool: pg.Pool): Promise<void> {
   await migrateCollectionConnections(collectionDb);
   await migrateCollectionStore(collectionDb);
   await migrateMaintenance(createSchemaDatabase(pool, "maintenance"));
+  await migrateProductSelections(createSchemaDatabase(pool, "selection"));
   await migrateSettlement(createSchemaDatabase(pool, "settlement"));
   await migrateStore(createSchemaDatabase(pool, "store"));
   await migrateLogistics(createSchemaDatabase(pool, "logistics"));

@@ -16,11 +16,18 @@ import { createLogisticsRoutes } from "./modules/logistics/routes.js";
 import type { MiaoshouOpenApiConfig } from "./modules/logistics/miaoshou-openapi.js";
 import { createMaintenanceRoutes } from "./modules/maintenance/routes.js";
 import type { MaintenanceStorePort } from "./modules/maintenance/types.js";
-import { createSettlementModule } from "./modules/settlement/routes.js";
 import {
-  createHttpSelectionPricingPort,
-  type SettlementSelectionPricingPort,
-  type SettlementStoreCommercePort,
+  createHttpSelectionPublishingPort,
+  createInProcessSelectionCollectionPort,
+  createInProcessSelectionPricingPort,
+  type SelectionCollectionPort,
+  type SelectionPublishingPort,
+} from "./modules/selection/ports.js";
+import { createSelectionRoutes } from "./modules/selection/routes/index.js";
+import { createSettlementModule } from "./modules/settlement/routes.js";
+import type {
+  SettlementSelectionPricingPort,
+  SettlementStoreCommercePort,
 } from "./modules/settlement/ports.js";
 import {
   createSheinOpenApiClient,
@@ -43,6 +50,8 @@ export interface ApiAppOptions {
   now?: () => Date;
   sheinOpenApi?: SheinOpenApiClient;
   maintenanceStorePort?: MaintenanceStorePort;
+  selectionCollectionPort?: SelectionCollectionPort;
+  selectionPublishingPort?: SelectionPublishingPort;
   settlementSelectionPricingPort?: SettlementSelectionPricingPort;
   settlementStoreCommercePort?: SettlementStoreCommercePort;
 }
@@ -52,6 +61,7 @@ export function createApiApp(options: ApiAppOptions) {
   const collectionDb = createSchemaDatabase(options.dbCtx.pool, "collection");
   const logisticsDb = createSchemaDatabase(options.dbCtx.pool, "logistics");
   const maintenanceDb = createSchemaDatabase(options.dbCtx.pool, "maintenance");
+  const selectionDb = createSchemaDatabase(options.dbCtx.pool, "selection");
   const settlementDb = createSchemaDatabase(options.dbCtx.pool, "settlement");
   const storeDb = createSchemaDatabase(options.dbCtx.pool, "store");
   const now = options.now ?? (() => new Date());
@@ -67,12 +77,26 @@ export function createApiApp(options: ApiAppOptions) {
       ...(sheinOpenApi ? { sheinOpenApi } : {}),
     });
 
+  const selectionCollectionPort =
+    options.selectionCollectionPort
+    ?? createInProcessSelectionCollectionPort({
+      collectionDb,
+      appDb: options.dbCtx.db,
+      now,
+    });
+
+  const selectionPublishingPort =
+    options.selectionPublishingPort
+    ?? (process.env.PUBLISHING_SERVICE_URL?.trim()
+      ? createHttpSelectionPublishingPort({
+          baseUrl: process.env.PUBLISHING_SERVICE_URL.trim(),
+          token: process.env.PUBLISHING_SERVICE_TOKEN?.trim() || "",
+        })
+      : undefined);
+
   const settlementSelectionPricingPort =
     options.settlementSelectionPricingPort
-    ?? createHttpSelectionPricingPort({
-      baseUrl: process.env.SELECTION_SERVICE_URL?.trim() || "http://127.0.0.1:4103",
-      token: process.env.SELECTION_SERVICE_TOKEN?.trim() || "",
-    });
+    ?? createInProcessSelectionPricingPort({ selectionDb });
 
   const settlementStoreCommercePort =
     options.settlementStoreCommercePort
@@ -116,6 +140,13 @@ export function createApiApp(options: ApiAppOptions) {
     now,
   });
 
+  const selectionRouter = createSelectionRoutes({
+    database: selectionDb,
+    collectionPort: selectionCollectionPort,
+    ...(selectionPublishingPort ? { publishingPort: selectionPublishingPort } : {}),
+    now,
+  });
+
   const app = new Hono()
     .basePath("/api")
     .onError((error, c) => {
@@ -154,6 +185,7 @@ export function createApiApp(options: ApiAppOptions) {
     .route("/collection", collectionRouter)
     .route("/logistics", logisticsRouter)
     .route("/maintenance", maintenanceRouter)
+    .route("/selection", selectionRouter)
     .route("/settlement", settlementModule.router)
     .route("/stores", storeModule.storesRouter)
     .route("/", storeModule.browserSettingsRouter)
