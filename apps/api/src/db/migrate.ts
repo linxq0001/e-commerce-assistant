@@ -5,6 +5,7 @@ import { createSchemaDatabase } from "./schema-db.js";
 import { DOMAIN_SCHEMAS } from "./schema/domains.js";
 import { migrateCollectionConnections } from "../modules/collection/connections.js";
 import { migrateCollectionStore } from "../modules/collection/store.js";
+import { migrateLogistics } from "../modules/logistics/store.js";
 import { migrateMaintenance } from "../modules/maintenance/store.js";
 import { migrateSettlement } from "../modules/settlement/store.js";
 import { migrateStore } from "../modules/store/migrate.js";
@@ -81,6 +82,7 @@ export async function runAllMigrations(pool: pg.Pool): Promise<void> {
   await migrateMaintenance(createSchemaDatabase(pool, "maintenance"));
   await migrateSettlement(createSchemaDatabase(pool, "settlement"));
   await migrateStore(createSchemaDatabase(pool, "store"));
+  await migrateLogistics(createSchemaDatabase(pool, "logistics"));
 }
 
 async function main(): Promise<void> {

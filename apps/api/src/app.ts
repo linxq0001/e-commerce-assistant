@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { Hono } from "hono";
 import type { ProblemDetails } from "@commerce/contracts";
 import type { DatabaseContext } from "./db/pool.js";
@@ -11,6 +12,8 @@ import { AppError } from "./middleware/errors.js";
 import { createWorkerRoutes } from "./worker-api/routes.js";
 import { createControlPlaneRoutes } from "./control-plane/routes.js";
 import { createCollectionRoutes } from "./modules/collection/routes.js";
+import { createLogisticsRoutes } from "./modules/logistics/routes.js";
+import type { MiaoshouOpenApiConfig } from "./modules/logistics/miaoshou-openapi.js";
 import { createMaintenanceRoutes } from "./modules/maintenance/routes.js";
 import type { MaintenanceStorePort } from "./modules/maintenance/types.js";
 import { createSettlementModule } from "./modules/settlement/routes.js";
@@ -33,6 +36,8 @@ import { createStoreModule } from "./modules/store/routes/index.js";
 export interface ApiAppOptions {
   dbCtx: DatabaseContext;
   mediaDir: string;
+  logisticsExportDir?: string;
+  miaoshouOpenApiConfig?: MiaoshouOpenApiConfig;
   controlPlaneToken?: string;
   internalApiToken?: string;
   now?: () => Date;
@@ -45,6 +50,7 @@ export interface ApiAppOptions {
 export function createApiApp(options: ApiAppOptions) {
   const mediaStorage = createMediaStorage(options.dbCtx.db, options.mediaDir);
   const collectionDb = createSchemaDatabase(options.dbCtx.pool, "collection");
+  const logisticsDb = createSchemaDatabase(options.dbCtx.pool, "logistics");
   const maintenanceDb = createSchemaDatabase(options.dbCtx.pool, "maintenance");
   const settlementDb = createSchemaDatabase(options.dbCtx.pool, "settlement");
   const storeDb = createSchemaDatabase(options.dbCtx.pool, "store");
@@ -102,6 +108,14 @@ export function createApiApp(options: ApiAppOptions) {
     now,
   });
 
+  const logisticsRouter = createLogisticsRoutes({
+    database: logisticsDb,
+    appDb: options.dbCtx.db,
+    exportDir: options.logisticsExportDir ?? resolve(options.mediaDir, "../logistics-exports"),
+    ...(options.miaoshouOpenApiConfig ? { miaoshouOpenApiConfig: options.miaoshouOpenApiConfig } : {}),
+    now,
+  });
+
   const app = new Hono()
     .basePath("/api")
     .onError((error, c) => {
@@ -138,6 +152,7 @@ export function createApiApp(options: ApiAppOptions) {
     .route("/worker", createWorkerRoutes(options.dbCtx, mediaStorage))
     .route("/control-plane", createControlPlaneRoutes(options.dbCtx))
     .route("/collection", collectionRouter)
+    .route("/logistics", logisticsRouter)
     .route("/maintenance", maintenanceRouter)
     .route("/settlement", settlementModule.router)
     .route("/stores", storeModule.storesRouter)
