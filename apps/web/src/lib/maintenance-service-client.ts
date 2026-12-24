@@ -3,9 +3,7 @@ import { readServiceConnection, serviceFetch } from "@/lib/service-client";
 import type { BackfillTask } from "@/components/cn46-backfill-console";
 
 const maintenanceService = {
-  urlEnv: "MAINTENANCE_SERVICE_URL",
-  tokenEnv: "MAINTENANCE_SERVICE_TOKEN",
-  defaultUrl: "http://127.0.0.1:4106",
+  apiPrefix: "/api/maintenance",
 } as const;
 
 export function maintenanceServiceConnection() {

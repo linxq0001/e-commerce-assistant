@@ -2,9 +2,7 @@ import "server-only";
 import { readServiceConnection, serviceFetch } from "@/lib/service-client";
 
 const collectionService = {
-  urlEnv: "COLLECTION_SERVICE_URL",
-  tokenEnv: "COLLECTION_SERVICE_TOKEN",
-  defaultUrl: "http://127.0.0.1:4101",
+  apiPrefix: "/api/collection",
 } as const;
 
 export interface CollectionConnection {

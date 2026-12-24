@@ -5,9 +5,7 @@ import type { OrderProfitReport } from "@/lib/order-profit-types";
 export type SettlementImportKind = "official-orders" | "forwarder-ledger";
 
 const settlementService = {
-  urlEnv: "SETTLEMENT_SERVICE_URL",
-  tokenEnv: "SETTLEMENT_SERVICE_TOKEN",
-  defaultUrl: "http://127.0.0.1:4105",
+  apiPrefix: "/api/settlement",
 } as const;
 
 export function settlementServiceConnection() {

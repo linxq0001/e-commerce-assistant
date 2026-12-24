@@ -3,9 +3,7 @@ import { collectionServiceFetch, loadCollectionProduct } from "./collection-serv
 import { readServiceConnection, serviceFetch } from "@/lib/service-client";
 
 const publishingService = {
-  urlEnv: "PUBLISHING_SERVICE_URL",
-  tokenEnv: "PUBLISHING_SERVICE_TOKEN",
-  defaultUrl: "http://127.0.0.1:4102",
+  apiPrefix: "/api/publishing",
 } as const;
 
 export interface CollectedProductSummary {

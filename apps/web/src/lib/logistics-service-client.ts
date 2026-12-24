@@ -2,9 +2,7 @@ import "server-only";
 import { readServiceConnection, serviceFetch } from "@/lib/service-client";
 
 const logisticsService = {
-  urlEnv: "LOGISTICS_SERVICE_URL",
-  tokenEnv: "LOGISTICS_SERVICE_TOKEN",
-  defaultUrl: "http://127.0.0.1:4107",
+  apiPrefix: "/api/logistics",
 } as const;
 
 export type LogisticsSystem = "miaoshou" | "shopmell";

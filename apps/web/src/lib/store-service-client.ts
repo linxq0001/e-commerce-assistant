@@ -2,18 +2,11 @@ import "server-only";
 import { readServiceConnection, serviceFetch } from "@/lib/service-client";
 
 const storeService = {
-  urlEnv: "STORE_SERVICE_URL",
-  tokenEnv: "STORE_SERVICE_TOKEN",
-  defaultUrl: "http://127.0.0.1:4104",
+  apiPrefix: "/api/stores",
 } as const;
 
 function sheinOpenApiServiceDescriptor() {
-  const hasDedicated = Boolean(process.env.SHEIN_OPENAPI_SERVICE_URL?.trim());
-  return {
-    urlEnv: hasDedicated ? "SHEIN_OPENAPI_SERVICE_URL" : "STORE_SERVICE_URL",
-    tokenEnv: "STORE_SERVICE_TOKEN",
-    defaultUrl: "http://127.0.0.1:4104",
-  };
+  return storeService;
 }
 
 export interface ManagedStore {

@@ -27,61 +27,43 @@ export interface ServiceStatuses {
   logistics: ServiceAvailability;
 }
 
-const defaultServiceSpecs = [
-  { key: "collection", expectedService: "collection-service", label: "采集服务", defaultUrl: "http://127.0.0.1:4101" },
-  { key: "selection", expectedService: "selection-service", label: "选品服务", defaultUrl: "http://127.0.0.1:4103" },
-  { key: "publishing", expectedService: "publishing-service", label: "发布服务", defaultUrl: "http://127.0.0.1:4102" },
-  { key: "store", expectedService: "store-service", label: "店铺服务", defaultUrl: "http://127.0.0.1:4104" },
-  { key: "settlement", expectedService: "settlement-service", label: "结算服务", defaultUrl: "http://127.0.0.1:4105" },
-  { key: "maintenance", expectedService: "maintenance-service", label: "平台商品维护服务", defaultUrl: "http://127.0.0.1:4106" },
-  { key: "logistics", expectedService: "logistics-service", label: "采购物流服务", defaultUrl: "http://127.0.0.1:4107" },
-] as const;
-
 export async function loadServiceStatuses(
   connections: ServiceConnections,
 ): Promise<ServiceStatuses> {
-  const results = await Promise.all(
-    defaultServiceSpecs.map((spec) =>
-      probeService(
-        connections[spec.key] ?? { baseUrl: spec.defaultUrl, token: "" },
-        spec.expectedService,
-        spec.label,
-      ),
-    ),
-  );
-
+  const primary = connections.collection;
+  const availability = await probeUnifiedApi(primary);
   return {
-    collection: results[0]!,
-    selection: results[1]!,
-    publishing: results[2]!,
-    store: results[3]!,
-    settlement: results[4]!,
-    maintenance: results[5]!,
-    logistics: results[6]!,
+    collection: availability,
+    selection: availability,
+    publishing: availability,
+    store: availability,
+    settlement: availability,
+    maintenance: availability,
+    logistics: availability,
   };
 }
 
-async function probeService(
+async function probeUnifiedApi(
   connection: ServiceConnection,
-  expectedService: string,
-  label: string,
 ): Promise<ServiceAvailability> {
   try {
     const response = await fetch(
-      `${connection.baseUrl.replace(/\/$/, "")}/v1/health`,
+      `${connection.baseUrl.replace(/\/$/, "")}/api/health`,
       {
-        headers: {
-          authorization: `Bearer ${connection.token}`,
-        },
+        headers: connection.token
+          ? { authorization: `Bearer ${connection.token}` }
+          : {},
         cache: "no-store",
-        signal: AbortSignal.timeout(process.env.DEPLOYMENT_MODE === "cloud" ? 6_000 : 1_500),
+        signal: AbortSignal.timeout(
+          process.env.DEPLOYMENT_MODE === "cloud" ? 6_000 : 2_000,
+        ),
       },
     );
 
     if (!response.ok) {
       return {
         status: "unavailable",
-        reason: `${label}拒绝了健康检查，请检查服务令牌。`,
+        reason: "云端 API 服务拒绝了健康检查，请检查访问令牌。",
       };
     }
 
@@ -89,10 +71,10 @@ async function probeService(
       service?: unknown;
       status?: unknown;
     };
-    if (body.service !== expectedService || body.status !== "available") {
+    if (body.status !== "available") {
       return {
         status: "unavailable",
-        reason: `${label}返回了无法识别的健康状态。`,
+        reason: "云端 API 返回了无法识别的健康状态。",
       };
     }
 
@@ -100,7 +82,7 @@ async function probeService(
   } catch {
     return {
       status: "unavailable",
-      reason: `无法连接${label}，请检查服务是否已启动。`,
+      reason: "无法连接云端 API 服务（apps/api），请检查服务是否已启动。",
     };
   }
 }
