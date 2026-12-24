@@ -1,9 +1,9 @@
-import { NextResponse } from "next/server";
+import { seeOtherRedirect } from "@/lib/route-redirect";
 
 export async function collectionActionRedirect(
   requestUrl: string,
   response: Response,
-): Promise<NextResponse> {
+): Promise<Response> {
   const url = new URL("/collection", requestUrl);
   if (!response.ok) {
     const body = (await response.json().catch(() => undefined)) as
@@ -14,7 +14,7 @@ export async function collectionActionRedirect(
       typeof body?.detail === "string" ? body.detail : "采集服务暂时无法完成这项操作。",
     );
   }
-  return NextResponse.redirect(url, 303);
+  return seeOtherRedirect(url);
 }
 
 export function sharedPoolRedirect(
@@ -22,7 +22,7 @@ export function sharedPoolRedirect(
   field: "notice" | "error",
   message: string,
   returnSearch = "",
-): NextResponse {
+): Response {
   const url = new URL("/shared-products", requestUrl);
   const requested = new URLSearchParams(returnSearch);
   for (const key of [
@@ -37,7 +37,7 @@ export function sharedPoolRedirect(
     if (value) url.searchParams.set(key, value);
   }
   url.searchParams.set(field, message);
-  return NextResponse.redirect(url, 303);
+  return seeOtherRedirect(url);
 }
 
 export async function sharedPoolServiceErrorRedirect(
@@ -45,7 +45,7 @@ export async function sharedPoolServiceErrorRedirect(
   response: Response,
   returnSearch: string,
   fallback: string,
-): Promise<NextResponse> {
+): Promise<Response> {
   let detail = fallback;
   try {
     const body = (await response.json()) as { detail?: unknown };

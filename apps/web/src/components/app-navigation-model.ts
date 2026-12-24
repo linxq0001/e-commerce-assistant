@@ -90,7 +90,10 @@ export const navigationGroups: NavigationGroup[] = [
   },
   {
     label: "系统",
-    items: [{ href: "/settings", label: "应用设置", shortLabel: "设", icon: "settings" }],
+    items: [
+      { href: "/control-plane", label: "任务控制面", shortLabel: "控", icon: "maintenance" },
+      { href: "/settings", label: "应用设置", shortLabel: "设", icon: "settings" },
+    ],
   },
 ];
 

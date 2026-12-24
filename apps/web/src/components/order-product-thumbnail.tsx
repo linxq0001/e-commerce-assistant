@@ -25,6 +25,14 @@ export function OrderProductThumbnail({ image, selectionId }: {
   const [completedWithoutImage, setCompletedWithoutImage] = useState(false);
   const [error, setError] = useState("");
   const [collected, setCollected] = useState<OrderProfitImage | null>(null);
+  const [failedImageKey, setFailedImageKey] = useState<string | null>(null);
+  const [imageVersion, setImageVersion] = useState(0);
+
+  const displayed = collected ?? image;
+  const currentImageKey = displayed
+    ? `${displayed.sourceProductId}:${displayed.resourceRef}:${imageVersion}`
+    : null;
+  const imageError = Boolean(currentImageKey && failedImageKey === currentImageKey);
 
   useEffect(() => {
     if (!collecting || !selectionId) return;
@@ -39,13 +47,25 @@ export function OrderProductThumbnail({ image, selectionId }: {
           collection?: { sourceProductId?: string | null; itemStatus?: string | null; batchStatus?: string | null; errorDetail?: string | null };
         };
         if (cancelled) return;
-        if (item.image?.sourceProductId) {
+        const status = item.collection?.itemStatus ?? item.collection?.batchStatus ?? "";
+        if (status === "queued" || status === "collecting") {
+          timeout = window.setTimeout(poll, 2_000);
+          return;
+        }
+        if (
+          item.image?.sourceProductId
+          && !["failed", "cancelled", "completed_with_errors", "needs_login", "interrupted"].includes(status)
+        ) {
           setCollected(item.image);
+          setFailedImageKey(null);
+          setImageVersion((version) => version + 1);
           setCollecting(false);
           return;
         }
-        const status = item.collection?.itemStatus ?? item.collection?.batchStatus ?? "";
-        if (item.collection?.sourceProductId || status === "succeeded" || status === "duplicate") {
+        if (
+          (item.collection?.sourceProductId || status === "succeeded" || status === "duplicate")
+          && !["failed", "cancelled", "completed_with_errors", "needs_login", "interrupted"].includes(status)
+        ) {
           setCollecting(false);
           setCompletedWithoutImage(true);
           return;
@@ -81,9 +101,11 @@ export function OrderProductThumbnail({ image, selectionId }: {
     setCompletedWithoutImage(false);
     setSubmitting(true);
     try {
+      const force = Boolean(displayed || imageError);
       const response = await fetch(`/api/collection/product-selections/${encodeURIComponent(selectionId)}/collect`, {
         method: "POST",
-        headers: { accept: "application/json" },
+        headers: { accept: "application/json", "content-type": "application/json" },
+        body: JSON.stringify({ force }),
       });
       if (response.ok) setCollecting(true);
       else setError("无法提交采集，请稍后重试。");
@@ -94,15 +116,16 @@ export function OrderProductThumbnail({ image, selectionId }: {
     }
   }
 
-  const displayed = collected ?? image;
-  if (displayed) {
+  if (displayed && !imageError && !collecting && !submitting) {
+    const cacheBust = imageVersion > 0 ? `&v=${imageVersion}` : "";
     return (
       // eslint-disable-next-line @next/next/no-img-element -- 本地鉴权媒体走资源查询串，不能用 next/image。
       <img
-        src={`/api/collection/shared-products/${encodeURIComponent(displayed.sourceProductId)}/assets?ref=${encodeURIComponent(displayed.resourceRef)}`}
+        src={`/api/collection/shared-products/${encodeURIComponent(displayed.sourceProductId)}/assets?ref=${encodeURIComponent(displayed.resourceRef)}${cacheBust}`}
         alt={displayed.alt}
         loading="lazy"
         decoding="async"
+        onError={() => setFailedImageKey(currentImageKey)}
         className={imageClassName}
       />
     );
@@ -112,7 +135,7 @@ export function OrderProductThumbnail({ image, selectionId }: {
       <span className={`${placeholderClassName} border-dashed border-stone-300 bg-stone-50 text-stone-400`}>无图</span>
     );
   }
-  const label = submitting ? "提交中" : collecting ? "采集中" : error ? "采集失败" : completedWithoutImage ? "暂无图片" : "点击采集";
+  const label = submitting ? "提交中" : collecting ? "采集中" : error ? "采集失败" : completedWithoutImage ? "暂无图片" : imageError ? "未采集" : "点击采集";
   return (
     <button
       type="button"

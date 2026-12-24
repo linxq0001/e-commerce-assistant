@@ -120,8 +120,8 @@ function AttemptInfo({ status, openApi, stage, action, schedule }: Pick<AttemptP
       {schedule.timedOut ? <strong role="alert">已等待超过 24 小时，请运营关注</strong> : null}
       <p>下一步　{schedule.nextStep}</p>
       <p>上次检查　{schedule.lastCheckedAt ? formatDate(schedule.lastCheckedAt) : "尚未检查"}</p>
-      <p>下次检查　{schedule.paused ? "已暂停" : schedule.manualRequired ? "等待人工复核" :
-        schedule.nextCheckAt ? formatDate(schedule.nextCheckAt) : "立即"}</p>
+      <p>下次检查　{schedule.paused ? "已暂停" : schedule.nextCheckAt ? formatDate(schedule.nextCheckAt) :
+        schedule.manualRequired ? "等待人工复核" : "立即"}</p>
       <p>已等待　{schedule.waitingMinutes} 分钟</p>
     </div> : null}
     {quoteFirst ? <p>系统每15分钟优先查询 SHEIN 议价单，无议价单时再查商品发布审核结果。</p> : null}

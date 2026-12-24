@@ -417,7 +417,8 @@ describe("platform draft edit page", () => {
     expect(html).toMatch(/<img[^>]*src="\/api\/collection\/shared-products\/source-product-6\/assets\?ref=sku%2Fwhite-1\.jpg"[^>]*class="size-16 /);
     expect(html).toContain('aria-label="草稿章节"');
     expect(html).toContain("1688 对照 (1)");
-    expect(html).toContain("检查已就绪");
+    expect(html).toContain("1 项待办");
+    expect(html).toContain("读取类目字段");
     expect(html).toContain("女鞋 &gt; 乐福鞋 &gt; 女士平底单鞋");
     expect(html).toContain('name="categoryId"');
     expect(html).toContain("换候选 / 重识别");

@@ -1,0 +1,313 @@
+import { describe, expect, test } from "vitest";
+import type { FirstListingTarget } from "@commerce/contracts";
+import {
+  buildFirstListingObservationFromOpenApi,
+  buildSheinAuthorizeUrl,
+  buildSheinPublishPayload,
+  collectPublicationMediaTasks,
+  decryptSheinSecretKey,
+  flattenSheinCategoryTree,
+  formatSheinUtc8DateTime,
+  mapAfterSalesDetailToReturnCase,
+  mapOrderDetailToLines,
+  mapSheinAttributeTemplateToRuleSet,
+  mapSheinDiscussToNegotiationTickets,
+  parseSheinDiscussRows,
+  signSheinOpenApiRequest,
+  splitSheinOrderWindows,
+} from "../../../src/modules/store/openapi/index.js";
+import { createCipheriv } from "node:crypto";
+
+describe("shein-openapi pure functions", () => {
+  test("signs requests, decrypts AES-128 secret keys, and builds authorize URLs", () => {
+    const sig = signSheinOpenApiRequest({
+      id: "open-key-1",
+      secret: "secret-1",
+      apiPath: "/open-api/goods/searchProduct?foo=bar",
+      timestamp: "1700000000000",
+      randomKey: "abc12",
+    });
+    expect(sig.timestamp).toBe("1700000000000");
+    expect(sig.randomKey).toBe("abc12");
+    expect(sig.signature.startsWith("abc12")).toBe(true);
+
+    const appSecret = "1234567890abcdef";
+    const iv = Buffer.from("space-station-default-iv", "utf8").subarray(0, 16);
+    const cipher = createCipheriv("aes-128-cbc", Buffer.from(appSecret, "utf8"), iv);
+    const encrypted = Buffer.concat([cipher.update("store-secret-xyz", "utf8"), cipher.final()]).toString("base64");
+    expect(decryptSheinSecretKey(encrypted, appSecret)).toBe("store-secret-xyz");
+
+    const authUrl = buildSheinAuthorizeUrl({
+      appId: "app-123",
+      redirectUrl: "https://example.com/callback",
+      state: "store:st-1",
+    });
+    expect(authUrl).toContain("appid=app-123");
+    expect(authUrl).toContain("state=store%3Ast-1");
+  });
+
+  test("formats UTC+8 timestamps and splits windows strictly <= 48h", () => {
+    const formatted = formatSheinUtc8DateTime(Date.UTC(2026, 9, 1, 0, 0, 0));
+    expect(formatted).toBe("2026-10-01 08:00:00");
+
+    const slices = splitSheinOrderWindows("2026-10-01T00:00:00Z", "2026-10-05T12:00:00Z");
+    expect(slices.length).toBeGreaterThanOrEqual(3);
+    expect(slices[0]!.startTime).toBe("2026-10-01 08:00:00");
+  });
+
+  test("maps order details and after-sales returns into commerce models", () => {
+    const lines = mapOrderDetailToLines({
+      orderNo: "GSH001",
+      orderStatus: "2",
+      orderTime: "2026-10-01 10:00:00",
+      orderCurrency: "USD",
+      receiveMsg: { province: "CA", city: "Los Angeles" },
+      packageWaybillList: [
+        {
+          waybillNo: "1Z999AA101",
+          packageNo: "PKG-1",
+          productInventoryList: [{ productId: "G1" }],
+        },
+      ],
+      orderGoodsInfoList: [
+        {
+          goodsId: "G1",
+          skuCode: "SKU-1",
+          goodsTitle: "Women Sandals",
+          goodsSn: "ITEM-100",
+          skc: "SKC-1",
+          estimatedIncome: "19.80",
+          saleTax: "1.2",
+          performanceServiceCharge: "3.5",
+          skuAttribute: [{ language: "zh-cn", attrName: "黑色" }, { language: "zh-cn", attrName: "CN38" }],
+        },
+      ],
+    });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      orderNumber: "GSH001",
+      productCode: "ITEM-100",
+      spec: "黑色-CN38",
+      trackingNumber: "1Z999AA101",
+      expectedIncome: 19.8,
+      state: "CA",
+    });
+
+    const ret = mapAfterSalesDetailToReturnCase({
+      aftersalesOrderNo: "RET-1",
+      returnOrderNo: "RN-1",
+      orderNo: "GSH001",
+      aftersalesOrderSubStatus: "12",
+      requestTime: "2026-10-02 10:00:00",
+      resolutionConfirmTime: "2026-10-03 10:00:00",
+      currency: "USD",
+      costSummary: { totalGoodsSettlePrice: "15.00" },
+      returnLogisticsInfo: [{ returnPackageStatus: "5", expressCompanyName: "UPS", expressNo: "TRK-2" }],
+      goodsList: [
+        {
+          orderGoodsId: "G1",
+          goodsSn: "ITEM-100",
+          goodsTitle: "Women Sandals",
+          skuCode: "SKU-1",
+          quantity: 1,
+          aftersalesReasonList: [{ language: "zh-cn", reason: "尺码不合适" }],
+        },
+      ],
+    });
+    expect(ret).toMatchObject({
+      returnId: "RET-1",
+      status: "已完成",
+      returnPackageStatus: "已签收",
+      reason: "尺码不合适",
+      refundAmount: 15,
+    });
+  });
+
+  test("flattens category tree and maps attribute template into rule set", () => {
+    const { catalog, byId } = flattenSheinCategoryTree([
+      {
+        category_id: 100,
+        category_name: "Women Shoes",
+        last_category: false,
+        children: [
+          {
+            category_id: 101,
+            category_name: "Women Sandals",
+            last_category: true,
+            product_type_id: 9001,
+          },
+        ],
+      },
+    ]);
+    expect(catalog.categories).toHaveLength(2);
+    expect(byId.get("101")?.productTypeId).toBe(9001);
+
+    const rules = mapSheinAttributeTemplateToRuleSet(
+      [
+        {
+          attribute_infos: [
+            {
+              attribute_id: 50,
+              attribute_name: "鞋面材质",
+              attribute_name_en: "Upper Material",
+              attribute_status: 3,
+              attribute_mode: 1,
+              attribute_value_info_list: [
+                { attribute_value_id: 501, attribute_value: "PU", attribute_value_en: "PU" },
+              ],
+            },
+            {
+              attribute_id: 27,
+              attribute_name: "颜色",
+              attribute_status: 3,
+              attribute_mode: 2,
+              attribute_value_info_list: [
+                { attribute_value_id: 1, attribute_value: "黑色", attribute_value_en: "Black" },
+              ],
+            },
+          ],
+        },
+      ],
+      { categoryId: "101", categoryLabel: "Women Sandals" },
+    );
+    expect(rules.fields).toHaveLength(1);
+    expect(rules.variantAxes?.[0]?.id).toBe("27");
+  });
+
+  test("collects publication media tasks, builds publish payload, and observes first-listing state", () => {
+    const content = {
+      title: { value: "Women Comfort Flat Sandals" },
+      description: { value: "Lightweight flat sandals for daily wear." },
+      productCode: { value: "SHOE-01" },
+      dynamicFields: { brand: "no-brand", "50": { value: "501" } },
+      package: { weightGrams: 480, dimensionsCm: { length: 28, width: 16, height: 11 } },
+      variantAxes: [
+        {
+          axisCode: "color",
+          platformAttributeId: "27",
+          platformAttributeLabel: "颜色",
+          sourceName: "颜色",
+          values: [{ valueId: "c1", sourceLabel: "Black", platformValueId: "1", platformValueLabel: "Black" }],
+        },
+        {
+          axisCode: "size",
+          platformAttributeId: "87",
+          platformAttributeLabel: "尺码",
+          sourceName: "尺码",
+          values: [{ valueId: "s1", sourceLabel: "CN32", platformValueId: "201", platformValueLabel: "CN32" }],
+        },
+      ],
+      media: [
+        { colorValueId: "c1", assetRef: "/tmp/img1.jpg", sourceResourceId: "res-1" },
+        { colorValueId: "c1", assetRef: "/tmp/img2.jpg", sourceResourceId: "res-2" },
+      ],
+      generatedSkcMedia: {
+        colors: [{ colorValueId: "c1", square: { assetRef: "/tmp/sq.jpg" }, swatch: { assetRef: "/tmp/sw.jpg" } }],
+      },
+      skus: [
+        {
+          storeSku: "SHOE-01-BLK-32",
+          enabled: true,
+          price: { amount: 18.5, currency: "USD" },
+          inventory: 1,
+          selections: [
+            { axisCode: "color", valueId: "c1" },
+            { axisCode: "size", valueId: "s1" },
+          ],
+        },
+      ],
+    };
+
+    const tasks = collectPublicationMediaTasks(content);
+    expect(tasks.map((t) => t.imageType)).toEqual([1, 2, 5, 6]);
+
+    const uploadedUrls = new Map<string, string>([
+      ["1:/tmp/img1.jpg", "https://img.ltwebstatic.com/1.jpg"],
+      ["2:/tmp/img2.jpg", "https://img.ltwebstatic.com/2.jpg"],
+      ["5:/tmp/sq.jpg", "https://img.ltwebstatic.com/sq.jpg"],
+      ["6:/tmp/sw.jpg", "https://img.ltwebstatic.com/sw.jpg"],
+    ]);
+
+    const built = buildSheinPublishPayload({
+      categoryId: "101",
+      productTypeId: 9001,
+      content,
+      uploadedUrls,
+      warehouseCode: "WH-JFK",
+    });
+    expect(built.mismatches).toEqual([]);
+    expect(built.payload).toMatchObject({
+      category_id: 101,
+      product_type_id: 9001,
+      supplier_code: "SHOE-01",
+    });
+
+    const target: FirstListingTarget = {
+      spu: "SPU-1",
+      productCode: "SHOE-01",
+      submittedAt: "2026-10-01T00:00:00Z",
+      warehouse: "零界限-美东JFK",
+      requiresQuote: false,
+      skus: [{ storeSku: "SHOE-01-BLK-32", priceCents: 1850, inventory: 1, size: 32, color: "Black" }],
+      pads: [],
+      galleries: [],
+    };
+    const obs = buildFirstListingObservationFromOpenApi({
+      target,
+      spuInfo: {
+        spuName: "SPU-1",
+        supplierCode: "SHOE-01",
+        onWayDocument: false,
+        skcInfoList: [
+          {
+            skcName: "SKC-1",
+            attributeValueMultiList: [{ language: "en", attributeValueName: "Black" }],
+            shelfStatusInfoList: [{ siteAbbr: "shein-us", shelfStatus: 0 }],
+            skcImageInfoList: [
+              { imageType: 1, sort: 1, groupCode: "G1", imageUrl: "https://img.ltwebstatic.com/1.jpg" },
+            ],
+            skuInfoList: [
+              {
+                skuCode: "SSKU-1",
+                supplierSku: "SHOE-01-BLK-32",
+                costInfoList: [{ currency: "USD", costPrice: "18.50" }],
+              },
+            ],
+          },
+        ],
+      },
+      warehouses: [{ warehouseCode: "WH-JFK", warehouseName: "零界限-美东JFK", saleCountryList: ["US"] }],
+      stockBySku: new Map([["SSKU-1", [{ warehouseCode: "WH-JFK", inventory: 1 }]]]),
+      discussRecords: [],
+    });
+    expect(obs).toMatchObject({
+      spu: "SPU-1",
+      recolorVerified: true,
+      pricesVerified: true,
+      inventoryVerified: true,
+      canList: true,
+      listed: false,
+    });
+
+    const discuss = parseSheinDiscussRows([
+      {
+        discussSn: "D-1",
+        discussStatus: 1,
+        spuName: "SPU-1",
+        skcName: "SKC-1",
+        supplierCode: "SHOE-01",
+        saleAttributeValue: "Black",
+        skuCostPrices: [
+          {
+            skuCode: "SSKU-1",
+            saleAttributeValues: ["CN32"],
+            suggestCostPrice: 18.5,
+            suggestCostCurrency: "USD",
+          },
+        ],
+      },
+    ]);
+    const tickets = mapSheinDiscussToNegotiationTickets(discuss, "SPU-1");
+    expect(tickets[0]).toMatchObject({ id: "D-1", status: "actionable" });
+  });
+});

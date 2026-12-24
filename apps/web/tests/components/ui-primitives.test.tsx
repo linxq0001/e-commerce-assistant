@@ -8,6 +8,15 @@ import { EmptyState } from "../../src/components/ui/empty-state.js";
 import { FormField, inputControlClass } from "../../src/components/ui/form-field.js";
 import { PageShell } from "../../src/components/ui/page-shell.js";
 import { SegmentedControl } from "../../src/components/ui/segmented-control.js";
+import {
+  DashboardCockpitSkeleton,
+  DetailPageSkeleton,
+  OrdersContentSkeleton,
+  PageLoadingSkeleton,
+  ServiceOverviewSkeleton,
+  SettingsCardSkeleton,
+  Skeleton,
+} from "../../src/components/ui/skeleton.js";
 import { SlideOverDrawer } from "../../src/components/ui/slide-over-drawer.js";
 
 describe("standardized UI primitives", () => {
@@ -85,5 +94,30 @@ describe("standardized UI primitives", () => {
     expect(html).toContain('aria-pressed="true"');
     expect(html).toContain('aria-label="编辑抽屉"');
     expect(html).toContain("关闭面板");
+  });
+
+  test("renders accessible Skeleton and PageLoadingSkeleton variants", () => {
+    const html = renderToStaticMarkup(
+      <>
+        <Skeleton className="h-4 w-20" />
+        <DashboardCockpitSkeleton />
+        <ServiceOverviewSkeleton />
+        <SettingsCardSkeleton />
+        <OrdersContentSkeleton />
+        <PageLoadingSkeleton variant="table" label="正在加载列表…" />
+        <PageLoadingSkeleton variant="cards" label="正在加载卡片…" />
+        <DetailPageSkeleton label="正在加载详情…" />
+      </>,
+    );
+
+    expect(html).toContain("skeleton-shimmer");
+    expect(html).toContain('role="status"');
+    expect(html).toContain("正在加载运营数据…");
+    expect(html).toContain("正在检查服务状态…");
+    expect(html).toContain("正在检测店铺浏览器提供方…");
+    expect(html).toContain("正在加载订单收益数据…");
+    expect(html).toContain("正在加载列表…");
+    expect(html).toContain("正在加载卡片…");
+    expect(html).toContain("正在加载详情…");
   });
 });

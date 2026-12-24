@@ -1,3 +1,5 @@
+import { seeOtherRedirect } from "@/lib/route-redirect";
+
 /**
  * 把发布服务的响应原样透给浏览器：状态改写和错误码都由服务端决定，
  * Web 只负责转发，不自行解释发布结果。
@@ -40,5 +42,5 @@ export async function publishingActionRedirect(
     }
     url.searchParams.set("error", detail);
   }
-  return Response.redirect(url, 303);
+  return seeOtherRedirect(url);
 }

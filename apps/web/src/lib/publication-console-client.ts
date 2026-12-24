@@ -1,6 +1,6 @@
 import "server-only";
 import { publishingServiceFetch, type PublishingStoreOption } from "./publishing-service-client";
-import { collectionServiceFetch } from "./collection-service-client";
+import { collectionServiceFetch, loadSharedProductSummaries } from "./collection-service-client";
 
 /** 发布任务的对外投影：字段与发布服务 /v1/publication-tasks 一致。 */
 export interface PublicationTaskSummary {
@@ -157,9 +157,21 @@ export async function loadPublicationConsole(params: ManagementParams): Promise<
 async function enrichHistorySources(
   records: PublicationHistoryRecord[],
 ): Promise<PublicationHistoryRecord[]> {
+  const ids = [...new Set(records.map((record) => record.sourceProductId).filter(Boolean))];
   const summaries = new Map<string, { platform: string; canonicalUrl: string | null }>();
-  await Promise.all([...new Set(records.map((record) => record.sourceProductId).filter(Boolean))]
-    .map(async (sourceProductId) => {
+  const batchSummaries = ids.length ? await loadSharedProductSummaries(ids) : new Map();
+
+  if (batchSummaries) {
+    for (const [sourceProductId, item] of batchSummaries) {
+      if (typeof item.source?.platform === "string") {
+        summaries.set(sourceProductId, {
+          platform: item.source.platform,
+          canonicalUrl: typeof item.source.canonicalUrl === "string" ? item.source.canonicalUrl : null,
+        });
+      }
+    }
+  } else {
+    await Promise.all(ids.map(async (sourceProductId) => {
       try {
         const response = await collectionServiceFetch(
           `/v1/shared-products/${encodeURIComponent(sourceProductId)}`,
@@ -179,6 +191,8 @@ async function enrichHistorySources(
         // 发布历史仍可独立使用；采集服务不可用时只隐藏来源跳转。
       }
     }));
+  }
+
   return records.map((record) => {
     const source = summaries.get(record.sourceProductId);
     return {

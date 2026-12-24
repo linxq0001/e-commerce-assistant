@@ -1,18 +1,23 @@
 import Link from "next/link";
+import { Suspense } from "react";
 import { DashboardCockpit } from "@/components/dashboard-cockpit";
 import { ServiceOverview } from "@/components/service-overview";
 import { PageShell } from "@/components/ui/page-shell";
+import { DashboardCockpitSkeleton, ServiceOverviewSkeleton } from "@/components/ui/skeleton";
 import { loadConfiguredServiceStatuses } from "@/lib/configured-service-statuses";
 import { loadDashboardSummary } from "@/lib/dashboard-summary";
 
 export const dynamic = "force-dynamic";
 
-export default async function HomePage() {
-  const [statuses, summary] = await Promise.all([
-    loadConfiguredServiceStatuses(),
-    loadDashboardSummary(),
-  ]);
+async function DashboardSection() {
+  return <DashboardCockpit summary={await loadDashboardSummary()} />;
+}
 
+async function ServicesSection() {
+  return <ServiceOverview {...await loadConfiguredServiceStatuses()} />;
+}
+
+export default function HomePage() {
   return (
     <PageShell
       eyebrow="运营总览"
@@ -38,8 +43,12 @@ export default async function HomePage() {
       }
     >
       <div className="space-y-3.5">
-        <DashboardCockpit summary={summary} />
-        <ServiceOverview {...statuses} />
+        <Suspense fallback={<DashboardCockpitSkeleton />}>
+          <DashboardSection />
+        </Suspense>
+        <Suspense fallback={<ServiceOverviewSkeleton />}>
+          <ServicesSection />
+        </Suspense>
       </div>
     </PageShell>
   );

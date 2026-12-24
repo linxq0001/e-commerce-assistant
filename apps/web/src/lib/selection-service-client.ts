@@ -2,9 +2,7 @@ import "server-only";
 import { readServiceConnection, serviceFetch } from "@/lib/service-client";
 
 const selectionService = {
-  urlEnv: "SELECTION_SERVICE_URL",
-  tokenEnv: "SELECTION_SERVICE_TOKEN",
-  defaultUrl: "http://127.0.0.1:4103",
+  apiPrefix: "/api/selection",
 } as const;
 
 export function selectionServiceConnection() {

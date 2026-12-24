@@ -1,0 +1,37 @@
+{$CLOUD_DOMAIN} {
+    encode zstd gzip
+
+    # Internal endpoints for local workers & hybrid routing (protected by Bearer + X-Internal-Token)
+    handle_path /internal/store/* {
+        reverse_proxy store-service-cloud:4104
+    }
+
+    handle_path /internal/collection/* {
+        reverse_proxy collection-service:4101
+    }
+
+    handle_path /internal/publishing/* {
+        reverse_proxy publishing-service:4102
+    }
+
+    handle_path /internal/selection/* {
+        reverse_proxy selection-service:4103
+    }
+
+    handle_path /internal/settlement/* {
+        reverse_proxy settlement-service:4105
+    }
+
+    handle_path /internal/maintenance/* {
+        reverse_proxy maintenance-service:4106
+    }
+
+    handle_path /internal/logistics/* {
+        reverse_proxy logistics-service:4107
+    }
+
+    # Control plane UI & SHEIN OAuth callback (/stores/openapi/callback -> web forwards to store-service-cloud)
+    handle {
+        reverse_proxy web:3000
+    }
+}

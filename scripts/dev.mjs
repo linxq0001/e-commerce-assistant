@@ -1,24 +1,30 @@
 import { spawn } from "node:child_process";
-import { buildServiceEnvironment, superviseChildren } from "./local-environment.mjs";
+import {
+  buildServiceEnvironment,
+  isRemoteApiConfigured,
+  selectLocalDevCommands,
+  superviseChildren,
+} from "./local-environment.mjs";
 
-const sharedEnvironment = buildServiceEnvironment();
+const localAgentOnly = process.argv.includes("--local-agent") || process.env.LOCAL_AGENT_ONLY === "true";
+const includeLocalAgent = process.argv.includes("--with-agent") || process.env.START_LOCAL_AGENT === "true";
+const sharedEnvironment = buildServiceEnvironment({ localAgentOnly });
+const commands = selectLocalDevCommands(sharedEnvironment, {
+  localAgentOnly,
+  includeLocalAgent,
+});
 
-const commands = [
-  ["run", "dev", "--workspace", "@commerce/collection-service"],
-  ["run", "worker", "--workspace", "@commerce/collection-service"],
-  ["run", "dev", "--workspace", "@commerce/selection-service"],
-  ["run", "worker", "--workspace", "@commerce/selection-service"],
-  ["run", "dev", "--workspace", "@commerce/store-service"],
-  ["run", "dev", "--workspace", "@commerce/publishing-service"],
-  ["run", "worker", "--workspace", "@commerce/publishing-service"],
-  ["run", "dev", "--workspace", "@commerce/settlement-service"],
-  ["run", "dev", "--workspace", "@commerce/maintenance-service"],
-  ["run", "dev", "--workspace", "@commerce/logistics-service"],
-  ["run", "dev", "--workspace", "@commerce/web"],
-];
+console.log(JSON.stringify({
+  event: "dev_startup_topology",
+  localAgentOnly,
+  includeLocalAgent,
+  apiBaseUrl: sharedEnvironment.API_BASE_URL,
+  remoteApi: isRemoteApiConfigured(sharedEnvironment),
+  localProcesses: commands.map((cmd) => cmd.name),
+}));
 
-const children = commands.map((args) =>
-  spawn("npm", args, {
+const children = commands.map((command) =>
+  spawn("npm", command.args, {
     env: sharedEnvironment,
     stdio: "inherit",
   }),

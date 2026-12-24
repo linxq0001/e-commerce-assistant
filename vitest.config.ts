@@ -19,7 +19,6 @@ export default defineConfig({
     include: [
       "apps/*/tests/**/*.test.{ts,tsx}",
       "packages/*/tests/**/*.test.ts",
-      "services/*/tests/**/*.test.ts",
       "tests/**/*.test.ts",
     ],
   },

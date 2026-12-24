@@ -2,9 +2,7 @@ import "server-only";
 import { readServiceConnection, serviceFetch } from "@/lib/service-client";
 
 const logisticsService = {
-  urlEnv: "LOGISTICS_SERVICE_URL",
-  tokenEnv: "LOGISTICS_SERVICE_TOKEN",
-  defaultUrl: "http://127.0.0.1:4107",
+  apiPrefix: "/api/logistics",
 } as const;
 
 export type LogisticsSystem = "miaoshou" | "shopmell";
@@ -163,6 +161,37 @@ export function logisticsServiceConnection() {
 
 export async function logisticsServiceFetch(path: string, init?: RequestInit) {
   return serviceFetch(logisticsService, path, init);
+}
+
+export async function loadLogisticsOverview(): Promise<{
+  available: boolean;
+  connections: LogisticsConnection[];
+  runs: LogisticsSyncRun[];
+  miaoshouSourceMode?: "openapi" | "browser";
+}> {
+  try {
+    const [connectionResponse, runResponse, refreshResponse] = await Promise.all([
+      logisticsServiceFetch("/v1/connections"),
+      logisticsServiceFetch("/v1/sync-runs"),
+      logisticsServiceFetch("/v1/refresh-runs").catch(() => undefined),
+    ]);
+    if (!connectionResponse.ok || !runResponse.ok) {
+      return { available: false, connections: [], runs: [] };
+    }
+    const connectionBody = await connectionResponse.json() as { items: LogisticsConnection[] };
+    const runBody = await runResponse.json() as { items: LogisticsSyncRun[] };
+    const refreshBody = refreshResponse?.ok
+      ? await refreshResponse.json() as { miaoshouSourceMode?: "openapi" | "browser" }
+      : {};
+    return {
+      available: true,
+      connections: connectionBody.items,
+      runs: runBody.items,
+      ...(refreshBody.miaoshouSourceMode ? { miaoshouSourceMode: refreshBody.miaoshouSourceMode } : {}),
+    };
+  } catch {
+    return { available: false, connections: [], runs: [] };
+  }
 }
 
 export async function loadLogisticsDashboard(inboundQuery = ""): Promise<{

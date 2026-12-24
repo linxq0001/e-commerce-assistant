@@ -2,10 +2,12 @@ import "server-only";
 import { readServiceConnection, serviceFetch } from "@/lib/service-client";
 
 const storeService = {
-  urlEnv: "STORE_SERVICE_URL",
-  tokenEnv: "STORE_SERVICE_TOKEN",
-  defaultUrl: "http://127.0.0.1:4104",
+  apiPrefix: "/api/stores",
 } as const;
+
+function sheinOpenApiServiceDescriptor() {
+  return storeService;
+}
 
 export interface ManagedStore {
   storeId: string;
@@ -56,12 +58,30 @@ export function storeServiceConnection() {
 }
 
 export function storeServiceFetch(path: string, init?: RequestInit): Promise<Response> {
-  return serviceFetch(storeService, path, init);
+  const internalToken = process.env.INTERNAL_API_TOKEN?.trim();
+  const headers = internalToken
+    ? { "x-internal-token": internalToken, ...init?.headers }
+    : init?.headers;
+  return serviceFetch(storeService, path, {
+    ...init,
+    ...(headers ? { headers } : {}),
+  });
+}
+
+export function sheinOpenApiServiceFetch(path: string, init?: RequestInit): Promise<Response> {
+  const internalToken = process.env.INTERNAL_API_TOKEN?.trim();
+  const headers = internalToken
+    ? { "x-internal-token": internalToken, ...init?.headers }
+    : init?.headers;
+  return serviceFetch(sheinOpenApiServiceDescriptor(), path, {
+    ...init,
+    ...(headers ? { headers } : {}),
+  });
 }
 
 export async function loadManagedStores(): Promise<{ available: boolean; stores: ManagedStore[] }> {
   try {
-    const response = await storeServiceFetch("/v1/stores");
+    const response = await sheinOpenApiServiceFetch("/v1/stores");
     if (!response.ok) throw new Error("Store service unavailable");
     const body = await response.json() as { items?: unknown };
     return { available: true, stores: Array.isArray(body.items) ? body.items as ManagedStore[] : [] };

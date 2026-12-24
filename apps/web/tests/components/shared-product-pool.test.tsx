@@ -13,8 +13,8 @@ describe("shared product pool", () => {
           sourceProductId: "product-1",
           archived: false,
           source: { platform: "1688", productId: "1688-1", canonicalUrl: "https://detail.1688.com/offer/1688-1.html" },
-          title: { language: "zh-CN", text: "合金项链" },
-          standardCategoryId: "adult-fashion-jewelry.necklace",
+          title: { language: "zh-CN", text: "针织开衫" },
+          standardCategoryId: "women-apparel.tops",
           purchasePrice: { money: { amount: "12.00", currency: "CNY" } },
           skuCount: 3,
           imageCount: 4,
@@ -29,8 +29,8 @@ describe("shared product pool", () => {
     );
 
     expect(html).toContain("共享商品池");
-    expect(html).toMatch(/<div[^>]*><img[^>]*alt="合金项链"[^>]*src="[^"]*assets\?ref=main.jpg"/);
-    expect(html).toContain('href="/collection/products/product-1">合金项链</a>');
+    expect(html).toMatch(/<div[^>]*><img[^>]*alt="针织开衫"[^>]*src="[^"]*assets\?ref=main.jpg"/);
+    expect(html).toContain('href="/collection/products/product-1">针织开衫</a>');
     expect(html).toContain("<table");
     expect(html).toContain('name="sourceProductId"');
     expect(html).toContain("全选本页");

@@ -406,4 +406,37 @@ describe("auto selection workspace helpers & rendering", () => {
       "重复 3 条；淘汰 17 条（已选竞品去重 10、评论超上限 7）",
     );
   });
+
+  test("renders anomaly price badge and marks GATE_PRICE_ANOMALY_REVIEW_REQUIRED as pending review", () => {
+    const anomalyCandidate = makeCandidate({
+      competitorPriceUsd: 28.58,
+      aiScoreDetail: {
+        totalScore: 55,
+        decision: "red",
+        gateFailures: ["GATE_PRICE_ANOMALY_REVIEW_REQUIRED"],
+        stressedMargin10Pct: 0.48,
+        shoeTypePriceBand: { p25: 12.1, p50: 15.18, sampleSize: 64 },
+        largeSizesCovered: [],
+        dimensions: { market: 21, price: 19, supply: 15, vlm: 0 },
+        deductions: ["竞品售价 $28.58 远高于同鞋型中位数 ($15.2)，疑似 SHEIN 风控异常价，请核实或重新抓价"],
+        vlm: { status: "skipped_hard_gate" },
+      },
+    });
+    const html = renderToStaticMarkup(
+      <AutoSelectionWorkspace
+        initialData={{
+          available: true,
+          keywords: { latestSnapshot: null, localCsvSnapshot: null },
+          runs: [makeRun({ status: "completed" })],
+          candidates: [anomalyCandidate],
+        }}
+        forwarders={null}
+        stores={[]}
+      />,
+    );
+    expect(html).toContain("疑似异常价");
+    expect(html).toContain("待复核 55分");
+    expect(html).toContain("改价");
+    expect(html).toContain("重新抓价");
+  });
 });

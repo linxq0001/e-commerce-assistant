@@ -1,0 +1,389 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { createApiApp } from "../../../src/app.js";
+import { createSchemaDatabase } from "../../../src/db/schema-db.js";
+import { platformJobs } from "../../../src/db/schema/platform.js";
+import { persistCollectedProduct } from "../../../src/modules/collection/collected-product-store.js";
+import {
+  createInProcessPublishingCollectionPort,
+  createInProcessPublishingSelectionPort,
+  createInProcessSelectionPublishingPort,
+} from "../../../src/modules/publishing/ports.js";
+import { createInProcessSelectionCollectionPort } from "../../../src/modules/selection/ports.js";
+import { processProductSelectionPublishing } from "../../../src/modules/selection/product-selection.js";
+import { createIsolatedTestDatabase } from "../../helpers/test-db.js";
+
+function makePngBytes(): Uint8Array {
+  return Uint8Array.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+    0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+    0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+  ]);
+}
+
+describe("publishing Hono module & in-process cross-module ports", () => {
+  let rootDir = "";
+  let mediaDir = "";
+  let publishingDataDir = "";
+  let dbHandle: Awaited<ReturnType<typeof createIsolatedTestDatabase>>;
+
+  beforeAll(async () => {
+    rootDir = await mkdtemp(join(tmpdir(), "eca-pub-"));
+    mediaDir = join(rootDir, "collection-media");
+    publishingDataDir = join(rootDir, "publishing-data");
+    dbHandle = await createIsolatedTestDatabase("eca_publishing_test");
+  });
+
+  afterAll(async () => {
+    await dbHandle?.cleanup();
+    if (rootDir) await rm(rootDir, { recursive: true, force: true });
+  });
+
+  test("manages target stores, in-process claims & revisions, selection->publishing bridge, batch-publish queue & backups", async () => {
+    const now = new Date("2026-12-24T12:00:00.000Z");
+    const app = createApiApp({
+      dbCtx: dbHandle.ctx,
+      mediaDir,
+      publishingDataDir,
+      now: () => now,
+    });
+
+    // 1. Target store lifecycle + in-process sync to store schema
+    const createStoreRes = await app.request("/api/publishing/target-stores", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "idempotency-key": "pub-store-1",
+      },
+      body: JSON.stringify({
+        name: "US女鞋一店",
+        platform: "shein-us-marketplace",
+        platformStoreId: "shein-pub-001",
+      }),
+    });
+    expect(createStoreRes.status).toBe(201);
+    const createdStore = (await createStoreRes.json()) as {
+      storeId: string;
+      idempotent: boolean;
+    };
+    expect(createdStore.idempotent).toBe(false);
+
+    // Verify synced to /api/stores in-process
+    const mainStoresRes = await app.request("/api/stores");
+    expect(mainStoresRes.status).toBe(200);
+    const mainStoresBody = (await mainStoresRes.json()) as {
+      items: Array<{ storeId: string; platformStoreId: string }>;
+    };
+    expect(
+      mainStoresBody.items.some(
+        (s) => s.storeId === createdStore.storeId && s.platformStoreId === "shein-pub-001",
+      ),
+    ).toBe(true);
+
+    const listTargetRes = await app.request("/api/publishing/target-stores");
+    expect(listTargetRes.status).toBe(200);
+    const targetStoresBody = (await listTargetRes.json()) as {
+      items: Array<{ storeId: string; name: string }>;
+    };
+    expect(targetStoresBody.items.some((s) => s.storeId === createdStore.storeId)).toBe(true);
+
+    const defaultsRes = await app.request(
+      `/api/publishing/target-stores/${createdStore.storeId}/defaults`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ currency: "USD", warehouse: "JFK" }),
+      },
+    );
+    expect(defaultsRes.status).toBe(200);
+
+    const modeRes = await app.request(
+      `/api/publishing/target-stores/${createdStore.storeId}/submission-mode`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "manual" }),
+      },
+    );
+    expect(modeRes.status).toBe(200);
+    expect(await modeRes.json()).toMatchObject({
+      storeId: createdStore.storeId,
+      submissionMode: "manual",
+    });
+
+    const putFirstRes = await app.request(
+      `/api/publishing/stores/${createdStore.storeId}/first-listing`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true }),
+      },
+    );
+    expect(putFirstRes.status).toBe(200);
+
+    const getFirstRes = await app.request(
+      `/api/publishing/stores/${createdStore.storeId}/first-listing`,
+    );
+    expect(getFirstRes.status).toBe(200);
+    expect(await getFirstRes.json()).toEqual({ enabled: true });
+
+    // 2. Persist shared collected products in collection schema + mediaDir -> claim & revise draft via /api/publishing
+    const collectionDb = createSchemaDatabase(dbHandle.ctx.pool, "collection");
+    const png = makePngBytes();
+    const collected1 = await persistCollectedProduct(collectionDb, mediaDir, {
+      platform: "1688",
+      submittedUrl: "https://detail.1688.com/offer/88001122.html",
+      parserVersion: "1688-v1",
+      now,
+      captured: {
+        productId: "88001122",
+        canonicalUrl: "https://detail.1688.com/offer/88001122.html",
+        title: { language: "zh-CN", text: "2026厚底切尔西短靴女" },
+        standardCategoryId: "women-shoes.boots",
+        attributes: [{ name: "重量", value: "520g" }],
+        variants: {
+          axes: [{ code: "color", name: "颜色", values: [{ valueId: "c1", label: "黑色" }] }],
+          skus: [
+            {
+              sourceSkuId: "sku-pub-1",
+              enabled: true,
+              selections: [{ axisCode: "color", valueId: "c1" }],
+            },
+          ],
+        },
+        priceCandidates: [{ amount: "42", currency: "CNY", executable: true, discounted: false }],
+        mediaCandidates: [
+          {
+            url: "https://cbu01.alicdn.com/pub-test-1.png",
+            role: "main",
+            width: 1000,
+            height: 1000,
+            mimeType: "image/png",
+            body: png,
+          },
+        ],
+        rawEvidence: new TextEncoder().encode("<html></html>"),
+      },
+    });
+
+    const claimRes = await app.request("/api/publishing/platform-drafts/claims", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "idempotency-key": "pub-claim-1",
+      },
+      body: JSON.stringify({
+        sourceProductIds: [collected1.sourceProductId],
+        platform: "shein-us-marketplace",
+      }),
+    });
+    expect(claimRes.status).toBe(201);
+    const claimBody = (await claimRes.json()) as {
+      items: Array<{
+        sourceProductId: string;
+        platformProductId: string;
+        draftId: string;
+        version: number;
+      }>;
+    };
+    expect(claimBody.items).toHaveLength(1);
+    const claimedId = claimBody.items[0]!.platformProductId;
+    expect(claimedId).toBeTruthy();
+
+    const listDraftsRes = await app.request("/api/publishing/platform-drafts");
+    expect(listDraftsRes.status).toBe(200);
+    const listDraftsBody = (await listDraftsRes.json()) as {
+      items: Array<{ platformProductId: string }>;
+    };
+    expect(listDraftsBody.items.some((d) => d.platformProductId === claimedId)).toBe(true);
+
+    const getDraftRes = await app.request(`/api/publishing/platform-drafts/${claimedId}`);
+    expect(getDraftRes.status).toBe(200);
+    const draftDetail = (await getDraftRes.json()) as {
+      platformProductId: string;
+      version: number;
+      content: { title: { value?: string; [key: string]: unknown }; [key: string]: unknown };
+    };
+    expect(draftDetail.version).toBe(1);
+
+    const saveRevRes = await app.request(
+      `/api/publishing/platform-drafts/${claimedId}/revisions`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...draftDetail.content,
+          title: { ...draftDetail.content.title, value: "Updated Chelsea Boots Title" },
+        }),
+      },
+    );
+    expect(saveRevRes.status).toBe(201);
+    expect(await saveRevRes.json()).toMatchObject({
+      platformProductId: claimedId,
+      version: 2,
+    });
+
+    // 3. In-process Selection -> Publishing claim bridge (zero HTTP calls)
+    const collected2 = await persistCollectedProduct(collectionDb, mediaDir, {
+      platform: "1688",
+      submittedUrl: "https://detail.1688.com/offer/88009900.html",
+      parserVersion: "1688-v1",
+      now,
+      captured: {
+        productId: "88009900",
+        canonicalUrl: "https://detail.1688.com/offer/88009900.html",
+        title: { language: "zh-CN", text: "2026休闲玛丽珍女鞋" },
+        standardCategoryId: "women-shoes.flats",
+        attributes: [],
+        variants: {
+          axes: [],
+          skus: [{ sourceSkuId: "sku-pub-2", enabled: true, selections: [] }],
+        },
+        priceCandidates: [{ amount: "38", currency: "CNY", executable: true, discounted: false }],
+        mediaCandidates: [
+          {
+            url: "https://cbu01.alicdn.com/pub-test-2.png",
+            role: "main",
+            width: 1000,
+            height: 1000,
+            mimeType: "image/png",
+            body: png,
+          },
+        ],
+        rawEvidence: new TextEncoder().encode("<html></html>"),
+      },
+    });
+
+    const createSelRes = await app.request("/api/selection/product-selections", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "idempotency-key": "sel-pub-bridge-1",
+      },
+      body: JSON.stringify({
+        category: "women_shoes",
+        productCode: "PUB-BRIDGE-01",
+        supplierProductUrl: "https://detail.1688.com/offer/88009900.html",
+        supplierPriceCny: 38,
+        shippingCostCny: 0,
+        weightKg: 0.48,
+        competitorProductUrl: "https://us.shein.com/Mary-Jane-Flats-p-77889900.html",
+        competitorPriceUsd: 27.99,
+      }),
+    });
+    expect(createSelRes.status).toBe(201);
+    const createdSel = (await createSelRes.json()) as {
+      item: { selectionId: string; collection: { batchId: string } };
+    };
+    const selectionId = createdSel.item.selectionId;
+    const batchId = createdSel.item.collection.batchId;
+
+    // Mark collection item as succeeded with collected2.sourceProductId, then start publishing
+    await collectionDb.execute(
+      `UPDATE collection_items SET status = 'succeeded', source_product_id = $1 WHERE batch_id = $2`,
+      [collected2.sourceProductId, batchId],
+    );
+
+    const publishSelRes = await app.request(
+      `/api/selection/product-selections/${selectionId}/publish`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ platform: "shein-us-marketplace" }),
+      },
+    );
+    expect(publishSelRes.status).toBe(202);
+    expect(await publishSelRes.json()).toMatchObject({
+      selectionId,
+      publishing: {
+        status: "collecting",
+        platform: "shein-us-marketplace",
+      },
+    });
+
+    // Execute in-process Selection -> Publishing background claim tick (zero HTTP calls)
+    const selectionDb = createSchemaDatabase(dbHandle.ctx.pool, "selection");
+    const publishingDb = createSchemaDatabase(dbHandle.ctx.pool, "publishing");
+    const processed = await processProductSelectionPublishing(
+      selectionDb,
+      now,
+      createInProcessSelectionCollectionPort({ collectionDb, appDb: dbHandle.ctx.db, now: () => now }),
+      createInProcessSelectionPublishingPort({
+        publishingDb,
+        dataDir: publishingDataDir,
+        collectionPort: createInProcessPublishingCollectionPort({ collectionDb, mediaDir }),
+        selectionPort: createInProcessPublishingSelectionPort({ selectionDb }),
+        now: () => now,
+      }),
+    );
+    expect(processed).toBe(true);
+
+    const afterPubRes = await app.request(`/api/selection/product-selections/${selectionId}`);
+    expect(afterPubRes.status).toBe(200);
+    expect(await afterPubRes.json()).toMatchObject({
+      selectionId,
+      publishing: {
+        status: "draft_created",
+        platform: "shein-us-marketplace",
+        sourceProductId: collected2.sourceProductId,
+      },
+    });
+
+    // 4. Cloud job queue: POST /platform-drafts/batch-publish -> 202 + platform.jobs row
+    const batchPubRes = await app.request("/api/publishing/platform-drafts/batch-publish", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "idempotency-key": "pub-batch-1",
+      },
+      body: JSON.stringify({
+        draftIds: [claimedId],
+        storeIds: [createdStore.storeId],
+      }),
+    });
+    expect(batchPubRes.status).toBe(202);
+    const batchPubBody = (await batchPubRes.json()) as {
+      queued: boolean;
+      jobId: string;
+      status: string;
+      requiredCapabilities: string[];
+    };
+    expect(batchPubBody).toMatchObject({
+      queued: true,
+      status: "queued",
+      requiredCapabilities: ["ziniao"],
+    });
+    const jobs = await dbHandle.ctx.db
+      .select()
+      .from(platformJobs)
+      .where(eq(platformJobs.id, batchPubBody.jobId));
+    expect(jobs[0]).toMatchObject({
+      id: batchPubBody.jobId,
+      type: "publishing.batch.publish",
+      capability: "ziniao",
+    });
+
+    // 5. Operations log & backup zip
+    const opsRes = await app.request("/api/publishing/operations");
+    expect(opsRes.status).toBe(200);
+    const opsBody = (await opsRes.json()) as { items: Array<{ action: string }> };
+    expect(opsBody.items.some((op) => op.action === "target_store_created")).toBe(true);
+    expect(opsBody.items.some((op) => op.action === "platform_drafts_claimed")).toBe(true);
+    expect(opsBody.items.some((op) => op.action === "platform_draft_revision_saved")).toBe(true);
+
+    const backupRes = await app.request("/api/publishing/backups", { method: "POST" });
+    expect(backupRes.status).toBe(200);
+    expect(backupRes.headers.get("content-type")).toBe("application/zip");
+    const zipBytes = new Uint8Array(await backupRes.arrayBuffer());
+    expect(zipBytes.byteLength).toBeGreaterThan(20);
+  });
+});

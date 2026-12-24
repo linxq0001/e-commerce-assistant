@@ -1,0 +1,1048 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type {
+  AutoSelectionCandidateRecord,
+  AutoSelectionKeywordEntry,
+  AutoSelectionKeywordsOverview,
+  AutoSelectionRunRecord,
+  PlatformDiscoveryChannel,
+  RejectionReason,
+} from "@/lib/auto-selection-types";
+import {
+  type AutoSelectionWorkspaceProps,
+  type CandidateGradeFilter,
+  type DiscoveryTrackMode,
+  type KeywordSourceMode,
+  type PoolScopeMode,
+  type ReviewStatusFilter,
+  type ReviewViewMode,
+  FALLBACK_STRATEGY_PACKS,
+  buildPlatformChannelOptions,
+  deriveFallbackStages,
+  deriveFallbackWarnings,
+  classifyCandidateGrade,
+  summarizeCandidatePool,
+  filterAutoSelectionCandidates,
+  shouldAutoExpandRunProgress,
+} from "./auto-selection-helpers";
+
+export function useAutoSelectionWorkspace({
+  initialData,
+  forwarders,
+  stores,
+}: AutoSelectionWorkspaceProps) {
+  const strategyPacks = useMemo(
+    () => (initialData.strategyPacks && initialData.strategyPacks.length > 0
+      ? initialData.strategyPacks
+      : FALLBACK_STRATEGY_PACKS),
+    [initialData.strategyPacks],
+  );
+  const [selectedStrategyId, setSelectedStrategyId] = useState(
+    () => strategyPacks[0]?.id ?? "shein-us-women-shoes",
+  );
+  const activeStrategyPack = useMemo(
+    () => strategyPacks.find((pack) => pack.id === selectedStrategyId) ?? strategyPacks[0]!,
+    [selectedStrategyId, strategyPacks],
+  );
+  const channelOptions = useMemo(
+    () => buildPlatformChannelOptions(activeStrategyPack.displayName),
+    [activeStrategyPack.displayName],
+  );
+
+  const [keywordsOverview, setKeywordsOverview] = useState(initialData.keywords);
+  const [runs, setRuns] = useState(initialData.runs);
+  const [selectedRunId, setSelectedRunId] = useState(initialData.runs[0]?.runId ?? "");
+  const [candidates, setCandidates] = useState(initialData.candidates);
+
+  const [discoveryTrack, setDiscoveryTrack] = useState<DiscoveryTrackMode>("platform_channels");
+  const [selectedChannels, setSelectedChannels] = useState<PlatformDiscoveryChannel[]>([
+    "new_arrivals",
+    "promotions",
+  ]);
+  const [includeMarketRanking, setIncludeMarketRanking] = useState(stores.length > 0);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [bypassCache, setBypassCache] = useState(false);
+  const [enableVlmReview, setEnableVlmReview] = useState(true);
+  const [trendingFetchLimit, setTrendingFetchLimit] = useState(50);
+  const [benchmarkPriceUsd, setBenchmarkPriceUsd] = useState(25);
+  const [competitorCsvText, setCompetitorCsvText] = useState("");
+  const [sourceMode, setSourceMode] = useState<KeywordSourceMode>(
+    initialData.keywords.latestSnapshot ? "latest" : "csv",
+  );
+  const [selectedStoreId, setSelectedStoreId] = useState(
+    stores.find((s) => s.connectionStatus === "connected")?.storeId ?? stores[0]?.storeId ?? "",
+  );
+  const [selectedKeywords, setSelectedKeywords] = useState<Record<string, AutoSelectionKeywordEntry>>(() => {
+    const seed =
+      initialData.keywords.latestSnapshot?.fastGrowing ??
+      initialData.keywords.localCsvSnapshot?.fastGrowing ??
+      [];
+    const next: Record<string, AutoSelectionKeywordEntry> = {};
+    for (const item of seed.slice(0, 3)) {
+      next[item.keyword] = item;
+    }
+    return next;
+  });
+  const [manualKeywordsText, setManualKeywordsText] = useState("");
+
+  // 运行阈值配置
+  const [sort, setSort] = useState<"newest" | "recommend">("recommend");
+  const [minReviewCount, setMinReviewCount] = useState(5);
+  const [maxReviewCount, setMaxReviewCount] = useState(200);
+  const [minSalesCount, setMinSalesCount] = useState(50);
+  const [maxSalesCount, setMaxSalesCount] = useState(1000);
+  const [maxListingAgeDays, setMaxListingAgeDays] = useState(90);
+  const [minPriceUsd, setMinPriceUsd] = useState(10);
+  const [maxPriceUsd, setMaxPriceUsd] = useState(65);
+  const [maxCompetitors, setMaxCompetitors] = useState(20);
+  const [perKeywordLimit, setPerKeywordLimit] = useState(30);
+  const [imageSearchLimit, setImageSearchLimit] = useState(20);
+  const [maxMoq, setMaxMoq] = useState(2);
+  const [forwarderId, setForwarderId] = useState(
+    () => forwarders?.items.find((item) => item.enabled && item.name === "云途")?.forwarderId ?? "",
+  );
+  const [scheduleEnabled, setScheduleEnabled] = useState(false);
+  const [scheduleCron, setScheduleCron] = useState("0 9 * * *");
+
+  // 状态与提示
+  const [retryingSourceKey, setRetryingSourceKey] = useState<string | null>(null);
+  const [loadingCandidates, setLoadingCandidates] = useState(false);
+  const [refreshingKeywords, setRefreshingKeywords] = useState(false);
+  const [startingRun, setStartingRun] = useState(false);
+  const [verifyingAuth, setVerifyingAuth] = useState(false);
+  const [actingCandidateId, setActingCandidateId] = useState<string | null>(null);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+
+  // 页面折叠与审核区状态
+  const [showLauncher, setShowLauncher] = useState(() => initialData.runs.length === 0);
+  const [poolScope, setPoolScope] = useState<PoolScopeMode>("run");
+  const [progressExpandedOverride, setProgressExpandedOverride] = useState<boolean | null>(null);
+  const [sourceDetailsOpen, setSourceDetailsOpen] = useState<boolean | null>(null);
+  const [reviewStatusFilter, setReviewStatusFilter] = useState<ReviewStatusFilter>(() => {
+    const firstRunId = initialData.runs[0]?.runId;
+    const firstRunCandidates = firstRunId
+      ? initialData.candidates.filter((c) => c.runId === firstRunId)
+      : initialData.candidates;
+    const pendingCount = firstRunCandidates.filter((c) => c.reviewStatus === "pending").length;
+    return pendingCount === 0 && firstRunCandidates.length > 0 ? "all" : "pending";
+  });
+  const [gradeFilter, setGradeFilter] = useState<CandidateGradeFilter>("all");
+  const [viewMode, setViewMode] = useState<ReviewViewMode>("rapid");
+  const [rapidIndex, setRapidIndex] = useState(0);
+  const [selectedCandidateIds, setSelectedCandidateIds] = useState<string[]>([]);
+  const [batchActing, setBatchActing] = useState(false);
+  const [draftEdits, setDraftEdits] = useState<Record<string, {
+    productCode: string;
+    competitorPriceUsd: string;
+    supplierPriceCny: string;
+    shippingCostCny: string;
+    weightKg: string;
+  }>>({});
+
+  const activeRun = useMemo(
+    () => runs.find((r) => r.runId === selectedRunId) ?? runs[0] ?? null,
+    [runs, selectedRunId],
+  );
+
+  const activeSnapshot =
+    sourceMode === "latest"
+      ? keywordsOverview.latestSnapshot
+      : sourceMode === "csv"
+        ? keywordsOverview.localCsvSnapshot
+        : null;
+
+  const displayedKeywordList = useMemo(() => {
+    if (!activeSnapshot) return [];
+    const combined = [...activeSnapshot.fastGrowing, ...activeSnapshot.popular];
+    const seen = new Set<string>();
+    return combined.filter((entry) => {
+      const key = entry.keyword.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).slice(0, 60);
+  }, [activeSnapshot]);
+
+  const loadCandidatesForScope = useCallback(async (scope: PoolScopeMode, runId?: string, silent = false) => {
+    if (!silent) setLoadingCandidates(true);
+    try {
+      if (scope === "all_pending") {
+        const query = new URLSearchParams({ reviewStatus: "pending", limit: "200" });
+        const res = await fetch(`/api/selection/auto/candidates?${query.toString()}`, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json() as { items?: AutoSelectionCandidateRecord[] };
+          setCandidates(Array.isArray(data.items) ? data.items : []);
+        }
+        return;
+      }
+      if (!runId) {
+        setCandidates([]);
+        return;
+      }
+      const query = new URLSearchParams({ limit: "100", runId });
+      const res = await fetch(`/api/selection/auto/candidates?${query.toString()}`, { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json() as { items?: AutoSelectionCandidateRecord[] };
+        setCandidates(Array.isArray(data.items) ? data.items : []);
+      }
+    } finally {
+      if (!silent) setLoadingCandidates(false);
+    }
+  }, []);
+
+  const refreshRunsAndCandidates = useCallback(async (focusRunId?: string, silent = false) => {
+    const runsRes = await fetch("/api/selection/auto/runs?limit=15", { cache: "no-store" });
+    if (runsRes.ok) {
+      const runsBody = await runsRes.json() as { items?: AutoSelectionRunRecord[] };
+      const list = Array.isArray(runsBody.items) ? runsBody.items : [];
+      setRuns(list);
+      const targetId = focusRunId ?? selectedRunId ?? list[0]?.runId ?? "";
+      if (!selectedRunId && list[0]?.runId) setSelectedRunId(list[0].runId);
+      if (poolScope === "all_pending") {
+        await loadCandidatesForScope("all_pending", undefined, silent);
+      } else if (targetId) {
+        await loadCandidatesForScope("run", targetId, silent);
+      }
+    }
+  }, [loadCandidatesForScope, poolScope, selectedRunId]);
+
+  useEffect(() => {
+    if (poolScope !== "run") return;
+    if (!activeRun || (activeRun.status !== "queued" && activeRun.status !== "running")) return;
+    const timer = window.setInterval(() => {
+      void refreshRunsAndCandidates(activeRun.runId, true);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [activeRun, poolScope, refreshRunsAndCandidates]);
+
+  const runCandidates = useMemo(
+    () => (
+      poolScope === "all_pending"
+        ? candidates
+        : candidates.filter((item) => !selectedRunId || item.runId === selectedRunId)
+    ),
+    [candidates, poolScope, selectedRunId],
+  );
+
+  const poolSummary = useMemo(() => summarizeCandidatePool(runCandidates), [runCandidates]);
+
+  const statusScopedCandidates = useMemo(
+    () => (
+      reviewStatusFilter === "all"
+        ? runCandidates
+        : runCandidates.filter((item) => item.reviewStatus === reviewStatusFilter)
+    ),
+    [reviewStatusFilter, runCandidates],
+  );
+
+  const gradeSummary = useMemo(
+    () => summarizeCandidatePool(statusScopedCandidates),
+    [statusScopedCandidates],
+  );
+
+  const filteredCandidates = useMemo(
+    () => filterAutoSelectionCandidates(runCandidates, reviewStatusFilter, gradeFilter),
+    [gradeFilter, reviewStatusFilter, runCandidates],
+  );
+
+  const pendingFilteredCandidates = useMemo(
+    () => filteredCandidates.filter((item) => item.reviewStatus === "pending"),
+    [filteredCandidates],
+  );
+
+  const selectedPendingCandidates = useMemo(
+    () => pendingFilteredCandidates.filter((item) => selectedCandidateIds.includes(item.candidateId)),
+    [pendingFilteredCandidates, selectedCandidateIds],
+  );
+
+  const allFilteredPendingSelected =
+    pendingFilteredCandidates.length > 0 &&
+    selectedPendingCandidates.length === pendingFilteredCandidates.length;
+
+  const cleanupPendingCandidates = useMemo(
+    () => runCandidates.filter((item) => {
+      if (item.reviewStatus !== "pending") return false;
+      const grade = classifyCandidateGrade(item);
+      return grade === "red" || grade === "unmatched";
+    }),
+    [runCandidates],
+  );
+
+  const activeStages = useMemo(
+    () => (activeRun ? deriveFallbackStages(activeRun) : []),
+    [activeRun],
+  );
+
+  const activeSourceLogs = useMemo(
+    () => activeRun?.progress.sourceLogs ?? [],
+    [activeRun],
+  );
+
+  const activeWarnings = useMemo(
+    () => (activeRun ? deriveFallbackWarnings(activeRun) : []),
+    [activeRun],
+  );
+
+  const hasSourceIssues = useMemo(
+    () => activeSourceLogs.some((log) => log.status === "empty" || log.status === "error" || log.status === "paused"),
+    [activeSourceLogs],
+  );
+
+  const effectiveProgressExpanded =
+    progressExpandedOverride ?? shouldAutoExpandRunProgress(activeRun, activeWarnings, hasSourceIssues);
+
+  const effectiveShowSourceDetails =
+    sourceDetailsOpen !== null
+      ? sourceDetailsOpen
+      : hasSourceIssues || activeRun?.status === "running" || activeRun?.status === "queued";
+
+  const safeRapidIndex = Math.min(rapidIndex, Math.max(0, filteredCandidates.length - 1));
+  const currentRapidCandidate = filteredCandidates[safeRapidIndex] ?? null;
+
+  const getDraftForCandidate = useCallback((candidate: AutoSelectionCandidateRecord) => {
+    const existing = draftEdits[candidate.candidateId];
+    if (existing) return existing;
+    return {
+      productCode: candidate.productCode || candidate.supplierProductId || "",
+      competitorPriceUsd: String(candidate.competitorPriceUsd),
+      supplierPriceCny: candidate.supplierPriceCny !== null ? String(candidate.supplierPriceCny) : "",
+      shippingCostCny: candidate.shippingCostCny !== null ? String(candidate.shippingCostCny) : "0",
+      weightKg: candidate.weightKg !== null ? String(candidate.weightKg) : "",
+    };
+  }, [draftEdits]);
+
+  const handleStrategyChange = useCallback(async (nextId: string) => {
+    setSelectedStrategyId(nextId);
+    const nextPack = strategyPacks.find((pack) => pack.id === nextId);
+    if (!nextPack) return;
+    setSelectedKeywords({});
+    const kwRes = await fetch(`/api/selection/auto/keywords?category=${encodeURIComponent(nextPack.categoryCode)}`, {
+      cache: "no-store",
+    });
+    if (kwRes.ok) {
+      const overview = await kwRes.json() as AutoSelectionKeywordsOverview;
+      setKeywordsOverview(overview);
+      const seed = overview.latestSnapshot?.fastGrowing ?? overview.localCsvSnapshot?.fastGrowing ?? [];
+      const nextSelected: Record<string, AutoSelectionKeywordEntry> = {};
+      for (const item of seed.slice(0, 3)) {
+        nextSelected[item.keyword] = item;
+      }
+      setSelectedKeywords(nextSelected);
+    }
+  }, [strategyPacks]);
+
+  const reSourceCandidate = useCallback(async (candidate: AutoSelectionCandidateRecord) => {
+    setActingCandidateId(candidate.candidateId);
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(candidate.candidateId)}/re-source`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      const body = await res.json().catch(() => ({})) as {
+        item?: AutoSelectionCandidateRecord;
+        detail?: string;
+        code?: string;
+      };
+      if (!res.ok || !body.item) {
+        setError(body.detail ?? "重新以图寻源失败。");
+        return;
+      }
+      setCandidates((prev) => prev.map((c) => (c.candidateId === body.item!.candidateId ? body.item! : c)));
+      setDraftEdits((prev) => {
+        const next = { ...prev };
+        delete next[candidate.candidateId];
+        return next;
+      });
+      setNotice(
+        body.item.supplierProductUrl
+          ? `已重新匹配到 1688 货源 #${body.item.supplierProductId} 并完成毛利评估。`
+          : "已完成重新图搜，仍未找到可用 1688 货源，可尝试手动粘贴 1688 链接。",
+      );
+    } finally {
+      setActingCandidateId(null);
+    }
+  }, []);
+
+  const refreshCandidatePrice = useCallback(async (candidate: AutoSelectionCandidateRecord) => {
+    setActingCandidateId(candidate.candidateId);
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(candidate.candidateId)}/refresh-price`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      const body = await res.json().catch(() => ({})) as {
+        item?: AutoSelectionCandidateRecord;
+        detail?: string;
+        code?: string;
+      };
+      if (!res.ok || !body.item) {
+        setError(body.detail ?? "重新抓取美区售价失败。");
+        return;
+      }
+      setCandidates((prev) => prev.map((c) => (c.candidateId === body.item!.candidateId ? body.item! : c)));
+      setDraftEdits((prev) => {
+        const next = { ...prev };
+        delete next[candidate.candidateId];
+        return next;
+      });
+      const stillAnomalous = body.item.aiScoreDetail?.gateFailures?.includes("GATE_PRICE_ANOMALY_REVIEW_REQUIRED");
+      setNotice(
+        stillAnomalous
+          ? `已重新抓取美区售价：$${body.item.competitorPriceUsd.toFixed(2)}（仍疑似异常价，建议人工核对后手动改价）`
+          : `已重新抓取美区售价：$${body.item.competitorPriceUsd.toFixed(2)}`,
+      );
+    } finally {
+      setActingCandidateId(null);
+    }
+  }, []);
+
+  const retryRunSource = useCallback(async (runId: string, sourceKey?: string) => {
+    setRetryingSourceKey(sourceKey ?? "__all__");
+    setError("");
+    setNotice(
+      sourceKey
+        ? "正在重新抓取该数据源（若含紫鸟市场分析通常需 10~60 秒），请稍候…"
+        : "正在重新抓取异常/空抓数据源（若含紫鸟市场分析通常需 10~60 秒），请稍候…",
+    );
+    try {
+      const res = await fetch(`/api/selection/auto/runs/${encodeURIComponent(runId)}/sources/retry`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...(sourceKey ? { sourceKey } : {}),
+          ...(selectedStoreId ? { storeId: selectedStoreId } : {}),
+        }),
+      });
+      const body = await res.json().catch(() => ({})) as { item?: AutoSelectionRunRecord; detail?: string };
+      if (!res.ok || !body.item) {
+        setError(body.detail ?? "重试异常数据源失败。");
+        setNotice("");
+        return;
+      }
+      setRuns((prev) => prev.map((r) => (r.runId === body.item!.runId ? body.item! : r)));
+      if (poolScope === "run" && selectedRunId === runId) {
+        await loadCandidatesForScope("run", runId, true);
+      }
+      setNotice(sourceKey ? "已重新提交该数据源抓取任务。" : "已重新提交异常/空抓数据源。");
+    } finally {
+      setRetryingSourceKey(null);
+    }
+  }, [loadCandidatesForScope, poolScope, selectedRunId, selectedStoreId]);
+
+  const updateCandidateField = useCallback(async (
+    candidate: AutoSelectionCandidateRecord,
+    patch: Record<string, unknown>,
+  ) => {
+    setActingCandidateId(candidate.candidateId);
+    setError("");
+    try {
+      const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(candidate.candidateId)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const body = await res.json().catch(() => ({})) as { item?: AutoSelectionCandidateRecord; detail?: string };
+      if (!res.ok || !body.item) {
+        setError(body.detail ?? "更新候选参数失败。");
+        return;
+      }
+      setCandidates((prev) => prev.map((c) => (c.candidateId === body.item!.candidateId ? body.item! : c)));
+      setDraftEdits((prev) => {
+        const next = { ...prev };
+        delete next[candidate.candidateId];
+        return next;
+      });
+      setNotice("已重新计算毛利率与建议售价。");
+    } finally {
+      setActingCandidateId(null);
+    }
+  }, []);
+
+  const promoteCandidate = useCallback(async (candidate: AutoSelectionCandidateRecord) => {
+    setActingCandidateId(candidate.candidateId);
+    setError("");
+    setNotice("");
+    const draft = getDraftForCandidate(candidate);
+    try {
+      const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(candidate.candidateId)}/promote`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          productCode: draft.productCode.trim() || undefined,
+          competitorPriceUsd: Number(draft.competitorPriceUsd) || undefined,
+          supplierPriceCny: Number(draft.supplierPriceCny) || undefined,
+          shippingCostCny: Number.isFinite(Number(draft.shippingCostCny)) ? Number(draft.shippingCostCny) : undefined,
+          weightKg: Number(draft.weightKg) || undefined,
+        }),
+      });
+      const body = await res.json().catch(() => ({})) as {
+        candidate?: AutoSelectionCandidateRecord;
+        detail?: string;
+      };
+      if (!res.ok || !body.candidate) {
+        setError(body.detail ?? "入选失败，请检查供货价、重量和链接是否完整。");
+        return;
+      }
+      setCandidates((prev) => prev.map((c) => (c.candidateId === body.candidate!.candidateId ? body.candidate! : c)));
+      setNotice(`已确认入选「${candidate.competitorTitle.slice(0, 28)}」并触发采集。`);
+    } finally {
+      setActingCandidateId(null);
+    }
+  }, [getDraftForCandidate]);
+
+  const rejectCandidate = useCallback(async (
+    candidate: AutoSelectionCandidateRecord,
+    reason: RejectionReason = "temporary",
+  ) => {
+    setActingCandidateId(candidate.candidateId);
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(candidate.candidateId)}/reject`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reason }),
+      });
+      const body = await res.json().catch(() => ({})) as {
+        item?: AutoSelectionCandidateRecord;
+        detail?: string;
+      };
+      if (!res.ok || !body.item) {
+        setError(body.detail ?? "淘汰操作失败。");
+        return;
+      }
+      setCandidates((prev) => prev.map((c) => {
+        if (c.candidateId === body.item!.candidateId) return body.item!;
+        if (
+          body.item!.productRelationId &&
+          c.runId === body.item!.runId &&
+          c.productRelationId === body.item!.productRelationId &&
+          c.reviewStatus === "pending"
+        ) {
+          return {
+            ...c,
+            reviewStatus: "rejected",
+            rejectionReason: body.item!.rejectionReason ?? reason,
+            cooldownUntil: body.item!.cooldownUntil,
+          };
+        }
+        return c;
+      }));
+      const cooldownDaysLabel = reason === "temporary" ? "30" : "180";
+      setNotice(`已淘汰该款式${candidate.productRelationId ? "（含同组配色）" : ""}并加入 ${cooldownDaysLabel} 天冷却期去重池。`);
+    } finally {
+      setActingCandidateId(null);
+    }
+  }, []);
+
+  const batchRejectCandidates = useCallback(async (
+    targets: AutoSelectionCandidateRecord[],
+    reason: RejectionReason = "temporary",
+  ) => {
+    const pendingTargets = targets.filter((item) => item.reviewStatus === "pending");
+    if (pendingTargets.length === 0) return;
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(`确认批量淘汰这 ${pendingTargets.length} 款待审核商品（加入 30 天冷却期，含同组配色去重）？`)
+    ) {
+      return;
+    }
+
+    setBatchActing(true);
+    setError("");
+    setNotice("");
+    const handledRelationKeys = new Set<string>();
+    const updatedItems = new Map<string, AutoSelectionCandidateRecord>();
+    const propagatedRelations = new Set<string>();
+    let rejectedCount = 0;
+    let failedCount = 0;
+
+    try {
+      for (const item of pendingTargets) {
+        const relationKey = item.productRelationId ? `${item.runId}::${item.productRelationId}` : null;
+        if (relationKey && handledRelationKeys.has(relationKey)) {
+          continue;
+        }
+        const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(item.candidateId)}/reject`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ reason }),
+        });
+        const body = await res.json().catch(() => ({})) as {
+          item?: AutoSelectionCandidateRecord;
+        };
+        if (!res.ok || !body.item) {
+          failedCount += 1;
+          continue;
+        }
+        rejectedCount += 1;
+        updatedItems.set(body.item.candidateId, body.item);
+        if (body.item.productRelationId) {
+          const key = `${body.item.runId}::${body.item.productRelationId}`;
+          handledRelationKeys.add(key);
+          propagatedRelations.add(key);
+        }
+      }
+
+      if (updatedItems.size > 0) {
+        setCandidates((prev) => prev.map((c) => {
+          const direct = updatedItems.get(c.candidateId);
+          if (direct) return direct;
+          if (
+            c.reviewStatus === "pending" &&
+            c.productRelationId &&
+            propagatedRelations.has(`${c.runId}::${c.productRelationId}`)
+          ) {
+            return {
+              ...c,
+              reviewStatus: "rejected",
+              rejectionReason: reason,
+            };
+          }
+          return c;
+        }));
+      }
+      setSelectedCandidateIds([]);
+      setRapidIndex(0);
+      if (failedCount > 0) {
+        setError(`批量淘汰完成：成功 ${rejectedCount} 次请求，失败 ${failedCount} 条。`);
+      } else {
+        setNotice(`已完成批量淘汰（共处理 ${pendingTargets.length} 款待审核商品，加入 30 天冷却期）。`);
+      }
+    } finally {
+      setBatchActing(false);
+    }
+  }, []);
+
+  const enrollWatchlist = useCallback(async (candidate: AutoSelectionCandidateRecord) => {
+    setActingCandidateId(candidate.candidateId);
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch("/api/selection/radar/watchlist/enroll", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          category: activeRun?.config.category ?? "women_shoes",
+          title: candidate.competitorTitle,
+          productUrl: candidate.competitorProductUrl,
+          imageUrl: candidate.competitorImageUrl || null,
+          priceUsd: candidate.competitorPriceUsd,
+          reviewCount: candidate.competitorReviewCount,
+          opportunityScore: candidate.aiScoreDetail?.totalScore ?? null,
+        }),
+      });
+      const body = await res.json().catch(() => ({})) as { detail?: string };
+      if (!res.ok) {
+        setError(body.detail ?? "加入雷达盯盘失败。");
+        return;
+      }
+      setNotice(`已将「${candidate.competitorTitle.slice(0, 28)}」加入雷达盯盘，可在选品雷达「② 盯盘预警」持续跟踪价格与评论变化。`);
+    } finally {
+      setActingCandidateId(null);
+    }
+  }, [activeRun?.config.category]);
+
+  // 极速 5 秒审图快捷键：A 入选 / D 淘汰 / 左右切换
+  useEffect(() => {
+    if (viewMode !== "rapid" || !currentRapidCandidate) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      if (actingCandidateId) return;
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        setRapidIndex((idx) => Math.min(filteredCandidates.length - 1, idx + 1));
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        setRapidIndex((idx) => Math.max(0, idx - 1));
+      } else if ((event.key === "a" || event.key === "A") && currentRapidCandidate.reviewStatus === "pending") {
+        event.preventDefault();
+        void promoteCandidate(currentRapidCandidate);
+      } else if ((event.key === "d" || event.key === "D") && currentRapidCandidate.reviewStatus === "pending") {
+        event.preventDefault();
+        void rejectCandidate(currentRapidCandidate);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [actingCandidateId, currentRapidCandidate, filteredCandidates.length, promoteCandidate, rejectCandidate, viewMode]);
+
+  async function refreshStoreKeywords() {
+    if (!selectedStoreId) {
+      setError("请先在店铺管理绑定并连接一个紫鸟 SHEIN 店铺。");
+      return;
+    }
+    setRefreshingKeywords(true);
+    setError("");
+    setNotice("");
+    try {
+      const categoryCode = activeStrategyPack.categoryCode;
+      const res = await fetch("/api/selection/auto/keywords/refresh", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ storeId: selectedStoreId, category: categoryCode, limit: 200 }),
+      });
+      const body = await res.json().catch(() => ({})) as { detail?: string };
+      if (!res.ok) {
+        setError(body.detail ?? "读取 SHEIN 市场分析热词失败。");
+        return;
+      }
+      const kwRes = await fetch(`/api/selection/auto/keywords?category=${encodeURIComponent(categoryCode)}`, {
+        cache: "no-store",
+      });
+      if (kwRes.ok) {
+        setKeywordsOverview(await kwRes.json() as AutoSelectionKeywordsOverview);
+        setSourceMode("latest");
+        setNotice(`已从紫鸟店铺同步最新「${activeStrategyPack.displayName}」热搜词与飙升词。`);
+      }
+    } finally {
+      setRefreshingKeywords(false);
+    }
+  }
+
+  async function startAutoRun() {
+    const sharedConfig = {
+      category: activeStrategyPack.categoryCode,
+      strategyId: activeStrategyPack.id,
+      ...(activeStrategyPack.categoryScope ? { categoryScope: activeStrategyPack.categoryScope } : {}),
+      sort,
+      minReviewCount,
+      maxReviewCount,
+      minSalesCount,
+      maxSalesCount,
+      maxListingAgeDays,
+      minPriceUsd,
+      maxPriceUsd,
+      maxCompetitors,
+      perKeywordLimit,
+      imageSearchLimit,
+      maxMoq,
+      enableVlmReview,
+      ...(bypassCache ? { bypassCache: true } : {}),
+      ...(forwarderId ? { forwarderId } : {}),
+      scheduleConfig: {
+        enabled: scheduleEnabled,
+        ...(scheduleEnabled ? { cronExpression: scheduleCron.trim() || "0 9 * * *" } : {}),
+      },
+    };
+    setStartingRun(true);
+    setError("");
+    setNotice("");
+    try {
+      let res: Response;
+      if (discoveryTrack === "platform_channels") {
+        if (selectedChannels.length === 0 && !includeMarketRanking) {
+          setError("请至少勾选 1 个商品来源（平台新品、促销品、热销排行或平台热销品）。");
+          return;
+        }
+        if (includeMarketRanking && !selectedStoreId) {
+          setError("勾选「热销排行（市场分析）」时，请先在店铺管理绑定并连接一个紫鸟 SHEIN 店铺。");
+          return;
+        }
+        res = await fetch("/api/selection/auto/runs", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ...sharedConfig,
+            ...(selectedChannels.length > 0 ? { channels: selectedChannels } : {}),
+            ...(includeMarketRanking
+              ? {
+                  includeMarketRanking: true,
+                  storeId: selectedStoreId,
+                  fetchLimit: Math.max(maxCompetitors, trendingFetchLimit),
+                  benchmarkPriceUsd,
+                }
+              : {}),
+          }),
+        });
+      } else if (discoveryTrack === "trending") {
+        if (!selectedStoreId) {
+          setError("请先选择一个已绑定的紫鸟 SHEIN 店铺。");
+          return;
+        }
+        res = await fetch("/api/selection/auto/runs/trending-products", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ...sharedConfig,
+            storeId: selectedStoreId,
+            fetchLimit: trendingFetchLimit,
+            benchmarkPriceUsd,
+          }),
+        });
+      } else if (discoveryTrack === "csv_import") {
+        if (!competitorCsvText.trim()) {
+          setError("请先上传或粘贴竞品 CSV 数据。");
+          return;
+        }
+        res = await fetch("/api/selection/auto/runs/import-competitors", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ...sharedConfig,
+            csvText: competitorCsvText,
+          }),
+        });
+      } else {
+        const manualList = manualKeywordsText
+          .split(/\r?\n|,/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((keyword) => ({ keyword, rankingType: "manual" as const }));
+        const keywordsPayload = sourceMode === "manual"
+          ? manualList
+          : Object.values(selectedKeywords).map((item) => ({
+              keyword: item.keyword,
+              rankingType: item.rankingType,
+              translation: item.translation,
+            }));
+        if (keywordsPayload.length === 0) {
+          setError("请至少勾选或输入 1 个关键词。");
+          return;
+        }
+        res = await fetch("/api/selection/auto/runs", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ...sharedConfig,
+            keywords: keywordsPayload,
+          }),
+        });
+      }
+
+      const body = await res.json().catch(() => ({})) as { item?: AutoSelectionRunRecord; detail?: string };
+      if (!res.ok || !body.item) {
+        setError(body.detail ?? "发起自动选品任务失败。");
+        return;
+      }
+      setPoolScope("run");
+      setSelectedRunId(body.item.runId);
+      setRuns((prev) => [body.item!, ...prev]);
+      setShowLauncher(false);
+      setProgressExpandedOverride(null);
+      setSourceDetailsOpen(null);
+      setSelectedCandidateIds([]);
+      setRapidIndex(0);
+      await loadCandidatesForScope("run", body.item.runId);
+      setNotice(
+        discoveryTrack === "platform_channels"
+          ? "已启动自动选品任务，后台将按所选渠道（新品/促销品/热销排行/平台热销品）抓取并匹配 1688 货源。"
+          : discoveryTrack === "keyword_search"
+            ? "自动选品任务已入队，后台 Worker 正在执行（48h 缓存命中免抓前台）。"
+            : "已跳过 SHEIN 前台搜索并完成前置过滤，后台 Worker 正在直接执行 1688 以图寻源。",
+      );
+    } finally {
+      setStartingRun(false);
+    }
+  }
+
+  async function openAuthVerification(run: AutoSelectionRunRecord) {
+    const platform = run.pausePlatform === "shein" ? "shein" : "1688";
+    setError("");
+    setVerifyingAuth(true);
+    try {
+      setNotice(`正在等待「${platform === "1688" ? "1688" : "SHEIN"}」人工验证，请切换到弹出的浏览器窗口完成登录或人机验证，完成后会自动返回…`);
+      const res = await fetch(`/api/collection/connections/${encodeURIComponent(platform)}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify({
+          forceVisible: true,
+          ...(run.pauseRecoveryUrl ? { recoveryUrl: run.pauseRecoveryUrl } : {}),
+        }),
+      });
+      const body = await res.json().catch(() => ({})) as { detail?: string };
+      if (!res.ok) {
+        setError(body.detail ?? "打开验证窗口失败，请确认后台没有正在进行的采集占用。");
+        return;
+      }
+      setNotice("人工验证已通过！请点击右侧「继续运行」恢复选品任务。");
+    } finally {
+      setVerifyingAuth(false);
+    }
+  }
+
+  async function resumeRun(runId: string) {
+    setError("");
+    const res = await fetch(`/api/selection/auto/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" });
+    const body = await res.json().catch(() => ({})) as { item?: AutoSelectionRunRecord; detail?: string };
+    if (!res.ok || !body.item) {
+      setError(body.detail ?? "恢复任务失败。");
+      return;
+    }
+    setRuns((prev) => prev.map((r) => (r.runId === body.item!.runId ? body.item! : r)));
+    setNotice("任务已恢复运行。");
+  }
+
+  async function cancelRun(runId: string) {
+    setError("");
+    const res = await fetch(`/api/selection/auto/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+    const body = await res.json().catch(() => ({})) as { item?: AutoSelectionRunRecord; detail?: string };
+    if (!res.ok || !body.item) {
+      setError(body.detail ?? "取消任务失败。");
+      return;
+    }
+    setRuns((prev) => prev.map((r) => (r.runId === body.item!.runId ? body.item! : r)));
+  }
+
+
+  return {
+    strategyPacks,
+    selectedStrategyId,
+    setSelectedStrategyId,
+    activeStrategyPack,
+    channelOptions,
+    keywordsOverview,
+    setKeywordsOverview,
+    runs,
+    setRuns,
+    selectedRunId,
+    setSelectedRunId,
+    candidates,
+    setCandidates,
+    discoveryTrack,
+    setDiscoveryTrack,
+    selectedChannels,
+    setSelectedChannels,
+    includeMarketRanking,
+    setIncludeMarketRanking,
+    showAdvanced,
+    setShowAdvanced,
+    bypassCache,
+    setBypassCache,
+    enableVlmReview,
+    setEnableVlmReview,
+    trendingFetchLimit,
+    setTrendingFetchLimit,
+    benchmarkPriceUsd,
+    setBenchmarkPriceUsd,
+    competitorCsvText,
+    setCompetitorCsvText,
+    sourceMode,
+    setSourceMode,
+    selectedStoreId,
+    setSelectedStoreId,
+    selectedKeywords,
+    setSelectedKeywords,
+    manualKeywordsText,
+    setManualKeywordsText,
+    sort,
+    setSort,
+    minReviewCount,
+    setMinReviewCount,
+    maxReviewCount,
+    setMaxReviewCount,
+    minSalesCount,
+    setMinSalesCount,
+    maxSalesCount,
+    setMaxSalesCount,
+    maxListingAgeDays,
+    setMaxListingAgeDays,
+    minPriceUsd,
+    setMinPriceUsd,
+    maxPriceUsd,
+    setMaxPriceUsd,
+    maxCompetitors,
+    setMaxCompetitors,
+    perKeywordLimit,
+    setPerKeywordLimit,
+    imageSearchLimit,
+    setImageSearchLimit,
+    maxMoq,
+    setMaxMoq,
+    forwarderId,
+    setForwarderId,
+    scheduleEnabled,
+    setScheduleEnabled,
+    scheduleCron,
+    setScheduleCron,
+    retryingSourceKey,
+    setRetryingSourceKey,
+    loadingCandidates,
+    setLoadingCandidates,
+    refreshingKeywords,
+    setRefreshingKeywords,
+    startingRun,
+    setStartingRun,
+    verifyingAuth,
+    setVerifyingAuth,
+    actingCandidateId,
+    setActingCandidateId,
+    notice,
+    setNotice,
+    error,
+    setError,
+    showLauncher,
+    setShowLauncher,
+    poolScope,
+    setPoolScope,
+    progressExpandedOverride,
+    setProgressExpandedOverride,
+    sourceDetailsOpen,
+    setSourceDetailsOpen,
+    reviewStatusFilter,
+    setReviewStatusFilter,
+    gradeFilter,
+    setGradeFilter,
+    viewMode,
+    setViewMode,
+    rapidIndex,
+    setRapidIndex,
+    selectedCandidateIds,
+    setSelectedCandidateIds,
+    batchActing,
+    setBatchActing,
+    draftEdits,
+    setDraftEdits,
+    activeRun,
+    activeSnapshot,
+    displayedKeywordList,
+    loadCandidatesForScope,
+    refreshRunsAndCandidates,
+    runCandidates,
+    poolSummary,
+    statusScopedCandidates,
+    gradeSummary,
+    filteredCandidates,
+    pendingFilteredCandidates,
+    selectedPendingCandidates,
+    allFilteredPendingSelected,
+    cleanupPendingCandidates,
+    activeStages,
+    activeSourceLogs,
+    activeWarnings,
+    hasSourceIssues,
+    effectiveProgressExpanded,
+    effectiveShowSourceDetails,
+    safeRapidIndex,
+    currentRapidCandidate,
+    getDraftForCandidate,
+    handleStrategyChange,
+    reSourceCandidate,
+    refreshCandidatePrice,
+    retryRunSource,
+    updateCandidateField,
+    promoteCandidate,
+    rejectCandidate,
+    batchRejectCandidates,
+    enrollWatchlist,
+    refreshStoreKeywords,
+    startAutoRun,
+    openAuthVerification,
+    resumeRun,
+    cancelRun,
+  };
+}
+
+export type AutoSelectionWorkspaceState = ReturnType<typeof useAutoSelectionWorkspace>;

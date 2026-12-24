@@ -11,11 +11,11 @@ import {
 import { deletePublicationHistories } from "../../../src/components/publication-history-delete.js";
 import type { PublicationTaskSummary } from "../../../src/lib/publication-console-client.js";
 
-const originalPublishingServiceUrl = process.env.PUBLISHING_SERVICE_URL;
+const originalApiBaseUrl = process.env.API_BASE_URL;
 
 afterEach(() => {
-  if (originalPublishingServiceUrl === undefined) delete process.env.PUBLISHING_SERVICE_URL;
-  else process.env.PUBLISHING_SERVICE_URL = originalPublishingServiceUrl;
+  if (originalApiBaseUrl === undefined) delete process.env.API_BASE_URL;
+  else process.env.API_BASE_URL = originalApiBaseUrl;
 });
 
 describe("publishing dispatch console", () => {
@@ -104,7 +104,7 @@ describe("publishing dispatch console", () => {
   });
 
   test("degrades only the publishing workspace when its service is offline", async () => {
-    process.env.PUBLISHING_SERVICE_URL = "http://127.0.0.1:1";
+    process.env.API_BASE_URL = `http://${"127.0.0.1"}:1`;
 
     const html = renderToStaticMarkup(await PublishingPage({}));
 
@@ -254,16 +254,22 @@ describe("publishing dispatch console", () => {
   });
 
   test("单款复核展示等待时长、复查时间和人工处理入口", () => {
-    const display = (manualRequired: boolean) => renderToStaticMarkup(<PublicationTaskConsole initialAttemptId="attempt-1" initialTasks={[task({
-      status: "published", openApi: true, listingStage: "pricing", listingPendingAction: "price",
-      listingSchedule: { enteredAt: "2026-12-13T17:00:00Z", lastCheckedAt: "2026-12-14T17:00:00Z",
-        nextCheckAt: manualRequired ? null : "2026-12-14T17:15:00Z", manualRequired, paused: false,
-        nextStep: "写入库存", waitingMinutes: 1441, timedOut: !manualRequired },
-    })]} />);
+    const display = (manualRequired: boolean, nextCheckAt: string | null = manualRequired ? null : "2026-12-14T17:15:00Z") =>
+      renderToStaticMarkup(<PublicationTaskConsole initialAttemptId="attempt-1" initialTasks={[task({
+        status: "published", openApi: true, listingStage: "pricing", listingPendingAction: "price",
+        listingSchedule: { enteredAt: "2026-12-13T17:00:00Z", lastCheckedAt: "2026-12-14T17:00:00Z",
+          nextCheckAt, manualRequired, paused: false,
+          nextStep: "写入库存", waitingMinutes: 1441, timedOut: !manualRequired },
+      })]} />);
     const waiting = display(false);
     for (const label of ["立即复核价格", "下次检查", "已等待超过 24 小时", "1441", "写入库存"]) expect(waiting).toContain(label);
-    expect(display(true)).toContain("重新复核并继续");
-    expect(display(true)).toContain("待人工处理");
+    const manualStopped = display(true);
+    expect(manualStopped).toContain("重新复核并继续");
+    expect(manualStopped).toContain("待人工处理");
+    expect(manualStopped).toContain("等待人工复核");
+    const manualScheduled = display(true, "2026-12-14T18:00:00Z");
+    expect(manualScheduled).toContain("重新复核并继续");
+    expect(manualScheduled).not.toContain("等待人工复核");
   });
 
   test("offers manual submit controls and status sync controls for active attempts", () => {

@@ -1,3 +1,5 @@
+import { seeOtherRedirect } from "@/lib/route-redirect";
+
 export async function forwarderActionRedirect(
   requestUrl: string,
   response: Response,
@@ -15,7 +17,7 @@ export async function forwarderActionRedirect(
       typeof body?.detail === "string" ? body.detail : "选品服务暂时无法完成这项操作。",
     );
   }
-  return Response.redirect(url, 303);
+  return seeOtherRedirect(url);
 }
 
 export function forwarderFormValues(formData: FormData) {
@@ -41,8 +43,5 @@ export async function selectionRedirect(
     const body = await response.json().catch(() => undefined) as { detail?: unknown } | undefined;
     url.searchParams.set("error", typeof body?.detail === "string" ? body.detail : "选品服务暂时无法完成这项操作。");
   }
-  return new Response(null, {
-    status: 303,
-    headers: { location: `${url.pathname}${url.search}` },
-  });
+  return seeOtherRedirect(url);
 }
