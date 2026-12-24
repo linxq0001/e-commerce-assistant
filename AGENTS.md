@@ -2,13 +2,20 @@
 
 ## 项目结构与模块组织
 
-本仓库采用 npm workspaces。统一前端位于 `apps/web/`，七个领域微服务位于 `services/`，无领域所有权的服务运行基础位于 `packages/service-runtime/`，跨服务发布契约位于 `packages/publishing-contracts/`。每个部署单元的测试放在自身 `tests/` 并镜像对应 `src/`；跨部署验收测试放在根 `tests/`。架构决策记录在 `docs/adr/`，Agent 配置放在 `docs/agents/`。
+本仓库采用 npm workspaces。目标架构正在收敛为云端模块化单体与单一本地出站 Agent：
+- `apps/web/`：统一 Next.js 前端控制台（Hono RPC + TanStack Query + shadcn/ui + React Hook Form + Zod）
+- `apps/api/`：云端 Hono 模块化单体后端（含 `collection`、`selection`、`publishing`、`store`、`settlement`、`maintenance`、`logistics` 七大领域模块及 `platform` 队列协议）
+- `apps/local-agent/`：本地 Mac 单进程出站执行节点（承载 1688/AliExpress/SHEIN 采集、紫鸟/CloakBrowser、ShopMell 自动化，仅通过标准 HTTPS Job API 与云端通信）
+- `packages/contracts/`：前后端及本地 Agent 共享的 Zod Schema 与类型契约
+- 过渡期内旧版 `services/*`、`packages/service-runtime/`、`packages/publishing-contracts/` 保留至全部迁移并回归验证完成后下线（见 `docs/adr/0024-consolidate-into-modular-monolith-and-local-agent.md`）。
+
+每个部署单元的测试放在自身 `tests/` 并镜像对应 `src/`；跨部署验收测试放在根 `tests/`。架构决策记录在 `docs/adr/`，Agent 配置放在 `docs/agents/`。
 
 生成文件、本地凭据、依赖目录和临时文件不应提交到版本控制。本地 issue 资料放在 `.scratch/<feature-slug>/`。
 
 ## 技术约束（不得擅自变更）
 
-- 运行数据库固定为 PostgreSQL 18 单实例，各服务分别使用 `collection`、`selection`、`publishing`、`store`、`settlement`、`maintenance`、`logistics` 逻辑库，连接串来自各自的 `*_DATABASE_URL`。用户已确认这一选择（见 `docs/adr/0019-use-postgresql-as-the-only-runtime-database.md`、`docs/adr/0021-separate-platform-product-maintenance.md` 与 `docs/adr/0022-separate-procurement-logistics-sync.md`），不得更换数据库产品；确需变更时先取得用户明确同意并新增 ADR。
+- 运行数据库固定为 PostgreSQL 18 单实例，由早期 7 个逻辑库收敛为单库下的 7 个领域 Schema（`collection`、`selection`、`publishing`、`store`、`settlement`、`maintenance`、`logistics`）与 `platform` Schema（任务队列与节点心跳），使用 Drizzle ORM 与版本化迁移（见 `docs/adr/0019`、`docs/adr/0024`）。不得更换数据库产品；确需变更时先取得用户明确同意并新增 ADR。
 - 仓库已彻底移除 SQLite 支持；运行态与 `npm test` 单元测试均直连 PostgreSQL 18。
 - 生产与日常运行环境全部部署在线上服务器（SSH 别名 `eca-tokyo`，域名 `https://app.ecacloudlocal.dpdns.org`，线上 PostgreSQL 18 容器 `eca-postgres-postgres-1`），仓库根目录 `.env` 统一使用线上远程配置，不再使用本地 `127.0.0.1:5432` 数据库或本地服务配置；排查线上数据或 worker 状态时直接查询线上服务器，不得将本机残留数据库当作线上状态。
 
