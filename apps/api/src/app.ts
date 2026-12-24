@@ -12,15 +12,23 @@ import { createWorkerRoutes } from "./worker-api/routes.js";
 import { createControlPlaneRoutes } from "./control-plane/routes.js";
 import { createCollectionRoutes } from "./modules/collection/routes.js";
 import { createMaintenanceRoutes } from "./modules/maintenance/routes.js";
-import { createHttpMaintenanceStorePort } from "./modules/maintenance/store-port.js";
 import type { MaintenanceStorePort } from "./modules/maintenance/types.js";
 import { createSettlementModule } from "./modules/settlement/routes.js";
 import {
   createHttpSelectionPricingPort,
-  createHttpStoreCommercePort,
   type SettlementSelectionPricingPort,
   type SettlementStoreCommercePort,
 } from "./modules/settlement/ports.js";
+import {
+  createSheinOpenApiClient,
+  createSheinOpenApiConfigFromEnv,
+  type SheinOpenApiClient,
+} from "./modules/store/openapi/index.js";
+import {
+  createInProcessMaintenanceStorePort,
+  createInProcessSettlementStoreCommercePort,
+} from "./modules/store/ports.js";
+import { createStoreModule } from "./modules/store/routes/index.js";
 
 export interface ApiAppOptions {
   dbCtx: DatabaseContext;
@@ -28,6 +36,7 @@ export interface ApiAppOptions {
   controlPlaneToken?: string;
   internalApiToken?: string;
   now?: () => Date;
+  sheinOpenApi?: SheinOpenApiClient;
   maintenanceStorePort?: MaintenanceStorePort;
   settlementSelectionPricingPort?: SettlementSelectionPricingPort;
   settlementStoreCommercePort?: SettlementStoreCommercePort;
@@ -38,19 +47,18 @@ export function createApiApp(options: ApiAppOptions) {
   const collectionDb = createSchemaDatabase(options.dbCtx.pool, "collection");
   const maintenanceDb = createSchemaDatabase(options.dbCtx.pool, "maintenance");
   const settlementDb = createSchemaDatabase(options.dbCtx.pool, "settlement");
+  const storeDb = createSchemaDatabase(options.dbCtx.pool, "store");
   const now = options.now ?? (() => new Date());
+
+  const envOpenApiConfig = options.sheinOpenApi ? undefined : createSheinOpenApiConfigFromEnv();
+  const sheinOpenApi =
+    options.sheinOpenApi ?? (envOpenApiConfig ? createSheinOpenApiClient(envOpenApiConfig) : undefined);
 
   const maintenanceStorePort =
     options.maintenanceStorePort
-    ?? createHttpMaintenanceStorePort({
-      baseUrl: process.env.STORE_SERVICE_URL?.trim() || "http://127.0.0.1:4104",
-      token: process.env.STORE_SERVICE_TOKEN?.trim() || "",
-      ...(process.env.SHEIN_OPENAPI_SERVICE_URL?.trim()
-        ? { openApiBaseUrl: process.env.SHEIN_OPENAPI_SERVICE_URL.trim() }
-        : {}),
-      ...(process.env.INTERNAL_API_TOKEN?.trim()
-        ? { internalToken: process.env.INTERNAL_API_TOKEN.trim() }
-        : {}),
+    ?? createInProcessMaintenanceStorePort({
+      database: storeDb,
+      ...(sheinOpenApi ? { sheinOpenApi } : {}),
     });
 
   const settlementSelectionPricingPort =
@@ -62,15 +70,9 @@ export function createApiApp(options: ApiAppOptions) {
 
   const settlementStoreCommercePort =
     options.settlementStoreCommercePort
-    ?? createHttpStoreCommercePort({
-      baseUrl: process.env.STORE_SERVICE_URL?.trim() || "http://127.0.0.1:4104",
-      token: process.env.STORE_SERVICE_TOKEN?.trim() || "",
-      ...(process.env.SHEIN_OPENAPI_SERVICE_URL?.trim()
-        ? { openApiBaseUrl: process.env.SHEIN_OPENAPI_SERVICE_URL.trim() }
-        : {}),
-      ...(process.env.INTERNAL_API_TOKEN?.trim()
-        ? { internalToken: process.env.INTERNAL_API_TOKEN.trim() }
-        : {}),
+    ?? createInProcessSettlementStoreCommercePort({
+      database: storeDb,
+      ...(sheinOpenApi ? { sheinOpenApi } : {}),
     });
 
   const collectionRouter = createCollectionRoutes({
@@ -90,6 +92,13 @@ export function createApiApp(options: ApiAppOptions) {
     database: settlementDb,
     selectionPricingPort: settlementSelectionPricingPort,
     storeCommercePort: settlementStoreCommercePort,
+    now,
+  });
+
+  const storeModule = createStoreModule({
+    database: storeDb,
+    appDb: options.dbCtx.db,
+    ...(sheinOpenApi ? { sheinOpenApi } : {}),
     now,
   });
 
@@ -130,7 +139,10 @@ export function createApiApp(options: ApiAppOptions) {
     .route("/control-plane", createControlPlaneRoutes(options.dbCtx))
     .route("/collection", collectionRouter)
     .route("/maintenance", maintenanceRouter)
-    .route("/settlement", settlementModule.router);
+    .route("/settlement", settlementModule.router)
+    .route("/stores", storeModule.storesRouter)
+    .route("/", storeModule.browserSettingsRouter)
+    .route("/", storeModule.openApiCallbackRouter);
 
   return app;
 }

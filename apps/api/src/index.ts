@@ -6,6 +6,12 @@ import { createDatabaseContext } from "./db/pool.js";
 import { createSchemaDatabase } from "./db/schema-db.js";
 import { reclaimExpiredLeases } from "./jobs/queue.js";
 import { stopUnattendedTasks } from "./modules/maintenance/store.js";
+import {
+  createSheinOpenApiClient,
+  createSheinOpenApiConfigFromEnv,
+} from "./modules/store/openapi/index.js";
+import { syncStaleStorePublishQuotas } from "./modules/store/publish-quotas.js";
+import { getStoreOpenApiCredentials } from "./modules/store/stores.js";
 
 const LEASE_RECLAIM_INTERVAL_MS = 30_000;
 
@@ -29,7 +35,13 @@ async function main(): Promise<void> {
     WHERE status IN ('queued', 'running')
   `);
 
-  const app = createApiApp({ dbCtx, mediaDir });
+  const openApiConfig = createSheinOpenApiConfigFromEnv();
+  const sheinOpenApi = openApiConfig ? createSheinOpenApiClient(openApiConfig) : undefined;
+  const app = createApiApp({
+    dbCtx,
+    mediaDir,
+    ...(sheinOpenApi ? { sheinOpenApi } : {}),
+  });
   const server = serve({
     fetch: app.fetch,
     port,
@@ -43,8 +55,31 @@ async function main(): Promise<void> {
   }, LEASE_RECLAIM_INTERVAL_MS);
   reclaimTimer.unref();
 
+  const quotaSyncIntervalMs = Number(
+    process.env.STORE_PUBLISH_QUOTA_SYNC_INTERVAL_MS ?? 15 * 60_000,
+  );
+  const storeDb = createSchemaDatabase(dbCtx.pool, "store");
+  const quotaSyncTimer =
+    sheinOpenApi && quotaSyncIntervalMs > 0
+      ? setInterval(() => {
+          void syncStaleStorePublishQuotas(
+            storeDb,
+            async (storeId) => {
+              const creds = await getStoreOpenApiCredentials(storeDb, storeId);
+              if (!creds || creds.environment !== sheinOpenApi.env) return null;
+              return sheinOpenApi.queryPublishQuota(creds);
+            },
+            new Date(),
+          ).catch((error) => {
+            console.error("Failed to sync stale store publish quotas:", error);
+          });
+        }, quotaSyncIntervalMs)
+      : undefined;
+  quotaSyncTimer?.unref();
+
   const shutdown = async () => {
     clearInterval(reclaimTimer);
+    if (quotaSyncTimer) clearInterval(quotaSyncTimer);
     server.close();
     await dbCtx.close();
     process.exit(0);

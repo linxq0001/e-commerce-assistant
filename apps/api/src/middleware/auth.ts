@@ -9,6 +9,7 @@ const PUBLIC_PATHS = [
   "/api/health",
   "/api/stores/shein-callback",
   "/api/stores/openapi/callback",
+  "/api/openapi/shein/callback",
 ];
 
 const PUBLIC_PATH_PATTERNS = [

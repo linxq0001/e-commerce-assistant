@@ -7,6 +7,7 @@ import { migrateCollectionConnections } from "../modules/collection/connections.
 import { migrateCollectionStore } from "../modules/collection/store.js";
 import { migrateMaintenance } from "../modules/maintenance/store.js";
 import { migrateSettlement } from "../modules/settlement/store.js";
+import { migrateStore } from "../modules/store/migrate.js";
 
 const PLATFORM_DDL = `
 CREATE SCHEMA IF NOT EXISTS "platform";
@@ -79,6 +80,7 @@ export async function runAllMigrations(pool: pg.Pool): Promise<void> {
   await migrateCollectionStore(collectionDb);
   await migrateMaintenance(createSchemaDatabase(pool, "maintenance"));
   await migrateSettlement(createSchemaDatabase(pool, "settlement"));
+  await migrateStore(createSchemaDatabase(pool, "store"));
 }
 
 async function main(): Promise<void> {
