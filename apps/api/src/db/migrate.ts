@@ -3,6 +3,8 @@ import type pg from "pg";
 import { createDatabaseContext } from "./pool.js";
 import { createSchemaDatabase } from "./schema-db.js";
 import { DOMAIN_SCHEMAS } from "./schema/domains.js";
+import { migrateCollectionConnections } from "../modules/collection/connections.js";
+import { migrateCollectionStore } from "../modules/collection/store.js";
 import { migrateMaintenance } from "../modules/maintenance/store.js";
 import { migrateSettlement } from "../modules/settlement/store.js";
 
@@ -72,6 +74,9 @@ export async function runPlatformMigrations(pool: pg.Pool): Promise<void> {
 
 export async function runAllMigrations(pool: pg.Pool): Promise<void> {
   await runPlatformMigrations(pool);
+  const collectionDb = createSchemaDatabase(pool, "collection");
+  await migrateCollectionConnections(collectionDb);
+  await migrateCollectionStore(collectionDb);
   await migrateMaintenance(createSchemaDatabase(pool, "maintenance"));
   await migrateSettlement(createSchemaDatabase(pool, "settlement"));
 }

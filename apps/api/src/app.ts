@@ -10,6 +10,7 @@ import {
 import { AppError } from "./middleware/errors.js";
 import { createWorkerRoutes } from "./worker-api/routes.js";
 import { createControlPlaneRoutes } from "./control-plane/routes.js";
+import { createCollectionRoutes } from "./modules/collection/routes.js";
 import { createMaintenanceRoutes } from "./modules/maintenance/routes.js";
 import { createHttpMaintenanceStorePort } from "./modules/maintenance/store-port.js";
 import type { MaintenanceStorePort } from "./modules/maintenance/types.js";
@@ -34,6 +35,7 @@ export interface ApiAppOptions {
 
 export function createApiApp(options: ApiAppOptions) {
   const mediaStorage = createMediaStorage(options.dbCtx.db, options.mediaDir);
+  const collectionDb = createSchemaDatabase(options.dbCtx.pool, "collection");
   const maintenanceDb = createSchemaDatabase(options.dbCtx.pool, "maintenance");
   const settlementDb = createSchemaDatabase(options.dbCtx.pool, "settlement");
   const now = options.now ?? (() => new Date());
@@ -70,6 +72,13 @@ export function createApiApp(options: ApiAppOptions) {
         ? { internalToken: process.env.INTERNAL_API_TOKEN.trim() }
         : {}),
     });
+
+  const collectionRouter = createCollectionRoutes({
+    database: collectionDb,
+    appDb: options.dbCtx.db,
+    mediaDir: options.mediaDir,
+    now,
+  });
 
   const maintenanceRouter = createMaintenanceRoutes({
     database: maintenanceDb,
@@ -119,6 +128,7 @@ export function createApiApp(options: ApiAppOptions) {
     })
     .route("/worker", createWorkerRoutes(options.dbCtx, mediaStorage))
     .route("/control-plane", createControlPlaneRoutes(options.dbCtx))
+    .route("/collection", collectionRouter)
     .route("/maintenance", maintenanceRouter)
     .route("/settlement", settlementModule.router);
 
