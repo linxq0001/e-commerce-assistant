@@ -6,35 +6,47 @@ ENV NEXT_TELEMETRY_DISABLED=1
 # Install full workspace dependencies (including devDependencies for build stages)
 FROM base AS deps
 COPY package.json package-lock.json ./
+COPY packages/contracts/package.json packages/contracts/package.json
+COPY apps/api/package.json apps/api/package.json
+COPY apps/local-agent/package.json apps/local-agent/package.json
 COPY apps/web/package.json apps/web/package.json
-COPY packages/service-runtime/package.json packages/service-runtime/package.json
-COPY packages/publishing-contracts/package.json packages/publishing-contracts/package.json
-COPY services/collection-service/package.json services/collection-service/package.json
-COPY services/selection-service/package.json services/selection-service/package.json
-COPY services/publishing-service/package.json services/publishing-service/package.json
-COPY services/store-service/package.json services/store-service/package.json
-COPY services/settlement-service/package.json services/settlement-service/package.json
-COPY services/maintenance-service/package.json services/maintenance-service/package.json
-COPY services/logistics-service/package.json services/logistics-service/package.json
 RUN npm ci --no-audit --no-fund --fetch-retries=5 --fetch-retry-mintimeout=2000 --fetch-retry-maxtimeout=20000 --maxsockets=8 || (tail -n 60 /root/.npm/_logs/*debug*.log 2>/dev/null; exit 1)
 
-# Prune devDependencies locally for slim runtime images without duplicate network downloads.
-# Verified: neither `next start` nor bundled `node dist/main.js` requires `tsx` or devDependencies.
+# Prune devDependencies for slim runtime images
 FROM deps AS prod-deps
 RUN npm prune --omit=dev
 
-# Build apps/web
-FROM deps AS builder-web
-ARG NEXT_PUBLIC_DEPLOYMENT_MODE=cloud
-ARG NEXT_PUBLIC_APP_URL=""
-ARG NEXT_PUBLIC_SUPABASE_URL=""
-ARG NEXT_PUBLIC_SUPABASE_ANON_KEY=""
-ENV NEXT_PUBLIC_DEPLOYMENT_MODE=$NEXT_PUBLIC_DEPLOYMENT_MODE \
-    NEXT_PUBLIC_APP_URL=$NEXT_PUBLIC_APP_URL \
-    NEXT_PUBLIC_SUPABASE_URL=$NEXT_PUBLIC_SUPABASE_URL \
-    NEXT_PUBLIC_SUPABASE_ANON_KEY=$NEXT_PUBLIC_SUPABASE_ANON_KEY
+# Build apps/api (modular monolith backend)
+FROM deps AS builder-api
 COPY tsconfig.base.json ./
-COPY packages ./packages
+COPY packages/contracts ./packages/contracts
+COPY apps/api ./apps/api
+RUN npm run build --workspace @commerce/api
+
+# Runtime image for apps/api
+FROM base AS runner-api
+ENV NODE_ENV=production \
+    API_HOST=0.0.0.0 \
+    API_PORT=4000 \
+    MEDIA_DATA_DIR=/app/data/media
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY package.json ./
+COPY packages/contracts/package.json ./packages/contracts/package.json
+COPY apps/api/package.json ./apps/api/package.json
+COPY --from=builder-api /app/apps/api/dist ./apps/api/dist
+WORKDIR /app/apps/api
+EXPOSE 4000
+CMD ["node", "dist/index.js"]
+
+# Build apps/web (pure frontend control plane)
+FROM deps AS builder-web
+ARG API_BASE_URL=http://api:4000
+ARG NEXT_PUBLIC_APP_URL=""
+ENV API_BASE_URL=$API_BASE_URL \
+    NEXT_PUBLIC_APP_URL=$NEXT_PUBLIC_APP_URL
+COPY tsconfig.base.json ./
+COPY packages/contracts ./packages/contracts
+COPY apps/api ./apps/api
 COPY apps/web ./apps/web
 RUN npm run build --workspace @commerce/web
 
@@ -51,24 +63,3 @@ COPY --from=builder-web /app/apps/web/.next ./apps/web/.next
 WORKDIR /app/apps/web
 EXPOSE 3000
 CMD ["sh", "-c", "exec /app/node_modules/.bin/next start --hostname 0.0.0.0 --port ${PORT:-3000}"]
-
-# Build a single backend microservice (e.g. logistics-service)
-FROM deps AS builder-service
-ARG SERVICE_NAME
-COPY tsconfig.base.json ./
-COPY packages ./packages
-COPY services/${SERVICE_NAME} ./services/${SERVICE_NAME}
-RUN test -n "$SERVICE_NAME" && npm run build --workspace "@commerce/${SERVICE_NAME}"
-
-# Runtime image for a single backend microservice
-FROM base AS runner-service
-ARG SERVICE_NAME
-ENV NODE_ENV=production \
-    SERVICE_HOST=0.0.0.0 \
-    SERVICE_NAME=$SERVICE_NAME
-COPY --from=prod-deps /app/node_modules ./node_modules
-COPY package.json ./
-COPY --from=builder-service /app/services/${SERVICE_NAME}/package.json ./services/${SERVICE_NAME}/package.json
-COPY --from=builder-service /app/services/${SERVICE_NAME}/dist ./services/${SERVICE_NAME}/dist
-WORKDIR /app/services/${SERVICE_NAME}
-CMD ["node", "dist/main.js"]
