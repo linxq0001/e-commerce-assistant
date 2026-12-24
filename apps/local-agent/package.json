@@ -1,0 +1,19 @@
+{
+  "name": "@commerce/local-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "build": "tsup --config tsup.config.ts",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@commerce/contracts": "*",
+    "cloakbrowser": "0.5.8",
+    "playwright-core": "1.62.1",
+    "sharp": "0.35.3",
+    "zod": "^4.6.7"
+  }
+}

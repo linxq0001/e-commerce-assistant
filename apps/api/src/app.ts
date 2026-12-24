@@ -252,7 +252,15 @@ export function createApiApp(options: ApiAppOptions) {
       await options.dbCtx.pool.query("SELECT 1");
       return c.json({ status: "available", service: "api", database: "ready" }, 200);
     })
-    .route("/worker", createWorkerRoutes(options.dbCtx, mediaStorage))
+    .route(
+      "/worker",
+      createWorkerRoutes(options.dbCtx, mediaStorage, {
+        collectionDb,
+        storeDb,
+        logisticsDb,
+        now,
+      }),
+    )
     .route("/control-plane", createControlPlaneRoutes(options.dbCtx))
     .route("/collection", collectionRouter)
     .route("/logistics", logisticsRouter)
