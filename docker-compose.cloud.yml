@@ -26,6 +26,7 @@ services:
       - caddy_config:/config
     depends_on:
       - web
+      - store-service-cloud
     networks:
       - eca-cloud
     logging: *default-logging
@@ -49,13 +50,134 @@ services:
       NEXT_PUBLIC_DEPLOYMENT_MODE: cloud
       HOSTNAME: 0.0.0.0
       PORT: "3000"
+      COLLECTION_SERVICE_URL: ${COLLECTION_SERVICE_URL:-http://collection-service:4101}
+      PUBLISHING_SERVICE_URL: ${PUBLISHING_SERVICE_URL:-http://publishing-service:4102}
+      SELECTION_SERVICE_URL: ${SELECTION_SERVICE_URL:-http://selection-service:4103}
+      STORE_SERVICE_URL: ${STORE_SERVICE_URL:-http://store-service-cloud:4104}
       LOGISTICS_SERVICE_URL: http://logistics-service:4107
       SETTLEMENT_SERVICE_URL: http://settlement-service:4105
       MAINTENANCE_SERVICE_URL: http://maintenance-service:4106
+      SHEIN_OPENAPI_SERVICE_URL: http://store-service-cloud:4104
     depends_on:
+      - collection-service
+      - publishing-service
+      - selection-service
       - logistics-service
       - settlement-service
       - maintenance-service
+      - store-service-cloud
+    networks:
+      - eca-cloud
+    logging: *default-logging
+
+  collection-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.cloud
+      target: runner-service
+      args:
+        SERVICE_NAME: collection-service
+    restart: unless-stopped
+    mem_limit: 512m
+    env_file: *default-env-file
+    environment:
+      NODE_ENV: production
+      SERVICE_HOST: 0.0.0.0
+      COLLECTION_SERVICE_PORT: "4101"
+      COLLECTION_DATA_DIR: /app/data/collection-service
+      COLLECTION_SERVICE_MODE: cloud
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    volumes:
+      - collection_data:/app/data/collection-service
+    networks:
+      - eca-cloud
+    logging: *default-logging
+
+  selection-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.cloud
+      target: runner-service
+      args:
+        SERVICE_NAME: selection-service
+    restart: unless-stopped
+    mem_limit: 512m
+    env_file: *default-env-file
+    environment:
+      NODE_ENV: production
+      SERVICE_HOST: 0.0.0.0
+      SELECTION_SERVICE_PORT: "4103"
+      SELECTION_DATA_DIR: /app/data/selection-service
+      SELECTION_SERVICE_MODE: cloud
+      COLLECTION_SERVICE_URL: ${COLLECTION_SERVICE_URL:-http://collection-service:4101}
+      PUBLISHING_SERVICE_URL: ${PUBLISHING_SERVICE_URL:-http://publishing-service:4102}
+      STORE_SERVICE_URL: ${STORE_SERVICE_URL:-http://store-service-cloud:4104}
+      SHEIN_OPENAPI_SERVICE_URL: http://store-service-cloud:4104
+      SETTLEMENT_SERVICE_URL: http://settlement-service:4105
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    depends_on:
+      - collection-service
+      - store-service-cloud
+    volumes:
+      - selection_data:/app/data/selection-service
+    networks:
+      - eca-cloud
+    logging: *default-logging
+
+  publishing-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.cloud
+      target: runner-service
+      args:
+        SERVICE_NAME: publishing-service
+    restart: unless-stopped
+    mem_limit: 512m
+    env_file: *default-env-file
+    environment:
+      NODE_ENV: production
+      SERVICE_HOST: 0.0.0.0
+      PUBLISHING_SERVICE_PORT: "4102"
+      PUBLISHING_DATA_DIR: /app/data/publishing-service
+      PUBLISHING_SERVICE_MODE: cloud
+      STORE_SERVICE_URL: ${STORE_SERVICE_URL:-http://store-service-cloud:4104}
+      SHEIN_OPENAPI_SERVICE_URL: http://store-service-cloud:4104
+      COLLECTION_SERVICE_URL: ${COLLECTION_SERVICE_URL:-http://collection-service:4101}
+      SELECTION_SERVICE_URL: ${SELECTION_SERVICE_URL:-http://selection-service:4103}
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    depends_on:
+      - store-service-cloud
+      - collection-service
+      - selection-service
+    volumes:
+      - publishing_data:/app/data/publishing-service
+    networks:
+      - eca-cloud
+    logging: *default-logging
+
+  store-service-cloud:
+    build:
+      context: .
+      dockerfile: Dockerfile.cloud
+      target: runner-service
+      args:
+        SERVICE_NAME: store-service
+    restart: unless-stopped
+    mem_limit: 512m
+    env_file: *default-env-file
+    environment:
+      NODE_ENV: production
+      SERVICE_HOST: 0.0.0.0
+      STORE_SERVICE_PORT: "4104"
+      STORE_DATA_DIR: /app/data/store-service
+      STORE_SERVICE_MODE: cloud
+      DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
+      SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    volumes:
+      - store_data:/app/data/store-service
     networks:
       - eca-cloud
     logging: *default-logging
@@ -75,8 +197,11 @@ services:
       SERVICE_HOST: 0.0.0.0
       LOGISTICS_SERVICE_PORT: "4107"
       LOGISTICS_DATA_DIR: /app/data/logistics-service
+      LOGISTICS_SERVICE_MODE: cloud
       DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
       SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    volumes:
+      - logistics_data:/app/data/logistics-service
     networks:
       - eca-cloud
     logging: *default-logging
@@ -96,8 +221,15 @@ services:
       SERVICE_HOST: 0.0.0.0
       SETTLEMENT_SERVICE_PORT: "4105"
       SETTLEMENT_DATA_DIR: /app/data/settlement-service
+      SELECTION_SERVICE_URL: ${SELECTION_SERVICE_URL:-http://selection-service:4103}
+      SHEIN_OPENAPI_SERVICE_URL: http://store-service-cloud:4104
       DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
       SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    depends_on:
+      - store-service-cloud
+      - selection-service
+    volumes:
+      - settlement_data:/app/data/settlement-service
     networks:
       - eca-cloud
     logging: *default-logging
@@ -117,8 +249,13 @@ services:
       SERVICE_HOST: 0.0.0.0
       MAINTENANCE_SERVICE_PORT: "4106"
       MAINTENANCE_DATA_DIR: /app/data/maintenance-service
+      SHEIN_OPENAPI_SERVICE_URL: http://store-service-cloud:4104
       DATABASE_SCHEMA_ISOLATION: ${DATABASE_SCHEMA_ISOLATION:-service}
       SKIP_STARTUP_MIGRATIONS: ${SKIP_STARTUP_MIGRATIONS:-false}
+    depends_on:
+      - store-service-cloud
+    volumes:
+      - maintenance_data:/app/data/maintenance-service
     networks:
       - eca-cloud
     logging: *default-logging
@@ -130,3 +267,10 @@ networks:
 volumes:
   caddy_data:
   caddy_config:
+  store_data:
+  collection_data:
+  publishing_data:
+  selection_data:
+  logistics_data:
+  settlement_data:
+  maintenance_data:

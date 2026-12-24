@@ -81,8 +81,8 @@ export function createMaintenanceServiceExtension(
             if (store.platform !== "shein-us-marketplace") {
               throw new MaintenanceRequestError("unsupported_store", `${name} 不是 SHEIN US 店铺。`, 409);
             }
-            if (store.browserProvider !== "ziniao") {
-              throw new MaintenanceRequestError("ziniao_binding_required", `${name} 尚未绑定紫鸟。`, 409);
+            if (store.browserProvider !== "ziniao" && !store.openApiReady) {
+              throw new MaintenanceRequestError("ziniao_binding_required", `${name} 尚未绑定紫鸟，且未完成 SHEIN OpenAPI 授权。`, 409);
             }
             return { ...store, name };
           });

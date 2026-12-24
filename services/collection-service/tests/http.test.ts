@@ -121,4 +121,42 @@ describe("collection service HTTP API", () => {
       worker: "ready",
     });
   });
+
+  test("rejects browser discovery endpoints with 501 when COLLECTION_SERVICE_MODE=cloud", async () => {
+    const previousMode = process.env.COLLECTION_SERVICE_MODE;
+    process.env.COLLECTION_SERVICE_MODE = "cloud";
+    const dataDir = await mkdtemp(join(tmpdir(), "collection-cloud-guard-test-"));
+    const service = await createCollectionService({ dataDir, token: "collection-secret" });
+    const baseUrl = await listen(service.server);
+    resources.push({
+      close: async () => {
+        if (previousMode === undefined) delete process.env.COLLECTION_SERVICE_MODE;
+        else process.env.COLLECTION_SERVICE_MODE = previousMode;
+        await close(service.server);
+        await service.close();
+        await rm(dataDir, { recursive: true, force: true });
+      },
+    });
+
+    const cases = [
+      { path: "/v1/discovery/shein/search", body: { keyword: "shoes" } },
+      { path: "/v1/discovery/1688/image-search", body: { imageUrl: "https://example.com/a.jpg" } },
+      { path: "/v1/discovery/1688/enrich-details", body: { candidates: [{ productId: "123" }] } },
+    ];
+    for (const item of cases) {
+      const response = await fetch(`${baseUrl}${item.path}`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer collection-secret",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(item.body),
+      });
+      expect(response.status).toBe(501);
+      expect(await response.json()).toMatchObject({
+        code: "local_execution_required",
+        status: 501,
+      });
+    }
+  });
 });

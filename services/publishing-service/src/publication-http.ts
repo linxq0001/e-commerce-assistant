@@ -2,6 +2,7 @@ import { sendJson, sendProblem } from "@commerce/service-runtime";
 import {
   confirmPublication,
   confirmBrowserAuthorization,
+  getBrowserChallengeScreenshot,
   getPublicationAttempt,
   listPublicationAttempts,
   recordManualResult,
@@ -228,6 +229,21 @@ export const handlePublications: PublishingHttpHandler = async ({
       );
       sendJson(response, 200, result);
     } catch (error) { sendPublishingError(response, error); }
+    return true;
+  }
+  const screenshotMatch = /^\/v1\/publication-attempts\/([^/]+)\/browser-authorization-screenshot$/.exec(url.pathname);
+  if (request.method === "GET" && screenshotMatch) {
+    const screenshot = await getBrowserChallengeScreenshot(database, decodeURIComponent(screenshotMatch[1]!));
+    if (!screenshot) {
+      response.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+      response.end("Not found");
+      return true;
+    }
+    response.writeHead(200, {
+      "content-type": screenshot.mimeType,
+      "cache-control": "no-store",
+    });
+    response.end(screenshot.body);
     return true;
   }
   return false;

@@ -59,6 +59,7 @@ export function extendPublishingOpenApi(document: Record<string, unknown>): void
     route("POST", "/v1/publication-attempts/{attemptId}/sync", "syncPublicationAttempt"),
     route("POST", "/v1/publication-attempts/{attemptId}/first-listing/list", "listFirstListingProduct"),
     route("POST", "/v1/publication-attempts/{attemptId}/browser-authorization", "confirmBrowserAuthorization"),
+    route("GET", "/v1/publication-attempts/{attemptId}/browser-authorization-screenshot", "getBrowserAuthorizationScreenshot"),
     route("GET", "/v1/operations", "listPublishingOperations"),
     route("GET", "/v1/publication-tasks", "listPublicationTasks"),
     route("GET", "/v1/publication-tasks/{attemptId}", "getPublicationTask"),

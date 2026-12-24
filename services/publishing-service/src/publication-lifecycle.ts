@@ -1,5 +1,7 @@
 import { validPadGroups } from "@commerce/publishing-contracts";
 import { randomUUID } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
+import { extname, isAbsolute } from "node:path";
 import type { AsyncDatabaseQueryable, AsyncServiceDatabase } from "@commerce/service-runtime";
 import { addAsyncColumnIfMissing } from "@commerce/service-runtime";
 import type { PublishingAdapters, TargetPlatform } from "./publishing-browser.js";
@@ -87,6 +89,7 @@ export async function migratePublicationLifecycle(database: AsyncServiceDatabase
   await addAsyncColumnIfMissing(database, "publication_attempts", "browser_challenge_kind", "TEXT");
   await addAsyncColumnIfMissing(database, "publication_attempts", "browser_challenge_message", "TEXT");
   await addAsyncColumnIfMissing(database, "publication_attempts", "browser_challenge_screenshot", "TEXT");
+  await addAsyncColumnIfMissing(database, "publication_attempts", "browser_challenge_screenshot_data", "TEXT");
   await addAsyncColumnIfMissing(database, "publication_attempts", "browser_challenge_expires_at", "TEXT");
   // 调度器状态与业务状态分开保存：业务状态表达发布进度，下面的列只表达
   // 谁在执行、执行到哪一步、下次何时可以再领取，以及为什么在等待资源。
@@ -697,7 +700,8 @@ export async function claimDuePublications(
     await tx.query("SELECT pg_advisory_xact_lock(hashtext('publication-attempt-claims'));");
     const liveClaims = await tx.queryOne<{ count: number | string }>(`
       SELECT COUNT(DISTINCT store_id) AS count FROM publication_attempts
-      WHERE locked_by IS NOT NULL AND COALESCE(heartbeat_at, locked_at) > $1
+      WHERE history_removed_at IS NULL
+        AND locked_by IS NOT NULL AND COALESCE(heartbeat_at, locked_at) > $1
     `, [staleBefore]);
     const liveCount = Number(liveClaims?.count ?? 0);
     const available = Math.max(0, baseLimit - liveCount);
@@ -708,18 +712,22 @@ export async function claimDuePublications(
         SELECT a.attempt_id AS "attemptId", a.store_id AS "storeId"
         FROM publication_attempts a
         WHERE a.status = 'queued'
+          AND a.history_removed_at IS NULL
           AND COALESCE(a.control_state, 'active') = 'active'
           AND (a.next_attempt_at IS NULL OR a.next_attempt_at <= $1)
           ${openApiClause}
           AND NOT EXISTS (
             SELECT 1 FROM publication_attempts earlier
             WHERE earlier.store_id = a.store_id AND earlier.status = 'queued'
+              AND earlier.history_removed_at IS NULL
+              AND COALESCE(earlier.control_state, 'active') = 'active'
               AND (earlier.created_at < a.created_at
                 OR (earlier.created_at = a.created_at AND earlier.${orderColumn} < a.${orderColumn}))
           )
           AND NOT EXISTS (
             SELECT 1 FROM publication_attempts busy
-            WHERE busy.store_id = a.store_id AND busy.locked_by IS NOT NULL
+            WHERE busy.store_id = a.store_id AND busy.history_removed_at IS NULL
+              AND busy.locked_by IS NOT NULL
               AND COALESCE(busy.heartbeat_at, busy.locked_at) > $2
           )
         ORDER BY a.created_at, a.${orderColumn} LIMIT $3
@@ -730,6 +738,7 @@ export async function claimDuePublications(
           UPDATE publication_attempts
           SET locked_by = $1, locked_at = $2, heartbeat_at = $3, execution_state = 'running'
           WHERE attempt_id = $4 AND status = 'queued'
+            AND history_removed_at IS NULL
             AND COALESCE(control_state, 'active') = 'active'
             AND (next_attempt_at IS NULL OR next_attempt_at <= $5)
             AND (locked_by IS NULL OR COALESCE(heartbeat_at, locked_at) <= $6)
@@ -737,6 +746,8 @@ export async function claimDuePublications(
               SELECT 1 FROM publication_attempts earlier
               WHERE earlier.store_id = publication_attempts.store_id
                 AND earlier.status = 'queued'
+                AND earlier.history_removed_at IS NULL
+                AND COALESCE(earlier.control_state, 'active') = 'active'
                 AND (earlier.created_at < publication_attempts.created_at
                   OR (earlier.created_at = publication_attempts.created_at
                     AND earlier.${orderColumn} < publication_attempts.${orderColumn}))
@@ -744,6 +755,7 @@ export async function claimDuePublications(
             AND NOT EXISTS (
               SELECT 1 FROM publication_attempts busy
               WHERE busy.store_id = publication_attempts.store_id
+                AND busy.history_removed_at IS NULL
                 AND busy.attempt_id <> publication_attempts.attempt_id
                 AND busy.locked_by IS NOT NULL
                 AND COALESCE(busy.heartbeat_at, busy.locked_at) > $7
@@ -1652,10 +1664,16 @@ function withBrowserBinding(row: Record<string, unknown>) {
  * 排在更早的同店尝试后面的尝试对外显示为在等店铺通道；这只影响展示，不改写业务状态。
  */
 export function executionStateExpression(): string {
-  return `CASE WHEN a.status = 'queued' AND EXISTS (
+  return `CASE WHEN a.status = 'queued'
+      AND COALESCE(a.control_state, 'active') = 'active'
+      AND EXISTS (
       SELECT 1 FROM publication_attempts earlier
       WHERE earlier.store_id = a.store_id
-        AND earlier.status IN ('queued', 'filling')
+        AND earlier.history_removed_at IS NULL
+        AND (
+          earlier.status = 'filling'
+          OR (earlier.status = 'queued' AND COALESCE(earlier.control_state, 'active') = 'active')
+        )
         AND earlier.attempt_id <> a.attempt_id
         AND (earlier.created_at < a.created_at
           OR (earlier.created_at = a.created_at AND earlier.ctid < a.ctid))
@@ -1667,15 +1685,19 @@ async function saveBrowserChallenge(
   attemptId: string,
   challenge: NonNullable<BrowserActionResult["challenge"]>,
 ): Promise<void> {
+  const screenshotData = challenge.screenshotFilePath
+    ? await readScreenshotDataUri(challenge.screenshotFilePath, 2 * 1024 * 1024)
+    : null;
   await database.execute(`
     UPDATE publication_attempts SET status = 'awaiting_upload_authorization',
       browser_challenge_id = $1, browser_challenge_kind = $2,
       browser_challenge_message = $3, browser_challenge_screenshot = $4,
-      browser_challenge_expires_at = $5, platform_reason = NULL
-    WHERE attempt_id = $6 AND history_removed_at IS NULL
+      browser_challenge_screenshot_data = $5,
+      browser_challenge_expires_at = $6, platform_reason = NULL
+    WHERE attempt_id = $7 AND history_removed_at IS NULL
   `, [
     challenge.challengeId, challenge.kind, challenge.message,
-    challenge.screenshotFilePath ?? null, challenge.expiresAt, attemptId,
+    challenge.screenshotFilePath ?? null, screenshotData, challenge.expiresAt, attemptId,
   ]);
 }
 
@@ -1690,9 +1712,86 @@ async function clearBrowserChallenge(
     UPDATE publication_attempts SET status = $1, platform_reason = $2,
       browser_challenge_id = NULL, browser_challenge_kind = NULL,
       browser_challenge_message = NULL, browser_challenge_screenshot = NULL,
+      browser_challenge_screenshot_data = NULL,
       browser_challenge_expires_at = NULL
     WHERE attempt_id = $3 AND history_removed_at IS NULL
   `, [status, reason ?? null, attemptId]);
+}
+
+export async function getBrowserChallengeScreenshot(
+  database: AsyncDatabaseQueryable,
+  attemptId: string,
+): Promise<{ mimeType: string; body: Uint8Array } | null> {
+  const row = await database.queryOne<{
+    screenshotPath: string | null;
+    screenshotData: string | null;
+  }>(`
+    SELECT browser_challenge_screenshot AS "screenshotPath",
+      browser_challenge_screenshot_data AS "screenshotData"
+    FROM publication_attempts
+    WHERE attempt_id = $1 AND history_removed_at IS NULL
+  `, [attemptId]);
+  if (!row) return null;
+
+  if (typeof row.screenshotData === "string") {
+    const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(row.screenshotData);
+    if (match) {
+      const mimeType = match[1]!;
+      const body = new Uint8Array(Buffer.from(match[2]!, "base64"));
+      if (hasValidImageSignature(body, mimeType)) {
+        return { mimeType, body };
+      }
+    }
+  }
+
+  if (typeof row.screenshotPath === "string") {
+    return readLocalScreenshotFile(row.screenshotPath, 10 * 1024 * 1024);
+  }
+  return null;
+}
+
+const CHALLENGE_IMAGE_MIME_TYPES: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+};
+
+async function readLocalScreenshotFile(
+  filePath: string,
+  maxBytes: number,
+): Promise<{ mimeType: string; body: Uint8Array } | null> {
+  if (!filePath || !isAbsolute(filePath)) return null;
+  const mimeType = CHALLENGE_IMAGE_MIME_TYPES[extname(filePath).toLowerCase()];
+  if (!mimeType) return null;
+  try {
+    const metadata = await stat(filePath);
+    if (!metadata.isFile() || metadata.size > maxBytes) return null;
+    const body = new Uint8Array(await readFile(filePath));
+    if (!hasValidImageSignature(body, mimeType)) return null;
+    return { mimeType, body };
+  } catch {
+    return null;
+  }
+}
+
+async function readScreenshotDataUri(filePath: string, maxBytes: number): Promise<string | null> {
+  const file = await readLocalScreenshotFile(filePath, maxBytes);
+  if (!file) return null;
+  return `data:${file.mimeType};base64,${Buffer.from(file.body).toString("base64")}`;
+}
+
+function hasValidImageSignature(file: Uint8Array, mimeType: string): boolean {
+  if (mimeType === "image/png") {
+    return file.length >= 8
+      && [137, 80, 78, 71, 13, 10, 26, 10].every((byte, index) => file[index] === byte);
+  }
+  if (mimeType === "image/jpeg") {
+    return file.length >= 2 && file[0] === 0xff && file[1] === 0xd8;
+  }
+  return file.length >= 12
+    && new TextDecoder().decode(file.slice(0, 4)) === "RIFF"
+    && new TextDecoder().decode(file.slice(8, 12)) === "WEBP";
 }
 
 async function markAttemptStoreNeedsLogin(database: AsyncDatabaseQueryable, attemptId: string): Promise<void> {

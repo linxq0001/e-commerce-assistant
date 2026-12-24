@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { readCloudflareAccessHeaders } from "./tunnel-auth-headers";
 
 export type DeploymentMode = "local" | "cloud";
 
@@ -14,13 +14,59 @@ export const CONTROL_PLANE_SERVICES = [
 
 export type ControlPlaneServiceSchema = (typeof CONTROL_PLANE_SERVICES)[number];
 
+export interface ControlPlaneServiceEndpoint {
+  baseUrl: string;
+  token: string;
+}
+
 export interface ControlPlaneConfig {
   deploymentMode: DeploymentMode;
   publicAppUrl: string | null;
-  supabaseUrl: string | null;
-  supabaseServiceRoleKey: string | null;
   accessToken: string | null;
+  services: Record<ControlPlaneServiceSchema, ControlPlaneServiceEndpoint>;
+  accessHeaders: Record<string, string>;
 }
+
+const SERVICE_DESCRIPTORS: Record<
+  ControlPlaneServiceSchema,
+  { urlEnv: string; tokenEnv: string; defaultUrl: string }
+> = {
+  collection: {
+    urlEnv: "COLLECTION_SERVICE_URL",
+    tokenEnv: "COLLECTION_SERVICE_TOKEN",
+    defaultUrl: "http://127.0.0.1:4101",
+  },
+  publishing: {
+    urlEnv: "PUBLISHING_SERVICE_URL",
+    tokenEnv: "PUBLISHING_SERVICE_TOKEN",
+    defaultUrl: "http://127.0.0.1:4102",
+  },
+  selection: {
+    urlEnv: "SELECTION_SERVICE_URL",
+    tokenEnv: "SELECTION_SERVICE_TOKEN",
+    defaultUrl: "http://127.0.0.1:4103",
+  },
+  store: {
+    urlEnv: "STORE_SERVICE_URL",
+    tokenEnv: "STORE_SERVICE_TOKEN",
+    defaultUrl: "http://127.0.0.1:4104",
+  },
+  settlement: {
+    urlEnv: "SETTLEMENT_SERVICE_URL",
+    tokenEnv: "SETTLEMENT_SERVICE_TOKEN",
+    defaultUrl: "http://127.0.0.1:4105",
+  },
+  maintenance: {
+    urlEnv: "MAINTENANCE_SERVICE_URL",
+    tokenEnv: "MAINTENANCE_SERVICE_TOKEN",
+    defaultUrl: "http://127.0.0.1:4106",
+  },
+  logistics: {
+    urlEnv: "LOGISTICS_SERVICE_URL",
+    tokenEnv: "LOGISTICS_SERVICE_TOKEN",
+    defaultUrl: "http://127.0.0.1:4107",
+  },
+};
 
 export interface CloudQueueJob {
   jobId: string;
@@ -68,12 +114,21 @@ export function readControlPlaneConfig(
   ).trim().toLowerCase();
   const deploymentMode: DeploymentMode = rawMode === "cloud" ? "cloud" : "local";
 
+  const services = {} as Record<ControlPlaneServiceSchema, ControlPlaneServiceEndpoint>;
+  for (const service of CONTROL_PLANE_SERVICES) {
+    const descriptor = SERVICE_DESCRIPTORS[service];
+    services[service] = {
+      baseUrl: (environment[descriptor.urlEnv]?.trim() || descriptor.defaultUrl).replace(/\/+$/, ""),
+      token: environment[descriptor.tokenEnv]?.trim() ?? "",
+    };
+  }
+
   return {
     deploymentMode,
     publicAppUrl: normalizeBaseUrl(environment.NEXT_PUBLIC_APP_URL),
-    supabaseUrl: normalizeBaseUrl(environment.NEXT_PUBLIC_SUPABASE_URL),
-    supabaseServiceRoleKey: environment.SUPABASE_SERVICE_ROLE_KEY?.trim() || null,
     accessToken: environment.CONTROL_PLANE_ACCESS_TOKEN?.trim() || null,
+    services,
+    accessHeaders: readCloudflareAccessHeaders(environment),
   };
 }
 
@@ -83,11 +138,11 @@ export function resolveSheinOAuthCallbackUrl(
 ): string {
   const config = readControlPlaneConfig(environment);
   const baseUrl = config.publicAppUrl ?? normalizeBaseUrl(requestOrigin);
-  return baseUrl ? `${baseUrl}/stores/shein-callback` : "/stores/shein-callback";
+  return baseUrl ? `${baseUrl}/stores/openapi/callback` : "/stores/openapi/callback";
 }
 
-export function isSupabaseControlPlaneConfigured(config: ControlPlaneConfig): boolean {
-  return Boolean(config.supabaseUrl && config.supabaseServiceRoleKey);
+export function isControlPlaneConfigured(config: ControlPlaneConfig): boolean {
+  return CONTROL_PLANE_SERVICES.every((service) => Boolean(config.services[service]?.baseUrl));
 }
 
 export async function listCloudQueueJobs(
@@ -100,31 +155,28 @@ export async function listCloudQueueJobs(
   } = {},
 ): Promise<CloudQueueJob[]> {
   const config = options.config ?? readControlPlaneConfig();
-  const { supabaseUrl, supabaseServiceRoleKey } = requireSupabaseConfig(config);
   const fetchImpl = options.fetchImpl ?? fetch;
-
-  const limit = Math.max(1, Math.min(options.limit ?? 50, 200));
-  const params = new URLSearchParams({
-    select:
-      "job_id,kind,status,payload_json,required_capabilities_json,claimed_by,claimed_at,checkpoint_json,result_json,error_message,created_at,updated_at",
-    order: "created_at.desc",
-    limit: String(limit),
-  });
-  if (options.status) {
-    params.set("status", `eq.${options.status}`);
+  const endpoint = config.services[service];
+  const params = new URLSearchParams();
+  if (options.status) params.set("status", options.status);
+  if (options.limit !== undefined) {
+    params.set("limit", String(Math.max(1, Math.min(options.limit, 200))));
   }
-
-  const response = await fetchImpl(`${supabaseUrl}/rest/v1/persisted_jobs?${params.toString()}`, {
-    method: "GET",
-    headers: buildSupabaseHeaders(supabaseServiceRoleKey, service, "read"),
-    cache: "no-store",
-    signal: AbortSignal.timeout(15_000),
-  });
+  const query = params.toString();
+  const response = await fetchImpl(
+    `${endpoint.baseUrl}/v1/control-plane/jobs${query ? `?${query}` : ""}`,
+    {
+      method: "GET",
+      headers: buildServiceHeaders(endpoint.token, config.accessHeaders),
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
+    },
+  );
   if (!response.ok) {
-    throw new Error(`Supabase queue query failed (${response.status}): ${await response.text()}`);
+    throw new Error(`Service control plane query failed (${response.status}): ${await response.text()}`);
   }
-  const rows = (await response.json()) as SupabasePersistedJobRow[];
-  return rows.map(mapSupabaseJobRow);
+  const body = (await response.json()) as { jobs?: CloudQueueJob[] };
+  return Array.isArray(body.jobs) ? body.jobs : [];
 }
 
 export async function enqueueCloudQueueJob(
@@ -132,46 +184,31 @@ export async function enqueueCloudQueueJob(
   options: {
     config?: ControlPlaneConfig;
     fetchImpl?: typeof fetch;
-    now?: Date;
   } = {},
 ): Promise<CloudQueueJob> {
   const config = options.config ?? readControlPlaneConfig();
-  const { supabaseUrl, supabaseServiceRoleKey } = requireSupabaseConfig(config);
   const fetchImpl = options.fetchImpl ?? fetch;
-  const now = (options.now ?? new Date()).toISOString();
-  const jobId = input.jobId?.trim() || randomUUID();
-  const requiredCapabilities = normalizeCapabilityList(input.requiredCapabilities);
-
-  const row = {
-    job_id: jobId,
-    kind: input.kind,
-    status: "queued",
-    payload_json: JSON.stringify(input.payload),
-    required_capabilities_json: JSON.stringify(requiredCapabilities),
-    claimed_by: null,
-    claimed_at: null,
-    checkpoint_json: null,
-    result_json: null,
-    error_message: null,
-    created_at: now,
-    updated_at: now,
-  };
-
-  const response = await fetchImpl(`${supabaseUrl}/rest/v1/persisted_jobs`, {
+  const endpoint = config.services[input.service];
+  const response = await fetchImpl(`${endpoint.baseUrl}/v1/control-plane/jobs`, {
     method: "POST",
     headers: {
-      ...buildSupabaseHeaders(supabaseServiceRoleKey, input.service, "write"),
-      prefer: "return=representation",
+      ...buildServiceHeaders(endpoint.token, config.accessHeaders),
+      "content-type": "application/json",
     },
-    body: JSON.stringify(row),
+    body: JSON.stringify({
+      ...(input.jobId?.trim() ? { jobId: input.jobId.trim() } : {}),
+      kind: input.kind,
+      payload: input.payload,
+      requiredCapabilities: input.requiredCapabilities ?? [],
+    }),
     cache: "no-store",
     signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) {
-    throw new Error(`Supabase queue enqueue failed (${response.status}): ${await response.text()}`);
+    throw new Error(`Service control plane enqueue failed (${response.status}): ${await response.text()}`);
   }
-  const inserted = (await response.json()) as SupabasePersistedJobRow[];
-  return inserted[0] ? mapSupabaseJobRow(inserted[0]) : mapSupabaseJobRow(row);
+  const body = (await response.json()) as { job: CloudQueueJob };
+  return body.job;
 }
 
 export async function resumeCloudPausedJob(
@@ -180,150 +217,60 @@ export async function resumeCloudPausedJob(
   options: {
     config?: ControlPlaneConfig;
     fetchImpl?: typeof fetch;
-    now?: Date;
   } = {},
 ): Promise<CloudQueueJob | null> {
   const config = options.config ?? readControlPlaneConfig();
-  const { supabaseUrl, supabaseServiceRoleKey } = requireSupabaseConfig(config);
   const fetchImpl = options.fetchImpl ?? fetch;
-  const now = (options.now ?? new Date()).toISOString();
-
-  const params = new URLSearchParams({
-    job_id: `eq.${jobId}`,
-    status: "eq.paused_auth",
-  });
-  const response = await fetchImpl(`${supabaseUrl}/rest/v1/persisted_jobs?${params.toString()}`, {
-    method: "PATCH",
-    headers: {
-      ...buildSupabaseHeaders(supabaseServiceRoleKey, service, "write"),
-      prefer: "return=representation",
+  const endpoint = config.services[service];
+  const response = await fetchImpl(
+    `${endpoint.baseUrl}/v1/control-plane/jobs/${encodeURIComponent(jobId)}/resume`,
+    {
+      method: "POST",
+      headers: buildServiceHeaders(endpoint.token, config.accessHeaders),
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
     },
-    body: JSON.stringify({
-      status: "queued",
-      claimed_by: null,
-      claimed_at: null,
-      error_message: null,
-      updated_at: now,
-    }),
-    cache: "no-store",
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!response.ok) {
-    throw new Error(`Supabase queue resume failed (${response.status}): ${await response.text()}`);
+  );
+  if (response.status === 404) {
+    return null;
   }
-  const updated = (await response.json()) as SupabasePersistedJobRow[];
-  return updated[0] ? mapSupabaseJobRow(updated[0]) : null;
+  if (!response.ok) {
+    throw new Error(`Service control plane resume failed (${response.status}): ${await response.text()}`);
+  }
+  const body = (await response.json()) as { job?: CloudQueueJob | null };
+  return body.job ?? null;
 }
 
 export async function listCloudActiveWorkers(
   service: ControlPlaneServiceSchema,
   options: {
-    maxAgeMs?: number;
     config?: ControlPlaneConfig;
     fetchImpl?: typeof fetch;
-    now?: Date;
   } = {},
 ): Promise<CloudWorkerNode[]> {
   const config = options.config ?? readControlPlaneConfig();
-  const { supabaseUrl, supabaseServiceRoleKey } = requireSupabaseConfig(config);
   const fetchImpl = options.fetchImpl ?? fetch;
-  const maxAgeMs = options.maxAgeMs ?? 15_000;
-  const nowMs = (options.now ?? new Date()).getTime();
-
-  const params = new URLSearchParams({
-    select: "worker_id,heartbeat_at,capabilities_json,hostname,service_name",
-    order: "worker_id.asc",
-  });
-  const response = await fetchImpl(`${supabaseUrl}/rest/v1/worker_state?${params.toString()}`, {
+  const endpoint = config.services[service];
+  const response = await fetchImpl(`${endpoint.baseUrl}/v1/control-plane/health`, {
     method: "GET",
-    headers: buildSupabaseHeaders(supabaseServiceRoleKey, service, "read"),
+    headers: buildServiceHeaders(endpoint.token, config.accessHeaders),
     cache: "no-store",
     signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok) {
-    throw new Error(`Supabase worker query failed (${response.status}): ${await response.text()}`);
+    throw new Error(`Service worker query failed (${response.status}): ${await response.text()}`);
   }
-  const rows = (await response.json()) as Array<{
-    worker_id: string;
-    heartbeat_at: string;
-    capabilities_json?: string | null;
-    hostname?: string | null;
-    service_name?: string | null;
-  }>;
-
-  return rows.map((row) => {
-    const parsedHeartbeat = Date.parse(row.heartbeat_at);
-    const online = Number.isFinite(parsedHeartbeat) && nowMs - parsedHeartbeat <= maxAgeMs;
-    return {
-      workerId: row.worker_id,
-      heartbeatAt: row.heartbeat_at,
-      capabilities: parseJsonStringArray(row.capabilities_json),
-      hostname: row.hostname ?? null,
-      serviceName: row.service_name ?? null,
-      online,
-    };
-  });
+  const body = (await response.json()) as { workers?: CloudWorkerNode[] };
+  return Array.isArray(body.workers) ? body.workers : [];
 }
 
-interface SupabasePersistedJobRow {
-  job_id: string;
-  kind: string;
-  status: string;
-  payload_json: string;
-  required_capabilities_json?: string | null;
-  claimed_by?: string | null;
-  claimed_at?: string | null;
-  checkpoint_json?: string | null;
-  result_json?: string | null;
-  error_message?: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-function mapSupabaseJobRow(row: SupabasePersistedJobRow): CloudQueueJob {
-  return {
-    jobId: row.job_id,
-    kind: row.kind,
-    status: row.status as CloudQueueJob["status"],
-    payload: parseJsonObject(row.payload_json) ?? {},
-    requiredCapabilities: parseJsonStringArray(row.required_capabilities_json),
-    claimedBy: row.claimed_by ?? null,
-    claimedAt: row.claimed_at ?? null,
-    checkpoint: parseJsonObject(row.checkpoint_json),
-    result: parseJsonObject(row.result_json),
-    errorMessage: row.error_message ?? null,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-function buildSupabaseHeaders(
-  serviceRoleKey: string,
-  schema: ControlPlaneServiceSchema,
-  direction: "read" | "write",
+function buildServiceHeaders(
+  token: string,
+  accessHeaders: Record<string, string>,
 ): Record<string, string> {
   return {
-    apikey: serviceRoleKey,
-    authorization: `Bearer ${serviceRoleKey}`,
-    "content-type": "application/json",
-    ...(direction === "read"
-      ? { "accept-profile": schema }
-      : { "content-profile": schema, "accept-profile": schema }),
-  };
-}
-
-function requireSupabaseConfig(config: ControlPlaneConfig): {
-  supabaseUrl: string;
-  supabaseServiceRoleKey: string;
-} {
-  if (!config.supabaseUrl || !config.supabaseServiceRoleKey) {
-    throw new Error(
-      "Supabase control plane is not configured: set NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
-    );
-  }
-  return {
-    supabaseUrl: config.supabaseUrl,
-    supabaseServiceRoleKey: config.supabaseServiceRoleKey,
+    ...accessHeaders,
+    authorization: `Bearer ${token}`,
   };
 }
 
@@ -331,39 +278,4 @@ function normalizeBaseUrl(raw: string | undefined): string | null {
   const trimmed = raw?.trim();
   if (!trimmed) return null;
   return trimmed.replace(/\/+$/, "");
-}
-
-function normalizeCapabilityList(raw: readonly string[] | undefined): string[] {
-  if (!raw) return [];
-  const seen = new Set<string>();
-  const normalized: string[] = [];
-  for (const item of raw) {
-    const token = item.trim().toLowerCase();
-    if (!token || seen.has(token)) continue;
-    seen.add(token);
-    normalized.push(token);
-  }
-  return normalized;
-}
-
-function parseJsonStringArray(raw: string | null | undefined): string[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? normalizeCapabilityList(parsed.map(String)) : [];
-  } catch {
-    return [];
-  }
-}
-
-function parseJsonObject(raw: string | null | undefined): Record<string, unknown> | null {
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
 }

@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { openAsyncServiceDatabase } from "@commerce/service-runtime";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { publishingServiceDefinition } from "../src/definition.js";
@@ -363,6 +366,61 @@ describe("publication lifecycle", () => {
     expect(adapter.confirmAuthorization).toHaveBeenCalledWith(expect.objectContaining({
       challengeId: "challenge-1",
     }));
+  });
+
+  test("persists browser challenge screenshot bytes in database so screenshot endpoint works after local file deletion", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "challenge-screenshot-test-"));
+    const screenshotPath = join(tempDir, "challenge.png");
+    const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]);
+    await writeFile(screenshotPath, pngBytes);
+
+    try {
+      const challenge = {
+        challengeId: "challenge-persisted",
+        kind: "local_file_upload" as const,
+        message: "请完成验证码校验",
+        screenshotFilePath: screenshotPath,
+        expiresAt: "2099-09-09T12:10:00.000Z",
+      };
+      const adapter: PublishingPlatformAdapter = {
+        platform: "aliexpress-global",
+        connect: vi.fn(async () => "connected" as const),
+        readRules: vi.fn(async () => ({
+          parserVersion: "fixture-1",
+          categories: [{ id: "necklaces", label: "Necklaces" }],
+          fields: [{ id: "brand", required: true, options: ["no-brand"] }],
+          media: { minimumWidth: 1000, minimumHeight: 1000 },
+        })),
+        fillAndVerify: vi.fn(async () => ({
+          verified: false as const,
+          state: "authorization_required" as const,
+          challenge,
+        })),
+        submit: vi.fn(async () => ({ state: "platform_processing" as const })),
+        syncStatus: vi.fn(async () => ({ state: "not_found" as const })),
+      };
+      const harness = await startHarness(adapter);
+      const { draftId } = await readyDraft(harness.baseUrl, "screenshot-persist");
+      const confirmed = await request(harness.baseUrl, `/v1/drafts/${draftId}/confirm`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": "publish-screenshot-persist" },
+        body: JSON.stringify({ confirmed: true }),
+      });
+      const { attemptId } = await confirmed.json() as { attemptId: string };
+
+      await harness.worker.runOnce();
+      await rm(tempDir, { recursive: true, force: true });
+
+      const screenshotResponse = await request(
+        harness.baseUrl,
+        `/v1/publication-attempts/${attemptId}/browser-authorization-screenshot`,
+      );
+      expect(screenshotResponse.status).toBe(200);
+      expect(screenshotResponse.headers.get("content-type")).toBe("image/png");
+      expect(Buffer.from(await screenshotResponse.arrayBuffer())).toEqual(pngBytes);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 
   test("refreshes platform rules before confirmation and blocks a stale draft", async () => {

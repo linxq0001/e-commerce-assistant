@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from "vitest";
 import {
   enqueueCloudQueueJob,
   listCloudActiveWorkers,
+  listCloudQueueJobs,
   readControlPlaneConfig,
   resolveSheinOAuthCallbackUrl,
   resumeCloudPausedJob,
@@ -12,90 +13,137 @@ import {
   isPublicControlPlanePath,
 } from "../src/lib/control-plane-auth";
 
-const SUPABASE_BASE = "supabase-mock-origin";
-const CLOUD_APP_BASE = "cloud-app-origin";
-const LOCAL_ORIGIN = "local-dev-origin";
+const CLOUD_APP_BASE = "https://app.ecacloudlocal.dpdns.org";
+const LOCAL_ORIGIN = "http://127.0.0.1:3000";
 
 describe("cloud control plane", () => {
-  test("resolves deployment mode and SHEIN OAuth callback URL", () => {
+  test("resolves deployment mode, service endpoints, and SHEIN OAuth callback URL", () => {
     const cloudConfig = readControlPlaneConfig({
       DEPLOYMENT_MODE: "cloud",
       NEXT_PUBLIC_APP_URL: `${CLOUD_APP_BASE}/`,
-      NEXT_PUBLIC_SUPABASE_URL: `${SUPABASE_BASE}/`,
-      SUPABASE_SERVICE_ROLE_KEY: "srv-key",
       CONTROL_PLANE_ACCESS_TOKEN: "secret-token",
+      COLLECTION_SERVICE_URL: "http://127.0.0.1:15101/",
+      COLLECTION_SERVICE_TOKEN: "col-tok",
+      STORE_SERVICE_URL: "http://127.0.0.1:15104",
+      STORE_SERVICE_TOKEN: "store-tok",
     });
     expect(cloudConfig.deploymentMode).toBe("cloud");
     expect(cloudConfig.publicAppUrl).toBe(CLOUD_APP_BASE);
-    expect(cloudConfig.supabaseUrl).toBe(SUPABASE_BASE);
+    expect(cloudConfig.services.collection).toEqual({
+      baseUrl: "http://127.0.0.1:15101",
+      token: "col-tok",
+    });
+    expect(cloudConfig.services.store).toEqual({
+      baseUrl: "http://127.0.0.1:15104",
+      token: "store-tok",
+    });
 
     expect(
       resolveSheinOAuthCallbackUrl(LOCAL_ORIGIN, { NEXT_PUBLIC_APP_URL: CLOUD_APP_BASE }),
-    ).toBe(`${CLOUD_APP_BASE}/stores/shein-callback`);
+    ).toBe(`${CLOUD_APP_BASE}/stores/openapi/callback`);
     expect(resolveSheinOAuthCallbackUrl(LOCAL_ORIGIN, {})).toBe(
-      `${LOCAL_ORIGIN}/stores/shein-callback`,
+      `${LOCAL_ORIGIN}/stores/openapi/callback`,
     );
   });
 
-  test("enqueues, resumes jobs, and reads active workers against Supabase REST schema profiles", async () => {
+  test("enqueues, lists, resumes jobs, and reads active workers via microservice HTTP endpoints", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       calls.push({ url, init });
-      if (url.includes("/rest/v1/persisted_jobs") && init?.method === "POST") {
+      if (url.endsWith("/v1/control-plane/jobs") && init?.method === "POST") {
         return new Response(
-          JSON.stringify([
-            {
-              job_id: "job-1",
+          JSON.stringify({
+            service: "publishing-service",
+            job: {
+              jobId: "job-1",
               kind: "shein.publish",
               status: "queued",
-              payload_json: JSON.stringify({ draftId: "d-1" }),
-              required_capabilities_json: JSON.stringify(["ziniao"]),
-              created_at: "2026-12-22T01:00:00.000Z",
-              updated_at: "2026-12-22T01:00:00.000Z",
+              payload: { draftId: "d-1" },
+              requiredCapabilities: ["ziniao"],
+              claimedBy: null,
+              claimedAt: null,
+              checkpoint: null,
+              result: null,
+              errorMessage: null,
+              createdAt: "2026-12-22T01:00:00.000Z",
+              updatedAt: "2026-12-22T01:00:00.000Z",
             },
-          ]),
+          }),
           { status: 201 },
         );
       }
-      if (url.includes("/rest/v1/persisted_jobs") && init?.method === "PATCH") {
+      if (url.includes("/v1/control-plane/jobs?") && init?.method === "GET") {
         return new Response(
-          JSON.stringify([
-            {
-              job_id: "job-1",
+          JSON.stringify({
+            service: "publishing-service",
+            jobs: [
+              {
+                jobId: "job-1",
+                kind: "shein.publish",
+                status: "queued",
+                payload: { draftId: "d-1" },
+                requiredCapabilities: ["ziniao"],
+                claimedBy: null,
+                claimedAt: null,
+                checkpoint: null,
+                result: null,
+                errorMessage: null,
+                createdAt: "2026-12-22T01:00:00.000Z",
+                updatedAt: "2026-12-22T01:00:00.000Z",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/v1/control-plane/jobs/job-1/resume") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            service: "publishing-service",
+            job: {
+              jobId: "job-1",
               kind: "shein.publish",
               status: "queued",
-              payload_json: JSON.stringify({ draftId: "d-1" }),
-              required_capabilities_json: JSON.stringify(["ziniao"]),
-              checkpoint_json: JSON.stringify({ step: "captcha" }),
-              created_at: "2026-12-22T01:00:00.000Z",
-              updated_at: "2026-12-22T01:05:00.000Z",
+              payload: { draftId: "d-1" },
+              requiredCapabilities: ["ziniao"],
+              claimedBy: null,
+              claimedAt: null,
+              checkpoint: { step: "captcha" },
+              result: null,
+              errorMessage: null,
+              createdAt: "2026-12-22T01:00:00.000Z",
+              updatedAt: "2026-12-22T01:05:00.000Z",
             },
-          ]),
+          }),
           { status: 200 },
         );
       }
       return new Response(
-        JSON.stringify([
-          {
-            worker_id: "local-mac-store-01",
-            heartbeat_at: "2026-12-22T01:05:00.000Z",
-            capabilities_json: JSON.stringify(["ziniao"]),
-            hostname: "macbook-pro",
-            service_name: "store-service",
-          },
-        ]),
+        JSON.stringify({
+          service: "store-service",
+          workers: [
+            {
+              workerId: "local-mac-store-01",
+              heartbeatAt: "2026-12-22T01:05:00.000Z",
+              capabilities: ["ziniao"],
+              hostname: "macbook-pro",
+              serviceName: "store-service",
+              online: true,
+            },
+          ],
+        }),
         { status: 200 },
       );
     }) as unknown as typeof fetch;
 
-    const config = {
-      deploymentMode: "cloud" as const,
-      publicAppUrl: CLOUD_APP_BASE,
-      supabaseUrl: SUPABASE_BASE,
-      supabaseServiceRoleKey: "srv-key",
-      accessToken: null,
-    };
+    const config = readControlPlaneConfig({
+      DEPLOYMENT_MODE: "cloud",
+      PUBLISHING_SERVICE_URL: "http://127.0.0.1:15102",
+      PUBLISHING_SERVICE_TOKEN: "pub-secret",
+      STORE_SERVICE_URL: "http://127.0.0.1:15104",
+      STORE_SERVICE_TOKEN: "store-secret",
+    });
 
     const job = await enqueueCloudQueueJob(
       {
@@ -103,18 +151,26 @@ describe("cloud control plane", () => {
         service: "publishing",
         kind: "shein.publish",
         payload: { draftId: "d-1" },
-        requiredCapabilities: ["Ziniao"],
+        requiredCapabilities: ["ziniao"],
       },
-      { config, fetchImpl: fetchMock, now: new Date("2026-12-22T01:00:00.000Z") },
+      { config, fetchImpl: fetchMock },
     );
     expect(job.jobId).toBe("job-1");
-    expect(job.requiredCapabilities).toEqual(["ziniao"]);
-    expect((calls[0]?.init?.headers as Record<string, string>)["content-profile"]).toBe("publishing");
+    expect(calls[0]?.url).toBe("http://127.0.0.1:15102/v1/control-plane/jobs");
+    expect((calls[0]?.init?.headers as Record<string, string>).authorization).toBe("Bearer pub-secret");
+
+    const listed = await listCloudQueueJobs("publishing", {
+      status: "queued",
+      limit: 20,
+      config,
+      fetchImpl: fetchMock,
+    });
+    expect(listed).toHaveLength(1);
+    expect(calls[1]?.url).toBe("http://127.0.0.1:15102/v1/control-plane/jobs?status=queued&limit=20");
 
     const resumed = await resumeCloudPausedJob("publishing", "job-1", {
       config,
       fetchImpl: fetchMock,
-      now: new Date("2026-12-22T01:05:00.000Z"),
     });
     expect(resumed?.status).toBe("queued");
     expect(resumed?.checkpoint).toEqual({ step: "captcha" });
@@ -122,15 +178,18 @@ describe("cloud control plane", () => {
     const workers = await listCloudActiveWorkers("store", {
       config,
       fetchImpl: fetchMock,
-      now: new Date("2026-12-22T01:05:05.000Z"),
     });
     expect(workers).toHaveLength(1);
     expect(workers[0]?.online).toBe(true);
     expect(workers[0]?.capabilities).toEqual(["ziniao"]);
+    expect(calls[3]?.url).toBe("http://127.0.0.1:15104/v1/control-plane/health");
   });
 
   test("validates control plane tokens and exempts SHEIN OAuth callback and health routes", () => {
     expect(isPublicControlPlanePath("/stores/shein-callback")).toBe(true);
+    expect(isPublicControlPlanePath("/stores/openapi/callback")).toBe(true);
+    expect(isPublicControlPlanePath("/api/stores/store-1/openapi/exchange-token")).toBe(true);
+    expect(isPublicControlPlanePath("/api/stores/store-1/openapi/credentials")).toBe(false);
     expect(isPublicControlPlanePath("/api/control-plane/health")).toBe(true);
     expect(isPublicControlPlanePath("/api/control-plane/jobs")).toBe(false);
     expect(isPublicControlPlanePath("/stores")).toBe(false);

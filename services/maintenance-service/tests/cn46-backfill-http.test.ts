@@ -60,6 +60,42 @@ describe("CN46 backfill HTTP API", () => {
     }
   });
 
+  test("accepts OpenAPI-authorized stores without Ziniao binding for CN46 backfill", async () => {
+    const openApiStore = {
+      storeId: "store-openapi-05",
+      name: "鞋05",
+      platform: "shein-us-marketplace",
+      openApiReady: true,
+      connectionStatus: "connected",
+    };
+    const gateway: StoreMaintenanceGateway = {
+      listStores: vi.fn(async () => [openApiStore]),
+      listOnlineProducts: vi.fn(async () => ({
+        expectedCount: 0,
+        scannedAt: "2026-10-06T02:00:00.000Z",
+        items: [],
+      })),
+      readOnlineProduct: vi.fn(async () => {
+        throw new Error("unexpected readOnlineProduct call");
+      }),
+      submitCn46Backfill: vi.fn(async () => {
+        throw new Error("unexpected submitCn46Backfill call");
+      }),
+    };
+    const harness = await startService(gateway);
+
+    const created = await request(harness.baseUrl, "/v1/cn46-backfills", {
+      method: "POST",
+      headers: { "idempotency-key": "openapi-without-ziniao" },
+      body: JSON.stringify({ storeNames: ["鞋05"] }),
+    });
+    expect(created.status).toBe(202);
+    const taskId = (await created.json() as { task: { taskId: string } }).task.taskId;
+    const task = await waitForTask(harness.baseUrl, taskId);
+    expect(task).toMatchObject({ status: "completed" });
+    expect(gateway.listOnlineProducts).toHaveBeenCalledWith("store-openapi-05");
+  });
+
   test("stopping a task also stops legacy active tasks for the same store", async () => {
     const database = await openMaintenanceTestDb();
     try {

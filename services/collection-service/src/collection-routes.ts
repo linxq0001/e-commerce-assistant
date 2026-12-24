@@ -1,4 +1,5 @@
-import { sendJson, sendProblem, type AsyncLocalServiceExtension } from "@commerce/service-runtime";
+import { enqueuePersistedJob, sendJson, sendProblem, type AsyncLocalServiceExtension } from "@commerce/service-runtime";
+import { CLOUD_COLLECTION_CONNECT_JOB_KIND } from "./cloud-job-consumer.js";
 import { SourceLoginRequiredError, sourcePlatforms, type SourcePlatform } from "./browser-session.js";
 import {
   connectCollectionSource,
@@ -23,6 +24,7 @@ import {
   CollectionRequestError,
   createCollectionBatch,
   getCollectionBatch,
+  getCollectionBatches,
   listCollectionBatches,
   migrateCollectionStore,
   retryCollectionItem,
@@ -32,7 +34,7 @@ import {
   getSharedProductResource,
   listSharedProducts,
 } from "./shared-product-store.js";
-import { readCollectedResource } from "./collected-product-store.js";
+import { readOrFetchCollectedResource } from "./collected-product-store.js";
 import {
   CollectionBackupError,
   createCollectionBackup,
@@ -97,6 +99,17 @@ export function createCollectionServiceExtension(
         } catch (error) {
           sendCollectionError(response, error);
         }
+        return true;
+      }
+
+      if (route.id === "lookupCollectionBatches") {
+        try {
+          const body = await readRequestJson(request) as { batchIds?: unknown } | null;
+          if (!body || !Array.isArray(body.batchIds) || body.batchIds.length > 200 || body.batchIds.some((id) => typeof id !== "string" || !id)) {
+            throw new CollectionRequestError("invalid_request", "Provide up to 200 batch IDs.", 400);
+          }
+          sendJson(response, 200, { items: await getCollectionBatches(database, body.batchIds as string[]) });
+        } catch (error) { sendCollectionError(response, error); }
         return true;
       }
 
@@ -329,7 +342,11 @@ export function createCollectionServiceExtension(
           sendNotFound(response, "The collected resource does not exist.");
         } else {
           try {
-            const body = readCollectedResource(dependencies.dataDir, asset.storagePath);
+            const body = await readOrFetchCollectedResource(
+              dependencies.dataDir,
+              asset.storagePath,
+              asset.sourceUrl,
+            );
             response.writeHead(200, {
               "content-type": asset.mimeType,
               "cache-control": "private, max-age=3600",
@@ -380,6 +397,26 @@ export function createCollectionServiceExtension(
             // 兼容空请求体或非 JSON 表单提交，忽略无效扩展参数
           }
         }
+        if (isCloudCollectionMode()) {
+          const job = await enqueuePersistedJob(database, {
+            kind: CLOUD_COLLECTION_CONNECT_JOB_KIND,
+            payload: {
+              platform,
+              ...(forceVisible ? { forceVisible: true } : {}),
+              ...(recoveryUrl ? { recoveryUrl } : {}),
+            },
+            requiredCapabilities: [platform],
+            now: dependencies.now(),
+          });
+          sendJson(response, 202, {
+            queued: true,
+            jobId: job.jobId,
+            platform,
+            status: job.status,
+            requiredCapabilities: job.requiredCapabilities,
+          });
+          return true;
+        }
         await connectCollectionSource(
           database,
           response,
@@ -394,6 +431,7 @@ export function createCollectionServiceExtension(
       }
 
       if (route.id === "discoverSheinSearch") {
+        if (isCloudCollectionMode()) return sendLocalExecutionRequired(response);
         try {
           const body = await readRequestJson(request) as {
             keyword?: unknown;
@@ -405,6 +443,7 @@ export function createCollectionServiceExtension(
             sort?: unknown;
             page?: unknown;
             limit?: unknown;
+            forceCleanSession?: unknown;
           };
           const channelRaw = body.channel === undefined ? "keyword" : body.channel;
           if (
@@ -449,6 +488,7 @@ export function createCollectionServiceExtension(
           if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 100) {
             throw new CollectionRequestError("invalid_request", "Limit must be between 1 and 100.", 400);
           }
+          const forceCleanSession = body.forceCleanSession === true;
           const lease = await withCollectionProfile(
             database,
             "shein",
@@ -464,6 +504,7 @@ export function createCollectionServiceExtension(
               sort,
               page: rawPage,
               limit: rawLimit,
+              ...(forceCleanSession ? { forceCleanSession: true } : {}),
             }),
           );
           if (!lease.acquired) {
@@ -505,6 +546,7 @@ export function createCollectionServiceExtension(
       }
 
       if (route.id === "discover1688ImageSearch") {
+        if (isCloudCollectionMode()) return sendLocalExecutionRequired(response);
         try {
           const body = await readRequestJson(request) as {
             imageUrl?: unknown;
@@ -606,6 +648,7 @@ export function createCollectionServiceExtension(
       }
 
       if (route.id === "enrich1688Details") {
+        if (isCloudCollectionMode()) return sendLocalExecutionRequired(response);
         try {
           const body = await readRequestJson(request) as {
             candidates?: unknown;
@@ -708,4 +751,21 @@ function parseSizeConfig(raw: unknown): CoreSizeConfig | undefined {
     ...(coreSizes !== undefined ? { coreSizes } : {}),
     ...(sizePattern !== undefined ? { sizePattern } : {}),
   };
+}
+
+function isCloudCollectionMode(): boolean {
+  const mode = (process.env.COLLECTION_SERVICE_MODE ?? process.env.DEPLOYMENT_MODE ?? "").trim().toLowerCase();
+  return mode === "cloud";
+}
+
+function sendLocalExecutionRequired(response: Parameters<typeof sendProblem>[0]): true {
+  sendProblem(response, {
+    type: "urn:commerce-assistant:problem:local-execution-required",
+    title: "Local execution required",
+    status: 501,
+    code: "local_execution_required",
+    detail: "该采集发现接口需要本地浏览器执行面（COLLECTION_SERVICE_MODE=local 或 all）。",
+    retryable: false,
+  });
+  return true;
 }

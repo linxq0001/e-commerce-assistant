@@ -12,16 +12,23 @@ import type {
 export interface StoreServiceConnection {
   baseUrl: string;
   token: string;
+  openApiBaseUrl?: string;
+  internalToken?: string;
 }
 
 export function createStoreMaintenanceGateway(connection: StoreServiceConnection): StoreMaintenanceGateway {
+  const baseUrl = (connection.openApiBaseUrl?.trim() || connection.baseUrl).replace(/\/$/, "");
+  const internalHeaders = connection.internalToken
+    ? { "x-internal-token": connection.internalToken }
+    : {};
   const call = async <T>(path: string, init?: RequestInit): Promise<T> => {
     let response: Response;
     try {
-      response = await fetch(`${connection.baseUrl.replace(/\/$/, "")}${path}`, {
+      response = await fetch(`${baseUrl}${path}`, {
         ...init,
         headers: {
           authorization: `Bearer ${connection.token}`,
+          ...internalHeaders,
           "content-type": "application/json",
           ...init?.headers,
         },
@@ -53,6 +60,7 @@ export function createStoreMaintenanceGateway(connection: StoreServiceConnection
     async listStores() {
       const body = await call<{ items: Array<MaintenanceStore & {
         browserBindings?: { ziniao?: { externalStoreName?: unknown } };
+        openApiReady?: unknown;
       }> }>("/v1/stores");
       return body.items.map((store) => {
         const ziniao = store.browserBindings?.ziniao;
@@ -64,6 +72,7 @@ export function createStoreMaintenanceGateway(connection: StoreServiceConnection
           name: store.name,
           platform: store.platform,
           ...(ziniao ? { browserProvider: "ziniao" as const } : {}),
+          ...(store.openApiReady === true ? { openApiReady: true } : {}),
           ...(externalStoreName ? { browserStoreName: externalStoreName } : {}),
           ...(store.connectionStatus ? { connectionStatus: store.connectionStatus } : {}),
         };

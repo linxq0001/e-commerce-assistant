@@ -6,6 +6,7 @@ export interface MaintenanceStore {
   browserStoreName?: string;
   platform: string;
   browserProvider?: "cloak" | "ziniao";
+  openApiReady?: boolean;
   connectionStatus?: string;
 }
 
