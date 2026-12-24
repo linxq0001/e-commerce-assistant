@@ -32,6 +32,7 @@ describe("app navigation model", () => {
       "/stores",
       "/orders",
       "/logistics",
+      "/control-plane",
       "/settings",
     ]);
     expect(hrefs).not.toContain("/maintenance/cn46");

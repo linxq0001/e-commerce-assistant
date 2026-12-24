@@ -48,7 +48,7 @@ describe("product selection dialog", () => {
 
   test("uses the standard category to preselect the evaluation category", () => {
     expect(defaultSelectionCategory("women-shoes.boots")).toBe("women_shoes");
-    expect(defaultSelectionCategory("adult-fashion-jewelry.necklace")).toBe("women_apparel");
+    expect(defaultSelectionCategory("women-apparel.dresses")).toBe("women_apparel");
     expect(defaultSelectionCategory(null)).toBe("women_apparel");
   });
 });

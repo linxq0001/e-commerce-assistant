@@ -8,7 +8,7 @@ afterEach(() => {
 describe("collection service client batch summaries", () => {
   test("loads selection product images in a single batch request", async () => {
     const fetch = vi.fn(async (url: string, init?: RequestInit) => {
-      expect(url).toContain("/v1/shared-products/summaries");
+      expect(url).toContain("/api/collection/shared-products/summaries");
       expect(init?.method).toBe("POST");
       const body = JSON.parse(String(init?.body)) as { sourceProductIds: string[] };
       expect(body.sourceProductIds).toEqual(["sp-1", "sp-2"]);
@@ -43,10 +43,10 @@ describe("collection service client batch summaries", () => {
 
   test("falls back to single-product fetches when batch summaries return non-ok", async () => {
     const fetch = vi.fn(async (url: string) => {
-      if (url.endsWith("/v1/shared-products/summaries")) {
+      if (url.endsWith("/api/collection/shared-products/summaries")) {
         return new Response("not found", { status: 404 });
       }
-      if (url.endsWith("/v1/shared-products/sp-1")) {
+      if (url.endsWith("/api/collection/shared-products/sp-1")) {
         return Response.json({
           sourceProductId: "sp-1",
           title: { language: "zh-CN", text: "兜底商品" },

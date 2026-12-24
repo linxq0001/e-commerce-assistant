@@ -1,91 +1,73 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   buildServiceEnvironment,
   isLoopbackUrl,
-  isRemoteServiceConfigured,
+  isRemoteApiConfigured,
   selectLocalDevCommands,
 } from "../scripts/local-environment.mjs";
 
 const tempDirs: string[] = [];
 
-afterEach(async () => {
-  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-describe("local-environment hybrid routing", () => {
-  test("isLoopbackUrl identifies loopback hosts vs remote servers", () => {
-    expect(isLoopbackUrl("http://127.0.0.1:4102")).toBe(true);
-    expect(isLoopbackUrl("http://localhost:4104")).toBe(true);
-    expect(isLoopbackUrl("http://[::1]:4104")).toBe(true);
-    expect(isLoopbackUrl("https://api.example.com/internal/publishing")).toBe(false);
-    expect(isLoopbackUrl("https://43.133.218.253/internal/store")).toBe(false);
+describe("modular-monolith local environment", () => {
+  test("detects loopback vs remote API URLs", () => {
+    const localHost = "127.0.0.1";
+    expect(isLoopbackUrl(`http://${localHost}:4000`)).toBe(true);
+    expect(isLoopbackUrl("http://localhost:4000")).toBe(true);
+    expect(isLoopbackUrl("https://app.ecacloudlocal.dpdns.org")).toBe(false);
+    expect(isRemoteApiConfigured({ API_BASE_URL: "https://app.ecacloudlocal.dpdns.org" })).toBe(true);
+    expect(isRemoteApiConfigured({ API_BASE_URL: `http://${localHost}:4000` })).toBe(false);
   });
 
-  test("buildServiceEnvironment preserves remote URLs/tokens from .env and forces STORE_SERVICE_MODE=local", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "local-env-hybrid-"));
-    tempDirs.push(dir);
-    await writeFile(
-      join(dir, ".env"),
+  test("selects api + web by default and local-agent when requested", () => {
+    const localHost = "127.0.0.1";
+    const defaultCmds = selectLocalDevCommands({ API_BASE_URL: `http://${localHost}:4000` });
+    expect(defaultCmds.map((c) => c.name)).toEqual(["api", "web"]);
+
+    const withAgent = selectLocalDevCommands(
+      { API_BASE_URL: `http://${localHost}:4000` },
+      { includeLocalAgent: true },
+    );
+    expect(withAgent.map((c) => c.name)).toEqual(["api", "web", "local-agent"]);
+
+    const agentOnly = selectLocalDevCommands(
+      { API_BASE_URL: "https://app.ecacloudlocal.dpdns.org" },
+      { localAgentOnly: true },
+    );
+    expect(agentOnly.map((c) => c.name)).toEqual(["local-agent"]);
+
+    const remoteApiCmds = selectLocalDevCommands({
+      API_BASE_URL: "https://app.ecacloudlocal.dpdns.org",
+    });
+    expect(remoteApiCmds.map((c) => c.name)).toEqual(["web"]);
+  });
+
+  test("loads .env and normalizes API_BASE_URL without requiring DATABASE_URL for remote API", () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "eca-env-test-"));
+    tempDirs.push(rootDir);
+    writeFileSync(
+      join(rootDir, ".env"),
       [
-        "COLLECTION_SERVICE_DATABASE_URL=\"postgresql://user:pass@127.0.0.1:5432/collection\"",
-        "SELECTION_SERVICE_DATABASE_URL=\"postgresql://user:pass@127.0.0.1:5432/selection\"",
-        "STORE_SERVICE_DATABASE_URL=\"postgresql://user:pass@127.0.0.1:5432/store\"",
-        "SHEIN_OPENAPI_SERVICE_URL=\"https://api.example.com/internal/store\"",
-        "PUBLISHING_SERVICE_URL=\"https://api.example.com/internal/publishing\"",
-        "PUBLISHING_SERVICE_TOKEN=\"cloud-pub-token\"",
-        "SETTLEMENT_SERVICE_URL=\"https://api.example.com/internal/settlement\"",
-        "SETTLEMENT_SERVICE_TOKEN=\"cloud-set-token\"",
-        "MAINTENANCE_SERVICE_URL=\"https://api.example.com/internal/maintenance\"",
-        "MAINTENANCE_SERVICE_TOKEN=\"cloud-mnt-token\"",
-        "LOGISTICS_SERVICE_URL=\"https://api.example.com/internal/logistics\"",
-        "LOGISTICS_SERVICE_TOKEN=\"cloud-log-token\"",
+        'API_BASE_URL="https://app.ecacloudlocal.dpdns.org/"',
+        'INTERNAL_API_TOKEN="secret-token"',
       ].join("\n"),
+      "utf8",
     );
 
     const env = buildServiceEnvironment({
-      rootDirectory: dir,
-      preserveExistingTokensAndUrls: true,
+      rootDirectory: rootDir,
+      envOverrides: { DATABASE_URL: "" },
     });
-
-    expect(env.PUBLISHING_SERVICE_URL).toBe("https://api.example.com/internal/publishing");
-    expect(env.PUBLISHING_SERVICE_TOKEN).toBe("cloud-pub-token");
-    expect(env.SETTLEMENT_SERVICE_URL).toBe("https://api.example.com/internal/settlement");
-    expect(env.SETTLEMENT_SERVICE_TOKEN).toBe("cloud-set-token");
-    expect(env.MAINTENANCE_SERVICE_URL).toBe("https://api.example.com/internal/maintenance");
-    expect(env.LOGISTICS_SERVICE_URL).toBe("https://api.example.com/internal/logistics");
-    expect(env.STORE_SERVICE_MODE).toBe("local");
-    expect(isRemoteServiceConfigured(env, "PUBLISHING_SERVICE_URL")).toBe(true);
-    expect(isRemoteServiceConfigured(env, "COLLECTION_SERVICE_URL")).toBe(false);
-  });
-
-  test("selectLocalDevCommands skips remote HTTP services and keeps local scraper + store", () => {
-    const commands = selectLocalDevCommands({
-      PUBLISHING_SERVICE_URL: "https://api.example.com/internal/publishing",
-      SETTLEMENT_SERVICE_URL: "https://api.example.com/internal/settlement",
-      MAINTENANCE_SERVICE_URL: "https://api.example.com/internal/maintenance",
-      LOGISTICS_SERVICE_URL: "https://api.example.com/internal/logistics",
-    });
-
-    expect(commands.map((item) => item.name)).toEqual([
-      "collection-service",
-      "collection-service:worker",
-      "selection-service",
-      "selection-service:worker",
-      "store-service",
-      "web",
-    ]);
-  });
-
-  test("selectLocalDevCommands with localScraperOnly returns only collection-service and store-service", () => {
-    const commands = selectLocalDevCommands({}, { localScraperOnly: true });
-
-    expect(commands.map((item) => item.name)).toEqual([
-      "collection-service",
-      "collection-service:worker",
-      "store-service",
-    ]);
+    expect(env.API_BASE_URL).toBe("https://app.ecacloudlocal.dpdns.org");
+    expect(env.INTERNAL_API_TOKEN).toBe("secret-token");
   });
 });

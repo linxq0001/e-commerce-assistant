@@ -9,41 +9,20 @@ if (existsSync(envFile) && typeof process.loadEnvFile === "function") {
   process.loadEnvFile(envFile);
 }
 
-const services = [
-  "collection",
-  "selection",
-  "publishing",
-  "store",
-  "settlement",
-  "maintenance",
-  "logistics",
-];
+console.info("==> Migrating @commerce/api (platform + 7 domain schemas) ...");
+const result = spawnSync(
+  "npm",
+  ["run", "db:migrate", "--workspace", "@commerce/api"],
+  {
+    cwd: rootDir,
+    env: process.env,
+    stdio: "inherit",
+  },
+);
 
-const requested = process.argv.slice(2).filter(Boolean);
-const targets = requested.length > 0 ? requested : services;
-
-for (const name of targets) {
-  if (!services.includes(name)) {
-    console.error(`Unknown service: ${name}. Expected one of: ${services.join(", ")}`);
-    process.exit(1);
-  }
+if (result.status !== 0) {
+  console.error(`Migration failed for @commerce/api (exit ${result.status ?? 1}).`);
+  process.exit(result.status ?? 1);
 }
 
-for (const name of targets) {
-  console.info(`\n==> Migrating @commerce/${name}-service ...`);
-  const result = spawnSync(
-    "npm",
-    ["run", "migrate", "--workspace", `@commerce/${name}-service`],
-    {
-      cwd: rootDir,
-      env: process.env,
-      stdio: "inherit",
-    },
-  );
-  if (result.status !== 0) {
-    console.error(`Migration failed for @commerce/${name}-service (exit ${result.status ?? 1}).`);
-    process.exit(result.status ?? 1);
-  }
-}
-
-console.info(`\nAll ${targets.length} service migrations completed successfully.`);
+console.info("All modular-monolith schema migrations completed successfully.");

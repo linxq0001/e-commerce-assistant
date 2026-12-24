@@ -1,35 +1,40 @@
 import { spawn } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildServiceEnvironment, superviseChildren } from "./local-environment.mjs";
+import {
+  buildServiceEnvironment,
+  isRemoteApiConfigured,
+  superviseChildren,
+} from "./local-environment.mjs";
 
 const rootDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const environment = buildServiceEnvironment({
-  rootDirectory,
-  preserveExistingTokensAndUrls: true,
-});
+const localAgentOnly = process.argv.includes("--local-agent") || process.env.LOCAL_AGENT_ONLY === "true";
+const includeLocalAgent = process.argv.includes("--with-agent") || process.env.START_LOCAL_AGENT === "true";
+const environment = buildServiceEnvironment({ rootDirectory, localAgentOnly });
 
-const commands = [
-  ["services/collection-service/dist/main.js"],
-  ["services/collection-service/dist/worker.js"],
-  ["services/selection-service/dist/main.js"],
-  ["services/selection-service/dist/worker.js"],
-  ["services/store-service/dist/main.js"],
-  ["services/publishing-service/dist/main.js"],
-  ["services/publishing-service/dist/worker.js"],
-  ["services/settlement-service/dist/main.js"],
-  ["services/maintenance-service/dist/main.js"],
-  ["services/logistics-service/dist/main.js"],
-  [
-    "node_modules/next/dist/bin/next",
-    "start",
-    "apps/web",
-    "--hostname",
-    process.env.WEB_HOST ?? "127.0.0.1",
-    "--port",
-    process.env.WEB_PORT ?? "3000",
-  ],
-];
+const commands = [];
+
+if (localAgentOnly) {
+  commands.push(["apps/local-agent/dist/index.js"]);
+} else {
+  if (!isRemoteApiConfigured(environment)) {
+    commands.push(["apps/api/dist/index.js"]);
+  }
+  if (environment.SKIP_LOCAL_WEB !== "true") {
+    commands.push([
+      "node_modules/next/dist/bin/next",
+      "start",
+      "apps/web",
+      "--hostname",
+      environment.WEB_HOST ?? "127.0.0.1",
+      "--port",
+      environment.WEB_PORT ?? "3000",
+    ]);
+  }
+  if (includeLocalAgent) {
+    commands.push(["apps/local-agent/dist/index.js"]);
+  }
+}
 
 const children = commands.map((args) =>
   spawn(process.execPath, args, {

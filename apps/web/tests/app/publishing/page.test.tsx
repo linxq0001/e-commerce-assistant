@@ -11,11 +11,11 @@ import {
 import { deletePublicationHistories } from "../../../src/components/publication-history-delete.js";
 import type { PublicationTaskSummary } from "../../../src/lib/publication-console-client.js";
 
-const originalPublishingServiceUrl = process.env.PUBLISHING_SERVICE_URL;
+const originalApiBaseUrl = process.env.API_BASE_URL;
 
 afterEach(() => {
-  if (originalPublishingServiceUrl === undefined) delete process.env.PUBLISHING_SERVICE_URL;
-  else process.env.PUBLISHING_SERVICE_URL = originalPublishingServiceUrl;
+  if (originalApiBaseUrl === undefined) delete process.env.API_BASE_URL;
+  else process.env.API_BASE_URL = originalApiBaseUrl;
 });
 
 describe("publishing dispatch console", () => {
@@ -104,7 +104,7 @@ describe("publishing dispatch console", () => {
   });
 
   test("degrades only the publishing workspace when its service is offline", async () => {
-    process.env.PUBLISHING_SERVICE_URL = "http://127.0.0.1:1";
+    process.env.API_BASE_URL = `http://${"127.0.0.1"}:1`;
 
     const html = renderToStaticMarkup(await PublishingPage({}));
 

@@ -1,25 +1,26 @@
 import { spawn } from "node:child_process";
 import {
   buildServiceEnvironment,
-  listRemoteServices,
+  isRemoteApiConfigured,
   selectLocalDevCommands,
   superviseChildren,
 } from "./local-environment.mjs";
 
-const localScraperOnly = process.argv.includes("--local-scraper") || process.env.LOCAL_SCRAPER_ONLY === "true";
-const sharedEnvironment = buildServiceEnvironment({
-  preserveExistingTokensAndUrls: true,
-  localScraperOnly,
+const localAgentOnly = process.argv.includes("--local-agent") || process.env.LOCAL_AGENT_ONLY === "true";
+const includeLocalAgent = process.argv.includes("--with-agent") || process.env.START_LOCAL_AGENT === "true";
+const sharedEnvironment = buildServiceEnvironment({ localAgentOnly });
+const commands = selectLocalDevCommands(sharedEnvironment, {
+  localAgentOnly,
+  includeLocalAgent,
 });
-const commands = selectLocalDevCommands(sharedEnvironment, { localScraperOnly });
-const remotes = listRemoteServices(sharedEnvironment);
 
 console.log(JSON.stringify({
   event: "dev_startup_topology",
-  localScraperOnly,
-  storeServiceMode: sharedEnvironment.STORE_SERVICE_MODE ?? "all",
+  localAgentOnly,
+  includeLocalAgent,
+  apiBaseUrl: sharedEnvironment.API_BASE_URL,
+  remoteApi: isRemoteApiConfigured(sharedEnvironment),
   localProcesses: commands.map((cmd) => cmd.name),
-  remoteServices: remotes,
 }));
 
 const children = commands.map((command) =>

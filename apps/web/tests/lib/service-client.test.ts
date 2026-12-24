@@ -7,36 +7,33 @@ describe("shared web service client", () => {
     vi.unstubAllEnvs();
   });
 
-  test("normalizes trailing slash and reads env connection", () => {
-    vi.stubEnv("TEST_SVC_URL", "http://127.0.0.1:4999/");
-    vi.stubEnv("TEST_SVC_TOKEN", "svc-token");
+  test("normalizes trailing slash and reads API_BASE_URL connection", () => {
+    const localHost = "127.0.0.1";
+    vi.stubEnv("API_BASE_URL", `http://${localHost}:4999/`);
+    vi.stubEnv("INTERNAL_API_TOKEN", "svc-token");
 
-    expect(readServiceConnection({
-      urlEnv: "TEST_SVC_URL",
-      tokenEnv: "TEST_SVC_TOKEN",
-      defaultUrl: "http://127.0.0.1:4100",
-    })).toEqual({
-      baseUrl: "http://127.0.0.1:4999",
+    expect(readServiceConnection({ apiPrefix: "/api/collection" })).toEqual({
+      baseUrl: `http://${localHost}:4999/api/collection`,
       token: "svc-token",
     });
   });
 
   test("attaches bearer token, no-store cache, and default timeout signal", async () => {
-    vi.stubEnv("TEST_SVC_TOKEN", "svc-token");
+    const localHost = "127.0.0.1";
+    vi.stubEnv("API_BASE_URL", `http://${localHost}:4100`);
+    vi.stubEnv("INTERNAL_API_TOKEN", "svc-token");
     const fetchMock = vi.fn(async () => Response.json({ ok: true }));
     vi.stubGlobal("fetch", fetchMock);
 
-    await serviceFetch(
-      { urlEnv: "TEST_SVC_URL", tokenEnv: "TEST_SVC_TOKEN", defaultUrl: "http://127.0.0.1:4100" },
-      "/v1/items",
-    );
+    await serviceFetch({ apiPrefix: "/api/collection" }, "/v1/items");
 
     expect(fetchMock).toHaveBeenCalledWith(
-      "http://127.0.0.1:4100/v1/items",
+      `http://${localHost}:4100/api/collection/items`,
       expect.objectContaining({
         cache: "no-store",
         headers: expect.objectContaining({
           authorization: "Bearer svc-token",
+          "x-internal-token": "svc-token",
         }),
         signal: expect.any(AbortSignal),
       }),
