@@ -17,7 +17,15 @@ import type { MiaoshouOpenApiConfig } from "./modules/logistics/miaoshou-openapi
 import { createMaintenanceRoutes } from "./modules/maintenance/routes.js";
 import type { MaintenanceStorePort } from "./modules/maintenance/types.js";
 import {
-  createHttpSelectionPublishingPort,
+  createInProcessPublishingCollectionPort,
+  createInProcessPublishingSelectionPort,
+  createInProcessPublishingStorePort,
+  createInProcessSelectionPublishingPort,
+  createNoopCloudPublishingAdapters,
+} from "./modules/publishing/ports.js";
+import type { PublishingAdapters } from "./modules/publishing/publishing-browser.js";
+import { createPublishingRoutes } from "./modules/publishing/routes/index.js";
+import {
   createInProcessSelectionCollectionPort,
   createInProcessSelectionPricingPort,
   createInProcessSelectionStorePort,
@@ -47,6 +55,9 @@ import { createStoreModule } from "./modules/store/routes/index.js";
 export interface ApiAppOptions {
   dbCtx: DatabaseContext;
   mediaDir: string;
+  publishingDataDir?: string;
+  publishingAdapters?: PublishingAdapters;
+  publishingBatchPublishExecuteInline?: boolean;
   logisticsExportDir?: string;
   miaoshouOpenApiConfig?: MiaoshouOpenApiConfig;
   controlPlaneToken?: string;
@@ -68,10 +79,12 @@ export function createApiApp(options: ApiAppOptions) {
   const collectionDb = createSchemaDatabase(options.dbCtx.pool, "collection");
   const logisticsDb = createSchemaDatabase(options.dbCtx.pool, "logistics");
   const maintenanceDb = createSchemaDatabase(options.dbCtx.pool, "maintenance");
+  const publishingDb = createSchemaDatabase(options.dbCtx.pool, "publishing");
   const selectionDb = createSchemaDatabase(options.dbCtx.pool, "selection");
   const settlementDb = createSchemaDatabase(options.dbCtx.pool, "settlement");
   const storeDb = createSchemaDatabase(options.dbCtx.pool, "store");
   const now = options.now ?? (() => new Date());
+  const publishingDataDir = options.publishingDataDir ?? resolve(options.mediaDir, "../publishing-data");
 
   const envOpenApiConfig = options.sheinOpenApi ? undefined : createSheinOpenApiConfigFromEnv();
   const sheinOpenApi =
@@ -92,14 +105,35 @@ export function createApiApp(options: ApiAppOptions) {
       now,
     });
 
+  const publishingCollectionPort = createInProcessPublishingCollectionPort({
+    collectionDb,
+    mediaDir: options.mediaDir,
+  });
+
+  const publishingSelectionPort = createInProcessPublishingSelectionPort({
+    selectionDb,
+  });
+
+  const publishingStorePort = createInProcessPublishingStorePort({
+    storeDb,
+    appDb: options.dbCtx.db,
+    ...(sheinOpenApi ? { sheinOpenApi } : {}),
+    now,
+  });
+
+  const publishingAdapters =
+    options.publishingAdapters
+    ?? createNoopCloudPublishingAdapters({ appDb: options.dbCtx.db });
+
   const selectionPublishingPort =
     options.selectionPublishingPort
-    ?? (process.env.PUBLISHING_SERVICE_URL?.trim()
-      ? createHttpSelectionPublishingPort({
-          baseUrl: process.env.PUBLISHING_SERVICE_URL.trim(),
-          token: process.env.PUBLISHING_SERVICE_TOKEN?.trim() || "",
-        })
-      : undefined);
+    ?? createInProcessSelectionPublishingPort({
+      publishingDb,
+      dataDir: publishingDataDir,
+      collectionPort: publishingCollectionPort,
+      selectionPort: publishingSelectionPort,
+      now,
+    });
 
   const settlementSelectionPricingPort =
     options.settlementSelectionPricingPort
@@ -158,6 +192,20 @@ export function createApiApp(options: ApiAppOptions) {
     now,
   });
 
+  const publishingRouter = createPublishingRoutes({
+    database: publishingDb,
+    appDb: options.dbCtx.db,
+    dataDir: publishingDataDir,
+    adapters: publishingAdapters,
+    collectionPort: publishingCollectionPort,
+    selectionPort: publishingSelectionPort,
+    storePort: publishingStorePort,
+    ...(options.publishingBatchPublishExecuteInline !== undefined
+      ? { batchPublishExecuteInline: options.publishingBatchPublishExecuteInline }
+      : {}),
+    now,
+  });
+
   const selectionRouter = createSelectionRoutes({
     database: selectionDb,
     appDb: options.dbCtx.db,
@@ -209,6 +257,7 @@ export function createApiApp(options: ApiAppOptions) {
     .route("/collection", collectionRouter)
     .route("/logistics", logisticsRouter)
     .route("/maintenance", maintenanceRouter)
+    .route("/publishing", publishingRouter)
     .route("/selection", selectionRouter)
     .route("/settlement", settlementModule.router)
     .route("/stores", storeModule.storesRouter)

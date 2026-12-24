@@ -7,6 +7,7 @@ import {
   getSharedProductResource,
 } from "../collection/shared-product-store.js";
 import { listProductSelections } from "../selection/product-selection.js";
+import type { SelectionPublishingPort } from "../selection/ports.js";
 import { StoreRequestError } from "../store/errors.js";
 import type { SheinOpenApiClient } from "../store/openapi/types.js";
 import {
@@ -30,6 +31,7 @@ import type {
   PublishingCollectionPort,
 } from "./collection-service-import.js";
 import { dollarsToCents, type FirstListingQuote } from "./first-listing-rules.js";
+import { claimPlatformProducts } from "./platform-products.js";
 import type {
   PublishingAdapters,
   PublishingPlatformAdapter,
@@ -382,5 +384,39 @@ export function createNoopCloudPublishingAdapters(deps?: { appDb?: AppDatabase }
   return {
     "aliexpress-global": create("aliexpress-global"),
     "shein-us-marketplace": create("shein-us-marketplace"),
+  };
+}
+
+export function createInProcessSelectionPublishingPort(deps: {
+  publishingDb: SchemaDatabase;
+  dataDir: string;
+  collectionPort: PublishingCollectionPort;
+  selectionPort: PublishingSelectionPort;
+  now: () => Date;
+}): SelectionPublishingPort {
+  return {
+    async claimPublishingDraft(sourceProductId, platform, idempotencyKey) {
+      const result = (await claimPlatformProducts(
+        deps.publishingDb,
+        { sourceProductIds: [sourceProductId], platform },
+        idempotencyKey,
+        deps.now(),
+        deps.dataDir,
+        deps.collectionPort,
+        deps.selectionPort,
+      )) as {
+        items?: Array<Record<string, unknown>>;
+      };
+      const items = Array.isArray(result.items) ? result.items : [];
+      return {
+        items: items.map((item) => ({
+          sourceProductId: String(item.sourceProductId ?? sourceProductId),
+          platform: String(item.platform ?? platform),
+          platformProductId: String(item.platformProductId ?? ""),
+          draftId: String(item.draftId ?? item.platformProductId ?? ""),
+          existing: Boolean(item.existing),
+        })),
+      };
+    },
   };
 }
