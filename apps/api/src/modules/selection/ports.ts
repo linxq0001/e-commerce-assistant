@@ -10,8 +10,87 @@ import type {
   SelectionPricing,
   SettlementSelectionPricingPort,
 } from "../settlement/ports.js";
+import { buildOrderProfitReport } from "../settlement/order-profit.js";
+import {
+  listForwarderReceipts,
+  listOfficialOrderLines,
+  listReturnCases,
+} from "../settlement/store.js";
 import { listStores } from "../store/stores.js";
 import { SelectionRequestError } from "./errors.js";
+
+export type SheinDiscoveryChannel = "keyword" | "new_arrivals" | "promotions" | "bestsellers";
+
+export interface SheinSearchCompetitorItem {
+  productId: string;
+  goodsSn?: string;
+  productRelationId?: string;
+  platformCategoryId?: string;
+  platformCategoryName?: string;
+  canonicalUrl: string;
+  title: string;
+  priceUsd: number;
+  retailPriceUsd?: number;
+  discountPercent?: number;
+  isPromotion?: boolean;
+  priceSuspect?: boolean;
+  channel?: SheinDiscoveryChannel;
+  reviewCount: number;
+  salesCount?: number | null;
+  salesText?: string | null;
+  listedAt?: string | null;
+  mainImageUrl: string;
+  imageDhash?: string | null;
+  isNewArrival: boolean;
+}
+
+export interface AlibabaSupplierMatch {
+  productId: string;
+  canonicalUrl: string;
+  title: string;
+  mainImageUrl: string;
+  supplierPriceCny: number;
+  shippingCostCny: number | null;
+  weightKg: number | null;
+  packageDimensionsCm?: { length: number; width: number; height: number };
+  moq: number | null;
+  salesHint: string | null;
+  availableSizes: string[];
+  coreSizeCoverage: {
+    covered: number;
+    total: number;
+    missingSizes: string[];
+  };
+  warnings?: string[];
+  detailAuthBlocked?: boolean;
+  authRecoveryUrl?: string;
+}
+
+export interface AlibabaSizeConfig {
+  coreSizes?: readonly string[];
+  sizePattern?: string;
+}
+
+export class CollectionDiscoveryAuthError extends Error {
+  constructor(
+    readonly platform: "shein" | "1688",
+    readonly recoveryUrl: string | null,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export class CollectionProfileBusyError extends Error {
+  constructor(
+    readonly platform: "shein" | "1688",
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export class CollectionCompetitorImageUnavailableError extends Error {}
 
 export interface CollectionBatch {
   batchId: string;
@@ -31,6 +110,31 @@ export interface SelectionCollectionPort {
   ): Promise<{ batchId: string }>;
   getBatch(batchId: string): Promise<CollectionBatch | undefined>;
   getBatches?(batchIds: string[]): Promise<CollectionBatch[] | undefined>;
+  searchSheinCompetitors?(input: {
+    keyword?: string;
+    channel?: SheinDiscoveryChannel;
+    category?: string;
+    categoryUrl?: string;
+    promoSlug?: string;
+    categoryId?: string;
+    sort?: "newest" | "recommend" | "bestselling";
+    page?: number;
+    limit?: number;
+    forceCleanSession?: boolean;
+  }): Promise<SheinSearchCompetitorItem[]>;
+  search1688ByImage?(input: {
+    imageUrl: string;
+    limit?: number;
+    enrichDetails?: boolean;
+    maxDetailEnrich?: number;
+    sizeConfig?: AlibabaSizeConfig;
+    bypassCache?: boolean;
+  }): Promise<AlibabaSupplierMatch[]>;
+  enrich1688Suppliers?(input: {
+    candidates: AlibabaSupplierMatch[];
+    sizeConfig?: AlibabaSizeConfig;
+    bypassCache?: boolean;
+  }): Promise<{ items: AlibabaSupplierMatch[]; warnings: string[] }>;
 }
 
 export interface PublishingClaimResult {
@@ -59,8 +163,81 @@ export interface SelectionStoreSummary {
   connectionStatus: string;
 }
 
+export interface StoreMarketKeywordEntry {
+  rank: number;
+  keyword: string;
+  translation: string;
+  category: string;
+  searchPopularity: string;
+  searchGrowthRate: string;
+  rankingType: "popular" | "fast_growing";
+}
+
+export interface StoreMarketKeywordsResult {
+  site: "US";
+  categoryLabel: string;
+  statisticsPeriod: string;
+  collectedAt: string;
+  popular: StoreMarketKeywordEntry[];
+  fastGrowing: StoreMarketKeywordEntry[];
+}
+
+export interface StoreTrendingProductEntry {
+  rank: number;
+  productId: string;
+  productUrl: string;
+  title: string;
+  mainImageUrl: string;
+  priceUsd: number | null;
+  reviewCount: number;
+  keywords: string[];
+  category: string;
+  salesTrend: string;
+}
+
+export interface StoreTrendingProductsResult {
+  site: "US";
+  categoryLabel: string;
+  statisticsPeriod: string;
+  collectedAt: string;
+  items: StoreTrendingProductEntry[];
+}
+
 export interface SelectionStorePort {
   listStores(): Promise<SelectionStoreSummary[]>;
+  fetchSheinMarketKeywords(
+    storeId: string,
+    options?: { category?: string; site?: "US"; limit?: number },
+  ): Promise<StoreMarketKeywordsResult>;
+  fetchSheinTrendingProducts?(
+    storeId: string,
+    options?: { category?: string; site?: "US"; limit?: number },
+  ): Promise<StoreTrendingProductsResult>;
+}
+
+export interface SettlementOrderProfitRow {
+  productCode: string;
+  orderCount: number;
+  revenueCny: number;
+  netProfitCny: number;
+  netMarginPct: number;
+}
+
+export interface SettlementReturnRow {
+  productCode: string;
+  returnCount: number;
+  returnRatePct?: number;
+}
+
+export interface SettlementFeedbackPort {
+  fetchOrderProfits(options?: {
+    periodStart?: string;
+    periodEnd?: string;
+  }): Promise<SettlementOrderProfitRow[]>;
+  fetchReturns(options?: {
+    periodStart?: string;
+    periodEnd?: string;
+  }): Promise<SettlementReturnRow[]>;
 }
 
 function toCollectionBatch(batch: Record<string, unknown>, fallbackBatchId = ""): CollectionBatch {
@@ -127,6 +304,82 @@ export function createInProcessSelectionStorePort(deps: {
         platform: store.platform,
         platformStoreId: store.platformStoreId,
         connectionStatus: store.connectionStatus,
+      }));
+    },
+    async fetchSheinMarketKeywords() {
+      throw new SelectionRequestError(
+        "store_market_keywords_failed",
+        "Store market keyword scraping runs on local-agent or synced store snapshots.",
+        409,
+      );
+    },
+  };
+}
+
+export function createInProcessSettlementFeedbackPort(deps: {
+  settlementDb: SchemaDatabase;
+  selectionPricingPort: SettlementSelectionPricingPort;
+}): SettlementFeedbackPort {
+  return {
+    async fetchOrderProfits(options = {}) {
+      const [officialLines, receipts, selections] = await Promise.all([
+        listOfficialOrderLines(deps.settlementDb),
+        listForwarderReceipts(deps.settlementDb),
+        deps.selectionPricingPort.listSelectionPricing(),
+      ]);
+      const report = buildOrderProfitReport({
+        officialLines,
+        receipts,
+        selections,
+        imports: [],
+      });
+      const byCode = new Map<string, { orderCount: number; revenueCny: number; netProfitCny: number }>();
+      for (const order of report.orders) {
+        const code = order.productCode.trim();
+        if (!code) continue;
+        const dateStr = (order.receivedOn || order.orderCreatedAt || "").slice(0, 10);
+        if (options.periodStart && dateStr && dateStr < options.periodStart) continue;
+        if (options.periodEnd && dateStr && dateStr > options.periodEnd) continue;
+        const existing = byCode.get(code) ?? { orderCount: 0, revenueCny: 0, netProfitCny: 0 };
+        existing.orderCount += 1;
+        existing.revenueCny += finite(order.incomeCny);
+        existing.netProfitCny += finite(order.profitCny);
+        byCode.set(code, existing);
+      }
+      return Array.from(byCode.entries()).map(([productCode, stats]) => ({
+        productCode,
+        orderCount: stats.orderCount,
+        revenueCny: Number(stats.revenueCny.toFixed(2)),
+        netProfitCny: Number(stats.netProfitCny.toFixed(2)),
+        netMarginPct:
+          stats.revenueCny > 0 ? Number(((stats.netProfitCny / stats.revenueCny) * 100).toFixed(2)) : 0,
+      }));
+    },
+    async fetchReturns(options = {}) {
+      const cases = await listReturnCases(deps.settlementDb);
+      const byCode = new Map<string, number>();
+      for (const itemCase of cases) {
+        const record: Record<string, unknown> = itemCase;
+        const dateStr = typeof record.createdAt === "string" ? record.createdAt.slice(0, 10) : "";
+        if (options.periodStart && dateStr && dateStr < options.periodStart) continue;
+        if (options.periodEnd && dateStr && dateStr > options.periodEnd) continue;
+        const lines = Array.isArray(itemCase.items) ? itemCase.items : [];
+        if (lines.length === 0 && typeof record.productCode === "string" && record.productCode.trim()) {
+          const code = record.productCode.trim();
+          byCode.set(code, (byCode.get(code) ?? 0) + 1);
+          continue;
+        }
+        for (const rawLine of lines) {
+          const line = (rawLine ?? {}) as Record<string, unknown>;
+          const code = typeof line.productCode === "string" ? line.productCode.trim() : "";
+          if (!code) continue;
+          const qty = typeof line.quantity === "number" && Number.isFinite(line.quantity) ? line.quantity : 1;
+          byCode.set(code, (byCode.get(code) ?? 0) + qty);
+        }
+      }
+      return Array.from(byCode.entries()).map(([productCode, returnCount]) => ({
+        productCode,
+        returnCount,
       }));
     },
   };

@@ -22,6 +22,8 @@ import type {
   SelectionCollectionPort,
   SelectionPublishingPort,
 } from "./ports.js";
+import { migrateAutoSelection } from "./auto-selection-store.js";
+import { migrateRadarSchema } from "./radar/radar-schema.js";
 import {
   DEFAULT_FLOOR_PROFIT_RATE,
   LEGACY_PRESET_65_10_PLAN_NAME,
@@ -308,6 +310,8 @@ export async function migrateProductSelections(
     await recalculateStoredSelections(tx);
     await backfillPresetPricingPlans(tx, now);
   });
+  await migrateRadarSchema(database, now);
+  await migrateAutoSelection(database);
 }
 
 async function backfillForwarderSettings(database: SchemaQueryable): Promise<void> {

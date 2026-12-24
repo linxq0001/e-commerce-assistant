@@ -20,8 +20,12 @@ import {
   createHttpSelectionPublishingPort,
   createInProcessSelectionCollectionPort,
   createInProcessSelectionPricingPort,
+  createInProcessSelectionStorePort,
+  createInProcessSettlementFeedbackPort,
   type SelectionCollectionPort,
   type SelectionPublishingPort,
+  type SelectionStorePort,
+  type SettlementFeedbackPort,
 } from "./modules/selection/ports.js";
 import { createSelectionRoutes } from "./modules/selection/routes/index.js";
 import { createSettlementModule } from "./modules/settlement/routes.js";
@@ -52,6 +56,9 @@ export interface ApiAppOptions {
   maintenanceStorePort?: MaintenanceStorePort;
   selectionCollectionPort?: SelectionCollectionPort;
   selectionPublishingPort?: SelectionPublishingPort;
+  selectionStorePort?: SelectionStorePort;
+  selectionSettlementFeedbackPort?: SettlementFeedbackPort;
+  selectionRadarExecuteInline?: boolean;
   settlementSelectionPricingPort?: SettlementSelectionPricingPort;
   settlementStoreCommercePort?: SettlementStoreCommercePort;
 }
@@ -98,6 +105,17 @@ export function createApiApp(options: ApiAppOptions) {
     options.settlementSelectionPricingPort
     ?? createInProcessSelectionPricingPort({ selectionDb });
 
+  const selectionStorePort =
+    options.selectionStorePort
+    ?? createInProcessSelectionStorePort({ storeDb });
+
+  const selectionSettlementFeedbackPort =
+    options.selectionSettlementFeedbackPort
+    ?? createInProcessSettlementFeedbackPort({
+      settlementDb,
+      selectionPricingPort: settlementSelectionPricingPort,
+    });
+
   const settlementStoreCommercePort =
     options.settlementStoreCommercePort
     ?? createInProcessSettlementStoreCommercePort({
@@ -142,8 +160,14 @@ export function createApiApp(options: ApiAppOptions) {
 
   const selectionRouter = createSelectionRoutes({
     database: selectionDb,
+    appDb: options.dbCtx.db,
     collectionPort: selectionCollectionPort,
     ...(selectionPublishingPort ? { publishingPort: selectionPublishingPort } : {}),
+    storePort: selectionStorePort,
+    settlementFeedbackPort: selectionSettlementFeedbackPort,
+    ...(options.selectionRadarExecuteInline !== undefined
+      ? { radarExecuteInline: options.selectionRadarExecuteInline }
+      : {}),
     now,
   });
 
