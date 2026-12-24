@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import Link, { useLinkStatus } from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
@@ -9,6 +9,7 @@ import {
   type NavigationIconName,
   type NavigationItem,
 } from "@/components/app-navigation-model";
+import { notifyNavigationPending, RouteTransitionBar } from "@/components/route-transition-bar";
 
 const sidebarStorageKey = "commerce-assistant:sidebar-collapsed";
 let memoryCollapsed: boolean | null = null;
@@ -266,6 +267,7 @@ export function AppNavigation() {
       </aside>
 
       {paletteOpen ? <QuickJumpPalette onClose={() => setPaletteOpen(false)} /> : null}
+      <RouteTransitionBar />
     </>
   );
 }
@@ -474,11 +476,30 @@ function NavigationLink({
         />
         {!collapsed ? <span className="truncate">{item.label}</span> : <span className="sr-only">{item.label}</span>}
       </span>
-      {active && !collapsed ? (
-        <span className="size-1.5 shrink-0 rounded-full bg-[var(--accent-primary)]" aria-hidden="true" />
-      ) : null}
+      <NavigationLinkStatus active={active && !collapsed} />
     </Link>
   );
+}
+
+function NavigationLinkStatus({ active }: { active: boolean }) {
+  const { pending } = useLinkStatus();
+  useEffect(() => {
+    if (!pending) return;
+    notifyNavigationPending(1);
+    return () => notifyNavigationPending(-1);
+  }, [pending]);
+
+  if (pending) {
+    return (
+      <span role="status" className="shrink-0">
+        <span className="size-3 rounded-full border border-current border-r-transparent motion-safe:animate-spin block" aria-hidden="true" />
+        <span className="sr-only">正在打开工作区</span>
+      </span>
+    );
+  }
+  return active
+    ? <span className="size-1.5 shrink-0 rounded-full bg-[var(--accent-primary)]" aria-hidden="true" />
+    : null;
 }
 
 function SearchIcon({ className }: { className?: string }) {

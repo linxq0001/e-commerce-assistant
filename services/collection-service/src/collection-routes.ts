@@ -33,6 +33,7 @@ import {
   getSharedProduct,
   getSharedProductResource,
   listSharedProducts,
+  listSharedProductSummaries,
 } from "./shared-product-store.js";
 import { readOrFetchCollectedResource } from "./collected-product-store.js";
 import {
@@ -182,6 +183,32 @@ export function createCollectionServiceExtension(
             ),
           }),
         });
+        return true;
+      }
+
+      if (route.id === "listSharedProductSummaries") {
+        try {
+          const body = (await readRequestJson(request)) as {
+            sourceProductIds?: unknown;
+          };
+          const sourceProductIds = body?.sourceProductIds;
+          if (
+            !Array.isArray(sourceProductIds) ||
+            sourceProductIds.length > 500 ||
+            sourceProductIds.some((id) => typeof id !== "string")
+          ) {
+            throw new CollectionRequestError(
+              "invalid_request",
+              "Provide a sourceProductIds string array with at most 500 items.",
+              400,
+            );
+          }
+          sendJson(response, 200, {
+            items: await listSharedProductSummaries(database, sourceProductIds),
+          });
+        } catch (error) {
+          sendCollectionError(response, error);
+        }
         return true;
       }
 

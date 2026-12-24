@@ -15,7 +15,7 @@ export interface DashboardSummaryInput {
   selection: { available: boolean; total: number };
   publishing: { available: boolean; platformProducts: DashboardPlatformProduct[]; stores: PublishingStore[] };
   stores: { available: boolean; stores: ManagedStore[] };
-  orders: { report?: OrderProfitReport; error?: string };
+  orders: { report?: Pick<OrderProfitReport, "summary">; error?: string };
   orderSync: { available: boolean; runs: OrderSyncRun[] };
   collection: { available: boolean; connections: CollectionConnection[]; batches: CollectionBatch[] };
   logistics: {

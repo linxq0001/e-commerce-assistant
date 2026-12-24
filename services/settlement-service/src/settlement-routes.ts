@@ -160,27 +160,40 @@ export function createSettlementServiceExtension(
 
       if (route.id === "getOrderProfitReport") {
         try {
-          let selections: SelectionPricing[] = [];
           let pricingUnavailable = false;
-          try {
-            selections = await dependencies.selectionPricing.listSelectionPricing();
-          } catch {
-            if (url.searchParams.get("allowMissingPricing") !== "true") {
-              throw new SettlementRequestError(
-                "selection_service_unavailable",
-                "选品服务暂时不可用，无法计算采购成本和收益。",
-                502,
-              );
-            }
-            pricingUnavailable = true;
-          }
+          const allowMissingPricing = url.searchParams.get("allowMissingPricing") === "true";
+          const summaryOnly = url.searchParams.get("view") === "summary";
+          const [selections, officialLines, receipts, imports] = await Promise.all([
+            dependencies.selectionPricing.listSelectionPricing().catch(() => {
+              if (!allowMissingPricing) {
+                throw new SettlementRequestError(
+                  "selection_service_unavailable",
+                  "选品服务暂时不可用，无法计算采购成本和收益。",
+                  502,
+                );
+              }
+              pricingUnavailable = true;
+              return [] as SelectionPricing[];
+            }),
+            listOfficialOrderLines(database),
+            listForwarderReceipts(database),
+            summaryOnly ? Promise.resolve([]) : listSettlementImports(database, 100),
+          ]);
           const report = buildOrderProfitReport({
-            officialLines: await listOfficialOrderLines(database),
-            receipts: await listForwarderReceipts(database),
+            officialLines,
+            receipts,
             selections,
-            imports: await listSettlementImports(database, 100),
+            imports,
           });
-          sendJson(response, 200, pricingUnavailable ? { ...report, pricingUnavailable } : report);
+          if (summaryOnly) {
+            sendJson(response, 200, {
+              summary: report.summary,
+              parameters: report.parameters,
+              ...(pricingUnavailable ? { pricingUnavailable } : {}),
+            });
+          } else {
+            sendJson(response, 200, pricingUnavailable ? { ...report, pricingUnavailable } : report);
+          }
         } catch (error) {
           sendSettlementError(response, error);
         }

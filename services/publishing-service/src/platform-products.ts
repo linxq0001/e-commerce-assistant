@@ -313,6 +313,40 @@ const platformDraftReadinessRules = `(
   ORDER BY rule.fetched_at DESC, rule.ctid DESC LIMIT 1
 ) AS "readinessRulesJson"`;
 
+export async function listPlatformProductClaims(
+  database: AsyncServiceDatabase,
+  platform?: string | null,
+): Promise<Array<{ sourceProductId: string; platformProductId: string }>> {
+  return await database.query<{ sourceProductId: string; platformProductId: string }>(
+    `
+      SELECT source_product_id AS "sourceProductId", platform_product_id AS "platformProductId"
+      FROM platform_products
+      ${platform ? "WHERE platform = $1" : ""}
+      ORDER BY created_at DESC, ctid DESC
+    `,
+    platform ? [platform] : [],
+  );
+}
+
+export async function listPlatformProductSummaries(
+  database: AsyncServiceDatabase,
+  platform?: string | null,
+) {
+  const drafts = await listPlatformProducts(database, platform);
+  return drafts.map((draft) => {
+    const copyStatus = draft.copyGeneration?.status ?? draft.content.copyGeneration?.status;
+    return {
+      platformProductId: draft.platformProductId,
+      draftId: draft.draftId,
+      sourceProductId: draft.sourceProductId,
+      platform: draft.platform,
+      status: draft.status,
+      ...(copyStatus ? { copyGeneration: { status: copyStatus } } : {}),
+      content: copyStatus ? { copyGeneration: { status: copyStatus } } : {},
+    };
+  });
+}
+
 export async function listPlatformProducts(
   database: AsyncServiceDatabase,
   platform?: string | null,

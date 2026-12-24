@@ -170,7 +170,7 @@ export async function loadCollectionWorkspace() {
 
 export async function loadSharedProductPool(filters: CollectionWorkspaceFilters = {}) {
   try {
-    const query = new URLSearchParams({ limit: "200", view: "pool" });
+    const query = new URLSearchParams({ limit: "1000", view: "pool" });
     for (const key of ["platform", "standardCategoryId"] as const) {
       const value = filters[key];
       if (value) query.set(key, value);
@@ -182,7 +182,7 @@ export async function loadSharedProductPool(filters: CollectionWorkspaceFilters 
       if (!response.ok) throw new Error("Collection service unavailable.");
       const { items } = await response.json() as { items: SharedProduct[] };
       products.push(...items);
-      if (items.length < 200) break;
+      if (items.length < 1000) break;
     }
     return { available: true as const, products };
   } catch {
@@ -203,8 +203,66 @@ export interface SelectionProductImage {
   alt: string;
 }
 
+export interface SharedProductSummary {
+  sourceProductId: string;
+  source: {
+    platform: string;
+    productId: string;
+    canonicalUrl?: string;
+  };
+  title: {
+    text: string;
+  };
+  purchasePrice: { money: { amount: string; currency: string } } | null;
+  mainImageResourceRef: string | null;
+}
+
+export async function loadSharedProductSummaries(
+  sourceProductIds: string[],
+): Promise<Map<string, SharedProductSummary> | null> {
+  const ids = [...new Set(sourceProductIds.map((id) => id.trim()).filter(Boolean))];
+  if (!ids.length) return new Map();
+
+  const summaries = new Map<string, SharedProductSummary>();
+  try {
+    for (let offset = 0; offset < ids.length; offset += 500) {
+      const response = await collectionServiceFetch("/v1/shared-products/summaries", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sourceProductIds: ids.slice(offset, offset + 500) }),
+      });
+      if (!response.ok) return null;
+      const body = await response.json() as { items?: SharedProductSummary[] };
+      for (const item of body.items ?? []) {
+        summaries.set(item.sourceProductId, item);
+      }
+    }
+    return summaries;
+  } catch {
+    return null;
+  }
+}
+
 export async function loadSelectionProductImages(sourceProductIds: Array<string | null>): Promise<SelectionProductImage[]> {
   const ids = [...new Set(sourceProductIds.filter((sourceProductId): sourceProductId is string => Boolean(sourceProductId)))];
+  if (!ids.length) return [];
+
+  const summaries = await loadSharedProductSummaries(ids);
+  if (summaries) {
+    const images: SelectionProductImage[] = [];
+    for (const sourceProductId of ids) {
+      const summary = summaries.get(sourceProductId);
+      if (summary?.mainImageResourceRef) {
+        images.push({
+          sourceProductId,
+          resourceRef: summary.mainImageResourceRef,
+          alt: summary.title.text,
+        });
+      }
+    }
+    return images;
+  }
+
   const images = await Promise.all(ids.map(async (sourceProductId) => {
     try {
       const loaded = await loadCollectionProduct(sourceProductId);

@@ -1,3 +1,4 @@
+import { Suspense } from "react";
 import { PadLibrary } from "@/components/pad-library";
 import { AlertBanner } from "@/components/ui/alert-banner";
 import { StatusBadge } from "@/components/ui/badge";
@@ -5,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { checkboxControlClass, inputControlClass, selectControlClass } from "@/components/ui/form-field";
 import { PageShell } from "@/components/ui/page-shell";
+import { SettingsCardSkeleton } from "@/components/ui/skeleton";
 import {
   loadCategoryCollectionSummary,
   loadPublishingStoreOptions,
@@ -29,13 +31,52 @@ function formatSyncTime(value: string): string {
   return Number.isFinite(parsed) ? beijingTime.format(new Date(parsed)) : value;
 }
 
+async function BrowserProviderSection() {
+  const [settings, ziniao] = await Promise.all([
+    loadBrowserSettings(),
+    loadZiniaoStores(),
+  ]);
+  return (
+    <Card>
+      <CardHeader>
+        <div>
+          <CardTitle>店铺浏览器提供方</CardTitle>
+          <CardDescription>全局切换会等待当前浏览器动作结束。已有 CloakBrowser Profile 与紫鸟绑定都会保留。</CardDescription>
+        </div>
+        <StatusBadge tone={ziniao.available ? "success" : "warning"}>
+          紫鸟：{ziniao.available ? "可用" : "不可用"}
+        </StatusBadge>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <form action="/api/settings/browser-provider" method="post" className="flex flex-wrap items-center gap-3">
+          <select
+            name="activeProvider"
+            aria-label="店铺浏览器提供方"
+            defaultValue={settings?.activeProvider ?? "cloak"}
+            className={`${selectControlClass} max-w-xs`}
+          >
+            <option value="cloak">CloakBrowser</option>
+            <option value="ziniao" disabled={!ziniao.available}>紫鸟 / ZClaw</option>
+          </select>
+          <Button variant="primary" type="submit">保存并切换</Button>
+        </form>
+
+        <AlertBanner
+          tone={ziniao.available ? "success" : "warning"}
+          title={`紫鸟诊断：${ziniao.available ? "CLI 与 Bridge 可用" : "不可用"}`}
+        >
+          {ziniao.available ? `发现 ${ziniao.stores.length} 家可绑定店铺。` : ziniao.diagnostic}
+        </AlertBanner>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default async function SettingsPage({ searchParams }: {
   searchParams?: Promise<{ success?: string; error?: string }>;
 }) {
   const params = await (searchParams ?? Promise.resolve<{ success?: string; error?: string }>({}));
-  const [settings, ziniao, publishingStores, collection] = await Promise.all([
-    loadBrowserSettings(),
-    loadZiniaoStores(),
+  const [publishingStores, collection] = await Promise.all([
     loadPublishingStoreOptions(),
     loadCategoryCollectionSummary(sheinPlatform),
   ]);
@@ -58,38 +99,9 @@ export default async function SettingsPage({ searchParams }: {
       banner={params.success || params.error ? banners : undefined}
     >
       <div className="space-y-4">
-        <Card>
-          <CardHeader>
-            <div>
-              <CardTitle>店铺浏览器提供方</CardTitle>
-              <CardDescription>全局切换会等待当前浏览器动作结束。已有 CloakBrowser Profile 与紫鸟绑定都会保留。</CardDescription>
-            </div>
-            <StatusBadge tone={ziniao.available ? "success" : "warning"}>
-              紫鸟：{ziniao.available ? "可用" : "不可用"}
-            </StatusBadge>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <form action="/api/settings/browser-provider" method="post" className="flex flex-wrap items-center gap-3">
-              <select
-                name="activeProvider"
-                aria-label="店铺浏览器提供方"
-                defaultValue={settings?.activeProvider ?? "cloak"}
-                className={`${selectControlClass} max-w-xs`}
-              >
-                <option value="cloak">CloakBrowser</option>
-                <option value="ziniao" disabled={!ziniao.available}>紫鸟 / ZClaw</option>
-              </select>
-              <Button variant="primary" type="submit">保存并切换</Button>
-            </form>
-
-            <AlertBanner
-              tone={ziniao.available ? "success" : "warning"}
-              title={`紫鸟诊断：${ziniao.available ? "CLI 与 Bridge 可用" : "不可用"}`}
-            >
-              {ziniao.available ? `发现 ${ziniao.stores.length} 家可绑定店铺。` : ziniao.diagnostic}
-            </AlertBanner>
-          </CardContent>
-        </Card>
+        <Suspense fallback={<SettingsCardSkeleton />}>
+          <BrowserProviderSection />
+        </Suspense>
 
         <Card>
           <CardHeader>

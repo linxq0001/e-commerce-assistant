@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 
 async function loadClaims() {
   try {
-    const response = await publishingServiceFetch("/v1/platform-drafts?platform=shein-us-marketplace");
+    const response = await publishingServiceFetch("/v1/platform-drafts?platform=shein-us-marketplace&view=claims");
     if (!response.ok) return null;
     const body = await response.json() as { items: Array<{ sourceProductId: string; platformProductId: string }> };
     return new Map(body.items.map(item => [item.sourceProductId, item.platformProductId]));

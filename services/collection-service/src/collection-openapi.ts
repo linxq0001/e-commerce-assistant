@@ -231,6 +231,30 @@ export function extendCollectionOpenApi(document: Record<string, unknown>): void
   );
   setOperation(
     paths,
+    "listSharedProductSummaries",
+    operation(
+      "listSharedProductSummaries",
+      {
+        "200": { description: "Lightweight shared product summaries returned." },
+        "400": { description: "Summary request is invalid." },
+      },
+      {
+        requestBody: jsonBody({
+          type: "object",
+          required: ["sourceProductIds"],
+          properties: {
+            sourceProductIds: {
+              type: "array",
+              maxItems: 500,
+              items: { type: "string" },
+            },
+          },
+        }),
+      },
+    ),
+  );
+  setOperation(
+    paths,
     "getSharedProduct",
     operation(
       "getSharedProduct",

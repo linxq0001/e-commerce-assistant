@@ -21,7 +21,9 @@ import {
   discardAiGeneratedMediaCandidate,
   dispatchPlatformProduct,
   getPlatformProduct,
+  listPlatformProductClaims,
   listPlatformProducts,
+  listPlatformProductSummaries,
   savePlatformProductRevision,
   updatePlatformDraftSwatch,
   confirmPlatformDraftCopy,
@@ -70,7 +72,14 @@ export const handlePublishingDrafts: PublishingHttpHandler = async ({
   request, response, database, url, dependencies,
 }) => {
   if (request.method === "GET" && ["/v1/platform-products", "/v1/platform-drafts"].includes(url.pathname)) {
-    sendJson(response, 200, { items: await listPlatformProducts(database, url.searchParams.get("platform")) });
+    const platform = url.searchParams.get("platform");
+    const view = url.searchParams.get("view");
+    const items = view === "claims"
+      ? await listPlatformProductClaims(database, platform)
+      : view === "summary"
+        ? await listPlatformProductSummaries(database, platform)
+        : await listPlatformProducts(database, platform);
+    sendJson(response, 200, { items });
     return true;
   }
   if (request.method === "POST" && url.pathname === "/v1/platform-drafts/batch-preflight") {

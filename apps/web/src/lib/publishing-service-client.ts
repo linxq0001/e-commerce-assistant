@@ -280,15 +280,51 @@ export async function loadPublishingDraftList(preferredPlatform?: string): Promi
     const missingSourceIds = [...new Set(selectedDrafts
       .filter((draft) => !sourceById.has(draft.sourceProductId))
       .map((draft) => draft.sourceProductId))];
-    for (let offset = 0; offset < missingSourceIds.length; offset += 4) {
-      await Promise.all(missingSourceIds.slice(offset, offset + 4).map(async (sourceProductId) => {
-        try {
-          const loaded = await loadCollectionProduct(sourceProductId);
-          if (loaded) sourceById.set(sourceProductId, loaded.product as CollectedProductSummary);
-        } catch {
-          // Keep the draft visible if its source details are unavailable.
+    if (missingSourceIds.length > 0) {
+      let batchLoaded = false;
+      try {
+        const batchResponse = await collectionServiceFetch("/v1/shared-products/summaries", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sourceProductIds: missingSourceIds.slice(0, 500) }),
+        });
+        if (batchResponse.ok) {
+          const body = await batchResponse.json() as {
+            items?: Array<{
+              sourceProductId: string;
+              source: CollectedProductSummary["source"];
+              title: CollectedProductSummary["title"];
+              purchasePrice?: CollectedProductSummary["purchasePrice"];
+            }>;
+          };
+          for (const item of body.items ?? []) {
+            sourceById.set(item.sourceProductId, {
+              sourceProductId: item.sourceProductId,
+              source: item.source,
+              title: item.title,
+              ...(item.purchasePrice ? { purchasePrice: item.purchasePrice } : {}),
+              imageCount: 0,
+              videoCount: 0,
+              resources: [],
+            });
+          }
+          batchLoaded = true;
         }
-      }));
+      } catch {
+        // Fall back to single-product reads below.
+      }
+      if (!batchLoaded) {
+        for (let offset = 0; offset < missingSourceIds.length; offset += 4) {
+          await Promise.all(missingSourceIds.slice(offset, offset + 4).map(async (sourceProductId) => {
+            try {
+              const loaded = await loadCollectionProduct(sourceProductId);
+              if (loaded) sourceById.set(sourceProductId, loaded.product as CollectedProductSummary);
+            } catch {
+              // Keep the draft visible if its source details are unavailable.
+            }
+          }));
+        }
+      }
     }
     const claimedSourceIds = new Set(selectedDrafts.map((draft) => draft.sourceProductId));
     return {
@@ -327,6 +363,37 @@ export async function loadPublishingDraftList(preferredPlatform?: string): Promi
       platformProducts: [],
       claimableProducts: [],
     };
+  }
+}
+
+export async function loadPublishingDraftSummary(
+  preferredPlatform = "shein-us-marketplace",
+): Promise<{
+  available: boolean;
+  platformProducts: PlatformProduct[];
+  stores: PublishingStore[];
+}> {
+  try {
+    const [storesResponse, draftsResponse] = await Promise.all([
+      publishingServiceFetch("/v1/target-stores"),
+      publishingServiceFetch(`/v1/platform-drafts?platform=${encodeURIComponent(preferredPlatform)}&view=summary`),
+    ]);
+    if (!storesResponse.ok || !draftsResponse.ok) {
+      return { available: false, platformProducts: [], stores: [] };
+    }
+    const [storeBody, draftBody] = await Promise.all([
+      storesResponse.json(),
+      draftsResponse.json(),
+    ]) as [{ items?: unknown }, { items?: unknown }];
+    const allStores = Array.isArray(storeBody.items) ? storeBody.items as PublishingStore[] : [];
+    const platformProducts = Array.isArray(draftBody.items) ? draftBody.items as PlatformProduct[] : [];
+    return {
+      available: true,
+      platformProducts,
+      stores: allStores.filter((store) => store.platform === preferredPlatform),
+    };
+  } catch {
+    return { available: false, platformProducts: [], stores: [] };
   }
 }
 

@@ -7,6 +7,7 @@ export const collectionRoutes = [
   ["retryCollectionItem", "POST", "/v1/collection-items/{itemId}/retry"],
   ["cancelCollectionItem", "POST", "/v1/collection-items/{itemId}/cancel"],
   ["listSharedProducts", "GET", "/v1/shared-products"],
+  ["listSharedProductSummaries", "POST", "/v1/shared-products/summaries"],
   ["getSharedProduct", "GET", "/v1/shared-products/{sourceProductId}"],
   [
     "archiveSharedProduct",

@@ -24,6 +24,12 @@ export interface OrderProfitReportResult {
   error?: string;
 }
 
+export interface OrderProfitSummaryResult {
+  available: boolean;
+  report?: Pick<OrderProfitReport, "summary" | "parameters" | "pricingUnavailable">;
+  error?: string;
+}
+
 export interface OrderSyncStatus {
   storeId: string;
   storeName: string;
@@ -79,6 +85,22 @@ export async function loadOrderProfitReport({ allowMissingPricing = false } = {}
       return { available: false, error: detail };
     }
     return { available: true, report: await response.json() as OrderProfitReport };
+  } catch {
+    return { available: false, error: "结算服务当前不可用，暂时无法读取订单收益。" };
+  }
+}
+
+export async function loadOrderProfitSummary(): Promise<OrderProfitSummaryResult> {
+  try {
+    const response = await settlementServiceFetch("/v1/order-profits?allowMissingPricing=true&view=summary");
+    if (!response.ok) {
+      const detail = await readDetail(response);
+      return { available: false, error: detail };
+    }
+    return {
+      available: true,
+      report: await response.json() as Pick<OrderProfitReport, "summary" | "parameters" | "pricingUnavailable">,
+    };
   } catch {
     return { available: false, error: "结算服务当前不可用，暂时无法读取订单收益。" };
   }
