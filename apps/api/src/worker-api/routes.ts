@@ -99,6 +99,7 @@ import type {
 } from "../modules/selection/ports.js";
 import { createRadarRoutes } from "../modules/selection/routes/radar.js";
 import {
+  getBrowserHeadless,
   getStoreBrowserBinding,
   getStoreOpenApiCredentials,
 } from "../modules/store/stores.js";
@@ -451,12 +452,18 @@ export function createWorkerRoutes(
     .post("/heartbeat", zValidator("json", workerHeartbeatRequestSchema), async (c) => {
       const body = c.req.valid("json");
       const worker = await heartbeatWorker(dbCtx.db, body, now());
-      return c.json({ worker }, 200);
+      const runtimeConfig = options.storeDb
+        ? { headless: await getBrowserHeadless(options.storeDb) }
+        : undefined;
+      return c.json({ worker, ...(runtimeConfig ? { runtimeConfig } : {}) }, 200);
     })
     .post("/jobs/claim", zValidator("json", jobClaimRequestSchema), async (c) => {
       const body = c.req.valid("json");
       const job = await claimNextJob(dbCtx.pool, body, now());
-      return c.json({ job }, 200);
+      const runtimeConfig = options.storeDb
+        ? { headless: await getBrowserHeadless(options.storeDb) }
+        : undefined;
+      return c.json({ job, ...(runtimeConfig ? { runtimeConfig } : {}) }, 200);
     })
     .post(
       "/jobs/:jobId/progress",

@@ -71,6 +71,17 @@ export class LocalAgentRunner {
     return this.activeJobs.size;
   }
 
+  private syncRuntimeConfig(): void {
+    const rc = this.workerApi.getLatestRuntimeConfig?.();
+    if (typeof rc?.headless === "boolean" && this.config.headless !== rc.headless) {
+      this.logger.info("runtime headless mode updated", {
+        previous: this.config.headless,
+        next: rc.headless,
+      });
+      this.config.headless = rc.headless;
+    }
+  }
+
   async sendHeartbeat(status?: "idle" | "busy" | "draining"): Promise<void> {
     const resolvedStatus =
       status ?? (this.activeJobs.size > 0 ? "busy" : "idle");
@@ -79,9 +90,11 @@ export class LocalAgentRunner {
       metadata: {
         activeJobs: this.activeJobs.size,
         activeLocks: this.locks.activeKeys(),
+        headless: this.config.headless,
         pid: process.pid,
       },
     });
+    this.syncRuntimeConfig();
   }
 
   /**
@@ -89,6 +102,7 @@ export class LocalAgentRunner {
    */
   async runOnce(): Promise<SingleJobOutcome> {
     const job = await this.workerApi.claimNextJob();
+    this.syncRuntimeConfig();
     if (!job) {
       return { claimed: false };
     }
@@ -131,6 +145,7 @@ export class LocalAgentRunner {
       let job: JobRecord | null = null;
       try {
         job = await this.workerApi.claimNextJob();
+        this.syncRuntimeConfig();
       } catch (error) {
         this.logger.warn("claimNextJob failed", {
           error: error instanceof Error ? error.message : String(error),

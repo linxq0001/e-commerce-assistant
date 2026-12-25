@@ -59,6 +59,7 @@ export async function migrateStores(database: SchemaDatabase): Promise<void> {
   await addColumnIfMissing(database, "stores", "lease_owner", "TEXT");
   await addColumnIfMissing(database, "stores", "lease_expires_at", "TEXT");
   await addColumnIfMissing(database, "stores", "proxy_url", "TEXT");
+  await addColumnIfMissing(database, "browser_settings", "headless", "BOOLEAN NOT NULL DEFAULT TRUE");
   await database.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS stores_proxy_url_unique
     ON stores(proxy_url) WHERE proxy_url IS NOT NULL
@@ -227,11 +228,41 @@ export async function getBrowserSettings(
   database: SchemaDatabase,
   availableProviders: BrowserProvider[],
 ) {
-  const row = (await database.queryOne<{ activeProvider: BrowserProvider; updatedAt: string }>(`
-    SELECT active_provider AS "activeProvider", updated_at AS "updatedAt"
+  const row = (await database.queryOne<{
+    activeProvider: BrowserProvider;
+    headless: boolean | null;
+    updatedAt: string;
+  }>(`
+    SELECT active_provider AS "activeProvider", headless, updated_at AS "updatedAt"
     FROM browser_settings WHERE singleton_id = 1
   `))!;
-  return { ...row, availableProviders };
+  return {
+    ...row,
+    headless: row.headless !== false,
+    availableProviders,
+  };
+}
+
+export async function getBrowserHeadless(database: SchemaDatabase): Promise<boolean> {
+  const row = await database.queryOne<{ headless: boolean | null }>(`
+    SELECT headless FROM browser_settings WHERE singleton_id = 1
+  `);
+  return row?.headless !== false;
+}
+
+export async function setBrowserHeadless(
+  database: SchemaDatabase,
+  headless: unknown,
+  now: Date,
+): Promise<boolean> {
+  if (typeof headless !== "boolean") {
+    throw new StoreRequestError("invalid_browser_headless", "Headless must be a boolean.", 400);
+  }
+  await database.execute(
+    `UPDATE browser_settings SET headless = $1, updated_at = $2 WHERE singleton_id = 1`,
+    [headless, now.toISOString()],
+  );
+  return headless;
 }
 
 export async function setActiveBrowserProvider(

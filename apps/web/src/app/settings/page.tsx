@@ -49,6 +49,7 @@ async function BrowserProviderSection() {
       <CardContent className="space-y-4">
         <BrowserProviderForm
           initialProvider={settings?.activeProvider ?? "cloak"}
+          initialHeadless={settings?.headless ?? true}
           ziniaoAvailable={ziniao.available}
         />
 

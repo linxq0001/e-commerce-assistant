@@ -329,6 +329,7 @@ export interface ReportPublishingStepResultResponse {
 }
 
 export interface WorkerApiPort {
+  getLatestRuntimeConfig?(): { headless?: boolean } | undefined;
   heartbeat(input: {
     status: "idle" | "busy" | "draining";
     metadata?: Record<string, unknown>;

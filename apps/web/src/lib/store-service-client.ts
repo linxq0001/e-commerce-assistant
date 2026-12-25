@@ -45,6 +45,7 @@ export interface ManagedStore {
 
 export interface BrowserSettings {
   activeProvider: "cloak" | "ziniao";
+  headless?: boolean;
   availableProviders: Array<"cloak" | "ziniao">;
 }
 

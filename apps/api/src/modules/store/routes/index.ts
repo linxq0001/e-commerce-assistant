@@ -12,6 +12,7 @@ import {
   listCachedZiniaoStores,
   saveStoreOpenApiCredentials,
   setActiveBrowserProvider,
+  setBrowserHeadless,
   syncZiniaoStoreCache,
 } from "../stores.js";
 import { createStoreBrowserJobRoutes } from "./browser-jobs.js";
@@ -37,27 +38,32 @@ export function createStoreModule(deps: StoreRouteDeps) {
       return c.json(await getBrowserSettings(deps.database, AVAILABLE_PROVIDERS), 200);
     })
     .put("/browser-settings", async (c) => {
-      const body = await readJsonBody<{ activeProvider?: unknown }>(c);
-      const previousProvider = await getActiveBrowserProvider(deps.database);
-      const settings = await setActiveBrowserProvider(
-        deps.database,
-        body.activeProvider,
-        AVAILABLE_PROVIDERS,
-        deps.now(),
-      );
-      if (previousProvider !== settings.activeProvider) {
-        const activeRecoveries = await listActiveStoreConnectionRecoveries(deps.database);
-        for (const recovery of activeRecoveries) {
-          await stopStoreConnectionRecovery(
-            deps.database,
-            recovery.storeId,
-            deps.now(),
-            "browser_provider_switched",
-          );
+      const body = await readJsonBody<{ activeProvider?: unknown; headless?: unknown }>(c);
+      if (body.activeProvider !== undefined) {
+        const previousProvider = await getActiveBrowserProvider(deps.database);
+        const settings = await setActiveBrowserProvider(
+          deps.database,
+          body.activeProvider,
+          AVAILABLE_PROVIDERS,
+          deps.now(),
+        );
+        if (previousProvider !== settings.activeProvider) {
+          const activeRecoveries = await listActiveStoreConnectionRecoveries(deps.database);
+          for (const recovery of activeRecoveries) {
+            await stopStoreConnectionRecovery(
+              deps.database,
+              recovery.storeId,
+              deps.now(),
+              "browser_provider_switched",
+            );
+          }
+          await invalidateConnectedStores(deps.database);
         }
-        await invalidateConnectedStores(deps.database);
       }
-      return c.json(settings, 200);
+      if (body.headless !== undefined) {
+        await setBrowserHeadless(deps.database, body.headless, deps.now());
+      }
+      return c.json(await getBrowserSettings(deps.database, AVAILABLE_PROVIDERS), 200);
     })
     .get("/browser-providers/ziniao/stores", async (c) => {
       const cached = await listCachedZiniaoStores(deps.database);

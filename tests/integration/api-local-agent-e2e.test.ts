@@ -357,4 +357,34 @@ describe("API <-> platform.jobs <-> local-agent E2E integration", () => {
 
     expect(failures, failures.join("\n")).toEqual([]);
   });
+
+  test("PUT /api/browser-settings headless toggle propagates to running local-agent without restart", async () => {
+    const initialRes = await app.request("/api/browser-settings", { headers: cpHeaders });
+    expect(initialRes.status).toBe(200);
+    const initial = (await initialRes.json()) as { headless: boolean };
+    expect(initial.headless).toBe(true);
+
+    const runner = makeRunner();
+    const updateFalseRes = await app.request("/api/browser-settings", {
+      method: "PUT",
+      headers: cpHeaders,
+      body: JSON.stringify({ headless: false }),
+    });
+    expect(updateFalseRes.status).toBe(200);
+    expect(((await updateFalseRes.json()) as { headless: boolean }).headless).toBe(false);
+
+    await runner.sendHeartbeat("idle");
+    expect(workerClient.getLatestRuntimeConfig()).toEqual({ headless: false });
+
+    const updateTrueRes = await app.request("/api/browser-settings", {
+      method: "PUT",
+      headers: cpHeaders,
+      body: JSON.stringify({ headless: true }),
+    });
+    expect(updateTrueRes.status).toBe(200);
+    expect(((await updateTrueRes.json()) as { headless: boolean }).headless).toBe(true);
+
+    await runner.runOnce();
+    expect(workerClient.getLatestRuntimeConfig()).toEqual({ headless: true });
+  });
 });

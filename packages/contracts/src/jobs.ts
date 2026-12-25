@@ -75,8 +75,15 @@ export const jobRecordSchema = z.object({
 
 export type JobRecord = z.infer<typeof jobRecordSchema>;
 
+export const workerRuntimeConfigSchema = z.object({
+  headless: z.boolean().optional(),
+});
+
+export type WorkerRuntimeConfig = z.infer<typeof workerRuntimeConfigSchema>;
+
 export const jobClaimResponseSchema = z.object({
   job: jobRecordSchema.nullable(),
+  runtimeConfig: workerRuntimeConfigSchema.optional(),
 });
 
 export type JobClaimResponse = z.infer<typeof jobClaimResponseSchema>;

@@ -102,6 +102,6 @@ export function loadLocalAgentConfig(
     leaseSeconds,
     leaseRenewIntervalMs: Math.max(5_000, Math.floor((leaseSeconds * 1000) / 3)),
     maxConcurrency: parsePositiveInt(env.MAX_CONCURRENCY, 2, 1, 8),
-    headless: env.LOCAL_AGENT_HEADLESS === "true",
+    headless: env.LOCAL_AGENT_HEADLESS !== "false",
   };
 }

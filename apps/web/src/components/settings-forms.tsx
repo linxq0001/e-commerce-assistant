@@ -8,13 +8,16 @@ import { checkboxControlClass, inputControlClass, selectControlClass } from "@/c
 
 export function BrowserProviderForm({
   initialProvider,
+  initialHeadless = true,
   ziniaoAvailable,
 }: {
   initialProvider: string;
+  initialHeadless?: boolean;
   ziniaoAvailable: boolean;
 }) {
   const router = useRouter();
   const [provider, setProvider] = useState(initialProvider);
+  const [headless, setHeadless] = useState(initialHeadless);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ tone: "success" | "danger"; text: string } | null>(null);
 
@@ -26,14 +29,14 @@ export function BrowserProviderForm({
       const res = await fetch("/api/browser-settings", {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ activeProvider: provider }),
+        body: JSON.stringify({ activeProvider: provider, headless }),
       });
       const body = await res.json().catch(() => null) as { detail?: string } | null;
       if (!res.ok) {
-        setMessage({ tone: "danger", text: body?.detail ?? "切换浏览器提供方失败。" });
+        setMessage({ tone: "danger", text: body?.detail ?? "保存浏览器设置失败。" });
         return;
       }
-      setMessage({ tone: "success", text: "浏览器提供方已更新。" });
+      setMessage({ tone: "success", text: "浏览器设置已保存，下一条任务立即生效。" });
       router.refresh();
     } catch {
       setMessage({ tone: "danger", text: "请求失败，请稍后重试。" });
@@ -56,9 +59,24 @@ export function BrowserProviderForm({
           <option value="ziniao" disabled={!ziniaoAvailable}>紫鸟 / ZClaw</option>
         </select>
         <Button variant="primary" type="submit" disabled={busy}>
-          {busy ? "保存中…" : "保存并切换"}
+          {busy ? "保存中…" : "保存并应用"}
         </Button>
       </div>
+      <label className="flex items-start gap-2 text-[13px] text-[var(--text-secondary)]">
+        <input
+          type="checkbox"
+          name="headless"
+          checked={headless}
+          onChange={(e) => setHeadless(e.target.checked)}
+          className={`${checkboxControlClass} mt-0.5`}
+        />
+        <span>
+          <span className="font-medium text-[var(--text-primary)]">后台浏览器使用无头模式（推荐）</span>
+          <span className="mt-0.5 block text-xs leading-5 text-[var(--text-muted)]">
+            开启后，采集、自动选品、1688 图搜、物流同步等 CloakBrowser / Playwright 任务在后台静默运行，不抢占前台窗口；需要排查页面或手动调试时取消勾选，保存后下一条任务立即生效，无需改文件或重启本地代理。
+          </span>
+        </span>
+      </label>
       {message ? <AlertBanner tone={message.tone}>{message.text}</AlertBanner> : null}
     </form>
   );

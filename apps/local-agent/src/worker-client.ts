@@ -62,6 +62,7 @@ export class HttpWorkerClient implements WorkerApiPort {
   private readonly capabilities: LocalAgentConfig["capabilities"];
   private readonly leaseSeconds: number;
   private readonly fetchImpl: FetchLike;
+  private latestRuntimeConfig: { headless?: boolean } | undefined;
 
   constructor(options: WorkerClientOptions) {
     this.baseUrl = options.config.apiBaseUrl.replace(/\/+$/, "");
@@ -70,6 +71,20 @@ export class HttpWorkerClient implements WorkerApiPort {
     this.capabilities = options.config.capabilities;
     this.leaseSeconds = options.config.leaseSeconds;
     this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  getLatestRuntimeConfig(): { headless?: boolean } | undefined {
+    return this.latestRuntimeConfig;
+  }
+
+  private captureRuntimeConfig(raw: unknown): void {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    const rc = (raw as { runtimeConfig?: unknown }).runtimeConfig;
+    if (!rc || typeof rc !== "object" || Array.isArray(rc)) return;
+    const headless = (rc as { headless?: unknown }).headless;
+    if (typeof headless === "boolean") {
+      this.latestRuntimeConfig = { headless };
+    }
   }
 
   private buildUrl(path: string): string {
@@ -122,7 +137,7 @@ export class HttpWorkerClient implements WorkerApiPort {
     status: "idle" | "busy" | "draining";
     metadata?: Record<string, unknown>;
   }): Promise<void> {
-    await this.requestJson("/heartbeat", {
+    const data = await this.requestJson<unknown>("/heartbeat", {
       method: "POST",
       body: {
         workerId: this.workerId,
@@ -131,6 +146,7 @@ export class HttpWorkerClient implements WorkerApiPort {
         ...(input.metadata ? { metadata: input.metadata } : {}),
       },
     });
+    this.captureRuntimeConfig(data);
   }
 
   async claimNextJob(): Promise<JobRecord | null> {
@@ -142,7 +158,11 @@ export class HttpWorkerClient implements WorkerApiPort {
         leaseSeconds: this.leaseSeconds,
       },
     });
+    this.captureRuntimeConfig(data);
     const parsed = jobClaimResponseSchema.parse(data);
+    if (typeof parsed.runtimeConfig?.headless === "boolean") {
+      this.latestRuntimeConfig = { headless: parsed.runtimeConfig.headless };
+    }
     return parsed.job;
   }
 
