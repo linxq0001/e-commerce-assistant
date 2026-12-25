@@ -25,6 +25,12 @@ export interface SelectionRoutesOptions {
 
 export function createSelectionRoutes(options: SelectionRoutesOptions) {
   const now = options.now ?? (() => new Date());
+  const autoSelectionRoutes = createAutoSelectionRoutes({
+    database: options.database,
+    collectionPort: options.collectionPort,
+    ...(options.storePort ? { storePort: options.storePort } : {}),
+    now,
+  });
   return new Hono()
     .route("/", createSelectionForwarderRoutes({ database: options.database, now }))
     .route(
@@ -36,15 +42,8 @@ export function createSelectionRoutes(options: SelectionRoutesOptions) {
         now,
       }),
     )
-    .route(
-      "/auto-selection",
-      createAutoSelectionRoutes({
-        database: options.database,
-        collectionPort: options.collectionPort,
-        ...(options.storePort ? { storePort: options.storePort } : {}),
-        now,
-      }),
-    )
+    .route("/auto", autoSelectionRoutes)
+    .route("/auto-selection", autoSelectionRoutes)
     .route(
       "/radar",
       createRadarRoutes({

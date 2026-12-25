@@ -12,6 +12,7 @@ import {
 } from "./modules/store/openapi/index.js";
 import { syncStaleStorePublishQuotas } from "./modules/store/publish-quotas.js";
 import { getStoreOpenApiCredentials } from "./modules/store/stores.js";
+import { startBackgroundSchedulers } from "./schedulers.js";
 
 const LEASE_RECLAIM_INTERVAL_MS = 30_000;
 
@@ -77,9 +78,12 @@ async function main(): Promise<void> {
       : undefined;
   quotaSyncTimer?.unref();
 
+  const schedulers = startBackgroundSchedulers({ dbCtx });
+
   const shutdown = async () => {
     clearInterval(reclaimTimer);
     if (quotaSyncTimer) clearInterval(quotaSyncTimer);
+    schedulers.stop();
     server.close();
     await dbCtx.close();
     process.exit(0);
