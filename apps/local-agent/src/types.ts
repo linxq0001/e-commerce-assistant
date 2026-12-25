@@ -1,3 +1,4 @@
+import type { BrowserContext } from "playwright-core";
 import type {
   CheckpointPayload,
   JobRecord,
@@ -11,6 +12,7 @@ export interface BrowserSessionHandle {
   profileKey: string;
   profileDir: string;
   provider: "playwright" | "cloak";
+  context?: BrowserContext;
   openUrl(url: string): Promise<{ finalUrl: string; title: string }>;
   screenshot(): Promise<Uint8Array>;
   close(): Promise<void>;

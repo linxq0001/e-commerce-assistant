@@ -110,7 +110,7 @@ export function startBackgroundSchedulers(options: { dbCtx: DatabaseContext }): 
     appDb: dbCtx.db,
     now: () => new Date(),
   });
-  const selectionStorePort = createInProcessSelectionStorePort({ storeDb });
+  const selectionStorePort = createInProcessSelectionStorePort({ storeDb, appDb: dbCtx.db });
 
   const autoSelectionCronMs = parseNonNegativeInt(
     process.env.AUTO_SELECTION_CRON_POLL_INTERVAL_MS,

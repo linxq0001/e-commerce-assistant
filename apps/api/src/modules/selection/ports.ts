@@ -1,6 +1,6 @@
 import type { AppDatabase } from "../../db/pool.js";
 import type { SchemaDatabase } from "../../db/schema-db.js";
-import { enqueueJob } from "../../jobs/queue.js";
+import { enqueueJob, getJob, type EnqueueJobInput } from "../../jobs/queue.js";
 import {
   createCollectionBatch,
   getCollectionBatch,
@@ -256,6 +256,56 @@ function toCollectionBatch(batch: Record<string, unknown>, fallbackBatchId = "")
   };
 }
 
+async function enqueueAndWaitForJob(
+  appDb: AppDatabase,
+  input: EnqueueJobInput,
+  options?: {
+    platform?: "shein" | "1688";
+    timeoutMs?: number;
+    pollMs?: number;
+  },
+): Promise<Record<string, unknown>> {
+  const job = await enqueueJob(appDb, input);
+  const timeoutMs = options?.timeoutMs ?? 240_000;
+  const pollMs = options?.pollMs ?? 1_000;
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    const current = await getJob(appDb, job.id);
+    if (!current) {
+      throw new Error(`Job ${job.id} (${input.type}) disappeared before completion.`);
+    }
+    if (current.status === "succeeded") {
+      return current.result ?? {};
+    }
+    if (current.status === "paused_auth") {
+      const checkpoint = current.checkpoint as Record<string, unknown> | null;
+      const reason =
+        typeof checkpoint?.reason === "string" && checkpoint.reason.trim()
+          ? checkpoint.reason.trim()
+          : `${options?.platform ?? input.capability} login or captcha verification is required.`;
+      const recoveryUrl =
+        typeof checkpoint?.recoveryUrl === "string" && checkpoint.recoveryUrl.trim()
+          ? checkpoint.recoveryUrl.trim()
+          : null;
+      if (options?.platform) {
+        throw new CollectionDiscoveryAuthError(options.platform, recoveryUrl, reason);
+      }
+      throw new SelectionRequestError("store_market_keywords_failed", reason, 409);
+    }
+    if (current.status === "failed" || current.status === "cancelled") {
+      const detail = current.errorDetail?.trim() || `Job ${input.type} ${current.status}.`;
+      if (current.errorCode === "competitor_image_unavailable") {
+        throw new CollectionCompetitorImageUnavailableError(detail);
+      }
+      throw new Error(detail);
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+
+  throw new Error(`Timed out waiting for local-agent job ${job.id} (${input.type}).`);
+}
+
 export function createInProcessSelectionCollectionPort(deps: {
   collectionDb: SchemaDatabase;
   appDb: AppDatabase;
@@ -289,12 +339,85 @@ export function createInProcessSelectionCollectionPort(deps: {
       const batches = await getCollectionBatches(deps.collectionDb, batchIds);
       return batches.map((batch) => toCollectionBatch(batch as Record<string, unknown>));
     },
+    async searchSheinCompetitors(input) {
+      const result = await enqueueAndWaitForJob(
+        deps.appDb,
+        {
+          type: "collection.discovery.shein_search",
+          capability: "shein",
+          payload: input as unknown as Record<string, unknown>,
+        },
+        { platform: "shein" },
+      );
+      return Array.isArray(result.items) ? (result.items as SheinSearchCompetitorItem[]) : [];
+    },
+    async search1688ByImage(input) {
+      const result = await enqueueAndWaitForJob(
+        deps.appDb,
+        {
+          type: "collection.discovery.1688_image_search",
+          capability: "1688",
+          payload: input as unknown as Record<string, unknown>,
+        },
+        { platform: "1688" },
+      );
+      return Array.isArray(result.items) ? (result.items as AlibabaSupplierMatch[]) : [];
+    },
+    async enrich1688Suppliers(input) {
+      const result = await enqueueAndWaitForJob(
+        deps.appDb,
+        {
+          type: "collection.discovery.1688_enrich_details",
+          capability: "1688",
+          payload: input as unknown as Record<string, unknown>,
+        },
+        { platform: "1688" },
+      );
+      return {
+        items: Array.isArray(result.items) ? (result.items as AlibabaSupplierMatch[]) : [],
+        warnings: Array.isArray(result.warnings)
+          ? result.warnings.filter((w): w is string => typeof w === "string")
+          : [],
+      };
+    },
   };
 }
 
 export function createInProcessSelectionStorePort(deps: {
   storeDb: SchemaDatabase;
+  appDb?: AppDatabase;
 }): SelectionStorePort {
+  const runMarketAnalysisJob = async <T>(
+    storeId: string,
+    mode: "keywords" | "trending_products",
+    options?: { category?: string; site?: "US"; limit?: number },
+  ): Promise<T> => {
+    if (!deps.appDb) {
+      throw new SelectionRequestError(
+        "store_service_unavailable",
+        "Store market analysis job queue is not configured.",
+        409,
+      );
+    }
+    const stores = await listStores(deps.storeDb);
+    const store = stores.find((s) => s.storeId === storeId);
+    const externalStoreId =
+      store?.browserBindings?.ziniao?.externalStoreId
+      ?? store?.platformStoreId
+      ?? storeId;
+    const result = await enqueueAndWaitForJob(deps.appDb, {
+      type: "store.market_analysis",
+      capability: "ziniao",
+      payload: {
+        storeId,
+        externalStoreId,
+        mode,
+        query: options ?? {},
+      },
+    });
+    return result as unknown as T;
+  };
+
   return {
     async listStores() {
       const items = await listStores(deps.storeDb);
@@ -306,11 +429,14 @@ export function createInProcessSelectionStorePort(deps: {
         connectionStatus: store.connectionStatus,
       }));
     },
-    async fetchSheinMarketKeywords() {
-      throw new SelectionRequestError(
-        "store_market_keywords_failed",
-        "Store market keyword scraping runs on local-agent or synced store snapshots.",
-        409,
+    async fetchSheinMarketKeywords(storeId, options) {
+      return await runMarketAnalysisJob<StoreMarketKeywordsResult>(storeId, "keywords", options);
+    },
+    async fetchSheinTrendingProducts(storeId, options) {
+      return await runMarketAnalysisJob<StoreTrendingProductsResult>(
+        storeId,
+        "trending_products",
+        options,
       );
     },
   };

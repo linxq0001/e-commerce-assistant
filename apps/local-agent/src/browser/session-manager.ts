@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { BrowserContext, Page } from "playwright-core";
@@ -38,7 +39,17 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
       return this.wrapSession(cacheKey, safeKey, existing);
     }
 
-    const profileDir = resolve(this.baseProfileDir, options.provider, safeKey);
+    // CloakBrowser Pro allows only 1 concurrent session per plan; close other cloak sessions first.
+    if (options.provider === "cloak") {
+      for (const [otherKey, otherSession] of Array.from(this.sessions.entries())) {
+        if (otherSession.provider === "cloak" && otherKey !== cacheKey) {
+          this.sessions.delete(otherKey);
+          await otherSession.context.close().catch(() => undefined);
+        }
+      }
+    }
+
+    const profileDir = this.resolveProfileDir(options.provider, safeKey);
     await mkdir(profileDir, { recursive: true });
     const headless = options.headless ?? this.defaultHeadless;
 
@@ -90,6 +101,19 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
     });
   }
 
+  private resolveProfileDir(provider: "playwright" | "cloak", safeKey: string): string {
+    const legacyDir = process.env.COLLECTION_PROFILES_DIR?.trim();
+    if (legacyDir) {
+      if (safeKey === "collection-shein" && existsSync(resolve(legacyDir, "shein"))) {
+        return resolve(legacyDir, "shein");
+      }
+      if (safeKey === "collection-1688" && existsSync(resolve(legacyDir, "1688"))) {
+        return resolve(legacyDir, "1688");
+      }
+    }
+    return resolve(this.baseProfileDir, provider, safeKey);
+  }
+
   private wrapSession(
     cacheKey: string,
     profileKey: string,
@@ -99,6 +123,7 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
       profileKey,
       profileDir: managed.profileDir,
       provider: managed.provider,
+      context: managed.context,
       openUrl: async (url: string) => {
         await managed.page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
         return {

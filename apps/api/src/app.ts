@@ -141,7 +141,7 @@ export function createApiApp(options: ApiAppOptions) {
 
   const selectionStorePort =
     options.selectionStorePort
-    ?? createInProcessSelectionStorePort({ storeDb });
+    ?? createInProcessSelectionStorePort({ storeDb, appDb: options.dbCtx.db });
 
   const selectionSettlementFeedbackPort =
     options.selectionSettlementFeedbackPort

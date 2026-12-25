@@ -1,5 +1,14 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import {
+  parseSheinMarketKeywordsPayload,
+  parseSheinTrendingProductsPayload,
+  sheinMarketAnalysisScript,
+  sheinMarketAnalysisUrl,
+  sheinTrendingProductsScript,
+  sheinTrendingProductsUrl,
+  type SheinMarketKeywordsOptions,
+} from "../scrapers/shein-market-analysis.js";
 import type { ZiniaoBridge, ZiniaoSessionResult } from "../types.js";
 
 const execFileAsync = promisify(execFile);
@@ -29,6 +38,31 @@ function tryParseJson(raw: string): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+function findStringProperty(value: unknown, key: string): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj[key] === "string" && obj[key].trim().length > 0) {
+    return obj[key].trim();
+  }
+  for (const nested of Object.values(obj)) {
+    if (nested && typeof nested === "object") {
+      const found = findStringProperty(nested, key);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+function parsePageExecResult(stdout: string): Record<string, unknown> | undefined {
+  const outer = tryParseJson(stdout);
+  if (!outer) return undefined;
+  const resultStr = findStringProperty(outer, "result");
+  if (resultStr) {
+    return tryParseJson(resultStr) ?? undefined;
+  }
+  return outer;
 }
 
 export class CliZiniaoBridge implements ZiniaoBridge {
@@ -148,20 +182,68 @@ export class CliZiniaoBridge implements ZiniaoBridge {
     mode: "keywords" | "trending_products";
     query: Record<string, unknown>;
   }): Promise<Record<string, unknown>> {
-    const { stdout } = await this.execCommand(
+    const url = options.mode === "trending_products"
+      ? sheinTrendingProductsUrl
+      : sheinMarketAnalysisUrl;
+    const queryOptions: SheinMarketKeywordsOptions = {
+      ...(typeof options.query.category === "string" ? { category: options.query.category } : {}),
+      ...(options.query.site === "US" ? { site: "US" } : {}),
+      ...(typeof options.query.limit === "number" ? { limit: options.query.limit } : {}),
+    };
+    const script = options.mode === "trending_products"
+      ? sheinTrendingProductsScript(queryOptions)
+      : sheinMarketAnalysisScript(queryOptions);
+
+    // Ensure the store window is open (ignore if already open).
+    await this.execCommand(
+      this.bin,
+      ["store", "open", "--id", options.externalStoreId],
+      this.timeoutMs,
+    ).catch(() => undefined);
+
+    await this.execCommand(
       this.bin,
       [
-        "market-analysis",
+        "page",
+        "visit",
         "--store-id",
         options.externalStoreId,
-        "--mode",
-        options.mode,
-        "--query",
-        JSON.stringify(options.query),
-        "--json",
+        "--url",
+        url,
+        "--wait-until",
+        "domcontentloaded",
+        "--timeout",
+        "30000",
       ],
       this.timeoutMs,
     );
-    return tryParseJson(stdout) ?? { mode: options.mode, rawOutput: stdout.trim() };
+
+    const scriptBase64 = Buffer.from(script, "utf8").toString("base64");
+    const execTimeoutMs = Math.max(this.timeoutMs, 180_000);
+    const { stdout } = await this.execCommand(
+      this.bin,
+      [
+        "page",
+        "exec",
+        "--store-id",
+        options.externalStoreId,
+        "--base64",
+        scriptBase64,
+        "--request-timeout",
+        "180s",
+      ],
+      execTimeoutMs,
+    );
+
+    const parsed = parsePageExecResult(stdout);
+    const limit = typeof options.query.limit === "number" ? options.query.limit : undefined;
+    if (options.mode === "trending_products") {
+      return parseSheinTrendingProductsPayload(parsed, {
+        ...(limit !== undefined ? { limit } : {}),
+      }) as unknown as Record<string, unknown>;
+    }
+    return parseSheinMarketKeywordsPayload(parsed, {
+      ...(limit !== undefined ? { limit } : {}),
+    }) as unknown as Record<string, unknown>;
   }
 }

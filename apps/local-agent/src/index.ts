@@ -1,5 +1,6 @@
 import { LocalBrowserSessionManager } from "./browser/session-manager.js";
 import { CliZiniaoBridge } from "./browser/ziniao-client.js";
+import { createRealCollectionHooks } from "./capabilities/collection-hooks.js";
 import { loadLocalAgentConfig } from "./config.js";
 import { createDefaultJobRegistry } from "./registry.js";
 import { LocalAgentRunner } from "./runner.js";
@@ -13,7 +14,9 @@ async function main(): Promise<void> {
     defaultHeadless: config.headless,
   });
   const ziniao = new CliZiniaoBridge({ bin: config.ziniaoBin });
-  const registry = createDefaultJobRegistry();
+  const registry = createDefaultJobRegistry({
+    collectionHooks: createRealCollectionHooks(),
+  });
 
   const runner = new LocalAgentRunner({
     config,
