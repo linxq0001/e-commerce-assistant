@@ -1,6 +1,9 @@
 import { LocalBrowserSessionManager } from "./browser/session-manager.js";
 import { CliZiniaoBridge } from "./browser/ziniao-client.js";
 import { createRealCollectionHooks } from "./capabilities/collection-hooks.js";
+import { createRealLogisticsHooks } from "./capabilities/logistics-hooks.js";
+import { createRealPublishingStepExecutor } from "./capabilities/publishing-executor.js";
+import { createRealRadarExecutor } from "./capabilities/radar-executor.js";
 import { loadLocalAgentConfig } from "./config.js";
 import { createDefaultJobRegistry } from "./registry.js";
 import { LocalAgentRunner } from "./runner.js";
@@ -16,6 +19,9 @@ async function main(): Promise<void> {
   const ziniao = new CliZiniaoBridge({ bin: config.ziniaoBin });
   const registry = createDefaultJobRegistry({
     collectionHooks: createRealCollectionHooks(),
+    logisticsHooks: createRealLogisticsHooks(),
+    publishingExecutor: createRealPublishingStepExecutor(),
+    radarExecutor: createRealRadarExecutor(),
   });
 
   const runner = new LocalAgentRunner({

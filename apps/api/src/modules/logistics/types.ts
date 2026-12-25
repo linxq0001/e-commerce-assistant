@@ -104,6 +104,22 @@ export type LogisticsRefreshRun = {
   updatedAt: string;
 };
 
+export interface ShopmellWaybillUpdateInput {
+  orderNo: string;
+  purchaseOrderNo?: string;
+  previousTracking?: string;
+  planNo?: string | null;
+  carrier: string;
+  tracking: string;
+}
+
+export interface ShopmellWaybillUpdateResult {
+  orderNo: string;
+  status: Exclude<ShopmellWaybillSyncStatus, "pending" | "not_needed" | "not_editable">;
+  planNo?: string;
+  detail?: string;
+}
+
 export type ShopmellBindItemStatus = "bound" | "already_bound" | "failed" | "skipped";
 
 export type ShopmellBindRunStatus =

@@ -20,6 +20,9 @@ import type {
 } from "../modules/logistics/types.js";
 import { logisticsSystems } from "../modules/logistics/types.js";
 import {
+  recordPublishingOperation,
+} from "../modules/publishing/publishing-operation-log.js";
+import {
   applyStoreConnectionCheck,
   type ConnectionCheckOutcome,
 } from "../modules/store/recovery.js";
@@ -29,6 +32,7 @@ export interface WorkerDomainDatabases {
   collectionDb?: SchemaDatabase;
   storeDb?: SchemaDatabase;
   logisticsDb?: SchemaDatabase;
+  publishingDb?: SchemaDatabase;
 }
 
 export interface DomainSyncSummary {
@@ -318,6 +322,24 @@ export async function dispatchWorkerJobCompletion(
       return { handled: true, domain: "logistics", action: "refresh_run_finished" };
     }
 
+    case "publishing.batch.publish": {
+      if (!dbs.publishingDb) return { handled: false };
+      const entityId = asString(result.batchId) ?? asString(payload.idempotencyKey) ?? job.id;
+      await recordPublishingOperation(
+        dbs.publishingDb,
+        "publishing_batch_job_completed",
+        "platform_draft_batch",
+        entityId,
+        {
+          jobId: job.id,
+          status: asString(result.status) ?? "succeeded",
+          attemptIds: Array.isArray(result.attemptIds) ? result.attemptIds : [],
+        },
+        now,
+      );
+      return { handled: true, domain: "publishing", action: "batch_publish_completed" };
+    }
+
     default:
       return { handled: false };
   }
@@ -407,6 +429,24 @@ export async function dispatchWorkerJobFailure(
         [`${errorCode}: ${errorDetail}`, timestamp, timestamp, bindId],
       );
       return { handled: true, domain: "logistics", action: "bind_run_failed" };
+    }
+
+    case "publishing.batch.publish": {
+      if (!dbs.publishingDb) return { handled: false };
+      const entityId = asString(payload.idempotencyKey) ?? job.id;
+      await recordPublishingOperation(
+        dbs.publishingDb,
+        "publishing_batch_job_failed",
+        "platform_draft_batch",
+        entityId,
+        {
+          jobId: job.id,
+          errorCode,
+          errorDetail,
+        },
+        now,
+      );
+      return { handled: true, domain: "publishing", action: "batch_publish_failed" };
     }
 
     default:

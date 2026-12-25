@@ -17,13 +17,17 @@ import type { MiaoshouOpenApiConfig } from "./modules/logistics/miaoshou-openapi
 import { createMaintenanceRoutes } from "./modules/maintenance/routes.js";
 import type { MaintenanceStorePort } from "./modules/maintenance/types.js";
 import {
+  createInProcessCloudPublishingAdapters,
   createInProcessPublishingCollectionPort,
   createInProcessPublishingSelectionPort,
   createInProcessPublishingStorePort,
   createInProcessSelectionPublishingPort,
-  createNoopCloudPublishingAdapters,
 } from "./modules/publishing/ports.js";
 import type { PublishingAdapters } from "./modules/publishing/publishing-browser.js";
+import {
+  createPlatformDraftAi,
+  type PlatformDraftAiBoundary,
+} from "./modules/publishing/platform-draft-ai.js";
 import { createPublishingRoutes } from "./modules/publishing/routes/index.js";
 import {
   createInProcessSelectionCollectionPort,
@@ -57,6 +61,7 @@ export interface ApiAppOptions {
   mediaDir: string;
   publishingDataDir?: string;
   publishingAdapters?: PublishingAdapters;
+  publishingCategoryAi?: PlatformDraftAiBoundary;
   publishingBatchPublishExecuteInline?: boolean;
   logisticsExportDir?: string;
   miaoshouOpenApiConfig?: MiaoshouOpenApiConfig;
@@ -123,7 +128,12 @@ export function createApiApp(options: ApiAppOptions) {
 
   const publishingAdapters =
     options.publishingAdapters
-    ?? createNoopCloudPublishingAdapters({ appDb: options.dbCtx.db });
+    ?? createInProcessCloudPublishingAdapters({
+      storeDb,
+      ...(sheinOpenApi ? { sheinOpenApi } : {}),
+      appDb: options.dbCtx.db,
+      now,
+    });
 
   const selectionPublishingPort =
     options.selectionPublishingPort
@@ -192,6 +202,8 @@ export function createApiApp(options: ApiAppOptions) {
     now,
   });
 
+  const publishingCategoryAi = options.publishingCategoryAi ?? createPlatformDraftAi();
+
   const publishingRouter = createPublishingRoutes({
     database: publishingDb,
     appDb: options.dbCtx.db,
@@ -200,6 +212,7 @@ export function createApiApp(options: ApiAppOptions) {
     collectionPort: publishingCollectionPort,
     selectionPort: publishingSelectionPort,
     storePort: publishingStorePort,
+    ...(publishingCategoryAi ? { categoryAi: publishingCategoryAi } : {}),
     ...(options.publishingBatchPublishExecuteInline !== undefined
       ? { batchPublishExecuteInline: options.publishingBatchPublishExecuteInline }
       : {}),
@@ -258,6 +271,19 @@ export function createApiApp(options: ApiAppOptions) {
         collectionDb,
         storeDb,
         logisticsDb,
+        selectionDb,
+        selectionCollectionPort,
+        selectionStorePort,
+        selectionSettlementFeedbackPort,
+        publishingDb,
+        publishingDataDir,
+        publishingAdapters,
+        publishingCollectionPort,
+        publishingSelectionPort,
+        publishingStorePort,
+        logisticsExportDir: options.logisticsExportDir ?? resolve(options.mediaDir, "../logistics-exports"),
+        ...(options.miaoshouOpenApiConfig ? { miaoshouOpenApiConfig: options.miaoshouOpenApiConfig } : {}),
+        mediaDir: options.mediaDir,
         now,
       }),
     )

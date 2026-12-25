@@ -78,7 +78,7 @@ async function main(): Promise<void> {
       : undefined;
   quotaSyncTimer?.unref();
 
-  const schedulers = startBackgroundSchedulers({ dbCtx });
+  const schedulers = startBackgroundSchedulers({ dbCtx, mediaDir });
 
   const shutdown = async () => {
     clearInterval(reclaimTimer);

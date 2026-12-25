@@ -27,6 +27,43 @@ const defaultCommandExecutor: CommandExecutor = async (bin, args, timeoutMs) => 
   return { stdout: String(stdout), stderr: String(stderr) };
 };
 
+const DEFAULT_ZINIAO_SSO_URL = "https://sso.geiwohuo.com/";
+const DEFAULT_SHEIN_SELLER_URL = "https://sellerhub.shein.com/";
+const DEFAULT_SHEIN_PUBLISHING_URL = "https://sellerhub.shein.com/#/product/add";
+
+export function resolveZiniaoCliArgs(args: string[]): string[] {
+  if (
+    args.includes("--request-timeout")
+    || args.some((arg) => arg.startsWith("--request-timeout="))
+  ) {
+    return args;
+  }
+  const timeoutIndex = args.indexOf("--timeout");
+  const requestedMs = timeoutIndex >= 0 ? Number(args[timeoutIndex + 1]) : NaN;
+  if (!Number.isFinite(requestedMs) || requestedMs <= 60_000) {
+    return args;
+  }
+  const requestTimeoutSec = Math.min(300, Math.ceil(requestedMs / 1000) + 15);
+  return ["--request-timeout", `${requestTimeoutSec}s`, ...args];
+}
+
+function isAuthChallengePage(url: string | undefined, title: string | undefined): boolean {
+  const combined = `${url ?? ""} ${title ?? ""}`.toLowerCase();
+  return (
+    combined.includes("sso.geiwohuo.com")
+    || combined.includes("login")
+    || combined.includes("signin")
+    || combined.includes("passport")
+    || combined.includes("captcha")
+    || combined.includes("verify")
+  );
+}
+
+function isAuthErrorMessage(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /auth|login|unauth|登录|验证码/i.test(message);
+}
+
 function tryParseJson(raw: string): Record<string, unknown> | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -55,12 +92,32 @@ function findStringProperty(value: unknown, key: string): string | undefined {
   return undefined;
 }
 
+function findObjectProperty(value: unknown, key: string): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const obj = value as Record<string, unknown>;
+  const direct = obj[key];
+  if (direct && typeof direct === "object" && !Array.isArray(direct)) {
+    return direct as Record<string, unknown>;
+  }
+  for (const nested of Object.values(obj)) {
+    if (nested && typeof nested === "object") {
+      const found = findObjectProperty(nested, key);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
 function parsePageExecResult(stdout: string): Record<string, unknown> | undefined {
   const outer = tryParseJson(stdout);
   if (!outer) return undefined;
   const resultStr = findStringProperty(outer, "result");
   if (resultStr) {
     return tryParseJson(resultStr) ?? undefined;
+  }
+  const resultObj = findObjectProperty(outer, "result");
+  if (resultObj) {
+    return resultObj;
   }
   return outer;
 }
@@ -80,48 +137,110 @@ export class CliZiniaoBridge implements ZiniaoBridge {
     this.timeoutMs = options.timeoutMs ?? 60_000;
   }
 
+  private async runCli(args: string[], timeoutMs = this.timeoutMs): Promise<{ stdout: string; stderr: string }> {
+    return await this.execCommand(this.bin, resolveZiniaoCliArgs(args), timeoutMs);
+  }
+
   async openStore(options: {
     externalStoreId: string;
     storeId: string;
+    externalStoreName?: string;
   }): Promise<ZiniaoSessionResult> {
-    const { stdout } = await this.execCommand(
-      this.bin,
-      ["open", "--store-id", options.externalStoreId, "--json"],
-      this.timeoutMs,
-    );
-    const parsed = tryParseJson(stdout);
-    const cdpUrl = typeof parsed?.cdpUrl === "string" ? parsed.cdpUrl : undefined;
-    const connected = parsed?.connected === true || Boolean(cdpUrl);
-    const detailCode = typeof parsed?.detailCode === "string" ? parsed.detailCode : undefined;
-    return {
-      externalStoreId: options.externalStoreId,
-      connected,
-      ...(cdpUrl ? { cdpUrl } : {}),
-      ...(detailCode ? { detailCode } : {}),
-      rawOutput: stdout.trim(),
-    };
+    const args = ["store", "open", "--id", options.externalStoreId];
+    if (options.externalStoreName) {
+      args.push("--expected-name", options.externalStoreName);
+    }
+    args.push("--url", DEFAULT_ZINIAO_SSO_URL);
+
+    try {
+      const { stdout } = await this.runCli(args);
+      const parsed = tryParseJson(stdout);
+      const cdpUrl =
+        findStringProperty(parsed, "cdpUrl") ?? findStringProperty(parsed, "wsEndpoint");
+      const currentUrl = findStringProperty(parsed, "url") ?? findStringProperty(parsed, "href");
+      const currentTitle = findStringProperty(parsed, "title");
+      const detailCode = findStringProperty(parsed, "detailCode");
+      const explicitDisconnected = parsed?.connected === false || parsed?.ok === false;
+      const loginRequired = isAuthChallengePage(currentUrl, currentTitle);
+      const connected = !explicitDisconnected && !loginRequired;
+      return {
+        externalStoreId: options.externalStoreId,
+        connected,
+        ...(cdpUrl ? { cdpUrl } : {}),
+        ...(detailCode
+          ? { detailCode }
+          : !connected
+            ? { detailCode: "ziniao_login_required" }
+            : {}),
+        rawOutput: stdout.trim(),
+      };
+    } catch (error) {
+      if (isAuthErrorMessage(error)) {
+        return {
+          externalStoreId: options.externalStoreId,
+          connected: false,
+          detailCode: "ziniao_login_required",
+          rawOutput: error instanceof Error ? error.message : String(error),
+        };
+      }
+      throw error;
+    }
   }
 
   async verifyStoreConnection(options: {
     externalStoreId: string;
     storeId: string;
   }): Promise<ZiniaoSessionResult> {
-    const { stdout } = await this.execCommand(
-      this.bin,
-      ["status", "--store-id", options.externalStoreId, "--json"],
-      this.timeoutMs,
-    );
-    const parsed = tryParseJson(stdout);
-    const connected = parsed?.connected === true || parsed?.status === "connected";
-    const cdpUrl = typeof parsed?.cdpUrl === "string" ? parsed.cdpUrl : undefined;
-    const detailCode = typeof parsed?.detailCode === "string" ? parsed.detailCode : undefined;
-    return {
-      externalStoreId: options.externalStoreId,
-      connected,
-      ...(cdpUrl ? { cdpUrl } : {}),
-      ...(detailCode ? { detailCode } : {}),
-      rawOutput: stdout.trim(),
-    };
+    const probeScript = "JSON.stringify({ href: location.href, title: document.title })";
+    try {
+      const { stdout } = await this.runCli([
+        "page",
+        "exec",
+        "--store-id",
+        options.externalStoreId,
+        "--script",
+        probeScript,
+        "--timeout",
+        "15000",
+      ]);
+      const parsed = parsePageExecResult(stdout);
+      const href = findStringProperty(parsed, "href") ?? findStringProperty(parsed, "url");
+      const title = findStringProperty(parsed, "title");
+      const cdpUrl =
+        findStringProperty(parsed, "cdpUrl") ?? findStringProperty(parsed, "wsEndpoint");
+      if (isAuthChallengePage(href, title)) {
+        return {
+          externalStoreId: options.externalStoreId,
+          connected: false,
+          ...(cdpUrl ? { cdpUrl } : {}),
+          detailCode: "ziniao_login_required",
+          rawOutput: stdout.trim(),
+        };
+      }
+      return {
+        externalStoreId: options.externalStoreId,
+        connected: true,
+        ...(cdpUrl ? { cdpUrl } : {}),
+        rawOutput: stdout.trim(),
+      };
+    } catch (error) {
+      if (isAuthErrorMessage(error)) {
+        return {
+          externalStoreId: options.externalStoreId,
+          connected: false,
+          detailCode: "ziniao_login_required",
+          rawOutput: error instanceof Error ? error.message : String(error),
+        };
+      }
+      // Fall back to `store list` to verify CLI/Bridge health when store window is closed.
+      const { stdout } = await this.runCli(["store", "list"]);
+      return {
+        externalStoreId: options.externalStoreId,
+        connected: false,
+        detailCode: "ziniao_store_not_open",
+        rawOutput: stdout.trim(),
+      };
+    }
   }
 
   async openPublishingPage(options: {
@@ -129,24 +248,33 @@ export class CliZiniaoBridge implements ZiniaoBridge {
     storeId: string;
     title: string;
   }): Promise<{ opened: boolean; url?: string; detailCode?: string }> {
-    const { stdout } = await this.execCommand(
-      this.bin,
-      [
-        "open-publishing",
-        "--store-id",
-        options.externalStoreId,
-        "--title",
-        options.title,
-        "--json",
-      ],
-      this.timeoutMs,
-    );
+    await this.runCli([
+      "store",
+      "open",
+      "--id",
+      options.externalStoreId,
+      "--url",
+      DEFAULT_SHEIN_SELLER_URL,
+    ]).catch(() => undefined);
+
+    const { stdout } = await this.runCli([
+      "page",
+      "visit",
+      "--store-id",
+      options.externalStoreId,
+      "--url",
+      DEFAULT_SHEIN_PUBLISHING_URL,
+      "--wait-until",
+      "domcontentloaded",
+      "--timeout",
+      "30000",
+    ]);
     const parsed = tryParseJson(stdout);
-    const url = typeof parsed?.url === "string" ? parsed.url : undefined;
-    const detailCode = typeof parsed?.detailCode === "string" ? parsed.detailCode : undefined;
+    const url = findStringProperty(parsed, "url") ?? DEFAULT_SHEIN_PUBLISHING_URL;
+    const detailCode = findStringProperty(parsed, "detailCode");
     return {
-      opened: parsed?.opened !== false,
-      ...(url ? { url } : {}),
+      opened: parsed?.ok !== false && parsed?.opened !== false,
+      url,
       ...(detailCode ? { detailCode } : {}),
     };
   }
@@ -156,23 +284,24 @@ export class CliZiniaoBridge implements ZiniaoBridge {
     storeId: string;
     challengeId: string;
   }): Promise<{ confirmed: boolean; detailCode?: string }> {
-    const { stdout } = await this.execCommand(
-      this.bin,
-      [
-        "confirm-auth",
-        "--store-id",
-        options.externalStoreId,
-        "--challenge-id",
-        options.challengeId,
-        "--json",
-      ],
-      this.timeoutMs,
-    );
-    const parsed = tryParseJson(stdout);
-    const detailCode = typeof parsed?.detailCode === "string" ? parsed.detailCode : undefined;
+    const probeScript = "JSON.stringify({ href: location.href, title: document.title })";
+    const { stdout } = await this.runCli([
+      "page",
+      "exec",
+      "--store-id",
+      options.externalStoreId,
+      "--script",
+      probeScript,
+      "--timeout",
+      "15000",
+    ]);
+    const parsed = parsePageExecResult(stdout);
+    const href = findStringProperty(parsed, "href") ?? findStringProperty(parsed, "url");
+    const title = findStringProperty(parsed, "title");
+    const authPending = isAuthChallengePage(href, title);
     return {
-      confirmed: parsed?.confirmed === true,
-      ...(detailCode ? { detailCode } : {}),
+      confirmed: !authPending,
+      ...(authPending ? { detailCode: "ziniao_auth_pending" } : {}),
     };
   }
 
@@ -182,46 +311,39 @@ export class CliZiniaoBridge implements ZiniaoBridge {
     mode: "keywords" | "trending_products";
     query: Record<string, unknown>;
   }): Promise<Record<string, unknown>> {
-    const url = options.mode === "trending_products"
-      ? sheinTrendingProductsUrl
-      : sheinMarketAnalysisUrl;
+    const url =
+      options.mode === "trending_products"
+        ? sheinTrendingProductsUrl
+        : sheinMarketAnalysisUrl;
     const queryOptions: SheinMarketKeywordsOptions = {
       ...(typeof options.query.category === "string" ? { category: options.query.category } : {}),
       ...(options.query.site === "US" ? { site: "US" } : {}),
       ...(typeof options.query.limit === "number" ? { limit: options.query.limit } : {}),
     };
-    const script = options.mode === "trending_products"
-      ? sheinTrendingProductsScript(queryOptions)
-      : sheinMarketAnalysisScript(queryOptions);
+    const script =
+      options.mode === "trending_products"
+        ? sheinTrendingProductsScript(queryOptions)
+        : sheinMarketAnalysisScript(queryOptions);
 
     // Ensure the store window is open (ignore if already open).
-    await this.execCommand(
-      this.bin,
-      ["store", "open", "--id", options.externalStoreId],
-      this.timeoutMs,
-    ).catch(() => undefined);
+    await this.runCli(["store", "open", "--id", options.externalStoreId]).catch(() => undefined);
 
-    await this.execCommand(
-      this.bin,
-      [
-        "page",
-        "visit",
-        "--store-id",
-        options.externalStoreId,
-        "--url",
-        url,
-        "--wait-until",
-        "domcontentloaded",
-        "--timeout",
-        "30000",
-      ],
-      this.timeoutMs,
-    );
+    await this.runCli([
+      "page",
+      "visit",
+      "--store-id",
+      options.externalStoreId,
+      "--url",
+      url,
+      "--wait-until",
+      "domcontentloaded",
+      "--timeout",
+      "30000",
+    ]);
 
     const scriptBase64 = Buffer.from(script, "utf8").toString("base64");
     const execTimeoutMs = Math.max(this.timeoutMs, 180_000);
-    const { stdout } = await this.execCommand(
-      this.bin,
+    const { stdout } = await this.runCli(
       [
         "page",
         "exec",
@@ -245,5 +367,29 @@ export class CliZiniaoBridge implements ZiniaoBridge {
     return parseSheinMarketKeywordsPayload(parsed, {
       ...(limit !== undefined ? { limit } : {}),
     }) as unknown as Record<string, unknown>;
+  }
+
+  async execPageScript(options: {
+    externalStoreId: string;
+    script: string;
+    timeoutMs?: number;
+  }): Promise<Record<string, unknown> | undefined> {
+    const timeoutMs = options.timeoutMs ?? 60_000;
+    const timeoutSeconds = Math.max(30, Math.ceil(timeoutMs / 1000) + 15);
+    const scriptBase64 = Buffer.from(options.script, "utf8").toString("base64");
+    const { stdout } = await this.runCli(
+      [
+        "page",
+        "exec",
+        "--store-id",
+        options.externalStoreId,
+        "--base64",
+        scriptBase64,
+        "--request-timeout",
+        `${timeoutSeconds}s`,
+      ],
+      Math.max(this.timeoutMs, timeoutMs + 15_000),
+    );
+    return parsePageExecResult(stdout);
   }
 }

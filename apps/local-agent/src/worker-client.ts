@@ -8,8 +8,28 @@ import {
 } from "@commerce/contracts";
 import type { LocalAgentConfig } from "./config.js";
 import type {
+  LogisticsNodeKey,
+  LogisticsProductCreationPayload,
+  ProcurementLogistics,
+} from "./logistics/types.js";
+import type {
   CollectionBatchContext,
+  ExecuteSelectionRadarCommandInput,
+  ExecuteSelectionRadarCommandResult,
+  LogisticsBindContext,
   LogisticsInboundExportContext,
+  LogisticsIngestMiaoshouResult,
+  LogisticsRefreshApplyWaybillsInput,
+  LogisticsRefreshApplyWaybillsResult,
+  LogisticsRefreshPrepareResult,
+  LogisticsSyncNodeUpdateInput,
+  LogisticsSyncPrepareResult,
+  PreparedPublishingBatch,
+  PublishingAttemptContext,
+  ReportPublishingStepResultInput,
+  ReportPublishingStepResultResponse,
+  SubmitCollectedProductInput,
+  SubmitCollectedProductResult,
   WorkerApiPort,
 } from "./types.js";
 
@@ -238,11 +258,173 @@ export class HttpWorkerClient implements WorkerApiPort {
     return data.batch;
   }
 
+  async submitCollectedProduct(
+    input: SubmitCollectedProductInput,
+  ): Promise<SubmitCollectedProductResult> {
+    return await this.requestJson<SubmitCollectedProductResult>("/collection/products", {
+      method: "POST",
+      body: input,
+    });
+  }
+
   async getLogisticsInboundExport(exportId: string): Promise<LogisticsInboundExportContext> {
-    const data = await this.requestJson<{ export: LogisticsInboundExportContext }>(
+    const data = await this.requestJson<{
+      export: LogisticsInboundExportContext;
+      fileContentBase64?: string;
+      settings?: { shopmellHeadless: boolean };
+    }>(
       `/logistics/inbound-exports/${encodeURIComponent(exportId)}`,
       { method: "GET" },
     );
-    return data.export;
+    return {
+      ...data.export,
+      ...(data.fileContentBase64 ? { fileContentBase64: data.fileContentBase64 } : {}),
+      ...(data.settings ? { settings: data.settings } : {}),
+    };
+  }
+
+  async getLogisticsBindContext(bindId?: string): Promise<LogisticsBindContext> {
+    const qs = bindId ? `?bindId=${encodeURIComponent(bindId)}` : "";
+    return await this.requestJson<LogisticsBindContext>(`/logistics/bind-context${qs}`, {
+      method: "GET",
+    });
+  }
+
+  async getLogisticsProductCreation(spu: string): Promise<LogisticsProductCreationPayload | null> {
+    try {
+      return await this.requestJson<LogisticsProductCreationPayload>(
+        `/logistics/product-creation/${encodeURIComponent(spu)}`,
+        { method: "GET" },
+      );
+    } catch (error) {
+      if (error instanceof Error && /404/.test(error.message)) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async prepareLogisticsSyncRun(
+    runId: string,
+    startFromNodeKey?: LogisticsNodeKey,
+  ): Promise<LogisticsSyncPrepareResult> {
+    return await this.requestJson<LogisticsSyncPrepareResult>(
+      `/logistics/sync-runs/${encodeURIComponent(runId)}/prepare`,
+      {
+        method: "POST",
+        body: startFromNodeKey ? { startFromNodeKey } : {},
+      },
+    );
+  }
+
+  async updateLogisticsSyncNode(
+    runId: string,
+    input: LogisticsSyncNodeUpdateInput,
+  ): Promise<{ ok: boolean }> {
+    return await this.requestJson<{ ok: boolean }>(
+      `/logistics/sync-runs/${encodeURIComponent(runId)}/node`,
+      {
+        method: "POST",
+        body: input,
+      },
+    );
+  }
+
+  async ingestLogisticsSyncMiaoshou(
+    runId: string,
+    records?: ProcurementLogistics[],
+  ): Promise<LogisticsIngestMiaoshouResult> {
+    return await this.requestJson<LogisticsIngestMiaoshouResult>(
+      `/logistics/sync-runs/${encodeURIComponent(runId)}/ingest-miaoshou`,
+      {
+        method: "POST",
+        body: records ? { records } : {},
+      },
+    );
+  }
+
+  async prepareLogisticsRefreshRun(
+    refreshId: string,
+    freshRecords?: ProcurementLogistics[],
+  ): Promise<LogisticsRefreshPrepareResult> {
+    return await this.requestJson<LogisticsRefreshPrepareResult>(
+      `/logistics/refresh-runs/${encodeURIComponent(refreshId)}/prepare`,
+      {
+        method: "POST",
+        body: freshRecords ? { freshRecords } : {},
+      },
+    );
+  }
+
+  async applyLogisticsRefreshWaybills(
+    refreshId: string,
+    input: LogisticsRefreshApplyWaybillsInput,
+  ): Promise<LogisticsRefreshApplyWaybillsResult> {
+    return await this.requestJson<LogisticsRefreshApplyWaybillsResult>(
+      `/logistics/refresh-runs/${encodeURIComponent(refreshId)}/apply-waybills`,
+      {
+        method: "POST",
+        body: input,
+      },
+    );
+  }
+
+  async preparePublishingBatch(input: {
+    idempotencyKey: string;
+    body: unknown;
+  }): Promise<PreparedPublishingBatch> {
+    return await this.requestJson<PreparedPublishingBatch>("/publishing/batch-prepare", {
+      method: "POST",
+      body: input,
+    });
+  }
+
+  async getPublishingAttempt(attemptId: string): Promise<PublishingAttemptContext> {
+    const data = await this.requestJson<{ attempt: PublishingAttemptContext }>(
+      `/publishing/attempts/${encodeURIComponent(attemptId)}`,
+      { method: "GET" },
+    );
+    return data.attempt;
+  }
+
+  async reportPublishingStepResult(
+    attemptId: string,
+    input: ReportPublishingStepResultInput,
+  ): Promise<ReportPublishingStepResultResponse> {
+    return await this.requestJson<ReportPublishingStepResultResponse>(
+      `/publishing/attempts/${encodeURIComponent(attemptId)}/step-result`,
+      {
+        method: "POST",
+        body: input,
+      },
+    );
+  }
+
+  async runOpenApiPublishingAttempt(
+    attemptId: string,
+  ): Promise<{ attempt: Record<string, unknown> }> {
+    return await this.requestJson<{ attempt: Record<string, unknown> }>(
+      `/publishing/attempts/${encodeURIComponent(attemptId)}/run-openapi`,
+      {
+        method: "POST",
+        body: {},
+      },
+    );
+  }
+
+  async executeSelectionRadarCommand(
+    input: ExecuteSelectionRadarCommandInput,
+  ): Promise<ExecuteSelectionRadarCommandResult> {
+    return await this.requestJson<ExecuteSelectionRadarCommandResult>(
+      "/selection/radar/execute",
+      {
+        method: "POST",
+        body: {
+          method: input.method ?? "POST",
+          path: input.path,
+          body: input.body,
+        },
+      },
+    );
   }
 }

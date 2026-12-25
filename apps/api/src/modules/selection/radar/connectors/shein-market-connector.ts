@@ -118,6 +118,70 @@ export function createSheinMarketConnector(options: SheinMarketConnectorOptions 
       const mode = typeof context.options?.mode === "string" ? context.options.mode : (storeId ? "live_store" : "local_csv");
 
       if (mode === "live_store") {
+        const liveAnalysis =
+          context.options?.liveAnalysis
+          && typeof context.options.liveAnalysis === "object"
+          && !Array.isArray(context.options.liveAnalysis)
+            ? (context.options.liveAnalysis as Record<string, unknown>)
+            : undefined;
+        if (liveAnalysis) {
+          const items: NormalizedSignalItem[] = [];
+          const toList = (value: unknown) =>
+            Array.isArray(value)
+              ? value.filter(
+                  (entry): entry is Record<string, unknown> =>
+                    Boolean(entry) && typeof entry === "object" && !Array.isArray(entry),
+                )
+              : [];
+          const pushKeywordEntries = (
+            entries: Array<Record<string, unknown>>,
+            fallbackRanking: "popular" | "fast_growing",
+          ) => {
+            for (const entry of entries) {
+              const keyword = typeof entry.keyword === "string" ? entry.keyword.trim() : "";
+              if (!keyword) continue;
+              const rankingType =
+                entry.rankingType === "fast_growing" || entry.rankingType === "popular"
+                  ? entry.rankingType
+                  : fallbackRanking;
+              const translation = typeof entry.translation === "string" ? entry.translation : undefined;
+              const rawSearchPopularity =
+                typeof entry.searchPopularity === "string" || typeof entry.searchPopularity === "number"
+                  ? String(entry.searchPopularity)
+                  : undefined;
+              const rawGrowthRate =
+                typeof entry.searchGrowthRate === "string" || typeof entry.searchGrowthRate === "number"
+                  ? String(entry.searchGrowthRate)
+                  : undefined;
+              items.push({
+                sourceType: "shein_market_analysis",
+                signalKind: "keyword",
+                sourceKey: `shein:${rankingType}:${keyword.toLowerCase()}`,
+                rawTerm: keyword,
+                normalizedTerm: (translation || keyword).toLowerCase(),
+                categoryPath: typeof entry.category === "string" ? entry.category : null,
+                rank: typeof entry.rank === "number" && Number.isFinite(entry.rank) ? entry.rank : null,
+                searchVolumeMid: rawSearchPopularity ? parseNumberOrRangeMid(rawSearchPopularity) : null,
+                growthRatePct: rawGrowthRate ? parsePercentValue(rawGrowthRate) : null,
+                metricsJson: {
+                  rankingType,
+                  ...(translation ? { translation } : {}),
+                  ...(rawSearchPopularity ? { rawSearchPopularity } : {}),
+                  ...(rawGrowthRate ? { rawGrowthRate } : {}),
+                },
+              });
+            }
+          };
+          pushKeywordEntries(toList(liveAnalysis.popular), "popular");
+          pushKeywordEntries(toList(liveAnalysis.fastGrowing), "fast_growing");
+          pushKeywordEntries(toList(liveAnalysis.items), "popular");
+          return {
+            sourceType: "shein_market_analysis",
+            sourceLabel: "SHEIN 商机中心（本地紫鸟实时刷新）",
+            status: items.length > 0 ? "completed" : "partial",
+            items,
+          };
+        }
         if (!options.storeService) {
           return {
             sourceType: "shein_market_analysis",

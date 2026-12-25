@@ -17,6 +17,7 @@ import type {
   ShopmellBindItemResult,
   ShopmellBindRun,
   ShopmellBindRunItem,
+  ShopmellBindRunStatus,
 } from "./types.js";
 
 export type SyncTrigger = "manual";
@@ -458,6 +459,151 @@ export async function clearSyncRunItems(database: SchemaQueryable, runId: string
   await database.execute(`DELETE FROM logistics_sync_items WHERE run_id = $1`, [runId]);
 }
 
+export async function recordSyncItem(
+  database: SchemaQueryable,
+  input: {
+    runId: string;
+    orderNo: string;
+    purchaseOrderNo: string;
+    carrier: string;
+    tracking: string;
+    quantity: number;
+    planNo?: string;
+    status: string;
+    detail?: string;
+  },
+  now: Date,
+): Promise<void> {
+  await database.execute(
+    `
+      INSERT INTO logistics_sync_items (
+        run_id, order_no, purchase_order_no, carrier, tracking, quantity,
+        shopmell_plan_no, status, detail, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+    `,
+    [
+      input.runId,
+      input.orderNo,
+      input.purchaseOrderNo,
+      input.carrier,
+      input.tracking,
+      input.quantity,
+      input.planNo ?? null,
+      input.status,
+      input.detail ?? null,
+      now.toISOString(),
+    ],
+  );
+}
+
+export interface LogisticsSyncNodeUpdateInput {
+  runId: string;
+  nodeKey: LogisticsNodeKey;
+  status: LogisticsNodeStatus;
+  processedCount?: number;
+  totalCount?: number;
+  summary?: string | null;
+  data?: Record<string, unknown> | null;
+  errorDetail?: string | null;
+}
+
+export async function updateSyncNode(
+  database: SchemaQueryable,
+  input: LogisticsSyncNodeUpdateInput,
+  now: Date,
+): Promise<void> {
+  const definition = syncNodeDefinitions.find((item) => item.key === input.nodeKey);
+  if (!definition) {
+    throw new Error(`Unknown logistics node key: ${input.nodeKey}`);
+  }
+  const timestamp = now.toISOString();
+  const startedAt =
+    input.status === "running" || input.status === "completed" || input.status === "failed"
+      ? timestamp
+      : null;
+  const completedAt =
+    input.status === "completed" || input.status === "failed" || input.status === "skipped"
+      ? timestamp
+      : null;
+  const dataJson =
+    input.data === undefined ? undefined : input.data === null ? null : JSON.stringify(input.data);
+  await database.execute(
+    `
+      INSERT INTO logistics_sync_nodes (
+        run_id, node_key, node_order, title, status,
+        processed_count, total_count, summary, data_json, error_detail,
+        started_at, completed_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      ON CONFLICT (run_id, node_key) DO UPDATE SET
+        status = excluded.status,
+        processed_count = COALESCE($14, logistics_sync_nodes.processed_count),
+        total_count = COALESCE($15, logistics_sync_nodes.total_count),
+        summary = CASE WHEN $16 = 1 THEN excluded.summary ELSE logistics_sync_nodes.summary END,
+        data_json = CASE WHEN $17 = 1 THEN excluded.data_json ELSE logistics_sync_nodes.data_json END,
+        error_detail = CASE
+          WHEN $18 = 1 THEN excluded.error_detail
+          WHEN excluded.status IN ('pending', 'running', 'completed', 'skipped') THEN NULL
+          ELSE logistics_sync_nodes.error_detail
+        END,
+        started_at = CASE
+          WHEN excluded.status = 'pending' THEN NULL
+          ELSE COALESCE(logistics_sync_nodes.started_at, excluded.started_at)
+        END,
+        completed_at = CASE
+          WHEN excluded.status IN ('pending', 'running') THEN NULL
+          ELSE COALESCE(excluded.completed_at, logistics_sync_nodes.completed_at)
+        END,
+        updated_at = excluded.updated_at
+    `,
+    [
+      input.runId,
+      input.nodeKey,
+      definition.order,
+      definition.title,
+      input.status,
+      input.processedCount ?? 0,
+      input.totalCount ?? 0,
+      input.summary ?? null,
+      dataJson ?? null,
+      input.errorDetail ?? null,
+      startedAt,
+      completedAt,
+      timestamp,
+      input.processedCount ?? null,
+      input.totalCount ?? null,
+      input.summary !== undefined ? 1 : 0,
+      dataJson !== undefined ? 1 : 0,
+      input.errorDetail !== undefined ? 1 : 0,
+    ],
+  );
+}
+
+export async function skipPendingNodes(
+  database: SchemaQueryable,
+  runId: string,
+  summary: string,
+  now: Date,
+): Promise<void> {
+  const timestamp = now.toISOString();
+  await database.execute(
+    `
+      UPDATE logistics_sync_nodes
+      SET status = 'skipped', summary = COALESCE(summary, $1),
+        completed_at = $2, updated_at = $3
+      WHERE run_id = $4 AND status = 'pending'
+    `,
+    [summary, timestamp, timestamp, runId],
+  );
+}
+
+export async function listExportedOrderNos(
+  database: SchemaQueryable,
+  orderNos: string[],
+): Promise<Set<string>> {
+  const links = await listExportOrderLinks(database, orderNos);
+  return new Set(links.keys());
+}
+
 export async function finishSyncRun(
   database: SchemaQueryable,
   runId: string,
@@ -812,6 +958,142 @@ export async function listInboundExports(
     importedAt: row.importedAt,
     logisticsRefreshedAt: row.logisticsRefreshedAt,
   }));
+}
+
+export async function listAllInboundExportsWithPath(
+  database: SchemaQueryable,
+): Promise<Array<LogisticsInboundExport & { filePath: string }>> {
+  const rows = await database.query<{
+    exportId: string;
+    runId: string;
+    fileName: string;
+    filePath: string;
+    rowCount: number;
+    rowsJson: string;
+    importStatus: LogisticsInboundExportStatus;
+    importDetail: string | null;
+    createdAt: string;
+    importedAt: string | null;
+    logisticsRefreshedAt: string | null;
+  }>(
+    `
+      SELECT export_id AS "exportId", run_id AS "runId", file_name AS "fileName",
+        file_path AS "filePath", row_count AS "rowCount", rows_json AS "rowsJson",
+        import_status AS "importStatus", import_detail AS "importDetail",
+        created_at AS "createdAt", imported_at AS "importedAt",
+        logistics_refreshed_at AS "logisticsRefreshedAt"
+      FROM logistics_inbound_exports WHERE deleted_at IS NULL ORDER BY created_at DESC
+    `,
+  );
+  return rows.map((row) => ({
+    exportId: row.exportId,
+    runId: row.runId,
+    fileName: row.fileName,
+    filePath: row.filePath,
+    rowCount: row.rowCount,
+    rows: parseExportRows(row.rowsJson),
+    importStatus: row.importStatus,
+    importDetail: row.importDetail,
+    createdAt: row.createdAt,
+    importedAt: row.importedAt,
+    logisticsRefreshedAt: row.logisticsRefreshedAt,
+  }));
+}
+
+export async function updateInboundExportRows(
+  database: SchemaQueryable,
+  exportId: string,
+  rows: LogisticsInboundExportRow[],
+  refreshedAt: Date,
+  now: Date,
+): Promise<void> {
+  const fileContent = Buffer.from(buildInboundWorkbookBytes(rows));
+  await database.execute(
+    `
+      UPDATE logistics_inbound_exports
+      SET rows_json = $1,
+        row_count = $2,
+        file_content = $3,
+        logistics_refreshed_at = $4,
+        updated_at = $5
+      WHERE export_id = $6 AND deleted_at IS NULL
+    `,
+    [
+      JSON.stringify(rows),
+      rows.length,
+      fileContent,
+      refreshedAt.toISOString(),
+      now.toISOString(),
+      exportId,
+    ],
+  );
+}
+
+export async function listExportOrderPurchaseNos(
+  database: SchemaQueryable,
+  orderNos: string[],
+): Promise<Map<string, string>> {
+  const unique = [...new Set(orderNos.map((value) => value.trim()).filter(Boolean))];
+  const map = new Map<string, string>();
+  const chunkSize = 200;
+  for (let offset = 0; offset < unique.length; offset += chunkSize) {
+    const chunk = unique.slice(offset, offset + chunkSize);
+    const placeholders = chunk.map((_, index) => `$${index + 1}`).join(", ");
+    const exportRows = await database.query<{ orderNo: string; purchaseOrderNo: string | null }>(
+      `
+        SELECT order_no AS "orderNo", purchase_order_no AS "purchaseOrderNo"
+        FROM logistics_inbound_export_orders
+        WHERE order_no IN (${placeholders}) AND purchase_order_no IS NOT NULL AND purchase_order_no <> ''
+      `,
+      chunk,
+    );
+    for (const row of exportRows) {
+      if (row.purchaseOrderNo) map.set(row.orderNo, row.purchaseOrderNo);
+    }
+    const missing = chunk.filter((orderNo) => !map.has(orderNo));
+    if (missing.length > 0) {
+      const missingPlaceholders = missing.map((_, index) => `$${index + 1}`).join(", ");
+      const itemRows = await database.query<{ orderNo: string; purchaseOrderNo: string }>(
+        `
+          SELECT order_no AS "orderNo", purchase_order_no AS "purchaseOrderNo"
+          FROM logistics_sync_items
+          WHERE order_no IN (${missingPlaceholders}) AND purchase_order_no <> ''
+        `,
+        missing,
+      );
+      for (const row of itemRows) {
+        if (!map.has(row.orderNo) && row.purchaseOrderNo) {
+          map.set(row.orderNo, row.purchaseOrderNo);
+        }
+      }
+    }
+  }
+  return map;
+}
+
+export async function listOrderLinks(
+  database: SchemaQueryable,
+  orderNos: string[],
+): Promise<Map<string, { orderNo: string; purchaseOrderNo: string; planNo: string }>> {
+  const unique = [...new Set(orderNos.map((value) => value.trim()).filter(Boolean))];
+  const map = new Map<string, { orderNo: string; purchaseOrderNo: string; planNo: string }>();
+  const chunkSize = 200;
+  for (let offset = 0; offset < unique.length; offset += chunkSize) {
+    const chunk = unique.slice(offset, offset + chunkSize);
+    const placeholders = chunk.map((_, index) => `$${index + 1}`).join(", ");
+    const rows = await database.query<{ orderNo: string; purchaseOrderNo: string; planNo: string }>(
+      `
+        SELECT order_no AS "orderNo", purchase_order_no AS "purchaseOrderNo", shopmell_plan_no AS "planNo"
+        FROM logistics_order_links
+        WHERE order_no IN (${placeholders})
+      `,
+      chunk,
+    );
+    for (const row of rows) {
+      map.set(row.orderNo, row);
+    }
+  }
+  return map;
 }
 
 export async function deleteInboundExport(
@@ -1248,6 +1530,102 @@ export async function recordBindResults(
     failedCount,
     skippedCount,
   };
+}
+
+export async function startBindRun(
+  database: SchemaQueryable,
+  bindId: string,
+  now: Date,
+): Promise<boolean> {
+  const timestamp = now.toISOString();
+  const result = await database.execute(
+    `
+      UPDATE logistics_bind_runs
+      SET status = 'running', started_at = $1, updated_at = $2
+      WHERE bind_id = $3 AND status = 'queued'
+    `,
+    [timestamp, timestamp, bindId],
+  );
+  return result.rowCount === 1;
+}
+
+export async function createRunningExportBindRun(
+  database: SchemaQueryable,
+  exportId: string,
+  now: Date,
+): Promise<string> {
+  const bindId = randomUUID();
+  const timestamp = now.toISOString();
+  await database.execute(
+    `
+      INSERT INTO logistics_bind_runs (
+        bind_id, trigger_kind, export_id, status, created_at, started_at, updated_at
+      ) VALUES ($1, 'export', $2, 'running', $3, $4, $5)
+    `,
+    [bindId, exportId, timestamp, timestamp, timestamp],
+  );
+  return bindId;
+}
+
+export async function finishBindRun(
+  database: SchemaQueryable,
+  bindId: string,
+  status: Exclude<ShopmellBindRunStatus, "queued" | "running">,
+  counts: {
+    totalItemCount: number;
+    boundCount: number;
+    alreadyBoundCount: number;
+    failedCount: number;
+    skippedCount: number;
+  },
+  now: Date,
+  errorDetail?: string,
+  fulfillSummary?: string,
+): Promise<void> {
+  const timestamp = now.toISOString();
+  await database.execute(
+    `
+      UPDATE logistics_bind_runs SET
+        status = $1,
+        total_item_count = $2,
+        bound_count = $3,
+        already_bound_count = $4,
+        failed_count = $5,
+        skipped_count = $6,
+        error_detail = $7,
+        fulfill_summary = $8,
+        completed_at = $9,
+        updated_at = $10
+      WHERE bind_id = $11
+    `,
+    [
+      status,
+      counts.totalItemCount,
+      counts.boundCount,
+      counts.alreadyBoundCount,
+      counts.failedCount,
+      counts.skippedCount,
+      errorDetail ?? null,
+      fulfillSummary ?? null,
+      timestamp,
+      timestamp,
+      bindId,
+    ],
+  );
+}
+
+export async function listHistoricalBindColorPairs(
+  database: SchemaQueryable,
+): Promise<Array<{ orderSku: string; matchedSku0: string }>> {
+  return await database.query<{ orderSku: string; matchedSku0: string }>(
+    `
+      SELECT DISTINCT order_sku AS "orderSku", matched_sku0 AS "matchedSku0"
+      FROM logistics_bind_items
+      WHERE status IN ('bound', 'already_bound')
+        AND matched_sku0 IS NOT NULL
+        AND matched_sku0 <> ''
+    `,
+  );
 }
 
 export async function getBindRun(

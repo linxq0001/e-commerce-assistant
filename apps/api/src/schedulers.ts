@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import type { AppDatabase, DatabaseContext } from "./db/pool.js";
 import { createSchemaDatabase, type SchemaDatabase } from "./db/schema-db.js";
 import { enqueueJob } from "./jobs/queue.js";
@@ -5,17 +6,28 @@ import {
   createRefreshRun,
   getLatestRefreshActivityTime,
 } from "./modules/logistics/store.js";
+import { createInProcessCloudPublishingAdapters } from "./modules/publishing/ports.js";
+import {
+  processPublicationBatch,
+  syncDueApiPublications,
+} from "./modules/publishing/publication-lifecycle.js";
+import type { PublishingAdapters } from "./modules/publishing/publishing-browser.js";
 import { processAutoSelectionRuns } from "./modules/selection/auto-selection-runner.js";
 import { triggerScheduledAutoSelectionRuns } from "./modules/selection/auto-selection-store.js";
 import {
   createInProcessSelectionCollectionPort,
   createInProcessSelectionStorePort,
 } from "./modules/selection/ports.js";
+import {
+  createSheinOpenApiClient,
+  createSheinOpenApiConfigFromEnv,
+} from "./modules/store/openapi/index.js";
 
 const DEFAULT_AUTO_SELECTION_CRON_POLL_INTERVAL_MS = 60_000;
 const DEFAULT_AUTO_SELECTION_RUNNER_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_LOGISTICS_SCHEDULER_POLL_INTERVAL_MS = 30_000;
 const DEFAULT_LOGISTICS_REFRESH_INTERVAL_MS = 60 * 60_000;
+const DEFAULT_PUBLISHING_SCHEDULER_POLL_INTERVAL_MS = 5_000;
 
 /**
  * Parses a non-negative integer environment value, returning `fallback` when unset or invalid.
@@ -93,10 +105,38 @@ function scheduleGuardedInterval(
   return timer;
 }
 
+export interface PublishingTickDeps {
+  publishingDb: SchemaDatabase;
+  publishingDataDir: string;
+  adapters: PublishingAdapters;
+  now: Date;
+  processPublicationBatchFn?: typeof processPublicationBatch;
+  syncDueApiPublicationsFn?: typeof syncDueApiPublications;
+}
+
 /**
- * Starts cloud background schedulers for auto-selection cron/runner and logistics refresh polling.
+ * Runs one cloud publishing scheduler cycle for due OpenAPI publications and status syncs.
  */
-export function startBackgroundSchedulers(options: { dbCtx: DatabaseContext }): {
+export async function tickPublishingScheduler(deps: PublishingTickDeps): Promise<{
+  processed: boolean;
+  synced: boolean;
+}> {
+  const processFn = deps.processPublicationBatchFn ?? processPublicationBatch;
+  const syncFn = deps.syncDueApiPublicationsFn ?? syncDueApiPublications;
+  const processed = await processFn(deps.publishingDb, deps.publishingDataDir, deps.adapters, deps.now);
+  const synced = await syncFn(deps.publishingDb, deps.publishingDataDir, deps.adapters, deps.now);
+  return { processed, synced };
+}
+
+/**
+ * Starts cloud background schedulers for auto-selection cron/runner, logistics refresh polling,
+ * and OpenAPI publishing execution.
+ */
+export function startBackgroundSchedulers(options: {
+  dbCtx: DatabaseContext;
+  mediaDir?: string;
+  publishingDataDir?: string;
+}): {
   stop: () => void;
 } {
   const { dbCtx } = options;
@@ -104,6 +144,18 @@ export function startBackgroundSchedulers(options: { dbCtx: DatabaseContext }): 
   const collectionDb = createSchemaDatabase(dbCtx.pool, "collection");
   const storeDb = createSchemaDatabase(dbCtx.pool, "store");
   const logisticsDb = createSchemaDatabase(dbCtx.pool, "logistics");
+  const publishingDb = createSchemaDatabase(dbCtx.pool, "publishing");
+  const resolvedMediaDir = options.mediaDir ?? resolve(process.env.MEDIA_DATA_DIR ?? "./data/media");
+  const resolvedPublishingDataDir =
+    options.publishingDataDir ?? resolve(resolvedMediaDir, "../publishing-data");
+  const openApiConfig = createSheinOpenApiConfigFromEnv();
+  const sheinOpenApi = openApiConfig ? createSheinOpenApiClient(openApiConfig) : undefined;
+  const publishingAdapters = createInProcessCloudPublishingAdapters({
+    storeDb,
+    ...(sheinOpenApi ? { sheinOpenApi } : {}),
+    appDb: dbCtx.db,
+    now: () => new Date(),
+  });
 
   const selectionCollectionPort = createInProcessSelectionCollectionPort({
     collectionDb,
@@ -128,6 +180,10 @@ export function startBackgroundSchedulers(options: { dbCtx: DatabaseContext }): 
     process.env.LOGISTICS_REFRESH_INTERVAL_MS,
     DEFAULT_LOGISTICS_REFRESH_INTERVAL_MS,
   );
+  const publishingPollMs = parseNonNegativeInt(
+    process.env.PUBLISHING_SCHEDULER_POLL_INTERVAL_MS,
+    DEFAULT_PUBLISHING_SCHEDULER_POLL_INTERVAL_MS,
+  );
 
   const timers = [
     scheduleGuardedInterval(autoSelectionCronMs, "Auto-selection cron scheduler", async () => {
@@ -148,10 +204,22 @@ export function startBackgroundSchedulers(options: { dbCtx: DatabaseContext }): 
         });
       },
     ),
+    scheduleGuardedInterval(
+      sheinOpenApi ? publishingPollMs : 0,
+      "Publishing OpenAPI scheduler",
+      async () => {
+        await tickPublishingScheduler({
+          publishingDb,
+          publishingDataDir: resolvedPublishingDataDir,
+          adapters: publishingAdapters,
+          now: new Date(),
+        });
+      },
+    ),
   ].filter((timer): timer is ReturnType<typeof setInterval> => timer !== undefined);
 
   console.log(
-    `Background schedulers started: autoSelectionCron=${autoSelectionCronMs}ms, autoSelectionRunner=${autoSelectionRunnerMs}ms, logisticsRefresh=${logisticsRefreshMs}ms (poll ${logisticsPollMs}ms)`,
+    `Background schedulers started: autoSelectionCron=${autoSelectionCronMs}ms, autoSelectionRunner=${autoSelectionRunnerMs}ms, logisticsRefresh=${logisticsRefreshMs}ms (poll ${logisticsPollMs}ms), publishing=${sheinOpenApi ? publishingPollMs : 0}ms`,
   );
 
   return {

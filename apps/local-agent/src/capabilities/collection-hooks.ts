@@ -1,5 +1,6 @@
 import type { CollectionCapabilityHooks } from "./collection.js";
 import { FatalJobError, PausedAuthError } from "../errors.js";
+import { WorkerApiError } from "../worker-client.js";
 import {
   CompetitorImageUnavailableError,
   enrich1688SuppliersDetails,
@@ -9,6 +10,10 @@ import {
 } from "../scrapers/alibaba-image-search.js";
 import { SourceLoginRequiredError } from "../scrapers/errors.js";
 import { searchSheinCompetitors } from "../scrapers/shein-search-discovery.js";
+import {
+  createSourceAdapters,
+  type SourcePlatform,
+} from "../scrapers/source-adapters.js";
 
 function normalizeSizeConfig(
   raw: { coreSizes?: string[] | undefined; sizePattern?: string | undefined } | undefined,
@@ -20,11 +25,213 @@ function normalizeSizeConfig(
   };
 }
 
+function isSourcePlatform(value: string): value is SourcePlatform {
+  return value === "1688" || value === "shein" || value === "aliexpress";
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  work: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(Math.max(1, concurrency), items.length) }, async () => {
+      while (next < items.length) {
+        const index = next++;
+        results[index] = await work(items[index]!, index);
+      }
+    }),
+  );
+  return results;
+}
+
 /**
- * Creates real CloakBrowser-backed collection discovery hooks for local-agent.
+ * Creates real CloakBrowser-backed collection hooks for local-agent.
  */
 export function createRealCollectionHooks(): CollectionCapabilityHooks {
+  const sourceAdapters = createSourceAdapters();
+
   return {
+    async onConnect(ctx, payload) {
+      return await ctx.locks.runExclusive("browser:cloak", async () => {
+        await ctx.reportProgress({ phase: "opening_profile", platform: payload.platform });
+        const session = await ctx.browsers.acquireSession({
+          profileKey: `collection-${payload.platform}`,
+          provider: "cloak",
+          headless: payload.forceVisible ? false : ctx.config.headless,
+        });
+        if (!session.context) {
+          throw new FatalJobError("browser_context_unavailable", "CloakBrowser context is unavailable.");
+        }
+        const adapter = sourceAdapters[payload.platform];
+        const status = await adapter.connect(session.context, {
+          waitForLogin: Boolean(payload.forceVisible),
+          ...(payload.recoveryUrl !== undefined ? { recoveryUrl: payload.recoveryUrl } : {}),
+        });
+        if (status === "needs_login") {
+          const screenshotBytes = await session.screenshot().catch(() => undefined);
+          throw new PausedAuthError({
+            reason: `${payload.platform} session requires manual login or verification`,
+            code: "collection_login_required",
+            ...(payload.recoveryUrl !== undefined ? { recoveryUrl: payload.recoveryUrl } : {}),
+            ...(screenshotBytes ? { screenshotBytes } : {}),
+            metadata: { platform: payload.platform },
+          });
+        }
+        return {
+          platform: payload.platform,
+          status: "connected",
+          verifiedAt: new Date().toISOString(),
+        };
+      });
+    },
+
+    async onBatchItem(ctx, item) {
+      if (!isSourcePlatform(item.platform)) {
+        return {
+          status: "failed",
+          errorCode: "unsupported_source_platform",
+          errorDetail: `Unsupported source platform: ${item.platform}`,
+        };
+      }
+      const platform = item.platform;
+      const adapter = sourceAdapters[platform];
+
+      return await ctx.locks.runExclusive("browser:cloak", async () => {
+        const session = await ctx.browsers.acquireSession({
+          profileKey: `collection-${platform}`,
+          provider: "cloak",
+          headless: ctx.config.headless,
+        });
+        if (!session.context) {
+          throw new FatalJobError("browser_context_unavailable", "CloakBrowser context is unavailable.");
+        }
+
+        try {
+          const captured = await adapter.captureProduct(session.context, item.submittedUrl);
+
+          const uploadedImages = await mapWithConcurrency(
+            captured.mediaCandidates,
+            4,
+            async (media, index) => {
+              const ext =
+                media.mimeType === "image/png"
+                  ? "png"
+                  : media.mimeType === "image/webp"
+                    ? "webp"
+                    : "jpg";
+              const uploaded = await ctx.workerApi.uploadMedia({
+                bytes: media.body,
+                mimeType: media.mimeType,
+                filename: `image-${index + 1}.${ext}`,
+                scope: "collection-media",
+              });
+              return {
+                url: media.url,
+                role: media.role,
+                width: media.width,
+                height: media.height,
+                mimeType: media.mimeType,
+                mediaId: uploaded.mediaId,
+                ...(media.logicalId !== undefined ? { logicalId: media.logicalId } : {}),
+                ...(media.skcId !== undefined ? { skcId: media.skcId } : {}),
+              };
+            },
+          );
+
+          const uploadedVideos = await mapWithConcurrency(
+            captured.videoCandidates ?? [],
+            2,
+            async (video, index) => {
+              const ext = video.mimeType === "video/webm" ? "webm" : "mp4";
+              const uploaded = await ctx.workerApi.uploadMedia({
+                bytes: video.body,
+                mimeType: video.mimeType,
+                filename: `video-${index + 1}.${ext}`,
+                scope: "collection-video",
+              });
+              return {
+                url: video.url,
+                mimeType: video.mimeType,
+                mediaId: uploaded.mediaId,
+                ...(video.skcId !== undefined ? { skcId: video.skcId } : {}),
+              };
+            },
+          );
+
+          const evidenceUpload = await ctx.workerApi.uploadMedia({
+            bytes: captured.rawEvidence,
+            mimeType: captured.rawEvidenceMimeType ?? "text/html; charset=utf-8",
+            filename: `evidence.${captured.rawEvidenceExtension ?? "html"}`,
+            scope: "collection-evidence",
+          });
+
+          const submitted = await ctx.workerApi.submitCollectedProduct({
+            itemId: item.itemId,
+            platform,
+            submittedUrl: item.submittedUrl,
+            parserVersion: adapter.parserVersion,
+            product: {
+              productId: captured.productId,
+              canonicalUrl: captured.canonicalUrl,
+              title: captured.title,
+              ...(captured.sourceCategory ? { sourceCategory: captured.sourceCategory } : {}),
+              ...(captured.standardCategoryId
+                ? { standardCategoryId: captured.standardCategoryId }
+                : {}),
+              attributes: captured.attributes,
+              variants: captured.variants,
+              priceCandidates: captured.priceCandidates,
+              ...(captured.package ? { package: captured.package } : {}),
+              mediaCandidates: uploadedImages,
+              ...(uploadedVideos.length > 0 ? { videoCandidates: uploadedVideos } : {}),
+              rawEvidenceMediaId: evidenceUpload.mediaId,
+              ...(captured.rawEvidenceKind ? { rawEvidenceKind: captured.rawEvidenceKind } : {}),
+              ...(captured.rawEvidenceMimeType
+                ? { rawEvidenceMimeType: captured.rawEvidenceMimeType }
+                : {}),
+              ...(captured.rawEvidenceExtension
+                ? { rawEvidenceExtension: captured.rawEvidenceExtension }
+                : {}),
+            },
+          });
+
+          return {
+            status: submitted.duplicate ? "duplicate" : "succeeded",
+            sourceProductId: submitted.sourceProductId,
+          };
+        } catch (error) {
+          if (error instanceof SourceLoginRequiredError) {
+            const screenshotBytes = await session.screenshot().catch(() => undefined);
+            throw new PausedAuthError({
+              reason: error.message,
+              code: "collection_auth_challenge",
+              recoveryUrl: error.url,
+              ...(screenshotBytes ? { screenshotBytes } : {}),
+              metadata: { platform, itemId: item.itemId },
+            });
+          }
+          if (error instanceof PausedAuthError) {
+            throw error;
+          }
+          if (error instanceof WorkerApiError) {
+            return {
+              status: "failed",
+              errorCode: error.code,
+              errorDetail: error.message,
+            };
+          }
+          return {
+            status: "failed",
+            errorCode: "collection_capture_failed",
+            errorDetail: error instanceof Error ? error.message : String(error),
+          };
+        }
+      });
+    },
+
     async onSheinSearch(ctx, payload) {
       return await ctx.locks.runExclusive("browser:cloak", async () => {
         await ctx.reportProgress({

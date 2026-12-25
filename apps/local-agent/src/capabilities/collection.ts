@@ -195,10 +195,32 @@ export function createCollectionHandlers(
           });
 
           if (hooks.onBatchItem) {
-            const outcome = await hooks.onBatchItem(ctx, item);
-            itemResults.push({ itemId: item.itemId, ...outcome });
-            if (outcome.status === "succeeded" || outcome.status === "duplicate") {
-              completedIds.add(item.itemId);
+            try {
+              const outcome = await hooks.onBatchItem(ctx, item);
+              itemResults.push({ itemId: item.itemId, ...outcome });
+              if (outcome.status === "succeeded" || outcome.status === "duplicate") {
+                completedIds.add(item.itemId);
+              }
+            } catch (error) {
+              if (error instanceof PausedAuthError) {
+                throw new PausedAuthError({
+                  reason: error.reason,
+                  code: error.code,
+                  ...(error.challenge ? { challenge: error.challenge } : {}),
+                  ...(error.recoveryUrl ? { recoveryUrl: error.recoveryUrl } : {}),
+                  ...(error.screenshotBytes ? { screenshotBytes: error.screenshotBytes } : {}),
+                  screenshotMimeType: error.screenshotMimeType,
+                  screenshotFilename: error.screenshotFilename,
+                  metadata: {
+                    ...(error.metadata ?? {}),
+                    batchId: payload.batchId,
+                    platform: payload.platform,
+                    pausedItemId: item.itemId,
+                    completedItemIds: Array.from(completedIds),
+                  },
+                });
+              }
+              throw error;
             }
             continue;
           }

@@ -69,6 +69,7 @@ export function createStoreHandlers(): JobHandlerDefinition[] {
           : await ctx.ziniao.openStore({
               externalStoreId,
               storeId: payload.storeId,
+              ...(payload.externalStoreName ? { externalStoreName: payload.externalStoreName } : {}),
             });
 
         if (!result.connected) {

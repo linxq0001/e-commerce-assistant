@@ -9,9 +9,21 @@ import {
 import { listProductSelections } from "../selection/product-selection.js";
 import type { SelectionPublishingPort } from "../selection/ports.js";
 import { StoreRequestError } from "../store/errors.js";
+import {
+  computeTaskImageHash,
+  imageCacheBucketForType,
+  lookupStoreImageUrls,
+  saveStoreImageUrls,
+} from "../store/image-cache.js";
+import {
+  collectPublicationMediaTasks,
+  mediaUploadKey,
+  receiptId,
+} from "../store/openapi/media.js";
 import type { SheinOpenApiClient } from "../store/openapi/types.js";
 import {
   consumeStorePublishQuota,
+  isSheinQuotaExceededError,
   resolveStorePublishQuota,
 } from "../store/publish-quotas.js";
 import {
@@ -33,6 +45,9 @@ import type {
 import { dollarsToCents, type FirstListingQuote } from "./first-listing-rules.js";
 import { claimPlatformProducts } from "./platform-products.js";
 import type {
+  PlatformCategoryCatalog,
+  PlatformPublicationObservation,
+  PlatformRuleSet,
   PublishingAdapters,
   PublishingPlatformAdapter,
   TargetPlatform,
@@ -357,6 +372,294 @@ export function createInProcessPublishingStorePort(deps: {
         return toPublishingStoreError(error, "store_service_rejected");
       }
     },
+  };
+}
+
+export function createInProcessCloudPublishingAdapters(deps: {
+  storeDb: SchemaDatabase;
+  sheinOpenApi?: SheinOpenApiClient;
+  appDb?: AppDatabase;
+  now: () => Date;
+}): PublishingAdapters {
+  const unavailable = (action: string): never => {
+    void deps.appDb;
+    throw new PublishingRequestError(
+      "local_agent_required",
+      `Publishing browser action "${action}" runs on local-agent workers.`,
+      409,
+    );
+  };
+
+  const requireOpenApiStore = async (storeId: string) => {
+    const store = await getStore(deps.storeDb, storeId).catch((error) =>
+      toPublishingStoreError(error, "store_service_rejected"),
+    );
+    const creds = await getStoreOpenApiCredentials(deps.storeDb, store.storeId);
+    if (!deps.sheinOpenApi || !creds) {
+      throw new PublishingRequestError(
+        "local_agent_required",
+        "Store does not have SHEIN OpenAPI credentials; browser publishing runs on local-agent.",
+        409,
+      );
+    }
+    if (deps.sheinOpenApi.env !== creds.environment) {
+      throw new PublishingRequestError(
+        "store_identity_mismatch",
+        "SHEIN API 授权环境不一致。",
+        409,
+      );
+    }
+    return { store, creds, client: deps.sheinOpenApi };
+  };
+
+  const createUnsupportedPlatform = (platform: TargetPlatform): PublishingPlatformAdapter => ({
+    platform,
+    connect: async () => "needs_login",
+    readRules: async () => unavailable("readRules"),
+    readCategoryCatalog: async () => unavailable("readCategoryCatalog"),
+    suggestCategories: async () => unavailable("suggestCategories"),
+    fillAndVerify: async () => unavailable("fillAndVerify"),
+    runPublicationStep: async () => unavailable("runPublicationStep"),
+    submit: async () => unavailable("submit"),
+    confirmAuthorization: async () => unavailable("confirmAuthorization"),
+    syncStatus: async () => unavailable("syncStatus"),
+  });
+
+  const sheinAdapter: PublishingPlatformAdapter = {
+    platform: "shein-us-marketplace",
+    connect: async (input) => {
+      try {
+        const store = await getStore(deps.storeDb, input.storeId);
+        const creds = await getStoreOpenApiCredentials(deps.storeDb, store.storeId);
+        if (deps.sheinOpenApi && creds && deps.sheinOpenApi.env === creds.environment) {
+          return "connected";
+        }
+        return store.connectionStatus === "connected" ? "connected" : "needs_login";
+      } catch {
+        return "needs_login";
+      }
+    },
+    readRules: async (input) => {
+      const { creds, client } = await requireOpenApiStore(input.storeId);
+      try {
+        const rules = await client.readRules(creds, {
+          categoryId: input.categoryId,
+          ...(input.scope ? { scope: input.scope } : {}),
+          ...(input.categoryLabel ? { categoryLabel: input.categoryLabel } : {}),
+        });
+        return rules as unknown as PlatformRuleSet;
+      } catch (error) {
+        return toPublishingStoreError(error, "store_service_rejected");
+      }
+    },
+    readCategoryCatalog: async (input) => {
+      const { creds, client } = await requireOpenApiStore(input.storeId);
+      try {
+        const catalog = await client.readCategories(creds);
+        return catalog as unknown as PlatformCategoryCatalog;
+      } catch (error) {
+        return toPublishingStoreError(error, "store_service_rejected");
+      }
+    },
+    suggestCategories: async (input) => {
+      const { creds, client } = await requireOpenApiStore(input.storeId);
+      try {
+        return await client.suggestCategories(creds, {
+          ...(input.url ? { url: input.url } : {}),
+          ...(input.imagePath ? { imagePath: input.imagePath } : {}),
+          ...(input.productInfo ? { productInfo: input.productInfo } : {}),
+        });
+      } catch (error) {
+        return toPublishingStoreError(error, "store_service_rejected");
+      }
+    },
+    fillAndVerify: async (input) => {
+      const { store, creds, client } = await requireOpenApiStore(input.storeId);
+      try {
+        return await client.stagePublicationForm(creds, {
+          storeId: store.storeId,
+          platformStoreId: store.platformStoreId,
+          attemptId: input.attemptId ?? `legacy-${store.storeId}`,
+          categoryId: input.categoryId,
+          content: input.content,
+          ...(input.revisionId ? { revisionId: input.revisionId } : {}),
+          ...(input.productCode ? { productCode: input.productCode } : {}),
+        });
+      } catch (error) {
+        return toPublishingStoreError(error, "store_service_rejected");
+      }
+    },
+    runPublicationStep: async (input) => {
+      const { store, creds, client } = await requireOpenApiStore(input.storeId);
+      const expectedTarget = `openapi:${creds.openKeyId}`;
+      if (input.openApiTarget !== undefined && input.openApiTarget !== expectedTarget) {
+        return {
+          state: "identity_mismatch",
+          verified: false,
+          reason: "本次发布的 SHEIN API 授权已变更，请重新核对店铺。",
+        };
+      }
+
+      const envMediaBatch = Number(process.env.SHEIN_OPENAPI_MEDIA_BATCH_SIZE);
+      const requestedMediaBatch =
+        typeof input.mediaBatchSize === "number" && Number.isFinite(input.mediaBatchSize)
+          ? input.mediaBatchSize
+          : envMediaBatch;
+      const mediaBatchSize =
+        Number.isFinite(requestedMediaBatch) && requestedMediaBatch >= 1
+          ? Math.min(8, Math.trunc(requestedMediaBatch))
+          : 4;
+
+      let effectiveReceipts = input.mediaReceipts && input.openApiTarget ? { ...input.mediaReceipts } : undefined;
+      let imageHashByKey: Record<string, string> | undefined;
+      let taskEntries: Array<{ key: string; receiptKey: string; imageHash: string; imageType: number }> = [];
+      if (input.step === "media_upload") {
+        const tasks = collectPublicationMediaTasks(input.content);
+        const computed = await Promise.all(
+          tasks.map(async (task) => {
+            const imageHash = await computeTaskImageHash(task.assetRef);
+            if (!imageHash) return null;
+            const key = mediaUploadKey(task);
+            return { key, receiptKey: receiptId(key), imageHash, imageType: task.imageType };
+          }),
+        );
+        taskEntries = computed.filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
+        if (taskEntries.length > 0) {
+          imageHashByKey = Object.fromEntries(
+            taskEntries.map((entry) => [
+              entry.key,
+              `${imageCacheBucketForType(entry.imageType)}:${entry.imageHash}`,
+            ]),
+          );
+          const cachedUrls = await lookupStoreImageUrls(deps.storeDb, store.storeId, taskEntries);
+          if (cachedUrls.size > 0) {
+            const merged = { ...(effectiveReceipts ?? {}) };
+            for (const entry of taskEntries) {
+              if (merged[entry.receiptKey]) continue;
+              const url = cachedUrls.get(`${imageCacheBucketForType(entry.imageType)}:${entry.imageHash}`);
+              if (url) merged[entry.receiptKey] = url;
+            }
+            effectiveReceipts = merged;
+          }
+        }
+      }
+      const hadCacheProgress =
+        input.step === "media_upload"
+        && Object.keys(effectiveReceipts ?? {}).length > Object.keys(input.mediaReceipts ?? {}).length;
+
+      try {
+        const result = await client.runPublicationStep(creds, {
+          ...(input.openApiTarget && input.reviewBatch ? { reviewBatch: input.reviewBatch } : {}),
+          ...(effectiveReceipts ? { mediaReceipts: effectiveReceipts } : {}),
+          ...(input.step === "media_upload" ? { mediaBatchSize } : {}),
+          ...(imageHashByKey ? { imageHashByKey } : {}),
+          ...(hadCacheProgress ? { hadCacheProgress: true } : {}),
+          storeId: store.storeId,
+          platformStoreId: store.platformStoreId,
+          attemptId: input.attemptId,
+          step: input.step,
+          categoryId: input.categoryId,
+          content: input.content,
+          submissionMode: input.submissionMode,
+          revisionId: input.revisionId,
+          productCode: input.productCode,
+          ...(input.platformProductId ? { platformProductId: input.platformProductId } : {}),
+          ...(input.submittedAt ? { submittedAt: input.submittedAt } : {}),
+        });
+        if (input.step === "media_upload" && result.mediaUpload?.receipts && taskEntries.length > 0) {
+          const receipts = result.mediaUpload.receipts;
+          const toPersist = taskEntries
+            .filter((entry) => typeof receipts[entry.receiptKey] === "string" && receipts[entry.receiptKey]!.length > 0)
+            .map((entry) => ({
+              imageHash: entry.imageHash,
+              imageType: entry.imageType,
+              imageUrl: receipts[entry.receiptKey]!,
+            }));
+          await saveStoreImageUrls(deps.storeDb, store.storeId, toPersist, deps.now());
+        }
+        if (
+          input.step === "automatic_submission"
+          && (result.state === "platform_processing" || result.state === "published")
+        ) {
+          await consumeStorePublishQuota(deps.storeDb, store.storeId, deps.now());
+        }
+        return result;
+      } catch (error) {
+        if (input.step === "automatic_submission" && isSheinQuotaExceededError(error)) {
+          await resolveStorePublishQuota(
+            deps.storeDb,
+            store.storeId,
+            () => client.queryPublishQuota(creds),
+            deps.now(),
+            { forceRefresh: true },
+          ).catch(() => undefined);
+        }
+        if (error instanceof StoreRequestError) {
+          if (error.code === "store_identity_mismatch") {
+            return { state: "identity_mismatch", verified: false, reason: error.message };
+          }
+          if (error.code === "store_connection_required") {
+            return { state: "connection_required", verified: false, reason: error.code };
+          }
+          if (input.step !== "automatic_submission" && error.code === "shein_openapi_network_error") {
+            return { state: "resource_timeout", verified: false, reason: error.message };
+          }
+          if (input.step === "automatic_submission" && error.code === "shein_openapi_rejected") {
+            return { state: "submission_rejected", verified: false, reason: error.message };
+          }
+          return { state: "mismatch", verified: false, mismatches: [error.message] };
+        }
+        throw error;
+      }
+    },
+    submit: async (input) => {
+      const { store, creds, client } = await requireOpenApiStore(input.storeId);
+      try {
+        const result = await client.submitStagedPublication(creds, {
+          attemptId: input.attemptId ?? `legacy-${store.storeId}`,
+        });
+        if (result.state === "platform_processing" || result.state === "published") {
+          await consumeStorePublishQuota(deps.storeDb, store.storeId, deps.now());
+        }
+        return result as PlatformPublicationObservation;
+      } catch (error) {
+        if (isSheinQuotaExceededError(error)) {
+          await resolveStorePublishQuota(
+            deps.storeDb,
+            store.storeId,
+            () => client.queryPublishQuota(creds),
+            deps.now(),
+            { forceRefresh: true },
+          ).catch(() => undefined);
+        }
+        if (error instanceof StoreRequestError && error.code === "shein_openapi_rejected") {
+          return { state: "rejected", reason: error.message };
+        }
+        return {
+          state: "result_unknown",
+          reason: error instanceof Error ? error.message : "The OpenAPI submission result is unknown.",
+        };
+      }
+    },
+    confirmAuthorization: async () => unavailable("confirmAuthorization"),
+    syncStatus: async (input) => {
+      const { creds, client } = await requireOpenApiStore(input.storeId);
+      try {
+        return (await client.syncPublicationStatus(creds, {
+          ...(input.platformProductId ? { platformProductId: input.platformProductId } : {}),
+          storeSkus: input.storeSkus,
+          title: input.title,
+          ...(input.submittedAt ? { submittedAt: input.submittedAt } : {}),
+        })) as PlatformPublicationObservation | { state: "not_found" };
+      } catch {
+        return { state: "not_found" };
+      }
+    },
+  };
+
+  return {
+    "aliexpress-global": createUnsupportedPlatform("aliexpress-global"),
+    "shein-us-marketplace": sheinAdapter,
   };
 }
 

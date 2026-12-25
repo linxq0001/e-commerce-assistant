@@ -3,6 +3,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createApiApp } from "../src/app.js";
+import { createSchemaDatabase } from "../src/db/schema-db.js";
+import { persistCollectedProduct } from "../src/modules/collection/collected-product-store.js";
+import { createInProcessPublishingCollectionPort } from "../src/modules/publishing/ports.js";
+import { confirmPublication } from "../src/modules/publishing/publication-lifecycle.js";
+import {
+  dispatchPlatformProduct,
+  getPlatformProduct,
+  savePlatformProductRevision,
+} from "../src/modules/publishing/platform-products.js";
+import { saveTargetStoreRuleVersion } from "../src/modules/publishing/target-store.js";
 import { createIsolatedTestDatabase } from "./helpers/test-db.js";
 
 describe("Worker & Control-Plane HTTP API", () => {
@@ -160,5 +170,680 @@ describe("Worker & Control-Plane HTTP API", () => {
     expect(healthJson.workers).toHaveLength(1);
     expect(healthJson.counts.pausedAuth).toBe(0);
     expect(healthJson.counts.queued).toBe(0);
+  });
+
+  test("submits collected product via /api/worker/collection/products and persists to collection schema", async () => {
+    const app = createApiApp({
+      dbCtx: dbHandle.ctx,
+      mediaDir,
+      controlPlaneToken: "cp-token",
+      internalApiToken: "internal-token",
+    });
+
+    const cpHeaders = {
+      "content-type": "application/json",
+      Authorization: "Bearer cp-token",
+    };
+    const workerHeaders = {
+      "content-type": "application/json",
+      "x-internal-token": "internal-token",
+    };
+
+    const validPngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00,
+      0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+      0xae, 0x42, 0x60, 0x82,
+    ]);
+
+    const imgForm = new FormData();
+    imgForm.set("scope", "collection-media");
+    imgForm.set("file", new File([validPngBytes], "main.png", { type: "image/png" }));
+    const imgUpload = await app.request("/api/worker/media/upload", {
+      method: "POST",
+      headers: { "x-internal-token": "internal-token" },
+      body: imgForm,
+    });
+    expect(imgUpload.status).toBe(201);
+    const { mediaId: imgMediaId } = (await imgUpload.json()) as { mediaId: string };
+
+    const evForm = new FormData();
+    evForm.set("scope", "collection-evidence");
+    evForm.set("file", new File(["<html><body><h1>Women Shoes</h1></body></html>"], "evidence.html", { type: "text/html" }));
+    const evUpload = await app.request("/api/worker/media/upload", {
+      method: "POST",
+      headers: { "x-internal-token": "internal-token" },
+      body: evForm,
+    });
+    expect(evUpload.status).toBe(201);
+    const { mediaId: evMediaId } = (await evUpload.json()) as { mediaId: string };
+
+    // Create a collection batch with 1 item
+    const batchRes = await app.request("/api/collection/batches", {
+      method: "POST",
+      headers: {
+        ...cpHeaders,
+        "idempotency-key": "worker-col-batch-1",
+      },
+      body: JSON.stringify({
+        urls: ["https://detail.1688.com/offer/88887777.html"],
+      }),
+    });
+    expect(batchRes.status).toBe(201);
+    const { batchId } = (await batchRes.json()) as { batchId: string };
+
+    const batchReadRes = await app.request(`/api/worker/collection/batches/${batchId}`, {
+      headers: { "x-internal-token": "internal-token" },
+    });
+    expect(batchReadRes.status).toBe(200);
+    const { batch } = (await batchReadRes.json()) as {
+      batch: { items: Array<{ itemId: string }> };
+    };
+    const itemId = batch.items[0]!.itemId;
+
+    const submitPayload = {
+      itemId,
+      platform: "1688",
+      submittedUrl: "https://detail.1688.com/offer/88887777.html",
+      parserVersion: "1688-product-page-1.6.0",
+      product: {
+        productId: "88887777",
+        canonicalUrl: "https://detail.1688.com/offer/88887777.html",
+        title: { language: "zh-CN", text: "秋季女鞋高跟单鞋" },
+        standardCategoryId: "women-shoes.pumps",
+        attributes: [{ name: "货号", value: "WS-100" }],
+        variants: {
+          axes: [{ code: "source-1", name: "颜色", values: [{ valueId: "1-1", label: "黑色" }] }],
+          skus: [
+            {
+              sourceSkuId: "sku-1001",
+              enabled: true,
+              selections: [{ axisCode: "source-1", valueId: "1-1" }],
+              mediaCandidateIndexes: [0],
+            },
+          ],
+        },
+        priceCandidates: [{ amount: "55.00", currency: "CNY", executable: true, discounted: false }],
+        mediaCandidates: [
+          {
+            url: "https://cbu01.alicdn.com/img/main.png",
+            role: "main",
+            width: 1024,
+            height: 1024,
+            mimeType: "image/png",
+            mediaId: imgMediaId,
+            logicalId: "main",
+          },
+        ],
+        rawEvidenceMediaId: evMediaId,
+        rawEvidenceKind: "html",
+        rawEvidenceMimeType: "text/html; charset=utf-8",
+        rawEvidenceExtension: "html",
+      },
+    };
+
+    const submitRes = await app.request("/api/worker/collection/products", {
+      method: "POST",
+      headers: workerHeaders,
+      body: JSON.stringify(submitPayload),
+    });
+    expect(submitRes.status).toBe(200);
+    const saved = (await submitRes.json()) as { sourceProductId: string; duplicate: boolean };
+    expect(saved.duplicate).toBe(false);
+    expect(saved.sourceProductId).toBeTruthy();
+
+    const batchAfterRes = await app.request(`/api/collection/batches/${batchId}`, {
+      headers: { Authorization: "Bearer cp-token" },
+    });
+    expect(batchAfterRes.status).toBe(200);
+    const batchAfter = (await batchAfterRes.json()) as {
+      items: Array<{ status: string; sourceProductId: string | null }>;
+    };
+    expect(batchAfter.items[0]?.status).toBe("succeeded");
+    expect(batchAfter.items[0]?.sourceProductId).toBe(saved.sourceProductId);
+
+    // Resubmitting same platform product returns duplicate: true
+    const dupRes = await app.request("/api/worker/collection/products", {
+      method: "POST",
+      headers: workerHeaders,
+      body: JSON.stringify(submitPayload),
+    });
+    expect(dupRes.status).toBe(200);
+    const dupSaved = (await dupRes.json()) as { sourceProductId: string; duplicate: boolean };
+    expect(dupSaved).toEqual({ sourceProductId: saved.sourceProductId, duplicate: true });
+  });
+
+  test("handles /api/worker/publishing/batch-prepare, attempts/:id, and step-result persistence", async () => {
+    const publishingDataDir = await mkdtemp(join(tmpdir(), "eca-worker-pub-data-"));
+    try {
+      const now = new Date("2026-12-25T10:00:00.000Z");
+      const app = createApiApp({
+        dbCtx: dbHandle.ctx,
+        mediaDir,
+        publishingDataDir,
+        controlPlaneToken: "cp-token",
+        internalApiToken: "internal-token",
+        now: () => now,
+      });
+      const cpHeaders = {
+        "content-type": "application/json",
+        Authorization: "Bearer cp-token",
+      };
+      const workerHeaders = {
+        "content-type": "application/json",
+        "x-internal-token": "internal-token",
+      };
+
+      // 1. batch-prepare validates request cleanly (unconfirmed -> 400)
+      const unconfirmedRes = await app.request("/api/worker/publishing/batch-prepare", {
+        method: "POST",
+        headers: workerHeaders,
+        body: JSON.stringify({
+          idempotencyKey: "worker-pub-unconfirmed",
+          body: { platform: "shein-us-marketplace", drafts: [], storeIds: [] },
+        }),
+      });
+      expect(unconfirmedRes.status).toBe(400);
+
+      // 2. Seed store, collected product, claimed draft, dispatched placement & publication attempt
+      const storeRes = await app.request("/api/publishing/target-stores", {
+        method: "POST",
+        headers: { ...cpHeaders, "idempotency-key": "worker-pub-store-1" },
+        body: JSON.stringify({
+          name: "Worker Pub Store",
+          platform: "shein-us-marketplace",
+          platformStoreId: "shein-worker-pub-01",
+        }),
+      });
+      expect(storeRes.status).toBe(201);
+      const { storeId } = (await storeRes.json()) as { storeId: string };
+
+      const publishingDb = createSchemaDatabase(dbHandle.ctx.pool, "publishing");
+      const collectionDb = createSchemaDatabase(dbHandle.ctx.pool, "collection");
+      const storeDb = createSchemaDatabase(dbHandle.ctx.pool, "store");
+
+      await publishingDb.execute(
+        `UPDATE target_stores SET connection_status = 'connected' WHERE store_id = $1`,
+        [storeId],
+      );
+      await storeDb.execute(
+        `
+          INSERT INTO store_browser_bindings (
+            store_id, provider, external_store_id, external_store_name, verified_at
+          ) VALUES ($1, 'ziniao', 'zn-ext-worker-1', 'Ziniao Worker Store', $2)
+        `,
+        [storeId, now.toISOString()],
+      );
+      await saveTargetStoreRuleVersion(
+        publishingDb,
+        storeId,
+        "2001",
+        {
+          parserVersion: "shein-test-v1",
+          categories: [{ id: "2001", label: "Pumps" }],
+          fields: [],
+        },
+        now,
+      );
+
+      const png = Uint8Array.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+        0xae, 0x42, 0x60, 0x82,
+      ]);
+      const collected = await persistCollectedProduct(collectionDb, mediaDir, {
+        platform: "1688",
+        submittedUrl: "https://detail.1688.com/offer/77776666.html",
+        parserVersion: "1688-v1",
+        now,
+        captured: {
+          productId: "77776666",
+          canonicalUrl: "https://detail.1688.com/offer/77776666.html",
+          title: { language: "zh-CN", text: "Worker发布测试女鞋" },
+          standardCategoryId: "women-shoes.pumps",
+          attributes: [{ name: "重量", value: "500g" }],
+          variants: {
+            axes: [],
+            skus: [{ sourceSkuId: "sku-wp-1", enabled: true, selections: [] }],
+          },
+          priceCandidates: [{ amount: "45", currency: "CNY", executable: true }],
+          mediaCandidates: [
+            {
+              url: "https://cbu01.alicdn.com/wp-main.png",
+              role: "main",
+              width: 1024,
+              height: 1024,
+              mimeType: "image/png",
+              body: png,
+            },
+          ],
+          rawEvidence: new TextEncoder().encode("<html></html>"),
+        },
+      });
+
+      const claimRes = await app.request("/api/publishing/platform-drafts/claims", {
+        method: "POST",
+        headers: { ...cpHeaders, "idempotency-key": "worker-pub-claim-1" },
+        body: JSON.stringify({
+          sourceProductIds: [collected.sourceProductId],
+          platform: "shein-us-marketplace",
+        }),
+      });
+      expect(claimRes.status).toBe(201);
+      const claimData = (await claimRes.json()) as {
+        items: Array<{ platformProductId: string }>;
+      };
+      const draftId = claimData.items[0]!.platformProductId;
+      const product = await getPlatformProduct(publishingDb, draftId);
+      const savedRev = (await savePlatformProductRevision(
+        publishingDb,
+        draftId,
+        {
+          ...(product.content as Record<string, unknown>),
+          categoryId: "2001",
+          productCode: { value: "WP-001", source: "manual" },
+          title: { value: "Women Pumps Worker Test", source: "manual" },
+        },
+        now,
+      )) as { revisionId: string };
+
+      const dispatched = await dispatchPlatformProduct(
+        publishingDb,
+        draftId,
+        { storeId, categoryId: "2001", revisionId: savedRev.revisionId },
+        "worker-pub-dispatch-1",
+        now,
+        publishingDataDir,
+        createInProcessPublishingCollectionPort({ collectionDb, mediaDir }),
+      );
+      const snapshotDraftId = (dispatched.items[0] as { draftId: string }).draftId;
+      const { attemptId } = await confirmPublication(
+        publishingDb,
+        snapshotDraftId,
+        "worker-pub-confirm-1",
+        { confirmed: true, openEditor: true },
+        now,
+      );
+
+      // 3. GET /api/worker/publishing/attempts/:attemptId
+      const getAttemptRes = await app.request(`/api/worker/publishing/attempts/${attemptId}`, {
+        headers: { "x-internal-token": "internal-token" },
+      });
+      expect(getAttemptRes.status).toBe(200);
+      const { attempt } = (await getAttemptRes.json()) as {
+        attempt: {
+          attemptId: string;
+          storeId: string;
+          externalStoreId: string | null;
+          externalStoreName: string | null;
+          categoryId: string;
+          productCode: string;
+          isOpenApi: boolean;
+        };
+      };
+      expect(attempt).toMatchObject({
+        attemptId,
+        storeId,
+        externalStoreId: "zn-ext-worker-1",
+        externalStoreName: "Ziniao Worker Store",
+        categoryId: "2001",
+        productCode: "WP-001",
+        isOpenApi: false,
+      });
+
+      // 4. POST /api/worker/publishing/attempts/:attemptId/step-result
+      const step1Res = await app.request(
+        `/api/worker/publishing/attempts/${attemptId}/step-result`,
+        {
+          method: "POST",
+          headers: workerHeaders,
+          body: JSON.stringify({
+            step: "editor_binding",
+            status: "succeeded",
+            binding: {
+              externalStoreId: "zn-ext-worker-1",
+              platformStoreId: "shein-worker-pub-01",
+              targetId: "ziniao:zn-ext-worker-1",
+              revisionId: savedRev.revisionId,
+              productCode: "WP-001",
+            },
+            evidence: { url: "https://sellerhub.shein.com/#/product/add" },
+          }),
+        },
+      );
+      expect(step1Res.status).toBe(200);
+      expect(await step1Res.json()).toEqual({
+        attemptId,
+        step: "editor_binding",
+        status: "filling",
+      });
+
+      const stepPauseRes = await app.request(
+        `/api/worker/publishing/attempts/${attemptId}/step-result`,
+        {
+          method: "POST",
+          headers: workerHeaders,
+          body: JSON.stringify({
+            step: "basic_information",
+            status: "paused_auth",
+            reason: "ziniao_login_required",
+          }),
+        },
+      );
+      expect(stepPauseRes.status).toBe(200);
+      expect(await stepPauseRes.json()).toEqual({
+        attemptId,
+        step: "basic_information",
+        status: "awaiting_connection",
+      });
+
+      const stepSyncRes = await app.request(
+        `/api/worker/publishing/attempts/${attemptId}/step-result`,
+        {
+          method: "POST",
+          headers: workerHeaders,
+          body: JSON.stringify({
+            step: "status_sync",
+            status: "published",
+            platformProductId: "SPU-999888",
+            evidence: { published: true },
+          }),
+        },
+      );
+      expect(stepSyncRes.status).toBe(200);
+      expect(await stepSyncRes.json()).toEqual({
+        attemptId,
+        step: "status_sync",
+        status: "published",
+      });
+
+      const attemptViewRes = await app.request(
+        `/api/publishing/publication-attempts/${attemptId}`,
+        { headers: { Authorization: "Bearer cp-token" } },
+      );
+      expect(attemptViewRes.status).toBe(200);
+      expect(await attemptViewRes.json()).toMatchObject({
+        attemptId,
+        status: "published",
+        platformProductId: "SPU-999888",
+        browserBinding: {
+          externalStoreId: "zn-ext-worker-1",
+          targetId: "ziniao:zn-ext-worker-1",
+        },
+      });
+    } finally {
+      await rm(publishingDataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("supports logistics worker sync/ingest/node, inbound export base64, bind-context, and refresh waybills", async () => {
+    const app = createApiApp({
+      dbCtx: dbHandle.ctx,
+      mediaDir,
+      controlPlaneToken: "cp-token",
+      internalApiToken: "internal-token",
+    });
+    const cpHeaders = { authorization: "Bearer cp-token" };
+    const workerHeaders = {
+      "x-internal-token": "internal-token",
+      "content-type": "application/json",
+    };
+    const logisticsDb = createSchemaDatabase(dbHandle.ctx.pool, "logistics");
+    const syncRunRes = await app.request("/api/logistics/sync-runs", {
+      method: "POST",
+      headers: cpHeaders,
+    });
+    expect(syncRunRes.status).toBe(202);
+    const { runId } = (await syncRunRes.json()) as { runId: string };
+
+    const prepareRes = await app.request(`/api/worker/logistics/sync-runs/${runId}/prepare`, {
+      method: "POST",
+      headers: workerHeaders,
+      body: JSON.stringify({ startFromNodeKey: "collect_miaoshou" }),
+    });
+    expect(prepareRes.status).toBe(200);
+    const prepareBody = (await prepareRes.json()) as {
+      started: boolean;
+      settings: { shopmellHeadless: boolean };
+      miaoshouSourceMode: string;
+    };
+    expect(prepareBody.started).toBe(true);
+    expect(typeof prepareBody.settings.shopmellHeadless).toBe("boolean");
+
+    const ingestRes = await app.request(`/api/worker/logistics/sync-runs/${runId}/ingest-miaoshou`, {
+      method: "POST",
+      headers: workerHeaders,
+      body: JSON.stringify({
+        records: [
+          {
+            orderNo: "GSU-TEST-1001",
+            purchaseNos: ["PO-TEST-1001"],
+            quantity: 2,
+            carrier: "YTO",
+            tracking: "YT1234567890",
+          },
+        ],
+      }),
+    });
+    expect(ingestRes.status).toBe(200);
+    const ingested = (await ingestRes.json()) as {
+      counts: { sourceCount: number; pendingCount: number };
+      export?: { exportId: string; fileContentBase64: string; rowCount: number };
+    };
+    expect(ingested.counts.sourceCount).toBe(1);
+    expect(ingested.counts.pendingCount).toBe(1);
+    expect(ingested.export?.rowCount).toBe(1);
+    const exportId = ingested.export!.exportId;
+
+    const exportRes = await app.request(`/api/worker/logistics/inbound-exports/${exportId}`, {
+      method: "GET",
+      headers: { "x-internal-token": "internal-token" },
+    });
+    expect(exportRes.status).toBe(200);
+    const exportBody = (await exportRes.json()) as {
+      export: { exportId: string; rowCount: number };
+      fileContentBase64: string;
+      settings: { shopmellHeadless: boolean };
+    };
+    expect(exportBody.export.exportId).toBe(exportId);
+    expect(exportBody.fileContentBase64.length).toBeGreaterThan(20);
+
+    const nodeRes = await app.request(`/api/worker/logistics/sync-runs/${runId}/node`, {
+      method: "POST",
+      headers: workerHeaders,
+      body: JSON.stringify({
+        nodeKey: "bind_shopmell_products",
+        status: "completed",
+        processedCount: 1,
+        totalCount: 1,
+        summary: "bound 1",
+        bindResults: {
+          exportId,
+          items: [
+            {
+              orderNo: "GSU-TEST-1001",
+              orderSku: "SPU123-Black-38",
+              spu: "SPU123",
+              matchedSku0: "SPU123_black_38",
+              matchedSpsku: "SP-001",
+              status: "bound",
+              detail: "ok",
+            },
+          ],
+          fulfillSummary: "fulfilled 1",
+        },
+        exportImportStatus: {
+          exportId,
+          status: "imported",
+          detail: "imported ok",
+        },
+      }),
+    });
+    expect(nodeRes.status).toBe(200);
+
+    const bindCtxRes = await app.request("/api/worker/logistics/bind-context", {
+      method: "GET",
+      headers: { "x-internal-token": "internal-token" },
+    });
+    expect(bindCtxRes.status).toBe(200);
+    const bindCtx = (await bindCtxRes.json()) as {
+      historicalColorPairs: Array<{ orderSku: string; matchedSku0: string }>;
+    };
+    expect(
+      bindCtx.historicalColorPairs.some((p) => p.matchedSku0 === "SPU123_black_38"),
+    ).toBe(true);
+
+    const refreshRes = await app.request("/api/logistics/refresh-runs", {
+      method: "POST",
+      headers: cpHeaders,
+    });
+    expect(refreshRes.status).toBe(202);
+    const { refreshId } = (await refreshRes.json()) as { refreshId: string };
+
+    const refreshPrepRes = await app.request(
+      `/api/worker/logistics/refresh-runs/${refreshId}/prepare`,
+      {
+        method: "POST",
+        headers: workerHeaders,
+        body: JSON.stringify({
+          freshRecords: [
+            {
+              orderNo: "GSU-TEST-1001",
+              purchaseNos: ["PO-TEST-1001"],
+              quantity: 2,
+              carrier: "SF",
+              tracking: "SF9999999999",
+            },
+          ],
+        }),
+      },
+    );
+    expect(refreshPrepRes.status).toBe(200);
+    const refreshPrep = (await refreshPrepRes.json()) as {
+      needsBrowserMiaoshou: boolean;
+      counts: { updatedOrderCount: number };
+      shopmellUpdates: Array<{ orderNo: string; tracking: string }>;
+    };
+    expect(refreshPrep.needsBrowserMiaoshou).toBe(false);
+    expect(refreshPrep.counts.updatedOrderCount).toBe(1);
+    expect(refreshPrep.shopmellUpdates).toHaveLength(1);
+
+    const applyRes = await app.request(
+      `/api/worker/logistics/refresh-runs/${refreshId}/apply-waybills`,
+      {
+        method: "POST",
+        headers: workerHeaders,
+        body: JSON.stringify({
+          results: [
+            {
+              orderNo: "GSU-TEST-1001",
+              status: "synced",
+              planNo: "PLAN-888",
+              detail: "updated tracking",
+            },
+          ],
+        }),
+      },
+    );
+    expect(applyRes.status).toBe(200);
+    expect(await applyRes.json()).toEqual({ shopmellUpdatedCount: 1, errorCount: 0 });
+
+    const link = await logisticsDb.queryOne<{ planNo: string }>(
+      `SELECT shopmell_plan_no AS "planNo" FROM logistics_order_links WHERE order_no = $1`,
+      ["GSU-TEST-1001"],
+    );
+    expect(link?.planNo).toBe("PLAN-888");
+  });
+
+  test("executes selection radar commands via /api/worker/selection/radar/execute with liveAnalysis persistence", async () => {
+    const app = createApiApp({
+      dbCtx: dbHandle.ctx,
+      mediaDir,
+      controlPlaneToken: "cp-token",
+      internalApiToken: "internal-token",
+    });
+    const workerHeaders = {
+      "x-internal-token": "internal-token",
+      "content-type": "application/json",
+    };
+
+    const refreshRes = await app.request("/api/worker/selection/radar/execute", {
+      method: "POST",
+      headers: workerHeaders,
+      body: JSON.stringify({
+        method: "POST",
+        path: "/v2/radar/signals/refresh",
+        body: {
+          strategyPackId: "shein-us-women-shoes",
+          mode: "live_store",
+          storeId: "zn-store-1",
+          liveAnalysis: {
+            popular: [
+              {
+                rankingType: "popular",
+                keyword: "platform sandals",
+                rank: 1,
+                searchPopularity: "12000",
+                searchGrowthRate: "45%",
+              },
+            ],
+            fastGrowing: [
+              {
+                rankingType: "fast_growing",
+                keyword: "mesh ballet flats",
+                rank: 2,
+                searchPopularity: "8000",
+                searchGrowthRate: "120%",
+              },
+            ],
+          },
+        },
+      }),
+    });
+    expect(refreshRes.status).toBe(200);
+    const refreshPayload = (await refreshRes.json()) as {
+      status: number;
+      body: {
+        snapshot: { itemCount: number; status: string };
+        nicheCount: number;
+      };
+    };
+    expect(refreshPayload.status).toBe(200);
+    expect(refreshPayload.body.snapshot.itemCount).toBe(2);
+    expect(refreshPayload.body.snapshot.status).toBe("completed");
+    expect(refreshPayload.body.nicheCount).toBeGreaterThanOrEqual(1);
+
+    const inspectRes = await app.request("/api/worker/selection/radar/execute", {
+      method: "POST",
+      headers: workerHeaders,
+      body: JSON.stringify({
+        method: "POST",
+        path: "/v2/radar/watchlist/inspect",
+        body: { strategyPackId: "shein-us-women-shoes" },
+      }),
+    });
+    expect(inspectRes.status).toBe(200);
+    const inspectPayload = (await inspectRes.json()) as {
+      status: number;
+      body: { strategyPackId: string };
+    };
+    expect(inspectPayload.status).toBe(200);
+    expect(inspectPayload.body.strategyPackId).toBe("shein-us-women-shoes");
+
+    const invalidRes = await app.request("/api/worker/selection/radar/execute", {
+      method: "POST",
+      headers: workerHeaders,
+      body: JSON.stringify({
+        method: "POST",
+        path: "/v1/other",
+        body: {},
+      }),
+    });
+    expect(invalidRes.status).toBe(400);
   });
 });
