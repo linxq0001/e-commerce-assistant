@@ -48,12 +48,38 @@ export function PlatformProductClaimForm({
   inDrawer?: boolean;
 }) {
   const [selected, setSelected] = useState<string[]>([]);
+  const [submitting, setSubmitting] = useState(false);
   const selectedIds = useMemo(() => new Set(selected), [selected]);
 
   const formContent = (
     <form
-      action="/api/publishing/platform-products/claims"
-      method="post"
+      onSubmit={async (event) => {
+        event.preventDefault();
+        if (!selected.length || submitting) return;
+        setSubmitting(true);
+        try {
+          const res = await fetch("/api/publishing/platform-products/claims", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "idempotency-key": crypto.randomUUID(),
+            },
+            body: JSON.stringify({
+              platform: selectedPlatform,
+              sourceProductIds: selected,
+            }),
+          });
+          if (!res.ok) {
+            const body = await res.json().catch(() => null) as { detail?: string } | null;
+            window.alert(body?.detail ?? "领取商品失败。");
+            return;
+          }
+          setSelected([]);
+          window.location.reload();
+        } finally {
+          setSubmitting(false);
+        }
+      }}
       className={inDrawer ? "space-y-4" : "p-5"}
     >
       <input type="hidden" name="platform" value={selectedPlatform} />

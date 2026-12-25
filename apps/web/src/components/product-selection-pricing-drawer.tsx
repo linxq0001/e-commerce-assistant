@@ -180,7 +180,7 @@ export function ProductSelectionPricingDrawer({
     }
     setLoadingForwarder(true);
     try {
-      const response = await fetch("/api/collection/product-selection-previews", {
+      const response = await fetch("/api/selection/product-selection-previews", {
         method: "POST",
         headers: { "content-type": "application/json" },
         signal: AbortSignal.timeout(10_000),
@@ -212,7 +212,7 @@ export function ProductSelectionPricingDrawer({
     setSaveNotice("");
     try {
       const response = await fetch(
-        `/api/collection/product-selections/${encodeURIComponent(item.selectionId)}/pricing-plans/${encodeURIComponent(forwarderId)}`,
+        `/api/selection/product-selections/${encodeURIComponent(item.selectionId)}/pricing-plans/${encodeURIComponent(forwarderId)}`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },

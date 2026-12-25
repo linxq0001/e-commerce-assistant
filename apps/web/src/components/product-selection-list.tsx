@@ -130,7 +130,25 @@ export function ProductSelectionList({
           </label>
           <p className="text-[11px] text-stone-500 sm:hidden">表格可左右滑动查看全部数据</p>
         </div>
-        <form action="/api/collection/product-selections/delete" method="post" onSubmit={confirmDeleteSelected}>
+        <form
+          onSubmit={async (event) => {
+            event.preventDefault();
+            const ids = visibleSelectedIds.filter((id) => visibleIdSet.has(id));
+            if (!ids.length) return;
+            if (!window.confirm(ids.length > 1 ? `确定删除所选的 ${ids.length} 条选品吗？` : "确定删除这条选品吗？")) return;
+            const res = await fetch("/api/selection/product-selections/bulk-delete", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ selectionIds: ids }),
+            });
+            if (!res.ok) {
+              const body = await res.json().catch(() => null) as { detail?: string } | null;
+              window.alert(body?.detail ?? "删除选品失败。");
+              return;
+            }
+            window.location.reload();
+          }}
+        >
           {visibleSelectedIds.filter((id) => visibleIdSet.has(id)).map((selectionId) => <input key={selectionId} type="hidden" name="selectionId" value={selectionId} />)}
           <button
             type="submit"

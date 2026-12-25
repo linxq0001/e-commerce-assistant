@@ -76,14 +76,28 @@ export function SharedProductPool({
     for (const [i, item] of queue.entries()) {
       setMessage(`正在认领 ${i + 1} / ${queue.length} · ${item.code}`);
       try {
-        const form = new FormData();
-        form.set("sourceProductId", item.id);
-        form.set("platform", "shein-us-marketplace");
-        const response = await fetch("/api/publishing/shared-product-claims", {
-          method: "POST", body: form, headers: { accept: "application/json" },
+        const response = await fetch("/api/publishing/platform-drafts/claims", {
+          method: "POST",
+          headers: {
+            accept: "application/json",
+            "content-type": "application/json",
+            "idempotency-key": crypto.randomUUID(),
+          },
+          body: JSON.stringify({
+            platform: "shein-us-marketplace",
+            sourceProductIds: [item.id],
+          }),
         });
-        const result = await response.json();
-        if (!response.ok || !result.draftId) throw new Error(result.detail || "请刷新核对草稿");
+        const result = await response.json() as {
+          draftId?: string;
+          detail?: string;
+          items?: Array<{ platformProductId?: string; draftId?: string; status?: string; errorDetail?: string }>;
+        };
+        const first = result.items?.[0];
+        const draftId = result.draftId ?? first?.draftId ?? first?.platformProductId;
+        if (!response.ok || !draftId) {
+          throw new Error(first?.errorDetail || result.detail || "请刷新核对草稿");
+        }
         done.add(item.id);
       } catch (cause) {
         failed.push({ item, detail: cause instanceof Error ? cause.message : "认领失败" });

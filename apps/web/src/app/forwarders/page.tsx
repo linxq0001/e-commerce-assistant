@@ -1,19 +1,15 @@
+import {
+  CreateForwarderForm,
+  EditForwarderForm,
+  SetPrimaryForwarderButton,
+} from "@/components/forwarder-forms";
 import { AlertBanner } from "@/components/ui/alert-banner";
 import { StatusBadge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { checkboxControlClass, FormField, inputControlClass } from "@/components/ui/form-field";
 import { PageShell } from "@/components/ui/page-shell";
 import { loadForwarderDirectory } from "@/lib/product-selection-service-client";
 
 export const dynamic = "force-dynamic";
-
-const quoteFields = [
-  { name: "internationalFreightCnyPerKg", label: "国际物流费（元/公斤）", step: "0.01", min: "0.01" },
-  { name: "packingFeeCny", label: "打包费（元/票）", step: "0.01", min: "0" },
-  { name: "operationFeeCny", label: "操作费（元/票）", step: "0.01", min: "0" },
-  { name: "lastMileFeeCny", label: "尾程费（元/票）", step: "0.01", min: "0" },
-] as const;
 
 export default async function ForwardersPage({
   searchParams,
@@ -47,27 +43,7 @@ export default async function ForwardersPage({
             <CardTitle>新建货代</CardTitle>
           </CardHeader>
           <CardContent>
-            <form action="/api/selection/forwarders" method="post" className="grid gap-3 sm:grid-cols-2">
-              <FormField label="名称" htmlFor="new-forwarder-name">
-                <input id="new-forwarder-name" name="name" required className={inputControlClass} />
-              </FormField>
-              {quoteFields.map((field) => (
-                <FormField key={field.name} label={field.label} htmlFor={`new-${field.name}`}>
-                  <input
-                    id={`new-${field.name}`}
-                    name={field.name}
-                    type="number"
-                    step={field.step}
-                    min={field.min}
-                    required
-                    className={`${inputControlClass} font-mono`}
-                  />
-                </FormField>
-              ))}
-              <div className="sm:col-span-2">
-                <Button variant="primary" type="submit">创建货代</Button>
-              </div>
-            </form>
+            <CreateForwarderForm />
           </CardContent>
         </Card>
 
@@ -80,57 +56,11 @@ export default async function ForwardersPage({
                 {!item.enabled ? <StatusBadge tone="neutral">已停用</StatusBadge> : null}
               </div>
               {!item.isPrimary && item.enabled ? (
-                <form action={`/api/selection/forwarders/${encodeURIComponent(item.forwarderId)}/primary`} method="post">
-                  <Button variant="outline" size="sm" type="submit">设为主货代</Button>
-                </form>
+                <SetPrimaryForwarderButton forwarderId={item.forwarderId} />
               ) : null}
             </CardHeader>
             <CardContent>
-              <form action={`/api/selection/forwarders/${encodeURIComponent(item.forwarderId)}`} method="post" className="grid gap-3 sm:grid-cols-2">
-                <input type="hidden" name="enabledPresent" value="1" />
-                <FormField label="名称" htmlFor={`forwarder-${item.forwarderId}-name`}>
-                  <input
-                    id={`forwarder-${item.forwarderId}-name`}
-                    name="name"
-                    defaultValue={item.name}
-                    required
-                    className={inputControlClass}
-                  />
-                </FormField>
-                {quoteFields.map((field) => (
-                  <FormField
-                    key={field.name}
-                    label={field.label}
-                    htmlFor={`forwarder-${item.forwarderId}-${field.name}`}
-                  >
-                    <input
-                      id={`forwarder-${item.forwarderId}-${field.name}`}
-                      name={field.name}
-                      type="number"
-                      step={field.step}
-                      min={field.min}
-                      defaultValue={item[field.name]}
-                      required
-                      className={`${inputControlClass} font-mono`}
-                    />
-                  </FormField>
-                ))}
-                <label className="flex items-center gap-2 text-[13px] text-[var(--text-secondary)] sm:col-span-2">
-                  {item.isPrimary ? <input type="hidden" name="enabled" value="true" /> : null}
-                  <input
-                    type="checkbox"
-                    name="enabled"
-                    value="true"
-                    defaultChecked={item.enabled}
-                    disabled={item.isPrimary}
-                    className={checkboxControlClass}
-                  />
-                  启用（停用后不再进入报价对比；设为主货代的记录无法停用）
-                </label>
-                <div className="sm:col-span-2">
-                  <Button variant="primary" type="submit">保存报价</Button>
-                </div>
-              </form>
+              <EditForwarderForm item={item} />
             </CardContent>
           </Card>
         )) : null}

@@ -40,7 +40,7 @@ export function OrderProductThumbnail({ image, selectionId }: {
     let timeout: number | undefined;
     const poll = async () => {
       try {
-        const response = await fetch(`/api/collection/product-selections/${encodeURIComponent(selectionId)}/collect`);
+        const response = await fetch(`/api/selection/product-selections/${encodeURIComponent(selectionId)}`);
         if (!response.ok) throw new Error("无法查询采集状态");
         const item = await response.json() as {
           image?: OrderProfitImage | null;
@@ -102,7 +102,7 @@ export function OrderProductThumbnail({ image, selectionId }: {
     setSubmitting(true);
     try {
       const force = Boolean(displayed || imageError);
-      const response = await fetch(`/api/collection/product-selections/${encodeURIComponent(selectionId)}/collect`, {
+      const response = await fetch(`/api/selection/product-selections/${encodeURIComponent(selectionId)}/collection`, {
         method: "POST",
         headers: { accept: "application/json", "content-type": "application/json" },
         body: JSON.stringify({ force }),

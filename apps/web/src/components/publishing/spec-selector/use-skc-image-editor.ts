@@ -44,7 +44,7 @@ export function useSkcImageEditor({
     setUploadErrors((current) => ({ ...current, [skcId]: "" }));
     try {
       const response = await fetch(
-        `/api/publishing/platform-drafts/${encodeURIComponent(draftId)}/generated-media`,
+        `/api/publishing/platform-drafts/${encodeURIComponent(draftId)}/generated-media/swatch`,
         {
           method: "POST",
           headers: { "content-type": "application/json", accept: "application/json" },

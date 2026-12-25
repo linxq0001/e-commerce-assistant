@@ -221,6 +221,7 @@ export class LocalAgentRunner {
     };
 
     startLeaseRenewal();
+    let result: Record<string, unknown>;
     try {
       this.logger.info("job claimed", {
         jobId: job.id,
@@ -229,11 +230,8 @@ export class LocalAgentRunner {
         attempt: job.attempts,
       });
 
-      const result = await handler.execute(ctx);
+      result = await handler.execute(ctx);
       stopLeaseRenewal();
-      await this.workerApi.completeJob(job.id, result);
-      this.logger.info("job succeeded", { jobId: job.id, type: job.type });
-      return "succeeded";
     } catch (error) {
       stopLeaseRenewal();
 
@@ -309,6 +307,10 @@ export class LocalAgentRunner {
       });
       return "failed";
     }
+
+    await this.workerApi.completeJob(job.id, result);
+    this.logger.info("job succeeded", { jobId: job.id, type: job.type });
+    return "succeeded";
   }
 
   private sleep(ms: number): Promise<void> {

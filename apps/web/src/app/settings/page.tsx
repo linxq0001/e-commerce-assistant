@@ -1,10 +1,9 @@
 import { Suspense } from "react";
 import { PadLibrary } from "@/components/pad-library";
+import { BrowserProviderForm, SheinCategoryCollectorForm } from "@/components/settings-forms";
 import { AlertBanner } from "@/components/ui/alert-banner";
 import { StatusBadge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { checkboxControlClass, inputControlClass, selectControlClass } from "@/components/ui/form-field";
 import { PageShell } from "@/components/ui/page-shell";
 import { SettingsCardSkeleton } from "@/components/ui/skeleton";
 import {
@@ -48,18 +47,10 @@ async function BrowserProviderSection() {
         </StatusBadge>
       </CardHeader>
       <CardContent className="space-y-4">
-        <form action="/api/settings/browser-provider" method="post" className="flex flex-wrap items-center gap-3">
-          <select
-            name="activeProvider"
-            aria-label="店铺浏览器提供方"
-            defaultValue={settings?.activeProvider ?? "cloak"}
-            className={`${selectControlClass} max-w-xs`}
-          >
-            <option value="cloak">CloakBrowser</option>
-            <option value="ziniao" disabled={!ziniao.available}>紫鸟 / ZClaw</option>
-          </select>
-          <Button variant="primary" type="submit">保存并切换</Button>
-        </form>
+        <BrowserProviderForm
+          initialProvider={settings?.activeProvider ?? "cloak"}
+          ziniaoAvailable={ziniao.available}
+        />
 
         <AlertBanner
           tone={ziniao.available ? "success" : "warning"}
@@ -143,38 +134,10 @@ export default async function SettingsPage({ searchParams }: {
               </AlertBanner>
             )}
 
-            <form action="/api/settings/shein-category-collector" method="post" className="grid gap-3 sm:grid-cols-2">
-              <select name="storeId" required aria-label="选择店铺" className={selectControlClass}>
-                {sheinStores.length
-                  ? sheinStores.map((store) => (
-                    <option key={store.storeId} value={store.storeId}>
-                      {store.name}（{store.connectionStatus === "connected" ? "已连接" : store.connectionStatus}）
-                    </option>
-                  ))
-                  : <option value="">还没有 SHEIN 店铺</option>}
-              </select>
-              <input
-                name="category"
-                placeholder="类目名称、类目 ID 或发布范围（女鞋 / 女装）；留空 = 全部末级类目"
-                className={inputControlClass}
-              />
-              <label className="flex items-center gap-2 text-[13px] text-[var(--text-secondary)] sm:col-span-2">
-                <input type="checkbox" name="refresh" className={checkboxControlClass} />
-                重新采集本地已有的类目（用当前接口重刷字段方案）
-              </label>
-              <div className="flex flex-wrap items-center gap-2.5 sm:col-span-2">
-                <Button variant="primary" type="submit" disabled={!sheinStores.length}>
-                  同步类目树并采集字段
-                </Button>
-              </div>
-            </form>
-
-            {collected?.pendingCount ? (
-              <form action="/api/settings/shein-category-collector" method="post">
-                <input type="hidden" name="action" value="cancel" />
-                <Button variant="outline" type="submit">暂停排队中的采集</Button>
-              </form>
-            ) : null}
+            <SheinCategoryCollectorForm
+              stores={sheinStores}
+              pendingCount={collected?.pendingCount ?? 0}
+            />
           </CardContent>
         </Card>
         <PadLibrary />

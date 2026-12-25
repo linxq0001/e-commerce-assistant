@@ -85,11 +85,16 @@ export function StoreManagementWorkspace({
         available?: boolean;
         publishingAvailable?: boolean;
         stores?: ManagedStore[];
+        items?: ManagedStore[];
         browserSettings?: BrowserSettings;
         ziniao?: { available: boolean; stores: ZiniaoStoreOption[]; diagnostic?: string };
       };
-      if (!Array.isArray(snapshot.stores)) return;
-      const nextStores = snapshot.stores;
+      const nextStores = Array.isArray(snapshot.stores)
+        ? snapshot.stores
+        : Array.isArray(snapshot.items)
+          ? snapshot.items
+          : undefined;
+      if (!nextStores) return;
       const newlyConnected = nextStores.filter(
         (store) => recoveringIdsRef.current.has(store.storeId) && store.connectionStatus === "connected",
       );
@@ -206,7 +211,49 @@ export function StoreManagementWorkspace({
 
             <Card className="overflow-hidden">
               <div className="grid lg:grid-cols-[minmax(0,1fr)_18rem]">
-                <form action="/api/publishing/stores?returnTo=/stores" method="post" className="space-y-3 p-5">
+                <form
+                  className="space-y-3 p-5"
+                  onSubmit={async (event) => {
+                    event.preventDefault();
+                    const form = event.currentTarget;
+                    const formData = new FormData(form);
+                    const externalStoreId = String(formData.get("externalStoreId") ?? "").trim();
+                    const proxyUrl = String(formData.get("proxyUrl") ?? "").trim();
+                    const payload = {
+                      platform: "shein-us-marketplace",
+                      name: String(formData.get("name") ?? "").trim(),
+                      platformStoreId: String(formData.get("platformStoreId") ?? "").trim(),
+                      ...(proxyUrl ? { proxyUrl } : {}),
+                    };
+                    const res = await fetch("/api/stores", {
+                      method: "POST",
+                      headers: {
+                        "content-type": "application/json",
+                        "idempotency-key": crypto.randomUUID(),
+                      },
+                      body: JSON.stringify(payload),
+                    });
+                    const body = await res.json().catch(() => null) as {
+                      storeId?: string;
+                      store?: { storeId?: string };
+                      detail?: string;
+                    } | null;
+                    if (!res.ok) {
+                      window.alert(body?.detail || "创建店铺失败，请检查输入。");
+                      return;
+                    }
+                    const createdStoreId = body?.storeId ?? body?.store?.storeId;
+                    if (externalStoreId && createdStoreId) {
+                      await fetch(`/api/stores/${encodeURIComponent(createdStoreId)}/browser-bindings/ziniao`, {
+                        method: "PUT",
+                        headers: { "content-type": "application/json" },
+                        body: JSON.stringify({ externalStoreId }),
+                      });
+                    }
+                    form.reset();
+                    await refreshStores();
+                  }}
+                >
                   <div>
                     <p className="text-xs font-semibold uppercase tracking-wider text-[var(--accent-primary)]">新增店铺</p>
                     <h2 className="mt-0.5 text-lg font-semibold text-[var(--text-primary)]">创建新 SHEIN 店铺</h2>

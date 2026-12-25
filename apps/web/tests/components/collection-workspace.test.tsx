@@ -1,5 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ refresh: vi.fn(), push: vi.fn(), replace: vi.fn() }),
+}));
 import { CollectionWorkspace } from "../../src/components/collection-workspace.js";
 
 describe("collection workspace", () => {
@@ -30,6 +33,9 @@ describe("collection workspace", () => {
     );
 
     expect(html).toContain("授权来源轨道");
+    expect(html).toContain("验证");
+    expect(html).toContain("连接");
+    expect(html).not.toContain('action="/api/collection/connections/');
     expect(html).toContain("创建采集批次");
     expect(html).toContain("打开独立共享商品池");
     expect(html).not.toContain("筛选商品池");
@@ -41,7 +47,7 @@ describe("collection workspace", () => {
     expect(html).toContain("Main image missing");
     expect(html).toContain("失败");
     expect(html).toContain("重试");
-    expect(html).toContain("恢复备份");
+    expect(html).not.toContain("/api/collection/backups");
     expect(html).not.toContain("collection-secret");
   });
 });

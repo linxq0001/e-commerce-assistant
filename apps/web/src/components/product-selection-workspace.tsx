@@ -76,7 +76,7 @@ export function ProductSelectionWorkspace({
     const forwarderId = String(formData.get("forwarderId") ?? "");
     setForwarderId(forwarderId);
     try {
-      const response = await fetch("/api/collection/product-selection-previews", {
+      const response = await fetch("/api/selection/product-selection-previews", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(forwarderId ? { ...input, forwarderId } : input),
@@ -208,17 +208,37 @@ function EvaluationPanel({
   }
   const { input } = evaluation;
 
-  function saveSelection(event: FormEvent<HTMLFormElement>) {
-    const missing = missingSelectionLinkLabels(input);
-    if (!missing.length) return;
+  async function saveSelection(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setSaveError(`请先填写${missing.join("和")}，再确认入选。`);
+    const missing = missingSelectionLinkLabels(input);
+    if (missing.length) {
+      setSaveError(`请先填写${missing.join("和")}，再确认入选。`);
+      return;
+    }
+    setSaveError("");
+    const res = await fetch("/api/selection/product-selections", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "idempotency-key": selectionKey || crypto.randomUUID(),
+      },
+      body: JSON.stringify({
+        ...input,
+        ...(forwarderId ? { forwarderId } : {}),
+      }),
+    });
+    const body = await res.json().catch(() => null) as { detail?: string } | null;
+    if (!res.ok) {
+      setSaveError(body?.detail ?? "保存选品失败，请稍后重试。");
+      return;
+    }
+    window.location.href = "/selections";
   }
 
   return (
     <aside className="rounded-xl border border-stone-200 bg-white shadow-[0_18px_45px_-35px_rgba(28,25,23,0.38)]">
       <ProductSelectionEvaluationDetails evaluation={evaluation}>
-        <form action="/api/collection/product-selections" method="post" onSubmit={saveSelection}>
+        <form onSubmit={saveSelection}>
           <input type="hidden" name="selectionKey" value={selectionKey} />
           {Object.entries(input).map(([name, value]) => <input key={name} type="hidden" name={name} value={value} />)}
           {forwarderId ? <input type="hidden" name="forwarderId" value={forwarderId} /> : null}

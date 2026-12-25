@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { PublishingBackupActions } from "@/components/publishing/backup-actions";
 import { AlertBanner } from "@/components/ui/alert-banner";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -48,21 +49,7 @@ export function PublishingWorkspace({
           </Link>
           <details className="relative">
             <summary className={`${buttonVariants({ variant: "outline" })} cursor-pointer list-none`}>更多操作 ▾</summary>
-            <form
-              action="/api/publishing/restores"
-              method="post"
-              encType="multipart/form-data"
-              className="absolute right-0 top-11 z-20 w-60 sm:w-72 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-panel)]"
-            >
-              <a href="/api/publishing/backups" className="mb-4 block text-sm underline">下载备份</a>
-              <label htmlFor="publishing-backup" className="block text-sm font-medium text-[var(--text-primary)]">
-                发布备份 ZIP
-              </label>
-              <input id="publishing-backup" name="backup" type="file" accept="application/zip,.zip" required className="mt-2 block w-full text-xs text-[var(--text-secondary)]" />
-              <Button variant="default" size="sm" type="submit" className="mt-3 w-full">
-                恢复到空数据集
-              </Button>
-            </form>
+            <PublishingBackupActions />
           </details>
         </>
       }

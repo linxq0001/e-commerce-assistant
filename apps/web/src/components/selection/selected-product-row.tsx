@@ -92,7 +92,7 @@ export function SelectedProductRow({
     const timer = window.setTimeout(async () => {
       setPreviewError("");
       try {
-        const response = await fetch("/api/collection/product-selection-previews", {
+        const response = await fetch("/api/selection/product-selection-previews", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
@@ -153,7 +153,7 @@ export function SelectedProductRow({
     setBackupNotice("");
     try {
       const response = await fetch(
-        `/api/collection/product-selections/${encodeURIComponent(item.selectionId)}/backup-links`,
+        `/api/selection/product-selections/${encodeURIComponent(item.selectionId)}/backup-links`,
         {
           method: "PUT",
           headers: { "content-type": "application/json" },
@@ -192,7 +192,7 @@ export function SelectedProductRow({
     setSaveNotice("");
     try {
       const response = await fetch(
-        `/api/collection/product-selections/${encodeURIComponent(item.selectionId)}`,
+        `/api/selection/product-selections/${encodeURIComponent(item.selectionId)}`,
         {
           method: "PATCH",
           headers: { "content-type": "application/json" },
@@ -339,7 +339,23 @@ export function SelectedProductRow({
           <div className="flex flex-wrap items-center gap-2">
             <button type="button" onClick={() => editorRef.current?.showModal()} className="inline-flex min-h-9 min-w-14 items-center justify-center rounded-md border border-[#d9c0c6] bg-white px-3 text-xs font-semibold text-[#835c71] transition-colors hover:border-[#c24b61] hover:bg-[#fff0e7] hover:text-[#351b35] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffc8b4]">调整</button>
             <ProductSelectionPricingDrawer item={baselineItem} forwarders={forwarders} onUpdate={applySavedRecord} />
-            <form action="/api/collection/product-selections/delete" method="post" onSubmit={confirmDeleteSelected}>
+            <form
+              onSubmit={async (event) => {
+                event.preventDefault();
+                if (!window.confirm("确定删除这条选品吗？")) return;
+                const res = await fetch("/api/selection/product-selections/bulk-delete", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ selectionIds: [baselineItem.selectionId] }),
+                });
+                if (!res.ok) {
+                  const body = await res.json().catch(() => null) as { detail?: string } | null;
+                  window.alert(body?.detail ?? "删除选品失败。");
+                  return;
+                }
+                window.location.reload();
+              }}
+            >
               <input type="hidden" name="selectionId" value={baselineItem.selectionId} />
               <button type="submit" className="inline-flex min-h-9 min-w-14 items-center justify-center rounded-md border border-rose-200 bg-rose-50 px-3 text-xs font-semibold text-[#c43f58] transition-colors hover:border-rose-300 hover:bg-rose-100 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-200">删除</button>
             </form>

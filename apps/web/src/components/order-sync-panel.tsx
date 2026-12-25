@@ -44,16 +44,26 @@ export function OrderSyncPanel({ statuses, runs, notice, error }: {
                   <h3 className="text-sm font-semibold">{item.storeName}</h3>
                   <p className="text-xs text-stone-500">{statusLabel(item.status)}</p>
                 </div>
-                <form action="/api/settlement/order-sync-runs" method="post">
-                  <input type="hidden" name="storeId" value={item.storeId} />
-                  <button
-                    disabled={busy}
-                    className="min-h-9 rounded-lg border border-stone-300 bg-white px-3 text-sm font-medium hover:bg-stone-50 disabled:cursor-wait disabled:opacity-50"
-                    type="submit"
-                  >
-                    {item.status === "queued" ? "已排队" : item.status === "running" ? "同步中" : "立即同步"}
-                  </button>
-                </form>
+                <button
+                  disabled={busy}
+                  onClick={async () => {
+                    const res = await fetch("/api/settlement/order-sync-runs", {
+                      method: "POST",
+                      headers: { "content-type": "application/json" },
+                      body: JSON.stringify({ storeId: item.storeId }),
+                    });
+                    if (!res.ok) {
+                      const body = await res.json().catch(() => null) as { detail?: string } | null;
+                      window.alert(body?.detail ?? "无法创建同步任务。");
+                      return;
+                    }
+                    router.refresh();
+                  }}
+                  className="min-h-9 rounded-lg border border-stone-300 bg-white px-3 text-sm font-medium hover:bg-stone-50 disabled:cursor-wait disabled:opacity-50"
+                  type="button"
+                >
+                  {item.status === "queued" ? "已排队" : item.status === "running" ? "同步中" : "立即同步"}
+                </button>
               </div>
               <dl className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-stone-600">
                 <div><dt className="inline text-stone-400">最近成功：</dt><dd className="inline">{time(item.lastSuccessAt)}</dd></div>

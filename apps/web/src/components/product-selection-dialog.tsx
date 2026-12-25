@@ -59,7 +59,7 @@ export function ProductSelectionDialog({ product, onClose, onSaved }: ProductSel
     const selectedForwarderId = String(formData.get("forwarderId") ?? "");
     setForwarderId(selectedForwarderId);
     try {
-      const response = await fetch("/api/collection/product-selection-previews", {
+      const response = await fetch("/api/selection/product-selection-previews", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ ...formInput(formData), category, ...(selectedForwarderId ? { forwarderId: selectedForwarderId } : {}) }),
@@ -84,15 +84,19 @@ export function ProductSelectionDialog({ product, onClose, onSaved }: ProductSel
     if (!evaluation || saving) return;
     setSaving(true);
     setSaveError("");
-    const formData = new FormData();
-    formData.set("selectionKey", selectionKey);
-    for (const [name, value] of Object.entries(evaluation.input)) formData.set(name, String(value));
-    if (forwarderId) formData.set("forwarderId", forwarderId);
+    const inputPayload = {
+      ...evaluation.input,
+      ...(forwarderId ? { forwarderId } : {}),
+    };
     try {
-      const response = await fetch("/api/collection/product-selections", {
+      const response = await fetch("/api/selection/product-selections", {
         method: "POST",
-        headers: { accept: "application/json" },
-        body: formData,
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          "idempotency-key": selectionKey || crypto.randomUUID(),
+        },
+        body: JSON.stringify(inputPayload),
       });
       const body = await response.json().catch(() => undefined) as { notice?: string; error?: string } | undefined;
       if (!response.ok) {
