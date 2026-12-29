@@ -140,6 +140,8 @@ export interface PublishingDraftReferences {
     platform: string;
     connectionStatus: string;
     submissionMode: string;
+    firstListingEnabled?: boolean;
+    firstListingImmediate?: boolean;
     defaults: Record<string, string>;
   }>;
 }
@@ -151,6 +153,7 @@ export interface PublishingStoreOption {
   connectionStatus: string;
   submissionMode?: string;
   firstListingEnabled?: boolean;
+  firstListingImmediate?: boolean;
   defaults?: Record<string, string>;
 }
 
@@ -251,9 +254,9 @@ export async function loadPublishingDraftList(preferredPlatform?: string): Promi
   const fallbackPlatform = "shein-us-marketplace";
   try {
     const [products, stores, platformProducts] = await Promise.all([
-      collectionServiceFetch("/v1/shared-products?limit=100").catch(() => undefined),
+      collectionServiceFetch("/v1/shared-products?limit=100&view=pool").catch(() => undefined),
       publishingServiceFetch("/v1/target-stores"),
-      publishingServiceFetch("/v1/platform-drafts"),
+      publishingServiceFetch("/v1/platform-drafts?view=list"),
     ]);
     if (!stores.ok || !platformProducts.ok) {
       throw new Error("Publishing service unavailable");
@@ -342,7 +345,9 @@ export async function loadPublishingDraftList(preferredPlatform?: string): Promi
       }),
       claimableProducts: collected.filter((product) => !claimedSourceIds.has(product.sourceProductId))
         .map((product) => {
-          const imageResourceRef = product.resources.find((resource) => resource.kind === "image")?.resourceRef;
+          const poolMedia = (product as CollectedProductSummary & { media?: { resourceRef?: string } | null }).media;
+          const imageResourceRef = poolMedia?.resourceRef
+            ?? product.resources?.find((resource) => resource.kind === "image")?.resourceRef;
           return {
             sourceProductId: product.sourceProductId,
             sourcePlatform: product.source.platform,

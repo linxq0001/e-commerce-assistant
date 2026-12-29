@@ -162,7 +162,7 @@ export function SheinCategoryCollectorForm({
         </select>
         <input
           name="category"
-          placeholder="类目名称、类目 ID 或发布范围（女鞋 / 女装）；留空 = 全部末级类目"
+          placeholder="类目名称、类目 ID 或发布范围（女鞋 / 女装 / 女士胸针）；留空 = 全部末级类目"
           className={inputControlClass}
         />
         <label className="flex items-center gap-2 text-[13px] text-[var(--text-secondary)] sm:col-span-2">

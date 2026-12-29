@@ -11,6 +11,7 @@ import {
   type VariantMappingState,
   buildAxisValueSelection,
   candidateLabel,
+  customVariantValueToken,
   defaultDimensionsCm,
   defaultSkuInventory,
   defaultSkuPrice,
@@ -167,6 +168,9 @@ export function useSpecSelectorState({
               .flatMap((value) => axis?.options.some((option) => option.id === value.valueId)
                 ? [[value.valueId, value.valueId] as const]
                 : [])),
+          ...(attributeId === current[axisCode]?.attributeId && current[axisCode]?.customLabels
+            ? { customLabels: current[axisCode].customLabels }
+            : {}),
         },
       };
     });
@@ -174,13 +178,40 @@ export function useSpecSelectorState({
 
   const setValueMapping = (axisCode: string, valueId: string, platformValueId: string) => {
     setIsDirty(true);
-    setVariantMapping((current) => ({
-      ...current,
-      [axisCode]: {
-        attributeId: current[axisCode]?.attributeId ?? "",
-        values: { ...current[axisCode]?.values, [valueId]: platformValueId },
-      },
-    }));
+    setVariantMapping((current) => {
+      const existingAxis = current[axisCode];
+      const existingCustomLabels = existingAxis?.customLabels ?? {};
+      const sourceLabel = variants.axes
+        .find((item) => item.code === axisCode)
+        ?.values.find((item) => item.valueId === valueId)?.label ?? "";
+      const nextCustomLabels = platformValueId === customVariantValueToken
+        && !Object.hasOwn(existingCustomLabels, valueId)
+        ? { ...existingCustomLabels, [valueId]: sourceLabel }
+        : existingCustomLabels;
+      return {
+        ...current,
+        [axisCode]: {
+          attributeId: existingAxis?.attributeId ?? "",
+          values: { ...existingAxis?.values, [valueId]: platformValueId },
+          customLabels: nextCustomLabels,
+        },
+      };
+    });
+  };
+
+  const setCustomValueLabel = (axisCode: string, valueId: string, label: string) => {
+    setIsDirty(true);
+    setVariantMapping((current) => {
+      const existingAxis = current[axisCode];
+      return {
+        ...current,
+        [axisCode]: {
+          attributeId: existingAxis?.attributeId ?? "",
+          values: { ...existingAxis?.values, [valueId]: customVariantValueToken },
+          customLabels: { ...existingAxis?.customLabels, [valueId]: label },
+        },
+      };
+    });
   };
 
   const toggleAxisValue = (axisCode: string, valueId: string) => {
@@ -570,6 +601,7 @@ export function useSpecSelectorState({
     dimensionsSource, setDimensionsSource,
     setAxisMapping,
     setValueMapping,
+    setCustomValueLabel,
     toggleAxisValue,
     invertAxisValues,
     axisValueSelected,

@@ -37,7 +37,7 @@ export function SlideOverDrawer({
           type="button"
           onClick={onClose}
           aria-label="关闭面板"
-          className="inline-flex h-8 items-center rounded-lg border border-[var(--border-strong)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+          className="inline-flex h-8 items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] shadow-xs hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] active:bg-[var(--bg-muted)]"
         >
           关闭
         </button>

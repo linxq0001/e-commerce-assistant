@@ -6,6 +6,52 @@ import type { ManagedStore } from "@/lib/store-service-client";
 import type { StrategyPackItem } from "./radar-types";
 import { radarApi, type TabId } from "./radar-api";
 
+type RadarRefreshResult = {
+  snapshot?: { status?: string; itemCount?: number };
+  errorMessage?: string | null;
+  nicheCount?: number;
+  blockedNicheCount?: number;
+};
+
+type ControlPlaneJobResponse = {
+  job?: {
+    id: string;
+    status: string;
+    result?: { data?: RadarRefreshResult } | null;
+    checkpoint?: { reason?: string } | null;
+    errorDetail?: string | null;
+  };
+};
+
+async function waitForRadarRefreshJob(jobId: string): Promise<RadarRefreshResult> {
+  const maxAttempts = 90;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const response = await fetch(`/api/control-plane/jobs/${encodeURIComponent(jobId)}`, {
+      cache: "no-store",
+    });
+    if (!response.ok) {
+      throw new Error(`查询刷新任务进度失败 (HTTP ${response.status})`);
+    }
+    const payload = (await response.json().catch(() => ({}))) as ControlPlaneJobResponse;
+    const job = payload.job;
+    if (!job) {
+      throw new Error("未找到对应的市场数据刷新任务。");
+    }
+    if (job.status === "succeeded") {
+      return job.result?.data ?? {};
+    }
+    if (job.status === "paused_auth") {
+      const reason = job.checkpoint?.reason || job.errorDetail || "请在紫鸟客户端完成登录或验证";
+      throw new Error(`刷新市场数据已暂停（需在紫鸟完成店铺登录/授权）：${reason}`);
+    }
+    if (job.status === "failed" || job.status === "dead_letter" || job.status === "cancelled") {
+      throw new Error(job.errorDetail || "刷新市场数据任务执行失败");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  throw new Error("刷新市场数据仍在后台执行中，请稍后点击「重新加载」或在「任务控制面」查看进度。");
+}
+
 export function RadarHeaderAndSummary({
   stores,
   packs,
@@ -192,25 +238,30 @@ export function RadarHeaderAndSummary({
                         mode: refreshSource,
                         ...(refreshSource === "live_store" && effectiveStoreId ? { storeId: effectiveStoreId } : {}),
                       };
-                const res = await radarApi<{
-                  snapshot?: { status?: string; itemCount?: number };
-                  errorMessage?: string | null;
-                  nicheCount?: number;
-                  blockedNicheCount?: number;
-                }>("signals/refresh", { method: "POST", body: JSON.stringify(payload) });
-                if (res.snapshot?.status === "failed" || res.errorMessage) {
-                  throw new Error(res.errorMessage || "刷新市场数据失败");
+                const res = await radarApi<
+                  RadarRefreshResult & {
+                    queued?: boolean;
+                    jobId?: string;
+                    status?: string;
+                  }
+                >("signals/refresh", { method: "POST", body: JSON.stringify(payload) });
+                const resultData =
+                  res.queued && res.jobId
+                    ? await waitForRadarRefreshJob(res.jobId)
+                    : res;
+                if (resultData.snapshot?.status === "failed" || resultData.errorMessage) {
+                  throw new Error(resultData.errorMessage || "刷新市场数据失败");
                 }
-                const total = res.nicheCount ?? 0;
-                const blocked = res.blockedNicheCount ?? 0;
+                const total = resultData.nicheCount ?? 0;
+                const blocked = resultData.blockedNicheCount ?? 0;
                 const usable = Math.max(0, total - blocked);
-                return `已更新市场信号：读入 ${res.snapshot?.itemCount ?? 0} 条词条，整理出 ${usable} 个可做选品方向（已自动屏蔽 ${blocked} 个侵权/品牌词）。`;
+                return `已更新市场信号：读入 ${resultData.snapshot?.itemCount ?? 0} 条词条，整理出 ${usable} 个可做选品方向（已自动屏蔽 ${blocked} 个侵权/品牌词）。`;
               })
             }
             className="rounded-lg px-4 py-2 text-sm font-semibold text-white transition disabled:opacity-50"
             style={{ background: "var(--accent-primary)" }}
           >
-            刷新市场数据
+            {busy ? "刷新中..." : "刷新市场数据"}
           </button>
 
           <button

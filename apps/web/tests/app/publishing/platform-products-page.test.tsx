@@ -4,7 +4,7 @@ import { describe, expect, test, vi } from "vitest";
 const loadPublishingDraftList = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/publishing-service-client", () => ({ loadPublishingDraftList }));
 // 草稿列表里的文案状态组件会调用路由刷新。
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => undefined }) }));
+vi.mock("next/navigation", () => ({ usePathname: () => "/publishing/drafts", useRouter: () => ({ refresh: () => undefined }) }));
 import PlatformProductsPage from "../../../src/app/publishing/drafts/page.js";
 
 describe("claimed product row data", () => {

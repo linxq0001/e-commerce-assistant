@@ -1092,24 +1092,88 @@ export function createOpenApiPricingStockOps(
           if (!matches[0].listed) pending.push(matches[0].skcName);
         }
         if (!pending.length || new Set(pending).size !== pending.length) return "not_applied";
-        const result = await transport.postBusinessApi<Record<string, unknown>>(
-          credentials,
-          "/open-api/goods/modify-skc-shelf",
-          {
-            skc_site_info_list: pending.map((skcName) => ({
-              skc_name: skcName,
-              shelf_state: 1,
-              site_list: ["shein-us"],
-            })),
-          },
-          { language: "zh-cn" },
-        );
+        let result: Record<string, unknown> | undefined;
+        try {
+          result = await transport.postBusinessApi<Record<string, unknown>>(
+            credentials,
+            "/open-api/goods/modify-skc-shelf",
+            {
+              skc_site_info_list: pending.map((skcName) => ({
+                skc_name: skcName,
+                shelf_state: 1,
+                site_list: ["shein-us"],
+              })),
+            },
+            { language: "zh-cn" },
+          );
+        } catch (error) {
+          if (error instanceof StoreRequestError && isListingQuotaExhaustedMessage(error.message)) {
+            throw new StoreRequestError("shein_listing_quota_exhausted", error.message, 409);
+          }
+          throw error;
+        }
         const successCount = finiteNumber(result?.success_count) ?? 0;
         const failureCount = finiteNumber(result?.failure_count) ?? 0;
-        return failureCount === 0 && successCount > 0 ? "submitted" : "unknown";
+        if (failureCount === 0 && successCount > 0) return "submitted";
+        const failureReason = extractShelfFailureReason(result)
+          || (failureCount > 0 ? `SHEIN 上架失败（failure_count=${failureCount}）：${JSON.stringify(result).slice(0, 300)}` : "");
+        if (failureReason) {
+          if (isListingQuotaExhaustedMessage(failureReason)) {
+            const displayReason = failureReason === "上下架操作失败"
+              ? "上下架操作失败（通常为店铺上架额度不足，已切换为每 6 小时自动重试）"
+              : failureReason;
+            throw new StoreRequestError("shein_listing_quota_exhausted", displayReason, 409);
+          }
+          throw new StoreRequestError("shein_openapi_rejected", failureReason, 409);
+        }
+        return "unknown";
       }
 
       return "not_applied";
     },
   };
+}
+
+const LISTING_QUOTA_EXHAUSTED_PATTERN = /额度|上限|超限|可上架|在售.*数|已满|数量限制|上下架操作失败|quota|limit/i;
+
+export function isListingQuotaExhaustedMessage(message: string): boolean {
+  return LISTING_QUOTA_EXHAUSTED_PATTERN.test(message);
+}
+
+export function extractShelfFailureReason(result: Record<string, unknown> | undefined): string {
+  if (!result) return "";
+  const messages: string[] = [];
+  const push = (value: unknown) => {
+    const text = clean(value);
+    if (text && !messages.includes(text)) messages.push(text);
+  };
+  for (const key of [
+    "failure_results",
+    "failureResults",
+    "fail_reason_list",
+    "failure_list",
+    "fail_list",
+    "error_list",
+    "result_list",
+    "skc_site_info_list",
+  ]) {
+    const raw = result[key];
+    if (!Array.isArray(raw)) continue;
+    for (const item of raw) {
+      if (typeof item === "string") {
+        push(item);
+        continue;
+      }
+      const rec = asRecord(item);
+      for (const field of ["fail_reason", "failReason", "reason", "error_msg", "errorMsg", "message", "msg"]) {
+        push(rec[field]);
+      }
+    }
+  }
+  if (messages.length === 0) {
+    for (const field of ["fail_reason", "failReason", "error_msg", "errorMsg", "message", "msg"]) {
+      push(result[field]);
+    }
+  }
+  return messages.join("；");
 }

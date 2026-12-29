@@ -84,23 +84,40 @@ function createRadarContext(overrides?: {
 }
 
 describe("createRealRadarExecutor", () => {
-  it("runs live_store refresh via ziniao.runMarketAnalysis and forwards liveAnalysis to cloud", async () => {
+  it("runs live_store refresh via ziniao.runMarketAnalysis using externalStoreId and forwards liveAnalysis to cloud", async () => {
     const executor = createRealRadarExecutor();
     const ctx = createRadarContext();
     const result = await executor.executeCommand(ctx, {
       method: "POST",
       path: "/v2/radar/signals/refresh",
-      body: { strategyPackId: "shein-us-women-shoes", mode: "live_store", storeId: "zn-1" },
+      body: {
+        strategyPackId: "shein-us-women-shoes",
+        mode: "live_store",
+        storeId: "b56259dc-9675-4aa9-80f4-e1b35058be7d",
+        externalStoreId: "27931722547941",
+      },
     });
 
     expect(ctx.ziniao.runMarketAnalysis).toHaveBeenCalledOnce();
+    expect(ctx.ziniao.runMarketAnalysis).toHaveBeenCalledWith({
+      externalStoreId: "27931722547941",
+      storeId: "b56259dc-9675-4aa9-80f4-e1b35058be7d",
+      mode: "keywords",
+      query: {
+        strategyPackId: "shein-us-women-shoes",
+        mode: "live_store",
+        storeId: "b56259dc-9675-4aa9-80f4-e1b35058be7d",
+        externalStoreId: "27931722547941",
+      },
+    });
     expect(ctx.workerApi.executeSelectionRadarCommand).toHaveBeenCalledWith({
       method: "POST",
       path: "/v2/radar/signals/refresh",
       body: {
         strategyPackId: "shein-us-women-shoes",
         mode: "live_store",
-        storeId: "zn-1",
+        storeId: "b56259dc-9675-4aa9-80f4-e1b35058be7d",
+        externalStoreId: "27931722547941",
         liveAnalysis: { popular: [{ keyword: "platform sandals", rank: 1 }], fastGrowing: [] },
       },
     });
@@ -173,5 +190,22 @@ describe("createRealRadarExecutor", () => {
         body: {},
       }),
     ).rejects.toBeInstanceOf(FatalJobError);
+  });
+
+  it("does not misclassify ZClaw timeout errors mentioning ziniao-cli as PausedAuthError", async () => {
+    const executor = createRealRadarExecutor();
+    const timeoutCtx = createRadarContext({
+      runMarketAnalysis: vi.fn().mockRejectedValue(
+        new Error("ziniao-cli page exec failed: ZClaw 工具调用失败 [TIMEOUT]: ZClaw request timed out"),
+      ),
+    });
+
+    await expect(
+      executor.executeCommand(timeoutCtx, {
+        method: "POST",
+        path: "/v2/radar/signals/refresh",
+        body: { mode: "live_store", storeId: "store-1", externalStoreId: "27931722547941" },
+      }),
+    ).rejects.not.toBeInstanceOf(PausedAuthError);
   });
 });

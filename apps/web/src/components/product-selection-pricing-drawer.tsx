@@ -253,7 +253,7 @@ export function ProductSelectionPricingDrawer({
             <h2 className="text-lg font-semibold">定价方案</h2>
             <p className="mt-1 break-all font-mono text-xs text-[#835c71]">{item.input.productCode}</p>
           </div>
-          <button type="button" onClick={closePricing} disabled={busy} aria-label="关闭定价面板" className="min-h-9 rounded-md border border-[#d9c0c6] px-3 text-sm">关闭</button>
+          <button type="button" onClick={closePricing} disabled={busy} aria-label="关闭定价面板" className="min-h-9 rounded-md border border-[#d9c0c6] bg-[var(--bg-surface)] px-3 text-sm font-medium text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-subtle)] active:bg-[var(--bg-muted)]">关闭</button>
         </header>
         <fieldset className="selection-editor-content min-w-0" disabled={busy}>
           <section aria-label="方案所属货代">

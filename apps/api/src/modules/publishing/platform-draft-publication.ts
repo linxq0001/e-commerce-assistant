@@ -1,4 +1,5 @@
 import { libraryPad } from "./pad-library.js";
+import { detectEvidenceScope } from "./platform-category-resolver.js";
 import { type SchemaDatabase } from "../../db/schema-db.js";
 import type { PlatformRuleSet, PublishingAdapters } from "./publishing-browser.js";
 import { confirmPublication } from "./publication-lifecycle.js";
@@ -28,7 +29,7 @@ import { merchantDeclarations } from "./merchant-declarations.js";
 import { evaluateStorePublicationEligibility } from "./publication-history.js";
 import { readFirstListingQuote, type SelectionServiceConnection } from "./selection-service-client.js";
 import { firstListingMedia, firstListingSkuTargets, firstListingWarehouse } from "./first-listing-rules.js";
-import { isFirstListingEnabled, type FirstListingPlan } from "./first-listing-workflow.js";
+import { getFirstListingStoreSettings, isFirstListingEnabled, type FirstListingPlan } from "./first-listing-workflow.js";
 import { getDraft, saveStoreSnapshotRevision } from "./publishing-drafts.js";
 import type { DraftContent } from "./publishing-draft-readiness.js";
 import type { StorePublishQuotaSnapshot, StoreServiceClient } from "./store-service-client.js";
@@ -504,9 +505,18 @@ export async function publishPlatformDraft(
     );
   }
   const preflightIfNeeded = (body as { preflightIfNeeded?: unknown }).preflightIfNeeded === true;
+  const immediateListingByStore = parseImmediateListingByStore(body);
+  const immediateListingHash = immediateListingByStore
+    ? Object.fromEntries(
+        [...storeIds].sort()
+          .filter((storeId) => storeId in immediateListingByStore)
+          .map((storeId) => [storeId, immediateListingByStore[storeId]!]),
+      )
+    : undefined;
   const requestHash = hashJson({
     draftId, revisionId: expectedRevisionId, storeIds: [...storeIds].sort(), confirmed: true,
     ...(preflightIfNeeded ? { preflightIfNeeded } : {}),
+    ...(immediateListingHash && Object.keys(immediateListingHash).length ? { immediateListingByStore: immediateListingHash } : {}),
   });
   const replay = await database.queryOne<{
     requestHash: string;
@@ -560,7 +570,12 @@ export async function publishPlatformDraft(
     try {
       return await confirmPlatformDraftStore(
         database, dataDir, collectionService, draftId, expectedRevisionId, storeId, idempotencyKey, now,
-        selectionService, storeService, { publishQuotas, firstListingWarehouses, firstListingQuote, checkedFirstListingMedia },
+        selectionService, storeService, {
+          publishQuotas, firstListingWarehouses, firstListingQuote, checkedFirstListingMedia,
+          ...(immediateListingByStore && storeId in immediateListingByStore
+            ? { immediateListing: immediateListingByStore[storeId]! }
+            : {}),
+        },
       );
     } catch (error) {
       if (error instanceof PublishingRequestError) {
@@ -694,7 +709,9 @@ export async function confirmPlatformDraftStore(
   selectionService?: SelectionServiceConnection,
   storeService?: StoreServiceClient,
   options?: Pick<PlatformDraftPreflightOptions,
-    "firstListingWarehouses" | "firstListingQuote" | "checkedFirstListingMedia" | "publishQuotas" | "remainingQuotaByStore">,
+    "firstListingWarehouses" | "firstListingQuote" | "checkedFirstListingMedia" | "publishQuotas" | "remainingQuotaByStore"> & {
+      immediateListing?: boolean;
+    },
 ): Promise<PublicationItem> {
   const recoveredAttemptId = await findConfirmedPlatformDraftStore(database, draftId, storeId, idempotencyKey);
   if (recoveredAttemptId) return { storeId, ok: true, attemptId: recoveredAttemptId, issues: [] };
@@ -783,13 +800,29 @@ export async function confirmPlatformDraftStore(
       ];
       if (issues.length) return { storeId, ok: false, code: "draft_not_ready", issues, fieldLabels: issueFieldLabels(rules, issues) };
     }
+    const effectiveImmediateListing = firstListing
+      ? (options?.immediateListing ?? (await getFirstListingStoreSettings(database, storeId)).immediateListing)
+      : true;
     const attempt = await confirmPublication(
       database, dispatchItem.draftId, `${idempotencyKey}:${storeId}:confirm`,
-      { confirmed: true, openEditor: !apiRules }, now, firstListing, sheinApi,
+      { confirmed: true, openEditor: !apiRules }, now, firstListing, sheinApi, effectiveImmediateListing,
     );
     return { storeId, ok: true, attemptId: attempt.attemptId, issues: [] };
   };
   return await queueSnapshot();
+}
+
+function isNonShoeDraft(draft: Awaited<ReturnType<typeof getPlatformProduct>>): boolean {
+  const activeCategoryId = draft.content.categoryId ?? draft.content.categoryResolution?.selectedCategoryId;
+  const candidate = activeCategoryId
+    ? draft.content.categoryResolution?.candidates?.find((item) => item.categoryId === activeCategoryId)
+    : undefined;
+  const scope = detectEvidenceScope({
+    title: draft.content.sourceTitle ?? draft.content.title?.value ?? "",
+    ...(candidate?.label ? { sourceCategoryName: candidate.label } : {}),
+    ...(candidate?.path ? { sourceCategoryPath: candidate.path } : {}),
+  });
+  return scope === "women-accessories" || scope === "women-apparel";
 }
 
 async function resolveFirstListing(
@@ -798,6 +831,8 @@ async function resolveFirstListing(
   cache?: Map<string, ReturnType<typeof readFirstListingQuote>>,
 ) {
   if (draft.platform !== "shein-us-marketplace" || !await isFirstListingEnabled(database, storeId)) return undefined;
+  // 首次上架（CN 单码 / 32 & 48 / 垫图 / JFK 仓）仅适用于女鞋；胸针等配饰和女装走常规发布流程。
+  if (isNonShoeDraft(draft)) return undefined;
   const key = draft.revisionId;
   const pending = cache?.get(key)
     ?? readFirstListingQuote(connection, draft.draftId, draft.sourceProductId, draft.content.productCode?.value);
@@ -889,6 +924,23 @@ async function persistPublicationProgress(
     SET response_json = $1, completed = $2
     WHERE idempotency_key = $3
   `, [JSON.stringify(response), completed ? 1 : 0, idempotencyKey]);
+}
+
+export function parseImmediateListingByStore(body: unknown): Record<string, boolean> | undefined {
+  const raw = (body as { immediateListingByStore?: unknown })?.immediateListingByStore;
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new PublishingRequestError("invalid_request", "immediateListingByStore must be an object mapping storeId to boolean.", 400);
+  }
+  const result: Record<string, boolean> = {};
+  for (const [storeId, value] of Object.entries(raw as Record<string, unknown>)) {
+    const trimmed = storeId.trim();
+    if (!trimmed || typeof value !== "boolean") {
+      throw new PublishingRequestError("invalid_request", "Each immediateListingByStore entry must map a storeId to a boolean.", 400);
+    }
+    result[trimmed] = value;
+  }
+  return result;
 }
 
 function parseStoreIds(body: unknown): string[] {

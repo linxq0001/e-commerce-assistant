@@ -29,7 +29,7 @@ describe("shared product pool", () => {
     );
 
     expect(html).toContain("共享商品池");
-    expect(html).toMatch(/<div[^>]*><img[^>]*alt="针织开衫"[^>]*src="[^"]*assets\?ref=main.jpg"/);
+    expect(html).toMatch(/<div[^>]*><img[^>]*alt="针织开衫"[^>]*src="[^"]*assets\?ref=main\.jpg&amp;w=128"/);
     expect(html).toContain('href="/collection/products/product-1">针织开衫</a>');
     expect(html).toContain("<table");
     expect(html).toContain('name="sourceProductId"');

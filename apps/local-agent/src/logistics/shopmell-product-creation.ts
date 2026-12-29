@@ -71,12 +71,6 @@ function purchaseOfferId(link: string): string | undefined {
   return /^\/offer\/(\d+)\.html\/?$/.exec(url.pathname)?.[1];
 }
 
-interface SelectionPriceItem {
-  decision?: string;
-  input?: { productCode?: string; supplierProductUrl?: string; supplierPriceCny?: number };
-  backupSupplierProductUrls?: string[];
-}
-
 class CollectedMediaMissingError extends Error {}
 
 async function supplierLinkUnavailable(link: string): Promise<boolean> {
@@ -219,6 +213,22 @@ export function createShopmellProductWriter(
         throw new Error(`找不到唯一的 1688 采集商品 ${order.spu}。`);
       }
       const offer = payload.offer as CollectedOffer;
+      const code = offer.source.productId.trim();
+      const offerId = purchaseOfferId(offer.source.canonicalUrl);
+      const selectionCandidates = payload.selectionCandidates ?? [];
+      if (selectionCandidates.length > 200) {
+        throw new Error(`SPU ${code} 的选品查询结果过多，无法核实唯一供货价。`);
+      }
+      const matches = offerId
+        ? selectionCandidates.filter(
+            (item) =>
+              item.decision === "selected" &&
+              item.productCode.trim().toLowerCase() === code.toLowerCase() &&
+              purchaseOfferId(item.supplierProductUrl) === offerId,
+          )
+        : [];
+      const matchedSelection = matches.length === 1 ? matches[0] : undefined;
+
       const imageByResourceId = new Map(payload.images.map((img) => [img.resourceId, img]));
       const data = await prepareShopmellCreationData(
         offer,
@@ -234,10 +244,21 @@ export function createShopmellProductWriter(
         },
         translateShopmellTitle,
         {
-          readSelectionPrice: async () => undefined,
+          readSelectionPrice: async () => matchedSelection?.supplierPriceCny,
           aiMatcher,
         },
       );
+      const backups =
+        matchedSelection?.backupSupplierProductUrls?.filter(
+          (link) => Boolean(purchaseOfferId(link)) && purchaseOfferId(link) !== purchaseOfferId(data.url),
+        ) ?? [];
+      if (backups.length > 0 && (await supplierLinkUnavailable(data.url))) {
+        for (const link of backups) {
+          if (await supplierLinkUnavailable(link)) continue;
+          return { ...data, url: link };
+        }
+        throw new Error(`SPU ${data.spu} 的原 1688 链接和已保存备用链接均已失效。`);
+      }
       return data;
     },
     async reserve(spu: string) {
@@ -281,11 +302,37 @@ interface ShopmellFormComponent {
   goodsVariantList(): Promise<boolean>;
   handler(): void;
   $nextTick(): Promise<void>;
-  $refs: { productForm: { validate(): Promise<boolean> } };
+  $refs: {
+    productForm: {
+      validate(
+        callback?: (
+          valid: boolean,
+          invalidFields?: Record<string, Array<{ message?: string; field?: string }>>,
+        ) => void,
+      ): Promise<boolean> | void;
+    };
+  };
 }
 
 const shopmellProductListUrl = "https://erp.shopmell.com/#/product/list";
 const shopmellForm = 'form.el-form:has(input[placeholder="SPU"])';
+
+export function sanitizeShopmellSku(sku: string, spu: string, size: string): string {
+  const prefix = `${spu}_`;
+  const suffix = `_${size}`;
+  if (!sku.startsWith(prefix) || !sku.endsWith(suffix) || sku.length <= prefix.length + suffix.length) {
+    return sku;
+  }
+  const middle = sku.slice(prefix.length, sku.length - suffix.length);
+  const halfWidth = middle.replace(/[\uFF01-\uFF5E]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) - 0xfee0),
+  );
+  const sanitized = halfWidth
+    .replace(/[^A-Za-z0-9_-]+/g, "")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return `${prefix}${sanitized || "spec"}${suffix}`;
+}
 
 export async function fillShopmellProductForm(page: Page, data: ShopmellCreationData) {
   await page.goto(shopmellProductListUrl, { waitUntil: "domcontentloaded" });
@@ -463,10 +510,33 @@ export async function fillShopmellProductForm(page: Page, data: ShopmellCreation
         !sku.endsWith(`_${bySpec.get(goodsVariantValueIds)?.size}`))) {
       return "ShopMell 生成的 SKU 与来源颜色尺码组合不一致。";
     }
+    const usedSkus = new Set<string>();
+    const sanitizeSku = (rawSku: string, spu: string, size: string) => {
+      const prefix = `${spu}_`;
+      const suffix = `_${size}`;
+      const middle = rawSku.slice(prefix.length, rawSku.length - suffix.length);
+      const halfWidth = middle.replace(/[\uFF01-\uFF5E]/g, (ch) =>
+        String.fromCharCode(ch.charCodeAt(0) - 0xfee0),
+      );
+      const base =
+        halfWidth
+          .replace(/[^A-Za-z0-9_-]+/g, "")
+          .replace(/_+/g, "_")
+          .replace(/^_+|_+$/g, "") || "spec";
+      let candidate = `${prefix}${base}${suffix}`;
+      let seq = 2;
+      while (usedSkus.has(candidate)) {
+        candidate = `${prefix}${base}_${seq}${suffix}`;
+        seq += 1;
+      }
+      usedSkus.add(candidate);
+      return candidate;
+    };
     component.formData.inventories = rows.map((row) => {
       const sku = bySpec.get(row.goodsVariantValueIds)!;
       return {
         ...row,
+        sku: sanitizeSku(row.sku, product.spu, sku.size),
         costPrice: product.costPrice,
         imageUri: (sku.imageRef && product.imageUris[sku.imageRef]) || product.mainUri,
         weight: sku.weight,
@@ -476,7 +546,55 @@ export async function fillShopmellProductForm(page: Page, data: ShopmellCreation
       };
     });
     await component.$nextTick();
-    return await component.$refs.productForm.validate().catch(() => false) ? "" : "ShopMell 商品表单校验失败。";
+    type InvalidFields = Record<string, Array<{ message?: string; field?: string }>>;
+    let invalidFields: InvalidFields | undefined;
+    const valid = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean, fields?: InvalidFields) => {
+        if (settled) return;
+        settled = true;
+        invalidFields = fields;
+        resolve(Boolean(ok));
+      };
+      try {
+        const result = component.$refs.productForm.validate((ok, fields) => finish(ok, fields));
+        if (result && typeof (result as Promise<boolean>).then === "function") {
+          void (result as Promise<boolean>).then(
+            (ok) => finish(ok),
+            () => finish(false),
+          );
+        }
+      } catch {
+        finish(false);
+      }
+    });
+    if (valid) return "";
+    await component.$nextTick();
+    const reasons: string[] = [];
+    const seen = new Set<string>();
+    const addReason = (text: string) => {
+      const cleaned = text.trim();
+      if (!cleaned || seen.has(cleaned) || reasons.length >= 8) return;
+      seen.add(cleaned);
+      reasons.push(cleaned);
+    };
+    if (invalidFields && typeof invalidFields === "object") {
+      for (const [field, entries] of Object.entries(invalidFields)) {
+        if (!Array.isArray(entries)) continue;
+        for (const entry of entries) {
+          const message = typeof entry?.message === "string" ? entry.message.trim() : "";
+          const fieldName = typeof entry?.field === "string" ? entry.field.trim() : field;
+          if (message) addReason(`${fieldName}: ${message}`);
+          else if (fieldName) addReason(fieldName);
+        }
+      }
+    }
+    const domErrors = node.querySelectorAll?.(".el-form-item__error") ?? [];
+    for (const el of Array.from(domErrors)) {
+      const text = (el.textContent ?? "").trim();
+      if (text) addReason(text);
+    }
+    return reasons.length > 0 ? `ShopMell 商品表单校验失败：${reasons.join("；")}` : "ShopMell 商品表单校验失败。";
   }, {
     spu: data.spu, title: data.title, englishTitle: data.englishTitle, url: data.url,
     costPrice: data.costPrice, skus: data.skus, mainUri, imageUris: Object.fromEntries(imageUris),

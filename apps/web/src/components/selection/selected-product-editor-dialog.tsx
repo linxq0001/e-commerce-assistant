@@ -7,10 +7,12 @@ import type { SelectionProductImage } from "@/lib/collection-service-client";
 import { moneyCny, moneyUsd, percent } from "@/lib/money-format";
 import type { ForwarderDirectory, ProductSelectionRecord } from "@/lib/product-selection-types";
 
-const categoryLabels = {
+const categoryLabels: Record<string, string> = {
   women_apparel: "女装",
   women_shoes: "女鞋",
-} as const;
+  women_bags: "女包",
+  women_brooches: "女士胸针",
+};
 
 export function SelectedProductEditorDialog({
   editorRef,
@@ -69,12 +71,12 @@ export function SelectedProductEditorDialog({
     <dialog ref={editorRef} aria-label={`调整商品 ${item.input.productCode}`} className="selection-editor-drawer" onCancel={(event) => { event.preventDefault(); onClose(); }}>
       <header className="flex items-center justify-between gap-3 border-b border-[#e2cfd0] px-5 py-4">
         <h2 className="text-lg font-semibold">调整商品</h2>
-        <button type="button" onClick={onClose} disabled={savingCost} aria-label="关闭调整面板" className="min-h-9 rounded-md border border-[#d9c0c6] px-3 text-sm">关闭</button>
+        <button type="button" onClick={onClose} disabled={savingCost} aria-label="关闭调整面板" className="min-h-9 rounded-md border border-[#d9c0c6] bg-[var(--bg-surface)] px-3 text-sm font-medium text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-subtle)] active:bg-[var(--bg-muted)]">关闭</button>
       </header>
       <fieldset className="selection-editor-content min-w-0" disabled={savingCost}>
         <div className="flex items-center gap-3">
           <ProductImage image={image} sourceProductId={item.collection.sourceProductId} selectionId={item.selectionId} />
-          <div><p className="break-all font-mono text-sm font-semibold">{item.input.productCode}</p><p className="mt-1 text-xs text-[#835c71]">{categoryLabels[item.input.category]}</p></div>
+          <div><p className="break-all font-mono text-sm font-semibold">{item.input.productCode}</p><p className="mt-1 text-xs text-[#835c71]">{categoryLabels[item.input.category] ?? item.input.category}</p></div>
         </div>
         <section aria-label="供货成本" className="min-w-0">
           <p className="text-xs font-semibold text-[#351b35]">供货成本</p>

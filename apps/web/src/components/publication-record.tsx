@@ -15,7 +15,7 @@ export function ProductThumbnail({ record }: { record: PublicationHistoryRecord 
     : folder === "ai-generated-media" && file ? `ai-gen:${file}` : null;
   const src = draftId && resourceId
     ? `/api/publishing/platform-drafts/${encodeURIComponent(draftId)}/media/${encodeURIComponent(resourceId)}`
-    : `/api/collection/shared-products/${encodeURIComponent(record.sourceProductId)}/assets?ref=${encodeURIComponent(record.imageResourceRef)}`;
+    : `/api/collection/shared-products/${encodeURIComponent(record.sourceProductId)}/assets?ref=${encodeURIComponent(record.imageResourceRef)}&w=128`;
   return (
     <Image
       src={src}
@@ -24,6 +24,8 @@ export function ProductThumbnail({ record }: { record: PublicationHistoryRecord 
       height={56}
       unoptimized
       loading="lazy"
+      decoding="async"
+      fetchPriority="low"
       className="size-14 shrink-0 rounded-xl border border-[#e2cfd0] bg-[#fffaf7] object-cover"
     />
   );

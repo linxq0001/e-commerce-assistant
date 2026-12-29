@@ -340,8 +340,26 @@ export class HttpWorkerClient implements WorkerApiPort {
   async updateLogisticsSyncNode(
     runId: string,
     input: LogisticsSyncNodeUpdateInput,
-  ): Promise<{ ok: boolean }> {
-    return await this.requestJson<{ ok: boolean }>(
+  ): Promise<{
+    ok: boolean;
+    bindCounts?: {
+      totalItemCount: number;
+      boundCount: number;
+      alreadyBoundCount: number;
+      failedCount: number;
+      skippedCount: number;
+    };
+  }> {
+    return await this.requestJson<{
+      ok: boolean;
+      bindCounts?: {
+        totalItemCount: number;
+        boundCount: number;
+        alreadyBoundCount: number;
+        failedCount: number;
+        skippedCount: number;
+      };
+    }>(
       `/logistics/sync-runs/${encodeURIComponent(runId)}/node`,
       {
         method: "POST",

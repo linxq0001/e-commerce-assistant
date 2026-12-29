@@ -81,12 +81,21 @@ export interface InvalidOrderRow {
   city: string;
 }
 
+export interface OrderProfitPagination {
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  pageCount: number;
+  receivedCount: number;
+}
+
 export interface OrderProfitReport {
   pricingUnavailable?: boolean;
   parameters: OrderProfitParameters;
   summary: OrderProfitSummary;
-  /** 全部有效官方订单，按下单时间倒序。 */
+  /** 全部有效官方订单，按下单时间倒序（服务端分页时为当前页）。 */
   orders: OfficialOrderRow[];
+  pagination?: OrderProfitPagination;
   invalid: InvalidOrderRow[];
   byReceivedDay: Array<{
     receivedLabel: string;

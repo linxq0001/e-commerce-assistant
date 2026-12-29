@@ -287,7 +287,15 @@ export function createSheinMarketConnector(options: SheinMarketConnectorOptions 
       }
 
       // Local validated CSV ingestion (works immediately out of the box)
-      const slug = category === "women_shoes" ? "shein-us-women-shoes" : "shein-us-women-apparel";
+      const slug = category === "women_shoes"
+        ? "shein-us-women-shoes"
+        : category === "women_apparel"
+          ? "shein-us-women-apparel"
+          : category === "women_bags"
+            ? "shein-us-women-bags"
+            : category === "women_brooches"
+              ? "shein-us-women-brooches"
+              : `shein-us-${category.replace(/_/g, "-")}`;
       const fileSpecs: Array<{ file: string; kind: SheinMarketRankingType }> = [
         { file: resolve(defaultDataDir, `${slug}-popular-searches.csv`), kind: "popular" },
         { file: resolve(defaultDataDir, `${slug}-fast-growing-searches.csv`), kind: "fast_growing" },

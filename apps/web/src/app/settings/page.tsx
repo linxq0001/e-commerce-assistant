@@ -85,7 +85,7 @@ export default async function SettingsPage({ searchParams }: {
   return (
     <PageShell
       width="narrow"
-      eyebrow="系统"
+      eyebrow="基础与系统"
       title="应用设置"
       description="配置店铺浏览器提供方与 SHEIN 类目及属性字段本地采集。"
       banner={params.success || params.error ? banners : undefined}

@@ -267,6 +267,16 @@ async function collectEvidence(
     sourceCategoryName?: string;
     sourceCategoryPath?: string[];
   };
+  const activeCategoryId = content.categoryId ?? content.categoryResolution?.selectedCategoryId;
+  const resolvedCandidate = activeCategoryId
+    ? content.categoryResolution?.candidates?.find((candidate) => candidate.categoryId === activeCategoryId)
+    : undefined;
+  const sourceCategoryName = collected?.sourceCategory?.name ?? content.sourceCategoryName ?? resolvedCandidate?.label;
+  const sourceCategoryPath = collected?.sourceCategory?.path?.length
+    ? collected.sourceCategory.path
+    : content.sourceCategoryPath?.length
+      ? content.sourceCategoryPath
+      : resolvedCandidate?.path;
   return {
     collected,
     evidence: {
@@ -282,8 +292,8 @@ async function collectEvidence(
         .map((attribute) => ({ name: attribute.name, value: attribute.value })),
       variantValues: content.variantAxes
         ?.flatMap((axis) => axis.values?.map((value) => value.sourceLabel ?? value.valueId) ?? []) ?? [],
-      ...optionalEvidence("sourceCategoryName", collected?.sourceCategory?.name ?? content.sourceCategoryName),
-      ...optionalEvidence("sourceCategoryPath", collected?.sourceCategory?.path ?? content.sourceCategoryPath),
+      ...optionalEvidence("sourceCategoryName", sourceCategoryName),
+      ...optionalEvidence("sourceCategoryPath", sourceCategoryPath),
     },
   };
 }

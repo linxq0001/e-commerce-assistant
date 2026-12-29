@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { basename, extname } from "node:path";
 import type { FirstListingPad, FirstListingTarget } from "@commerce/contracts";
 import { StoreRequestError } from "../errors.js";
+import { resolveLocalMediaPath } from "../image-cache.js";
 import { prepareUploadImage } from "../upload-image.js";
 import { asRecord, clean, finiteNumber, type OpenApiTransport } from "./oauth.js";
 import type {
@@ -319,7 +320,8 @@ export function createOpenApiMediaOps(transport: OpenApiTransport) {
     if (!input.fileBuffer && !filePath) {
       throw new StoreRequestError("invalid_request", "Image filePath is required.", 400);
     }
-    const original = input.fileBuffer ?? (await readFile(filePath));
+    const resolvedPath = filePath ? resolveLocalMediaPath(filePath) : "";
+    const original = input.fileBuffer ?? (await readFile(resolvedPath));
     const image = prepare ? await prepareUploadImage(original, input.imageType) : undefined;
     const fileBuffer = image?.data ?? original;
     const resolvedName = image
@@ -472,7 +474,7 @@ export function createOpenApiMediaOps(transport: OpenApiTransport) {
       inlineMedia === undefined
       || /^https?:\/\//i.test(task.assetRef)
       || Boolean(inlineMedia[task.assetRef])
-      || existsSync(task.assetRef);
+      || existsSync(resolveLocalMediaPath(task.assetRef));
     if (batchSize > 1) {
       const pendingByKey = new Map<string, (typeof tasks)[number]>();
       const selectedHashes = new Set<string>();

@@ -13,7 +13,7 @@ export default async function LogisticsPage({ searchParams }: {
   const dashboard = await loadLogisticsDashboard(inboundQuery);
   return (
     <PageShell
-      eyebrow="售后与履约"
+      eyebrow="发布与履约"
       title="采购物流入库"
       description="读取妙手物流清单，为新增订单生成入库单任务记录，支持下载 Excel 或一键导入 ShopMell 建立入库单。"
       banner={!dashboard.available ? <AlertBanner tone="danger">{dashboard.error}</AlertBanner> : undefined}

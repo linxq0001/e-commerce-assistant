@@ -7,6 +7,7 @@ import {
   confirmPlatformDraftStore,
   findConfirmedPlatformDraftStore,
   mapWithPublicationConcurrency,
+  parseImmediateListingByStore,
   prefetchStorePublishQuotas,
   preflightPlatformDraft,
   publicationDispatchConcurrency,
@@ -144,11 +145,20 @@ export async function batchPublishPlatformDrafts(
     );
   }
   const request = await validateBatchRequest(database, body);
+  const immediateListingByStore = parseImmediateListingByStore(body);
+  const immediateListingHash = immediateListingByStore
+    ? Object.fromEntries(
+        [...request.storeIds].sort()
+          .filter((storeId) => storeId in immediateListingByStore)
+          .map((storeId) => [storeId, immediateListingByStore[storeId]!]),
+      )
+    : undefined;
   const requestHash = hashJson({
     platform: request.platform,
     drafts: request.drafts.map((draft) => ({ draftId: draft.draftId, revisionId: draft.revisionId })),
     storeIds: [...request.storeIds].sort(),
     confirmed: true,
+    ...(immediateListingHash && Object.keys(immediateListingHash).length ? { immediateListingByStore: immediateListingHash } : {}),
   });
   const replay = await database.queryOne<{
     batchId: string; requestHash: string; responseJson: string; completed: number;
@@ -198,6 +208,9 @@ export async function batchPublishPlatformDrafts(
       const item = await publishCombination({
         database, dataDir, adapters, collectionService, selectionService, storeService, draft, storeId, storeRules,
         openApiReadyByStore, publishQuotas, remainingQuotaByStore, idempotencyKey, now,
+        ...(immediateListingByStore && storeId in immediateListingByStore
+          ? { immediateListing: immediateListingByStore[storeId]! }
+          : {}),
       });
       await recordBatchItem(item);
     }
@@ -237,6 +250,7 @@ async function publishCombination(input: {
   remainingQuotaByStore: Map<string, number>;
   idempotencyKey: string;
   now: Date;
+  immediateListing?: boolean;
 }): Promise<BatchCombinationResult> {
   const { database, dataDir, adapters, collectionService, draft, storeId, now } = input;
   const base = { draftId: draft.draftId, revisionId: draft.revisionId, storeId };
@@ -273,7 +287,11 @@ async function publishCombination(input: {
     const result = await confirmPlatformDraftStore(
       database, dataDir, collectionService, draft.draftId, draft.revisionId,
       storeId, combinationKey, now, input.selectionService, input.storeService,
-      { publishQuotas: input.publishQuotas, remainingQuotaByStore: input.remainingQuotaByStore },
+      {
+        publishQuotas: input.publishQuotas,
+        remainingQuotaByStore: input.remainingQuotaByStore,
+        ...(input.immediateListing !== undefined ? { immediateListing: input.immediateListing } : {}),
+      },
     );
     if (!result.ok || !result.attemptId) {
       return {

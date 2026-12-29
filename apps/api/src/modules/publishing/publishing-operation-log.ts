@@ -21,6 +21,10 @@ export async function migratePublishingOperationLog(database: SchemaDatabase): P
   await addColumnIfMissing(database, "publishing_operations", "seq", "BIGSERIAL");
   await addColumnIfMissing(database, "publishing_operations", "service", "TEXT NOT NULL DEFAULT 'publishing'");
   await addColumnIfMissing(database, "publishing_operations", "result", "TEXT NOT NULL DEFAULT 'succeeded'");
+  await database.exec(`
+    CREATE INDEX IF NOT EXISTS publishing_operations_target_idx
+      ON publishing_operations(target_type, target_id, occurred_at, seq);
+  `);
 }
 
 export async function recordPublishingOperation(

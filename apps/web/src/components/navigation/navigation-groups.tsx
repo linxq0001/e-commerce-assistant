@@ -10,17 +10,30 @@ import {
 import { NavIcon } from "@/components/navigation/nav-icons";
 import { notifyNavigationPending } from "@/components/route-transition-bar";
 
-export function BrandLink({ onNavigate }: { onNavigate?: () => void }) {
+export function BrandLink({
+  collapsed = false,
+  onNavigate,
+}: {
+  collapsed?: boolean;
+  onNavigate?: () => void;
+}) {
   return (
     <Link
       href="/"
       {...(onNavigate ? { onClick: onNavigate } : {})}
-      className="group flex items-center gap-2 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30"
+      title={collapsed ? "电商商品助手" : undefined}
+      className="group flex min-w-0 items-center gap-2.5 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring-focus)]"
     >
-      <span className="grid size-7 shrink-0 place-items-center rounded-md bg-[var(--accent-primary)] text-xs font-bold text-white shadow-sm transition-transform group-active:scale-95">
+      <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-[var(--accent-primary)] text-xs font-bold text-white shadow-xs transition-transform group-active:scale-95">
         商
       </span>
-      <span className="truncate text-[15px] font-semibold tracking-tight text-white">电商商品助手</span>
+      {!collapsed ? (
+        <div className="min-w-0 leading-tight">
+          <span className="block truncate text-sm font-semibold tracking-tight text-[var(--text-primary)]">
+            电商商品助手
+          </span>
+        </div>
+      ) : null}
     </Link>
   );
 }
@@ -39,15 +52,17 @@ export function NavigationGroups({
   onNavigate?: () => void;
 }) {
   return (
-    <div className="space-y-3">
-      {navigationGroups.map((group) => (
+    <div className="space-y-4">
+      {navigationGroups.map((group, groupIndex) => (
         <section key={group.label} aria-labelledby={`${idPrefix}-navigation-${group.label}`}>
           {collapsed ? (
-            <div className="mx-2 mb-1.5 border-t border-[var(--border-default)] first:hidden" aria-hidden="true" />
+            groupIndex > 0 ? (
+              <div className="mx-2 mb-2 border-t border-[var(--border-default)]" aria-hidden="true" />
+            ) : null
           ) : (
             <h2
               id={`${idPrefix}-navigation-${group.label}`}
-              className="mb-1 px-2.5 text-[13px] font-semibold tracking-wide text-[var(--text-muted)]"
+              className="mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-subtle)]"
             >
               {group.label}
             </h2>
@@ -87,18 +102,24 @@ function NavigationLink({
       title={collapsed ? item.label : undefined}
       {...(active ? { "aria-current": "page" as const } : {})}
       {...(onNavigate ? { onClick: onNavigate } : {})}
-      className={`group flex h-9.5 items-center rounded-md text-[15px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring-focus)] ${
-        collapsed ? "justify-center px-0" : "justify-between px-3"
+      className={`group relative flex h-9 items-center rounded-lg text-[14px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring-focus)] ${
+        collapsed ? "justify-center px-0" : "justify-between px-2.5"
       } ${
         active
-          ? "bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-[var(--shadow-nav-active)]"
-          : "font-medium text-[var(--text-secondary)] hover:bg-black/[0.05] hover:text-[var(--text-primary)]"
+          ? "bg-[var(--accent-brand-soft)] font-semibold text-[var(--accent-primary)] shadow-[var(--shadow-nav-active)]"
+          : "font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
       }`}
     >
-      <span className="flex min-w-0 items-center gap-3">
+      {active && !collapsed ? (
+        <span
+          className="absolute inset-y-1.5 left-0 w-[3px] rounded-r-full bg-[var(--accent-primary)]"
+          aria-hidden="true"
+        />
+      ) : null}
+      <span className="flex min-w-0 items-center gap-2.5">
         <NavIcon
           name={item.icon}
-          className={`size-[18px] shrink-0 ${
+          className={`size-[16px] shrink-0 transition-colors ${
             active
               ? "text-[var(--accent-primary)]"
               : "text-[var(--text-muted)] group-hover:text-[var(--text-primary)]"
@@ -106,12 +127,12 @@ function NavigationLink({
         />
         {!collapsed ? <span className="truncate">{item.label}</span> : <span className="sr-only">{item.label}</span>}
       </span>
-      <NavigationLinkStatus active={active && !collapsed} />
+      <NavigationLinkStatus />
     </Link>
   );
 }
 
-function NavigationLinkStatus({ active }: { active: boolean }) {
+function NavigationLinkStatus() {
   const { pending } = useLinkStatus();
   useEffect(() => {
     if (!pending) return;
@@ -119,15 +140,11 @@ function NavigationLinkStatus({ active }: { active: boolean }) {
     return () => notifyNavigationPending(-1);
   }, [pending]);
 
-  if (pending) {
-    return (
-      <span role="status" className="shrink-0">
-        <span className="size-3 rounded-full border border-current border-r-transparent motion-safe:animate-spin block" aria-hidden="true" />
-        <span className="sr-only">正在打开工作区</span>
-      </span>
-    );
-  }
-  return active
-    ? <span className="size-1.5 shrink-0 rounded-full bg-[var(--accent-primary)]" aria-hidden="true" />
-    : null;
+  if (!pending) return null;
+  return (
+    <span role="status" className="shrink-0">
+      <span className="block size-3 rounded-full border border-current border-r-transparent motion-safe:animate-spin" aria-hidden="true" />
+      <span className="sr-only">正在打开工作区</span>
+    </span>
+  );
 }

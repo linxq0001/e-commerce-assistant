@@ -28,6 +28,9 @@ export interface OfficialOrderLine {
   consumptionTaxCny: number;
   fulfillmentServiceFeeCny: number;
   stockMark: string;
+  fulfillmentMode?: string;
+  signedAt?: string;
+  productImageUrl?: string;
   state: string;
   city: string;
 }
@@ -73,6 +76,9 @@ export function parseOfficialOrderRows(rows: SheetRow[]): OfficialOrderLine[] {
       consumptionTaxCny: readColumnNumber(table, row, "消费税"),
       fulfillmentServiceFeeCny: readColumnNumber(table, row, "履约服务费"),
       stockMark: readColumnText(table, row, "库存标识"),
+      fulfillmentMode: readColumnText(table, row, "发货模式"),
+      signedAt: readColumnText(table, row, "订单签收时间", "签收时间"),
+      productImageUrl: readColumnText(table, row, "商品图片"),
       state: readColumnText(table, row, "省份"),
       city: readColumnText(table, row, "城市"),
     });

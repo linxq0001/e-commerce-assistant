@@ -6,18 +6,26 @@ import type { FirstListingAction, FirstListingObservation, FirstListingTarget } 
 import { firstListingWarehouse, type FirstListingQuote, type FirstListingSku } from "./first-listing-rules.js";
 import { PublishingRequestError, withStoreTableLease } from "./target-store.js";
 import { recordPublishingOperation } from "./publishing-operation-log.js";
-import { nextFirstListingCheckAt } from "./first-listing-schedule.js";
+import { nextFirstListingCheckAt, QUOTA_EXHAUSTED_CHECK_INTERVAL_MS } from "./first-listing-schedule.js";
 
 const STALE_PENDING_ACTION_MS = 2 * 60 * 60_000;
+const STALE_LIST_PROBE_MS = 30 * 60_000;
 const IP_WHITELIST_BACKOFF_MS = 60 * 60_000;
 const MANUAL_RECOLOR_REVIEW_CHECK_INTERVAL_MS = 60 * 60_000;
+const LISTING_QUOTA_EXHAUSTED_PATTERN = /额度|上限|超限|可上架|在售.*数|已满|数量限制|上下架操作失败|quota|limit/i;
 
 function isIpWhitelistError(reason: string): boolean {
   return /IP is not in the whitelist/i.test(reason);
 }
 
+function isListingQuotaExhaustedError(error: unknown): boolean {
+  if (!(error instanceof PublishingRequestError)) return false;
+  if (error.code === "shein_listing_quota_exhausted") return true;
+  return LISTING_QUOTA_EXHAUSTED_PATTERN.test(error.message);
+}
+
 export type FirstListingStage = "awaiting_quote" | "awaiting_review" | "checking_recolor" | "awaiting_recolor" | "recolor_review"
-  | "pricing" | "stock" | "ready_to_list" | "listed" | "rejected";
+  | "pricing" | "stock" | "ready_to_list" | "awaiting_listing_quota" | "listed" | "rejected";
 
 export interface FirstListingPlan extends FirstListingQuote {
   padResourceIds: string[];
@@ -40,6 +48,7 @@ export function nextFirstListingStep(
   plan: FirstListingPlan,
   view: FirstListingObservation,
   manualListing = false,
+  immediateListing = true,
 ): FirstListingDecision {
   const quote = view.quoteCents;
   switch (stage) {
@@ -72,10 +81,21 @@ export function nextFirstListingStep(
       return view.pricesVerified ? { stage: "stock" } : { stage, action: "price" };
     case "stock":
       if (!view.recolorVerified || !view.pricesVerified) return { stage, reason: "未能验证复色和价格。" };
+      if (!immediateListing && !manualListing) {
+        if (view.listed) return { stage: "listed" };
+        return { stage: "stock" };
+      }
       if (!view.automaticShelf && view.manualShelf !== true) return view.canHoldListing ? { stage, action: "hold_listing" }
         : { stage, reason: "尚未确认美国站处于不计划上架状态，库存暂未更新。" };
       return view.inventoryVerified ? { stage: "ready_to_list" } : { stage, action: "stock" };
     case "ready_to_list":
+      if (!hasVerifiedListingChanges(view)) {
+        return { stage, reason: "平台回读未通过，暂不可上架。" };
+      }
+      if (view.listed) return { stage: "listed" };
+      if (!view.canList) return { stage, reason: "平台暂未开放上架。" };
+      return view.automaticShelf || manualListing ? { stage, action: "list" } : { stage };
+    case "awaiting_listing_quota":
       if (!hasVerifiedListingChanges(view)) {
         return { stage, reason: "平台回读未通过，暂不可上架。" };
       }
@@ -118,8 +138,10 @@ export async function migrateFirstListing(database: SchemaDatabase): Promise<voi
   `);
   await addColumnIfMissing(database, "first_listing_stores", "scan_lease_owner", "TEXT");
   await addColumnIfMissing(database, "first_listing_stores", "scan_lease_expires_at", "TEXT");
+  await addColumnIfMissing(database, "first_listing_stores", "immediate_listing", "INTEGER NOT NULL DEFAULT 1");
   await addColumnIfMissing(database, "first_listing_runs", "pending_quote_ticket", "TEXT");
   await addColumnIfMissing(database, "first_listing_runs", "can_list", "INTEGER NOT NULL DEFAULT 0");
+  await addColumnIfMissing(database, "first_listing_runs", "immediate_listing", "INTEGER NOT NULL DEFAULT 1");
   for (const column of ["stage_entered_at", "next_check_at", "alerted_at"]) {
     await addColumnIfMissing(database, "first_listing_runs", column, "TEXT");
   }
@@ -151,18 +173,35 @@ export async function migrateFirstListing(database: SchemaDatabase): Promise<voi
   `);
 }
 
+export async function getFirstListingStoreSettings(
+  database: SchemaQueryable,
+  storeId: string,
+): Promise<{ enabled: boolean; immediateListing: boolean }> {
+  const row = await database.queryOne<{ enabled: number; immediateListing: number }>(
+    `SELECT enabled, COALESCE(immediate_listing, 1) AS "immediateListing" FROM first_listing_stores WHERE store_id = $1`,
+    [storeId],
+  );
+  return {
+    enabled: row?.enabled === 1,
+    immediateListing: row ? row.immediateListing !== 0 : true,
+  };
+}
+
 export async function isFirstListingEnabled(database: SchemaQueryable, storeId: string): Promise<boolean> {
-  const row = await database.queryOne<{ enabled: number }>("SELECT enabled FROM first_listing_stores WHERE store_id = $1", [storeId]);
-  return row?.enabled === 1;
+  return (await getFirstListingStoreSettings(database, storeId)).enabled;
 }
 
 export async function enrollFirstListing(
-  database: SchemaQueryable, attemptId: string, storeId: string, plan: FirstListingPlan,
+  database: SchemaQueryable,
+  attemptId: string,
+  storeId: string,
+  plan: FirstListingPlan,
+  immediateListing = true,
 ): Promise<void> {
   await database.execute(`
-    INSERT INTO first_listing_runs (attempt_id, store_id, stage, plan_json)
-    VALUES ($1, $2, 'awaiting_quote', $3) ON CONFLICT (attempt_id) DO NOTHING
-  `, [attemptId, storeId, JSON.stringify(plan)]);
+    INSERT INTO first_listing_runs (attempt_id, store_id, stage, plan_json, immediate_listing)
+    VALUES ($1, $2, 'awaiting_quote', $3, $4) ON CONFLICT (attempt_id) DO NOTHING
+  `, [attemptId, storeId, JSON.stringify(plan), Number(immediateListing)]);
 }
 
 /**
@@ -186,22 +225,42 @@ async function withFirstListingScanLease<T>(
   );
 }
 
-export async function setFirstListingEnabled(database: SchemaDatabase, storeId: string, enabled: boolean, now: Date) {
+export async function updateFirstListingStoreSettings(
+  database: SchemaDatabase,
+  storeId: string,
+  patch: { enabled?: boolean; immediateListing?: boolean },
+  now: Date,
+): Promise<{ enabled: boolean; immediateListing: boolean }> {
   const store = await database.queryOne<{ platform: string }>("SELECT platform FROM target_stores WHERE store_id = $1", [storeId]);
   if (!store || store.platform !== "shein-us-marketplace") {
     throw new PublishingRequestError("first_listing_store_invalid", "首次上架流程仅适用于 SHEIN 美国站店铺。", 409);
   }
   await database.execute(`
-    INSERT INTO first_listing_stores (store_id, enabled, next_scan_at) VALUES ($1, $2, $3)
+    INSERT INTO first_listing_stores (store_id, enabled, immediate_listing, next_scan_at) VALUES ($1, $2, $3, $4)
     ON CONFLICT (store_id) DO NOTHING
-  `, [storeId, Number(enabled), now.toISOString()]);
-  await withFirstListingScanLease(database, storeId, now, async () => {
+  `, [storeId, Number(patch.enabled ?? false), Number(patch.immediateListing ?? true), now.toISOString()]);
+  return withFirstListingScanLease(database, storeId, now, async () => {
+    const sets: string[] = ["next_scan_at = $2"];
+    const values: Array<string | number> = [storeId, now.toISOString()];
+    if (patch.enabled !== undefined) {
+      values.push(Number(patch.enabled));
+      sets.push(`enabled = $${values.length}`);
+    }
+    if (patch.immediateListing !== undefined) {
+      values.push(Number(patch.immediateListing));
+      sets.push(`immediate_listing = $${values.length}`);
+    }
     await database.execute(`
-      UPDATE first_listing_stores SET enabled = $2, next_scan_at = $3
+      UPDATE first_listing_stores SET ${sets.join(", ")}
       WHERE store_id = $1
-    `, [storeId, Number(enabled), now.toISOString()]);
+    `, values);
+    return getFirstListingStoreSettings(database, storeId);
   });
-  return { enabled };
+}
+
+export async function setFirstListingEnabled(database: SchemaDatabase, storeId: string, enabled: boolean, now: Date) {
+  const settings = await updateFirstListingStoreSettings(database, storeId, { enabled }, now);
+  return { enabled: settings.enabled };
 }
 
 type RunRow = {
@@ -218,6 +277,7 @@ type RunRow = {
   stage: FirstListingStage;
   pendingAction: FirstListingAction | null;
   pendingQuoteTicket: string | null;
+  immediateListing: number;
   spu: string | null;
   productCode: string;
   submittedAt: string;
@@ -226,7 +286,7 @@ type RunRow = {
 };
 
 const runColumns = `a.status, r.failures, r.stage_entered_at AS "stageEnteredAt", a.platform_reason AS "platformReason", r.quote_cents AS "quoteCents", r.attempt_id AS "attemptId", r.plan_json AS "planJson", r.stage,
-  r.pending_action AS "pendingAction", r.pending_quote_ticket AS "pendingQuoteTicket", COALESCE(r.spu, a.platform_product_id) AS spu,
+  r.pending_action AS "pendingAction", r.pending_quote_ticket AS "pendingQuoteTicket", COALESCE(r.immediate_listing, 1) AS "immediateListing", COALESCE(r.spu, a.platform_product_id) AS spu,
   a.product_code AS "productCode", COALESCE(a.submitted_at, a.created_at) AS "submittedAt",
   CASE WHEN a.binding_external_store_id = 'openapi' THEN COALESCE(a.binding_target_id, '') END AS "openApiTarget",
   (SELECT evidence_json FROM publication_step_evidence e
@@ -272,7 +332,12 @@ export async function scanFirstListingStore(
     if (options.recheckAttemptId && !rows.length) {
       throw new PublishingRequestError("first_listing_inactive", "商品已结束或当前不可复核。", 409);
     }
-    if (options.listAttemptId && rows[0]?.stage !== "ready_to_list") {
+    if (
+      options.listAttemptId
+      && rows[0]?.stage !== "ready_to_list"
+      && rows[0]?.stage !== "awaiting_listing_quota"
+      && !(rows[0]?.stage === "stock" && rows[0]?.immediateListing === 0)
+    ) {
       throw new PublishingRequestError("first_listing_not_ready", "复色、改价和库存确认全部完成后才能上架。", 409);
     }
     const batch = { id: randomUUID(), manual: !options.scheduled, spus: rows.flatMap(row =>
@@ -289,6 +354,21 @@ export async function scanFirstListingStore(
       await database.execute(`UPDATE first_listing_runs SET manual_required = 0,
         stage_entered_at = COALESCE(stage_entered_at, $1), next_check_at = $2, checked_at = $3
         WHERE attempt_id = $4`, [row.submittedAt, nextFirstListingCheckAt(row.stage, enteredAt, now, row.failures), now.toISOString(), row.attemptId]);
+      if (options.listAttemptId && row.immediateListing === 0) {
+        await database.execute(
+          `UPDATE first_listing_runs SET immediate_listing = 1 WHERE attempt_id = $1`,
+          [row.attemptId],
+        );
+        row.immediateListing = 1;
+        await recordPublishingOperation(
+          database,
+          "first_listing_manual_release",
+          "publication_attempt",
+          row.attemptId,
+          { storeId, step: row.mode, stage: row.stage },
+          now,
+        );
+      }
       try {
         await processFirstListing(database, browser, storeId, row, now, !!options.listAttemptId);
         if (row.failures) await database.execute("UPDATE first_listing_runs SET failures = 0 WHERE attempt_id = $1", [row.attemptId]);
@@ -320,7 +400,7 @@ export async function scanFirstListingStore(
           next_check_at = CASE WHEN failures = 0 AND manual_required = 0 AND stage NOT IN ('listed','rejected')
             THEN $2 ELSE next_check_at END WHERE attempt_id = $3`,
           [now.toISOString(), nextCheckAt, row.attemptId]);
-        if (result && !["listed","rejected"].includes(result.stage)) {
+        if (result && !["listed","rejected","awaiting_listing_quota"].includes(result.stage)) {
           if (!result.manual && now.getTime() - Date.parse(result.entered) >= 86400000) {
             await database.execute("UPDATE first_listing_runs SET alerted_at = COALESCE(alerted_at, $1) WHERE attempt_id = $2",
               [now.toISOString(), row.attemptId]);
@@ -395,6 +475,69 @@ export async function scheduleManualRecolorReviews(database: SchemaDatabase, now
       AND r.next_check_at IS NULL
   `, [now.toISOString()]);
   return updated.rowCount;
+}
+
+export async function markAttemptAwaitingListingQuota(
+  database: SchemaDatabase,
+  attemptId: string,
+  reason: string | undefined,
+  now: Date,
+): Promise<{ attemptId: string; storeId: string; stage: FirstListingStage; nextCheckAt: string }> {
+  const existing = await database.queryOne<{ storeId: string; stage: string }>(
+    `SELECT store_id AS "storeId", stage FROM first_listing_runs WHERE attempt_id = $1`,
+    [attemptId],
+  );
+  if (!existing) {
+    throw new PublishingRequestError("not_found", "未找到该商品的首次上架记录。", 404);
+  }
+  if (!["ready_to_list", "awaiting_listing_quota"].includes(existing.stage)) {
+    throw new PublishingRequestError("invalid_state", "仅待上架阶段支持标记为等待上线额度。", 409);
+  }
+  const nextCheckAt = new Date(now.getTime() + QUOTA_EXHAUSTED_CHECK_INTERVAL_MS).toISOString();
+  const detail = reason?.trim() || "人工标记为等待上线额度，每 6 小时自动重试。";
+  await database.transaction(async (tx) => {
+    await writeFirstListingRun(tx, attemptId, now, {
+      stage: "awaiting_listing_quota",
+      pendingAction: null,
+      pendingQuoteTicket: null,
+      reason: detail,
+      canList: false,
+    });
+    await tx.execute(
+      `UPDATE first_listing_runs SET manual_required = 0, failures = 0, alerted_at = NULL, next_check_at = $1 WHERE attempt_id = $2`,
+      [nextCheckAt, attemptId],
+    );
+    await recordPublishingOperation(
+      tx,
+      "first_listing_list_quota_exhausted",
+      "publication_attempt",
+      attemptId,
+      { storeId: existing.storeId, stage: "awaiting_listing_quota", reason: detail, manual: true },
+      now,
+      "pending",
+    );
+  });
+  return { attemptId, storeId: existing.storeId, stage: "awaiting_listing_quota", nextCheckAt };
+}
+
+export async function retryStoreQuotaExhaustedListings(
+  database: SchemaDatabase,
+  browser: FirstListingBrowser,
+  storeId: string,
+  now: Date,
+): Promise<{ resetCount: number; checked: number }> {
+  const updated = await database.execute(
+    `
+      UPDATE first_listing_runs
+      SET next_check_at = $1, pending_action = NULL, manual_required = 0, failures = 0, alerted_at = NULL
+      WHERE store_id = $2 AND stage = 'awaiting_listing_quota'
+    `,
+    [now.toISOString(), storeId],
+  );
+  const scanResult = updated.rowCount > 0
+    ? await scanFirstListingStore(database, browser, storeId, now, { scheduled: false })
+    : { checked: 0 };
+  return { resetCount: updated.rowCount, checked: scanResult.checked };
 }
 
 export async function processScheduledFirstListings(database: SchemaDatabase, browser: FirstListingBrowser, now: Date) {
@@ -562,7 +705,7 @@ async function processFirstListing(
   }
   if (!row.pendingAction && row.batch && target.requiresQuote) target.scanId = row.batch.id;
   if (row.stage === "recolor_review" || row.pendingAction === "recolor") target.verifyRecolor = true;
-  if (row.stage === "stock" || row.stage === "ready_to_list") target.verifyStock = true;
+  if (row.stage === "stock" || row.stage === "ready_to_list" || row.stage === "awaiting_listing_quota") target.verifyStock = true;
   if (row.pendingAction === "stock") target.stockMode = "confirm";
   if (row.stage === "stock" && !row.pendingAction && row.openApiTarget && row.status === "published") {
     if (await originallyZero(database, row.attemptId, plan)) target.stockMode = "initialize";
@@ -598,18 +741,22 @@ async function processFirstListing(
   await writeFirstListingRun(database, row.attemptId, now, { spu: view.spu,
     quoteCents: row.stage === "awaiting_quote" && (tickets.length > 0 || row.status === "published") ? view.quoteCents : undefined,
     reason: null, canList: false });
+  const immediateListing = row.immediateListing !== 0;
   const advance = async (next: FirstListingStage, observed: FirstListingObservation, action?: FirstListingAction, reason?: string) => {
     const stage = row.status !== "published" && next === "checking_recolor" ? "awaiting_review" : next;
+    const isManualStockHold = stage === "stock" && !immediateListing
+      && observed.recolorVerified && observed.pricesVerified && !observed.listed;
     await database.transaction(async (tx) => {
       await writeFirstListingRun(tx, row.attemptId, now, {
         stage, pendingAction: null, pendingQuoteTicket: null, reason: reason ?? null,
-        canList: stage === "ready_to_list" && !observed.automaticShelf && observed.canList && hasVerifiedListingChanges(observed),
+        canList: (stage === "ready_to_list" && !observed.automaticShelf && observed.canList && hasVerifiedListingChanges(observed))
+          || isManualStockHold,
       });
       if (!action && stage === row.stage) return;
       await recordPublishingOperation(tx, action ? `first_listing_${action}_confirmed` : "first_listing_advanced",
         "publication_attempt", row.attemptId, { storeId, step: row.mode, spu: observed.spu, stage, ticket: row.pendingQuoteTicket, reason: reason ?? null }, now);
     });
-    if (!reason && stage === "ready_to_list" && !observed.automaticShelf && observed.canList && !observed.listed) {
+    if (!reason && (isManualStockHold || (stage === "ready_to_list" && !observed.automaticShelf && observed.canList && !observed.listed))) {
       await database.execute("UPDATE first_listing_runs SET next_check_at = NULL, manual_required = 1 WHERE attempt_id = $1", [row.attemptId]);
       return;
     }
@@ -649,6 +796,25 @@ async function processFirstListing(
       if (manualListing) throw new PublishingRequestError("first_listing_result_unknown", "上一次平台操作结果待核实。", 409);
       const enteredMs = row.stageEnteredAt ? Date.parse(row.stageEnteredAt) : NaN;
       if (
+        (row.stage === "ready_to_list" || row.stage === "awaiting_listing_quota")
+        && row.pendingAction === "list"
+        && Number.isFinite(enteredMs)
+        && now.getTime() - enteredMs >= STALE_LIST_PROBE_MS
+      ) {
+        await database.transaction(async (tx) => {
+          await writeFirstListingRun(tx, row.attemptId, now, {
+            pendingAction: null,
+            pendingQuoteTicket: null,
+            reason: "上架确认超时未生效，正在自动重新探测上架状态与店铺额度。",
+          });
+          await recordPublishingOperation(tx, "first_listing_list", "publication_attempt", row.attemptId,
+            { stage: row.stage, step: row.mode, outcome: "stale_list_probe" }, now, "pending");
+        });
+        return processFirstListing(
+          database, browser, storeId, { ...row, pendingAction: null, pendingQuoteTicket: null }, now, manualListing, view,
+        );
+      }
+      if (
         row.stage !== "recolor_review"
         && row.pendingAction !== "stock"
         && Number.isFinite(enteredMs)
@@ -678,7 +844,7 @@ async function processFirstListing(
     await advance(stage, view, row.pendingAction);
     return;
   }
-  const decision = nextFirstListingStep(row.stage, plan, view, manualListing);
+  const decision = nextFirstListingStep(row.stage, plan, view, manualListing, immediateListing);
   if (!decision.action) {
     await advance(decision.stage, view, undefined, decision.reason);
     if (manualListing && decision.stage !== "listed") {
@@ -706,6 +872,45 @@ async function processFirstListing(
     if (!await stillVisible()) return;
     outcome = await browser.applyFirstListing(storeId, actionTarget, decision.action, view.quoteCents);
   } catch (error) {
+    if (decision.action === "list" && isListingQuotaExhaustedError(error)) {
+      const reason = error instanceof PublishingRequestError ? error.message : "店铺上架额度不足，请先下架部分旧品后重试。";
+      const nextCheckAt = new Date(now.getTime() + QUOTA_EXHAUSTED_CHECK_INTERVAL_MS).toISOString();
+      await database.transaction(async (tx) => {
+        await writeFirstListingRun(tx, row.attemptId, now, {
+          stage: "awaiting_listing_quota",
+          pendingAction: null,
+          pendingQuoteTicket: null,
+          reason,
+          canList: false,
+        });
+        await tx.execute(
+          `UPDATE first_listing_runs SET manual_required = 0, failures = 0, alerted_at = NULL, next_check_at = $1 WHERE attempt_id = $2`,
+          [nextCheckAt, row.attemptId],
+        );
+        // Back off other ready_to_list rows in the same store (do not block new drafts)
+        await tx.execute(
+          `
+            UPDATE first_listing_runs
+            SET next_check_at = $1
+            WHERE store_id = $2
+              AND attempt_id <> $3
+              AND stage = 'ready_to_list'
+              AND (next_check_at IS NULL OR next_check_at < $1)
+          `,
+          [nextCheckAt, storeId, row.attemptId],
+        );
+        await recordPublishingOperation(
+          tx,
+          "first_listing_list_quota_exhausted",
+          "publication_attempt",
+          row.attemptId,
+          { storeId, stage: "awaiting_listing_quota", step: row.mode, reason },
+          now,
+          "pending",
+        );
+      });
+      return;
+    }
     if (error instanceof PublishingRequestError && (
       error.code === "shein_openapi_rejected"
       || error.code === `first_listing_${decision.action}_rejected`
@@ -827,6 +1032,65 @@ async function writeFirstListingRun(
       `, [randomUUID(), now.toISOString(), attemptId]);
     }
   }
+}
+
+export async function batchListFirstListingAttempts(
+  database: SchemaDatabase,
+  browser: FirstListingBrowser,
+  attemptIds: readonly string[],
+  now: Date,
+): Promise<{
+  items: Array<{ attemptId: string; ok: boolean; code?: string; detail?: string }>;
+  summary: { succeeded: number; failed: number; total: number };
+}> {
+  const uniqueIds = [...new Set(attemptIds.map((id) => id.trim()).filter(Boolean))];
+  if (!uniqueIds.length) {
+    return { items: [], summary: { succeeded: 0, failed: 0, total: 0 } };
+  }
+  const rows = await database.query<{ attemptId: string; storeId: string }>(
+    `SELECT attempt_id AS "attemptId", store_id AS "storeId" FROM first_listing_runs WHERE attempt_id = ANY($1::text[])`,
+    [uniqueIds],
+  );
+  const storeByAttempt = new Map(rows.map((row) => [row.attemptId, row.storeId]));
+  const grouped = new Map<string, string[]>();
+  const results = new Map<string, { attemptId: string; ok: boolean; code?: string; detail?: string }>();
+  for (const attemptId of uniqueIds) {
+    const storeId = storeByAttempt.get(attemptId);
+    if (!storeId) {
+      results.set(attemptId, { attemptId, ok: false, code: "not_found", detail: "未找到该商品的首次上架记录。" });
+      continue;
+    }
+    const list = grouped.get(storeId) ?? [];
+    list.push(attemptId);
+    grouped.set(storeId, list);
+  }
+  await Promise.all(
+    Array.from(grouped.entries()).map(async ([storeId, storeAttemptIds]) => {
+      for (const attemptId of storeAttemptIds) {
+        try {
+          await scanFirstListingStore(database, browser, storeId, now, { listAttemptId: attemptId });
+          results.set(attemptId, { attemptId, ok: true });
+        } catch (error) {
+          if (error instanceof PublishingRequestError) {
+            results.set(attemptId, { attemptId, ok: false, code: error.code, detail: error.message });
+          } else {
+            results.set(attemptId, {
+              attemptId,
+              ok: false,
+              code: "first_listing_list_failed",
+              detail: error instanceof Error ? error.message : "提交上架失败。",
+            });
+          }
+        }
+      }
+    }),
+  );
+  const items = uniqueIds.map((attemptId) => results.get(attemptId)!);
+  const succeeded = items.filter((item) => item.ok).length;
+  return {
+    items,
+    summary: { succeeded, failed: items.length - succeeded, total: items.length },
+  };
 }
 
 export { firstListingWarehouse };

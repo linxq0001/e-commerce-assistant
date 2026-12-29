@@ -2,10 +2,13 @@ import { Hono } from "hono";
 import type { SchemaDatabase } from "../../../db/schema-db.js";
 import { SelectionRequestError } from "../errors.js";
 import {
+  batchDeleteAutoSelectionRuns,
   cancelAutoSelectionRun,
+  type BatchDeleteRunsMode,
   createAutoSelectionRun,
   createSeededAutoSelectionRun,
   createTrendingProductsAutoSelectionRun,
+  deleteAutoSelectionRun,
   getAutoSelectionRun,
   getKeywordsOverview,
   listAutoSelectionCandidates,
@@ -112,7 +115,35 @@ export function createAutoSelectionRoutes(deps: SelectionAutoSelectionRouteDeps)
     })
     .get("/runs", async (c) => {
       const limit = parseBoundedInteger(c.req.query("limit"), 20, 100);
-      return c.json(await listAutoSelectionRuns(deps.database, limit), 200);
+      const offset = parseBoundedInteger(c.req.query("offset"), 0, 1_000_000);
+      const status = c.req.query("status")?.trim();
+      const category = c.req.query("category")?.trim();
+      return c.json(
+        await listAutoSelectionRuns(deps.database, {
+          limit,
+          offset,
+          ...(status ? { status } : {}),
+          ...(category ? { category } : {}),
+        }),
+        200,
+      );
+    })
+    .post("/runs/batch-delete", async (c) => {
+      const body = asObject(await readJsonBody(c));
+      const runIds = Array.isArray(body.runIds)
+        ? body.runIds.filter((id): id is string => typeof id === "string")
+        : undefined;
+      const mode: BatchDeleteRunsMode | undefined =
+        body.mode === "completed_reviewed" || body.mode === "failed_or_cancelled"
+          ? body.mode
+          : undefined;
+      return c.json(
+        await batchDeleteAutoSelectionRuns(deps.database, {
+          ...(runIds ? { runIds } : {}),
+          ...(mode ? { mode } : {}),
+        }),
+        200,
+      );
     })
     .get("/runs/:runId", async (c) => {
       const runId = decodeURIComponent(c.req.param("runId"));
@@ -131,6 +162,10 @@ export function createAutoSelectionRoutes(deps: SelectionAutoSelectionRouteDeps)
       const runId = decodeURIComponent(c.req.param("runId"));
       const run = await cancelAutoSelectionRun(deps.database, runId, deps.now());
       return c.json({ item: run }, 200);
+    })
+    .delete("/runs/:runId", async (c) => {
+      const runId = decodeURIComponent(c.req.param("runId"));
+      return c.json(await deleteAutoSelectionRun(deps.database, runId), 200);
     })
     .post("/runs/:runId/sources/retry", async (c) => {
       const runId = decodeURIComponent(c.req.param("runId"));

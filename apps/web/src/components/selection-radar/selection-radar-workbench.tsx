@@ -1,6 +1,7 @@
 "use client";
 
 import type { ManagedStore } from "@/lib/store-service-client";
+import { SelectionCenterSubnav } from "@/components/navigation/domain-subnav";
 import type { TabId } from "./radar-api";
 import { useRadarWorkbench } from "./use-radar-workbench";
 import { RadarHeaderAndSummary } from "./radar-header-and-create-pack";
@@ -13,7 +14,8 @@ export function SelectionRadarWorkbench({ stores = [] }: { stores?: ManagedStore
   const wb = useRadarWorkbench(stores);
 
   return (
-    <main className="mx-auto max-w-[1440px] space-y-5 px-4 py-6 sm:px-6">
+    <main className="mx-auto max-w-[1440px] space-y-5 px-4 py-4 sm:px-6 sm:py-5 lg:px-7">
+      <SelectionCenterSubnav />
       <RadarHeaderAndSummary
         stores={stores}
         packs={wb.packs}

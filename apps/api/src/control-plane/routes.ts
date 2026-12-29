@@ -7,7 +7,9 @@ import {
   workerCapabilitySchema,
 } from "@commerce/contracts";
 import type { DatabaseContext } from "../db/pool.js";
-import { enqueueJob, listJobs, listWorkers, resumePausedJob } from "../jobs/queue.js";
+import { enqueueJob, getJob, listJobs, listWorkers, resumePausedJob } from "../jobs/queue.js";
+
+const jobIdParamSchema = z.string().uuid();
 
 const enqueueJobBodySchema = z.object({
   type: z.string().min(1).max(128),
@@ -48,6 +50,17 @@ export function createControlPlaneRoutes(dbCtx: DatabaseContext) {
         ...(query.limit !== undefined ? { limit: query.limit } : {}),
       });
       return c.json({ jobs }, 200);
+    })
+    .get("/jobs/:jobId", async (c) => {
+      const parsedId = jobIdParamSchema.safeParse(c.req.param("jobId"));
+      if (!parsedId.success) {
+        return c.json({ detail: "Job not found." }, 404);
+      }
+      const job = await getJob(dbCtx.db, parsedId.data);
+      if (!job) {
+        return c.json({ detail: "Job not found." }, 404);
+      }
+      return c.json({ job }, 200);
     })
     .post("/jobs", zValidator("json", enqueueJobBodySchema), async (c) => {
       const body = c.req.valid("json");

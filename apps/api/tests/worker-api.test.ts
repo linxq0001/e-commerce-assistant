@@ -846,4 +846,182 @@ describe("Worker & Control-Plane HTTP API", () => {
     });
     expect(invalidRes.status).toBe(400);
   });
+
+  test("GET /api/worker/logistics/product-creation/:spu returns selectionCandidates with supplierPriceCny and parsed backup URLs", async () => {
+    const collectionDb = createSchemaDatabase(dbHandle.ctx.pool, "collection");
+    const selectionDb = createSchemaDatabase(dbHandle.ctx.pool, "selection");
+    const spu = "782708604462";
+    const nowIso = new Date().toISOString();
+
+    await collectionDb.execute(
+      `
+        INSERT INTO source_products (
+          source_product_id, archived, platform, platform_product_id,
+          canonical_url, submitted_url, parser_version, title_language,
+          title_text, attributes_json, purchase_price_json,
+          variant_axes_json, skus_json, quality_issues_json,
+          collected_at, created_at, updated_at
+        ) VALUES (
+          $1, 0, '1688', $2,
+          $3, $3, 'test-v1', 'zh-CN',
+          $4, '[]', NULL,
+          '[]', '[]', '[]',
+          $5, $5, $5
+        )
+        ON CONFLICT (source_product_id) DO NOTHING
+      `,
+      [
+        "sp-test-782708604462",
+        spu,
+        `https://detail.1688.com/offer/${spu}.html`,
+        "Test Shoes 782708604462",
+        nowIso,
+      ],
+    );
+
+    await selectionDb.execute(
+      `
+        INSERT INTO product_selections (
+          selection_id, category, product_code, supplier_product_url,
+          supplier_price_cny, shipping_cost_cny, weight_kg,
+          competitor_product_url, competitor_price_usd,
+          backup_supplier_product_urls_json,
+          parameters_json, calculations_json, recommendation_json,
+          decision, idempotency_key, request_sha256,
+          created_at, updated_at
+        ) VALUES (
+          $1, 'women_shoes', $2, $3,
+          46.8, 0, 0.5,
+          'https://us.shein.com/test-p-1.html', 29.99,
+          $4,
+          '{}', '{}', '{}',
+          'selected', $5, $6,
+          $7, $7
+        )
+        ON CONFLICT (selection_id) DO NOTHING
+      `,
+      [
+        "sel-test-782708604462",
+        spu,
+        `https://detail.1688.com/offer/${spu}.html`,
+        JSON.stringify(["https://detail.1688.com/offer/782708604499.html", ""]),
+        "idem-test-782708604462",
+        "sha-test-782708604462",
+        nowIso,
+      ],
+    );
+
+    const app = createApiApp({
+      dbCtx: dbHandle.ctx,
+      mediaDir,
+      controlPlaneToken: "cp-token",
+      internalApiToken: "internal-token",
+    });
+
+    const res = await app.request(`/api/worker/logistics/product-creation/${spu}`, {
+      method: "GET",
+      headers: { "x-internal-token": "internal-token" },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      offer: { source: { productId: string }; purchasePrice: unknown };
+      selectionCandidates: Array<{
+        selectionId: string;
+        decision: string;
+        productCode: string;
+        supplierProductUrl: string;
+        supplierPriceCny: number;
+        backupSupplierProductUrls: string[];
+      }>;
+    };
+    expect(body.offer.source.productId).toBe(spu);
+    expect(body.offer.purchasePrice).toBeNull();
+    expect(body.selectionCandidates).toHaveLength(1);
+    expect(body.selectionCandidates[0]).toEqual({
+      selectionId: "sel-test-782708604462",
+      decision: "selected",
+      productCode: spu,
+      supplierProductUrl: `https://detail.1688.com/offer/${spu}.html`,
+      supplierPriceCny: 46.8,
+      backupSupplierProductUrls: ["https://detail.1688.com/offer/782708604499.html"],
+    });
+  });
+
+  test("rejects stale running progress updates after a job transitions to paused_auth", async () => {
+    const app = createApiApp({
+      dbCtx: dbHandle.ctx,
+      mediaDir,
+      controlPlaneToken: "cp-token",
+      internalApiToken: "internal-token",
+    });
+
+    const enqRes = await app.request("/api/control-plane/jobs", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer cp-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        type: "collection.connect",
+        capability: "aliexpress",
+        payload: { platform: "aliexpress" },
+      }),
+    });
+    expect(enqRes.status).toBe(201);
+    const { job } = (await enqRes.json()) as { job: { id: string } };
+
+    const claimRes = await app.request("/api/worker/jobs/claim", {
+      method: "POST",
+      headers: {
+        "x-internal-token": "internal-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        workerId: "worker-stale-race",
+        capabilities: ["aliexpress"],
+        leaseSeconds: 60,
+      }),
+    });
+    expect(claimRes.status).toBe(200);
+    const claimed = (await claimRes.json()) as { job: { id: string } | null };
+    expect(claimed.job?.id).toBe(job.id);
+
+    const pauseRes = await app.request(`/api/worker/jobs/${job.id}/progress`, {
+      method: "POST",
+      headers: {
+        "x-internal-token": "internal-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        workerId: "worker-stale-race",
+        status: "paused_auth",
+        checkpoint: {
+          code: "captcha_required",
+          reason: "Captcha required",
+        },
+      }),
+    });
+    expect(pauseRes.status).toBe(200);
+
+    const staleRes = await app.request(`/api/worker/jobs/${job.id}/progress`, {
+      method: "POST",
+      headers: {
+        "x-internal-token": "internal-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        workerId: "worker-stale-race",
+        status: "running",
+        leaseSeconds: 60,
+      }),
+    });
+    expect(staleRes.status).toBe(409);
+
+    const getRes = await app.request(`/api/control-plane/jobs/${job.id}`, {
+      headers: { authorization: "Bearer cp-token" },
+    });
+    expect(getRes.status).toBe(200);
+    const fetched = (await getRes.json()) as { job: { status: string } };
+    expect(fetched.job.status).toBe("paused_auth");
+  });
 });

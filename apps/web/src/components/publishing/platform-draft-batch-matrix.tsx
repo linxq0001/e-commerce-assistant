@@ -6,7 +6,14 @@ import { PublicationProgress, usePublicationProgress } from "@/components/public
 import { StatusBadge } from "@/components/ui/badge";
 import { draftIssueLabel, publicationFailureLabel } from "@/components/publishing-ui-labels";
 
-export type BatchStore = { storeId: string; name: string; platform: string; connectionStatus?: string };
+export type BatchStore = {
+  storeId: string;
+  name: string;
+  platform: string;
+  connectionStatus?: string;
+  firstListingEnabled?: boolean;
+  firstListingImmediate?: boolean;
+};
 
 export type BatchDraft = {
   draftId: string;
@@ -47,7 +54,14 @@ export function BatchMatrix({
   /** done 表示这次调用已经过了明确确认，单元格可以直接给出发布尝试标识。 */
   stage?: "preflight" | "done";
 }) {
-  const progress = usePublicationProgress(stage === "done");
+  const startedAttemptIds = useMemo(
+    () => results.filter((item) => item.ok && item.attemptId).map((item) => item.attemptId!),
+    [results],
+  );
+  const progress = usePublicationProgress({
+    enabled: stage === "done" && startedAttemptIds.length > 0,
+    attemptIds: startedAttemptIds,
+  });
   const byCombination = useMemo(
     () => new Map(results.map((item) => [`${item.draftId}|${item.storeId}`, item])),
     [results],

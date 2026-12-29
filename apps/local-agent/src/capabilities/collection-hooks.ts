@@ -29,6 +29,11 @@ function isSourcePlatform(value: string): value is SourcePlatform {
   return value === "1688" || value === "shein" || value === "aliexpress";
 }
 
+function isClosedBrowserError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /Target page, context or browser has been closed|Browser has been closed/i.test(message);
+}
+
 async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
@@ -57,17 +62,18 @@ export function createRealCollectionHooks(): CollectionCapabilityHooks {
     async onConnect(ctx, payload) {
       return await ctx.locks.runExclusive("browser:cloak", async () => {
         await ctx.reportProgress({ phase: "opening_profile", platform: payload.platform });
+        const visible = payload.forceVisible !== false;
         const session = await ctx.browsers.acquireSession({
           profileKey: `collection-${payload.platform}`,
           provider: "cloak",
-          headless: payload.forceVisible ? false : ctx.config.headless,
+          headless: visible ? false : ctx.config.headless,
         });
         if (!session.context) {
           throw new FatalJobError("browser_context_unavailable", "CloakBrowser context is unavailable.");
         }
         const adapter = sourceAdapters[payload.platform];
         const status = await adapter.connect(session.context, {
-          waitForLogin: Boolean(payload.forceVisible),
+          waitForLogin: visible,
           ...(payload.recoveryUrl !== undefined ? { recoveryUrl: payload.recoveryUrl } : {}),
         });
         if (status === "needs_login") {
@@ -100,7 +106,7 @@ export function createRealCollectionHooks(): CollectionCapabilityHooks {
       const adapter = sourceAdapters[platform];
 
       return await ctx.locks.runExclusive("browser:cloak", async () => {
-        const session = await ctx.browsers.acquireSession({
+        let session = await ctx.browsers.acquireSession({
           profileKey: `collection-${platform}`,
           provider: "cloak",
           headless: ctx.config.headless,
@@ -110,7 +116,24 @@ export function createRealCollectionHooks(): CollectionCapabilityHooks {
         }
 
         try {
-          const captured = await adapter.captureProduct(session.context, item.submittedUrl);
+          let captured;
+          try {
+            captured = await adapter.captureProduct(session.context, item.submittedUrl);
+          } catch (error) {
+            if (!isClosedBrowserError(error)) {
+              throw error;
+            }
+            await session.close().catch(() => undefined);
+            session = await ctx.browsers.acquireSession({
+              profileKey: `collection-${platform}`,
+              provider: "cloak",
+              headless: ctx.config.headless,
+            });
+            if (!session.context) {
+              throw new FatalJobError("browser_context_unavailable", "CloakBrowser context is unavailable.");
+            }
+            captured = await adapter.captureProduct(session.context, item.submittedUrl);
+          }
 
           const uploadedImages = await mapWithConcurrency(
             captured.mediaCandidates,

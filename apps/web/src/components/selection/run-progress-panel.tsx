@@ -9,7 +9,6 @@ import {
   formatStageStatus,
   summarizeRunDataSource,
   formatRunDuration,
-  formatRunOptionLabel,
 } from "./auto-selection-helpers";
 import type { AutoSelectionWorkspaceState } from "./use-auto-selection-workspace";
 import { RunSourceLogsPanel } from "./run-source-logs-panel";
@@ -17,15 +16,8 @@ import { RunSourceLogsPanel } from "./run-source-logs-panel";
 export function RunProgressPanel({ state }: { state: AutoSelectionWorkspaceState }) {
   const {
     strategyPacks,
-    runs,
-    setSelectedRunId,
     poolScope,
-    setPoolScope,
     setProgressExpandedOverride,
-    setSourceDetailsOpen,
-    setReviewStatusFilter,
-    setRapidIndex,
-    setSelectedCandidateIds,
     activeRun,
     loadCandidatesForScope,
     refreshRunsAndCandidates,
@@ -34,136 +26,98 @@ export function RunProgressPanel({ state }: { state: AutoSelectionWorkspaceState
     hasSourceIssues,
     effectiveProgressExpanded,
     cancelRun,
+    deletingRunId,
+    deleteRun,
   } = state;
 
-  return (
-      <Card className="p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">1. 批次上下文与执行进度</h2>
-            <div className="inline-flex rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5">
-              <Button
-                type="button"
-                size="sm"
-                variant={poolScope === "run" ? "default" : "ghost"}
-                onClick={() => {
-                  if (poolScope === "run") return;
-                  setPoolScope("run");
-                  setRapidIndex(0);
-                  setSelectedCandidateIds([]);
-                  setProgressExpandedOverride(null);
-                  setSourceDetailsOpen(null);
-                  void loadCandidatesForScope("run", activeRun?.runId);
-                }}
-              >
-                当前批次
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={poolScope === "all_pending" ? "default" : "ghost"}
-                onClick={() => {
-                  if (poolScope === "all_pending") return;
-                  setPoolScope("all_pending");
-                  setReviewStatusFilter("pending");
-                  setRapidIndex(0);
-                  setSelectedCandidateIds([]);
-                  setProgressExpandedOverride(null);
-                  setSourceDetailsOpen(null);
-                  void loadCandidatesForScope("all_pending");
-                }}
-              >
-                全部历史待审核
-              </Button>
-            </div>
-            {poolScope === "run" && runs.length > 0 && (
-              <select
-                aria-label="选择历史选品批次"
-                value={activeRun?.runId ?? ""}
-                onChange={(e) => {
-                  setSelectedRunId(e.target.value);
-                  setRapidIndex(0);
-                  setSelectedCandidateIds([]);
-                  setProgressExpandedOverride(null);
-                  setSourceDetailsOpen(null);
-                  void loadCandidatesForScope("run", e.target.value);
-                }}
-                className="h-8 max-w-2xl rounded-md border border-[var(--border)] bg-[var(--bg-card)] px-2 text-xs"
-              >
-                {runs.map((r) => (
-                  <option key={r.runId} value={r.runId}>
-                    {formatRunOptionLabel(r)}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-          {poolScope === "run" && activeRun ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge tone={formatRunStatus(activeRun.status).tone}>
-                {formatRunStatus(activeRun.status).label}
-              </StatusBadge>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => void refreshRunsAndCandidates(activeRun.runId)}
-              >
-                刷新进度
-              </Button>
-              {(activeRun.status === "queued" || activeRun.status === "running") && (
-                <Button type="button" size="sm" variant="outline" onClick={() => void cancelRun(activeRun.runId)}>
-                  取消任务
-                </Button>
-              )}
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => setProgressExpandedOverride(!effectiveProgressExpanded)}
-              >
-                {effectiveProgressExpanded ? "收起执行详情" : "展开执行详情"}
-              </Button>
-            </div>
-          ) : poolScope === "all_pending" ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => void loadCandidatesForScope("all_pending")}
-            >
-              刷新列表
-            </Button>
-          ) : null}
-        </div>
+  if (poolScope === "all_pending") {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-2 text-xs text-blue-950">
+        <span>
+          跨批次集中查看全部「待审核」候选商品（最多加载最新 200 条），可一次完成审图入选或批量清理。
+        </span>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="h-7 text-xs bg-white/80"
+          onClick={() => void loadCandidatesForScope("all_pending")}
+        >
+          刷新列表
+        </Button>
+      </div>
+    );
+  }
 
-        {poolScope === "all_pending" ? (
-          <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs text-blue-950">
-            当前正在跨批次集中查看全部「待审核」候选商品（最多加载最新 200 条），可一次完成审图入选或批量清理红灯/无货源款；切换回「当前批次」可查看单批抓取漏斗。
-          </div>
-        ) : activeRun ? (
+  return (
+      <Card className="p-3.5 space-y-3">
+        {activeRun ? (
           <>
-            {/* 紧凑单行漏斗摘要条（已完成且无异常时默认仅展示这一行） */}
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3.5 py-2 text-xs">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            {/* 紧凑单行漏斗摘要与操作栏 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
+                <StatusBadge tone={formatRunStatus(activeRun.status).tone}>
+                  {formatRunStatus(activeRun.status).label}
+                </StatusBadge>
                 <span className="font-semibold text-[var(--text-primary)]">
                   抓 {activeRun.progress.discoveredCompetitors} → 过滤入池 {activeRun.progress.passedCompetitors} → 1688 匹配 {activeRun.progress.matchedCandidates} → 绿灯推荐 {activeRun.progress.recommendedCount}
                 </span>
                 <span className="text-[var(--text-secondary)]">
-                  · 来源：{summarizeRunDataSource(activeRun)}
+                  · {summarizeRunDataSource(activeRun)} · {formatRunDuration(activeRun.createdAt, activeRun.finishedAt)}
                 </span>
-                <span className="text-[var(--text-secondary)]">
-                  · 耗时：{formatRunDuration(activeRun.createdAt, activeRun.finishedAt)}
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
                 {(activeWarnings.length > 0 || activeRun.status === "failed" || hasSourceIssues) && (
                   <StatusBadge tone="warning">含告警/异常</StatusBadge>
                 )}
-                {!effectiveProgressExpanded && activeRun.progress.filteredOutCompetitors > 0 && (
-                  <span className="text-[11px] text-[var(--text-secondary)]">
-                    前置规则淘汰 {activeRun.progress.filteredOutCompetitors} 款
-                  </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs px-2.5"
+                  onClick={() => void refreshRunsAndCandidates(activeRun.runId)}
+                >
+                  刷新进度
+                </Button>
+                {(activeRun.status === "queued" || activeRun.status === "running") && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs px-2.5"
+                    onClick={() => void cancelRun(activeRun.runId)}
+                  >
+                    取消任务
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs px-2.5"
+                  onClick={() => setProgressExpandedOverride(!effectiveProgressExpanded)}
+                >
+                  {effectiveProgressExpanded ? "收起执行详情" : "展开执行详情"}
+                </Button>
+                {activeRun.status !== "queued" && activeRun.status !== "running" && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs px-2.5 border-rose-200 text-rose-700 hover:bg-rose-50"
+                    disabled={deletingRunId === activeRun.runId}
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          "确认删除该历史选品批次及其关联的候选记录吗？已入选的商品不受影响。",
+                        )
+                      ) {
+                        void deleteRun(activeRun.runId);
+                      }
+                    }}
+                  >
+                    {deletingRunId === activeRun.runId ? "删除中..." : "删除批次"}
+                  </Button>
                 )}
               </div>
             </div>

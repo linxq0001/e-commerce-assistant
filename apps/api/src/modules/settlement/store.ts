@@ -6,7 +6,10 @@ import {
 } from "../../db/schema-db.js";
 import type { ForwarderReceipt } from "./forwarder-ledger.js";
 import type { OfficialOrderLine } from "./official-orders.js";
-import { nextOrderSyncAt } from "./order-sync-schedule.js";
+import {
+  getThreeMonthSyncWindowStartIso,
+  nextOrderSyncAt,
+} from "./order-sync-schedule.js";
 
 export type SettlementImportKind = "official_orders" | "forwarder_ledger";
 
@@ -82,6 +85,7 @@ export async function migrateSettlement(database: SchemaDatabase): Promise<void>
     );
     CREATE INDEX IF NOT EXISTS official_order_lines_order_idx ON official_order_lines(order_number);
     CREATE INDEX IF NOT EXISTS official_order_lines_tracking_idx ON official_order_lines(tracking_number);
+    CREATE INDEX IF NOT EXISTS official_order_lines_created_idx ON official_order_lines(order_created_at, order_number, line_id);
     CREATE TABLE IF NOT EXISTS order_sync_statuses (
       store_id TEXT PRIMARY KEY,
       store_name TEXT NOT NULL,
@@ -179,6 +183,9 @@ export async function migrateSettlement(database: SchemaDatabase): Promise<void>
   await addColumnIfMissing(database, "official_order_lines", "store_name", "TEXT NOT NULL DEFAULT ''");
   await addColumnIfMissing(database, "official_order_lines", "platform_updated_at", "TEXT NOT NULL DEFAULT ''");
   await addColumnIfMissing(database, "official_order_lines", "source_kind", "TEXT NOT NULL DEFAULT 'import'");
+  await addColumnIfMissing(database, "official_order_lines", "fulfillment_mode", "TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing(database, "official_order_lines", "signed_at", "TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing(database, "official_order_lines", "product_image_url", "TEXT NOT NULL DEFAULT ''");
   await addColumnIfMissing(database, "settlement_imports", "store_id", "TEXT NOT NULL DEFAULT ''");
   await addColumnIfMissing(database, "return_cases", "return_package_status", "TEXT NOT NULL DEFAULT ''");
   await addColumnIfMissing(database, "settlement_imports", "store_name", "TEXT NOT NULL DEFAULT ''");
@@ -340,9 +347,10 @@ export async function importOfficialOrderLines(
       INSERT INTO official_order_lines
         (line_id, source_row, order_number, order_status, order_created_at, required_at, product_name, product_code,
          spec, size, shein_sku, skc, product_id, tracking_number, package_code, currency,
-         expected_income_usd, consumption_tax_cny, fulfillment_service_fee_cny, stock_mark, state, city,
+         expected_income_usd, consumption_tax_cny, fulfillment_service_fee_cny, stock_mark,
+         fulfillment_mode, signed_at, product_image_url, state, city,
          store_id, store_name, import_id, imported_at, platform_updated_at, source_kind)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)
       ON CONFLICT(line_id) DO UPDATE SET
         source_row = excluded.source_row, order_status = excluded.order_status,
         order_created_at = excluded.order_created_at, required_at = excluded.required_at,
@@ -353,7 +361,14 @@ export async function importOfficialOrderLines(
         currency = excluded.currency, expected_income_usd = excluded.expected_income_usd,
         consumption_tax_cny = excluded.consumption_tax_cny,
         fulfillment_service_fee_cny = excluded.fulfillment_service_fee_cny,
-        stock_mark = excluded.stock_mark, state = excluded.state, city = excluded.city,
+        stock_mark = excluded.stock_mark,
+        fulfillment_mode = CASE WHEN excluded.fulfillment_mode <> ''
+          THEN excluded.fulfillment_mode ELSE official_order_lines.fulfillment_mode END,
+        signed_at = CASE WHEN excluded.signed_at <> ''
+          THEN excluded.signed_at ELSE official_order_lines.signed_at END,
+        product_image_url = CASE WHEN excluded.product_image_url <> ''
+          THEN excluded.product_image_url ELSE official_order_lines.product_image_url END,
+        state = excluded.state, city = excluded.city,
         store_name = excluded.store_name, import_id = excluded.import_id,
         imported_at = excluded.imported_at,
         platform_updated_at = CASE WHEN excluded.platform_updated_at <> ''
@@ -382,6 +397,9 @@ export async function importOfficialOrderLines(
         line.consumptionTaxCny,
         line.fulfillmentServiceFeeCny,
         line.stockMark,
+        line.fulfillmentMode ?? "",
+        line.signedAt ?? "",
+        line.productImageUrl ?? "",
         line.state,
         line.city,
         store.storeId,
@@ -495,7 +513,9 @@ export async function listOfficialOrderLines(
       tracking_number AS "trackingNumber", package_code AS "packageCode", currency,
       expected_income_usd AS "expectedIncomeUsd", consumption_tax_cny AS "consumptionTaxCny",
       fulfillment_service_fee_cny AS "fulfillmentServiceFeeCny",
-      stock_mark AS "stockMark", state, city, store_id AS "storeId", store_name AS "storeName",
+      stock_mark AS "stockMark", fulfillment_mode AS "fulfillmentMode",
+      signed_at AS "signedAt", product_image_url AS "productImageUrl",
+      state, city, store_id AS "storeId", store_name AS "storeName",
       import_id AS "importId", imported_at AS "importedAt"
     FROM official_order_lines
     ORDER BY order_created_at, order_number, line_id
@@ -584,9 +604,10 @@ export async function upsertSyncedOrders(
     INSERT INTO official_order_lines
       (line_id, source_row, order_number, order_status, order_created_at, required_at, product_name, product_code,
        spec, size, shein_sku, skc, product_id, tracking_number, package_code, currency,
-       expected_income_usd, consumption_tax_cny, fulfillment_service_fee_cny, stock_mark, state, city,
+       expected_income_usd, consumption_tax_cny, fulfillment_service_fee_cny, stock_mark,
+       fulfillment_mode, signed_at, product_image_url, state, city,
        store_id, store_name, import_id, imported_at, platform_updated_at, source_kind)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, 'sync')
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, 'sync')
     ON CONFLICT(line_id) DO UPDATE SET
       order_status = excluded.order_status, order_created_at = excluded.order_created_at,
       required_at = excluded.required_at, product_name = excluded.product_name,
@@ -596,7 +617,14 @@ export async function upsertSyncedOrders(
       currency = excluded.currency, expected_income_usd = excluded.expected_income_usd,
       consumption_tax_cny = excluded.consumption_tax_cny,
       fulfillment_service_fee_cny = excluded.fulfillment_service_fee_cny,
-      stock_mark = excluded.stock_mark, state = excluded.state, city = excluded.city,
+      stock_mark = excluded.stock_mark,
+      fulfillment_mode = CASE WHEN excluded.fulfillment_mode <> ''
+        THEN excluded.fulfillment_mode ELSE official_order_lines.fulfillment_mode END,
+      signed_at = CASE WHEN excluded.signed_at <> ''
+        THEN excluded.signed_at ELSE official_order_lines.signed_at END,
+      product_image_url = CASE WHEN excluded.product_image_url <> ''
+        THEN excluded.product_image_url ELSE official_order_lines.product_image_url END,
+      state = excluded.state, city = excluded.city,
       store_name = excluded.store_name, import_id = excluded.import_id,
       imported_at = excluded.imported_at, platform_updated_at = excluded.platform_updated_at,
       source_kind = 'sync'
@@ -625,6 +653,9 @@ export async function upsertSyncedOrders(
         line.consumptionTaxCny,
         line.fulfillmentServiceFeeCny,
         line.stockMark,
+        line.fulfillmentMode ?? "",
+        line.signedAt ?? "",
+        line.productImageUrl ?? "",
         line.state,
         line.city,
         store.storeId,
@@ -734,17 +765,29 @@ export async function listReturnCases(database: SchemaDatabase, storeId?: string
         `,
     storeId === undefined ? [] : [storeId],
   );
-  const itemSql = `
-    SELECT item_id AS "itemId", order_line_id AS "orderLineId", product_id AS "productId",
-      product_code AS "productCode", product_name AS "productName", sku, spec, quantity
-    FROM return_items WHERE return_id = $1 ORDER BY item_id
-  `;
-  return await Promise.all(
-    cases.map(async (item) => ({
-      ...item,
-      items: await database.query(itemSql, [item.returnId]),
-    })),
+  if (cases.length === 0) return [];
+  const returnIds = cases.map((item) => item.returnId);
+  const itemRows = await database.query<Record<string, unknown> & { returnId: string }>(
+    `
+      SELECT return_id AS "returnId", item_id AS "itemId", order_line_id AS "orderLineId",
+        product_id AS "productId", product_code AS "productCode", product_name AS "productName",
+        sku, spec, quantity
+      FROM return_items
+      WHERE return_id = ANY($1::text[])
+      ORDER BY return_id, item_id
+    `,
+    [returnIds],
   );
+  const itemsByReturnId = new Map<string, Array<Record<string, unknown>>>();
+  for (const { returnId, ...item } of itemRows) {
+    const list = itemsByReturnId.get(returnId);
+    if (list) list.push(item);
+    else itemsByReturnId.set(returnId, [item]);
+  }
+  return cases.map((item) => ({
+    ...item,
+    items: itemsByReturnId.get(item.returnId) ?? [],
+  }));
 }
 
 export type OrderSyncRunStatus = "queued" | "running" | "completed" | "needs_login" | "failed";
@@ -804,16 +847,20 @@ export async function createOrderSyncRun(
     if (existing) return { runId: existing.runId, reused: true };
     const status = (await readOrderSyncStatus(tx, store.storeId))!;
     const to = now.toISOString();
-    const initialFrom = new Date(now.getTime() - 90 * 24 * 60 * 60_000);
-    const overlapFrom = status.lastSuccessAt
-      ? new Date(Date.parse(status.lastSuccessAt) - 24 * 60 * 60_000)
-      : initialFrom;
+    const threeMonthStartMs = Date.parse(getThreeMonthSyncWindowStartIso(now));
+    const maxLookbackMs = Math.min(threeMonthStartMs, now.getTime() - 95 * 24 * 60 * 60_000);
+    const overlapFromMs = status.lastSuccessAt
+      ? Date.parse(status.lastSuccessAt) - 24 * 60 * 60_000
+      : threeMonthStartMs;
     const nonterminalFrom = await earliestNonterminalTime(tx, store.storeId);
-    const requestedFrom =
-      nonterminalFrom === undefined
-        ? overlapFrom.getTime()
-        : Math.min(overlapFrom.getTime(), nonterminalFrom);
-    const from = new Date(Math.max(initialFrom.getTime(), requestedFrom)).toISOString();
+    const candidateTimes = [overlapFromMs];
+    if (nonterminalFrom !== undefined) candidateTimes.push(nonterminalFrom);
+    if (trigger === "scheduled") {
+      // 每日 07:00 定时任务回溯当月 + 往前 2 个月，覆盖跨月签收时间更新与 3 个月内隔月售后单关联
+      candidateTimes.push(threeMonthStartMs);
+    }
+    const requestedFrom = Math.min(...candidateTimes);
+    const from = new Date(Math.max(maxLookbackMs, requestedFrom)).toISOString();
     const runId = randomUUID();
     await tx.execute(
       `
@@ -969,12 +1016,20 @@ async function earliestNonterminalTime(
     `
       SELECT MIN(order_created_at) AS value FROM official_order_lines
       WHERE store_id = $1
-        AND order_status NOT LIKE '%退款%'
-        AND order_status NOT LIKE '%取消%'
-        AND order_status NOT LIKE '%签收%'
-        AND lower(order_status) NOT LIKE '%delivered%'
-        AND lower(order_status) NOT LIKE '%cancelled%'
-        AND lower(order_status) NOT LIKE '%refunded%'
+        AND (
+          (
+            order_status NOT LIKE '%退款%'
+            AND order_status NOT LIKE '%取消%'
+            AND order_status NOT LIKE '%签收%'
+            AND lower(order_status) NOT LIKE '%delivered%'
+            AND lower(order_status) NOT LIKE '%cancelled%'
+            AND lower(order_status) NOT LIKE '%refunded%'
+          )
+          OR (
+            (order_status LIKE '%签收%' OR lower(order_status) LIKE '%delivered%')
+            AND signed_at = ''
+          )
+        )
     `,
     [storeId],
   );

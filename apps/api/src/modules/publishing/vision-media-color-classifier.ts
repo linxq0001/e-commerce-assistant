@@ -102,6 +102,7 @@ export async function classifyProductMediaWithVision(
     return { assignments: new Map(), classification: classification("unsupported", "color_axis_missing", colorAxisCodeFor(product), now, config) };
   }
   const colorValues = colorAxis.values;
+  const validColorIds = new Set(colorValues.map((value) => value.valueId));
   const encodeImage = deps.encodeImage ?? defaultEncodeImage;
   const resourceById = new Map(product.resources.map((resource) => [resource.resourceId, resource]));
   const references = await collectReferenceImages(product, colorAxis.code, colorValues.map((value) => value.valueId), resourceById, encodeImage);
@@ -111,21 +112,43 @@ export async function classifyProductMediaWithVision(
     colorValues.map((value) => value.valueId),
     resourceById,
   );
+  const knownColorByResourceId = new Map<string, string>();
+  for (const resource of product.resources) {
+    if (resource.kind === "image" && resource.role === "sku" && resource.skcId && validColorIds.has(resource.skcId)) {
+      knownColorByResourceId.set(resource.resourceId, resource.skcId);
+    }
+  }
+  for (const sku of product.variants.skus) {
+    const colorValueId = sku.selections?.find((selection) => selection.axisCode === colorAxis.code)?.valueId;
+    if (!colorValueId || !validColorIds.has(colorValueId)) continue;
+    for (const resourceId of sku.imageResourceIds ?? []) {
+      if (!knownColorByResourceId.has(resourceId)) {
+        knownColorByResourceId.set(resourceId, colorValueId);
+      }
+    }
+  }
+  for (const resource of product.resources) {
+    if (resource.kind !== "image" || knownColorByResourceId.has(resource.resourceId)) continue;
+    const exactColor = exactReferenceColors.get(resource.sha256);
+    if (exactColor) knownColorByResourceId.set(resource.resourceId, exactColor);
+  }
   const assignments = new Map<string, string>();
   const scenes = new Map<string, "worn" | "flat">();
+  const excludedTextResourceIds = new Set<string>();
+  const excludedTextFallbackColors = new Map<string, string>();
   const candidates = product.resources.filter((resource) =>
     resource.kind === "image"
-    && resource.role !== "sku"
-    && ["main", "gallery", "detail", null].includes(resource.role)
+    && ["main", "gallery", "detail", "sku", null].includes(resource.role)
     && resourceById.has(resource.resourceId),
-  ).filter((resource) => {
-    const exactColor = exactReferenceColors.get(resource.sha256);
-    if (!exactColor) return true;
-    assignments.set(resource.resourceId, exactColor);
-    return false;
-  });
+  );
   if (!candidates.length) {
-    return { assignments, scenes, classification: classification("ready", undefined, colorAxis.code, now, config) };
+    return {
+      assignments,
+      scenes,
+      excludedTextResourceIds,
+      excludedTextFallbackColors,
+      classification: classification("ready", undefined, colorAxis.code, now, config),
+    };
   }
 
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -139,17 +162,41 @@ export async function classifyProductMediaWithVision(
       encodeImage,
       fetchImpl,
     });
-    for (const [resourceId, colorValueId] of chunkResult.assignments) {
-      if (colorValues.some((value) => value.valueId === colorValueId)) {
-        assignments.set(resourceId, colorValueId);
+    const encodedSet = new Set(chunkResult.encodedIndexes);
+    for (let index = 0; index < chunk.length; index += 1) {
+      if (encodedSet.has(index)) continue;
+      const resource = chunk[index]!;
+      const knownColor = knownColorByResourceId.get(resource.resourceId);
+      if (knownColor) assignments.set(resource.resourceId, knownColor);
+    }
+    const hasTextSet = new Set(chunkResult.hasTextIds);
+    const fallbackById = new Map(chunkResult.fallbackColors);
+    const modelColorById = new Map(chunkResult.assignments);
+    for (const resourceId of hasTextSet) {
+      excludedTextResourceIds.add(resourceId);
+      const fallbackColor = knownColorByResourceId.get(resourceId) ?? fallbackById.get(resourceId);
+      if (fallbackColor && validColorIds.has(fallbackColor)) {
+        excludedTextFallbackColors.set(resourceId, fallbackColor);
       }
     }
-    for (const [resourceId, scene] of chunkResult.scenes) scenes.set(resourceId, scene);
+    for (const index of chunkResult.encodedIndexes) {
+      const resourceId = chunk[index]!.resourceId;
+      if (hasTextSet.has(resourceId)) continue;
+      const resolvedColor = knownColorByResourceId.get(resourceId) ?? modelColorById.get(resourceId);
+      if (resolvedColor && validColorIds.has(resolvedColor)) {
+        assignments.set(resourceId, resolvedColor);
+      }
+    }
+    for (const [resourceId, scene] of chunkResult.scenes) {
+      if (!hasTextSet.has(resourceId)) scenes.set(resourceId, scene);
+    }
     usedModel = chunkResult.model;
   }
   return {
     assignments,
     scenes,
+    excludedTextResourceIds,
+    excludedTextFallbackColors,
     classification: classification("ready", undefined, colorAxis.code, now, config, usedModel),
   };
 }
@@ -233,6 +280,9 @@ async function classifyChunk(
 ): Promise<{
   assignments: Array<[string, string]>;
   scenes: Array<[string, "worn" | "flat"]>;
+  hasTextIds: string[];
+  fallbackColors: Array<[string, string]>;
+  encodedIndexes: number[];
   model: string;
 }> {
   const content: Array<Record<string, unknown>> = [{
@@ -259,6 +309,7 @@ async function classifyChunk(
     content.push({ type: "image_url", image_url: { url: dataUrl } });
     candidateIndexes.push(index);
   }
+  const encodedIndexSet = new Set(candidateIndexes);
   const models = [config.model, ...(config.fallbackModels ?? [])];
   let lastError: unknown;
   for (const model of models) {
@@ -270,15 +321,29 @@ async function classifyChunk(
     try {
       const payload = await postChatCompletion(config, body, input.fetchImpl);
       const items = parseItems(payload, input.candidates.length);
-      const assignments = items.flatMap((item) =>
-        item.color && input.colorValues.some((value) => value.valueId === item.color)
-          ? [[input.candidates[item.index]!.resourceId, item.color] as [string, string]]
-          : []);
-      // 场景标注只用于挑选方块图，缺失或解析不出时不影响颜色归属。
-      const scenes = items.flatMap((item) => item.scene
-        ? [[input.candidates[item.index]!.resourceId, item.scene] as [string, "worn" | "flat"]]
-        : []);
-      return { assignments, scenes, model };
+      const hasTextIds: string[] = [];
+      const fallbackColors: Array<[string, string]> = [];
+      const assignments: Array<[string, string]> = [];
+      const scenes: Array<[string, "worn" | "flat"]> = [];
+      for (const item of items) {
+        if (!encodedIndexSet.has(item.index)) continue;
+        const resourceId = input.candidates[item.index]!.resourceId;
+        if (item.hasText) {
+          hasTextIds.push(resourceId);
+          if (item.fallbackColor && input.colorValues.some((value) => value.valueId === item.fallbackColor)) {
+            fallbackColors.push([resourceId, item.fallbackColor]);
+          }
+          continue;
+        }
+        if (item.color && input.colorValues.some((value) => value.valueId === item.color)) {
+          assignments.push([resourceId, item.color]);
+        }
+        // 场景标注只用于挑选方块图，缺失或解析不出时不影响颜色归属。
+        if (item.scene) {
+          scenes.push([resourceId, item.scene]);
+        }
+      }
+      return { assignments, scenes, hasTextIds, fallbackColors, encodedIndexes: candidateIndexes, model };
     } catch (error) {
       if (error instanceof VisionClassifierError && error.retryable) {
         lastError = error;
@@ -296,18 +361,28 @@ async function classifyChunk(
 
 function promptText(colorValues: Array<{ valueId: string; label: string }>, candidateCount: number): string {
   const palette = colorValues.map((value) => `${value.label}（编号 ${value.valueId}）`).join("；");
+  const isSingleSkc = colorValues.length === 1;
+  const singleSkc = colorValues[0];
   return [
     "这是一件待上架商品，需要把能明确判断颜色的商品图归入下面的颜色规格：",
     palette + "。",
     `接下来先给若干张参考图（每种颜色至多 2 张），随后是 ${candidateCount} 张候选图（按顺序标为 c1..c${candidateCount}）。`,
     "逐张独立比较候选图与参考图，不要因为相邻图片外观或顺序相近就沿用上一张的颜色。",
+    "同时判断每张候选图是否包含后期叠加文字（hasText）：",
+    "- hasText 为 true：图片上存在后期叠加文字（包括中英文促销文案、卖点标注、尺码/规格说明、尺码表、店铺水印、Logo 贴片、角落标签或边框字样等）。",
+    "- hasText 为 false：画面没有后期叠加文字；商品本体自然存在的物理印字、压印、刺绣或图案文字（如胸针/徽章本身的英文标语、服饰印花、鞋垫印字、鞋底压印、鞋舌标、织唛等）不算后期叠加文字。",
+    ...(isSingleSkc && singleSkc
+      ? [
+          `【单 SKC 商品提示】本商品只有一个规格「${singleSkc.label}」（编号 ${singleSkc.valueId}，可能是货号或款号而非颜色词）。只要候选图清晰拍到目标商品实物（非多款不同商品拼图、非店铺海报/尺码表/认证说明图）且 hasText 为 false，即视为 eligible: true 并归入 ${singleSkc.valueId}。`,
+        ]
+      : []),
     "判断前必须检查整张候选图，包括角落、小缩略图和拼图区域；只要图中出现两个或更多商品颜色规格，即使其中一个是大图或主视觉，也不能归入单一颜色。",
-    "只有目标商品的鞋面或主体颜色清晰可见、且能唯一对应一个颜色规格时才归类。",
-    "以下情况 eligible 必须为 false 且 color 必须填 unassigned：同时展示多个颜色规格；店铺推荐、品牌/认证、尺码表等说明图；没有目标商品；只露出鞋底、内里或其他不足以判断鞋面/主体颜色的局部；以及任何无法可靠判断的情况。",
-    "只有 eligible 为 true 的候选图才能填写颜色编号。",
+    "只有目标商品的主体（如鞋面、衣身或配饰/胸针本体）清晰可见、且能唯一对应一个颜色规格时才归类。",
+    "以下情况 eligible 必须为 false 且 color 必须填 unassigned：hasText 为 true；同时展示多个颜色/款式规格；店铺推荐、品牌/认证、尺码表等说明图；没有目标商品；只露出鞋底、内里或其他不足以判断主体颜色的局部；以及任何无法可靠判断的情况。",
+    "只有 hasText 为 false 且 eligible 为 true 的候选图才能填写颜色编号。",
     "同时判断场景：这张图拍到模特穿戴或上脚时 scene 填 worn，只是平铺、挂拍或白底静物时填 flat。",
     "请判断每张候选图中的商品对应哪个颜色规格，严格只输出 JSON，不要输出其他文字：",
-    `{"items":[{"candidate":"c1","eligible":true或false,"color":"<eligible 为 true 时填颜色编号 valueId，否则填 unassigned>","scene":"worn或flat"},...]}，且必须覆盖全部候选图。`,
+    `{"items":[{"candidate":"c1","hasText":true或false,"eligible":true或false,"color":"<hasText 为 false 且 eligible 为 true 时填颜色编号 valueId，否则填 unassigned>","scene":"worn或flat"},...]}，且必须覆盖全部候选图。`,
   ].join("\n");
 }
 
@@ -361,7 +436,13 @@ function classifyHttpError(status: number): VisionClassifierError {
   return new VisionClassifierError("vision_bad_request", `The vision provider rejected the request (${status}).`, false);
 }
 
-type ParsedItem = { index: number; color?: string; scene?: "worn" | "flat" };
+type ParsedItem = {
+  index: number;
+  hasText?: boolean;
+  fallbackColor?: string;
+  color?: string;
+  scene?: "worn" | "flat";
+};
 
 function parseItems(payload: unknown, candidateCount: number): ParsedItem[] {
   const message = readCompletionMessage(payload);
@@ -374,8 +455,12 @@ function parseItems(payload: unknown, candidateCount: number): ParsedItem[] {
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
     const key = (item as { candidate?: unknown }).candidate;
+    const hasText = (item as { hasText?: unknown }).hasText === true;
     const eligible = (item as { eligible?: unknown }).eligible;
     const color = (item as { color?: unknown }).color;
+    const rawColor = typeof color === "string" && color.trim() !== "unassigned"
+      ? color.trim()
+      : undefined;
     const scene = typeof (item as { scene?: unknown }).scene === "string"
       ? (item as { scene: string }).scene.trim().toLowerCase()
       : undefined;
@@ -383,11 +468,17 @@ function parseItems(payload: unknown, candidateCount: number): ParsedItem[] {
     if (!match) continue;
     const index = Number(match[1]);
     if (index < 1 || index > candidateCount) continue;
+    if (hasText) {
+      parsedItems.push({
+        index: index - 1,
+        hasText: true,
+        ...(rawColor ? { fallbackColor: rawColor } : {}),
+      });
+      continue;
+    }
     parsedItems.push({
       index: index - 1,
-      ...(eligible === true && typeof color === "string" && color.trim() !== "unassigned"
-        ? { color: color.trim() }
-        : {}),
+      ...(eligible === true && rawColor ? { color: rawColor } : {}),
       ...(scene === "worn" || scene === "flat" ? { scene } : {}),
     });
   }

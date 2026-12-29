@@ -34,9 +34,12 @@ async function main(): Promise<void> {
 
   const shutdown = (signal: string) => {
     console.log(JSON.stringify({ level: "info", message: "shutdown signal received", signal }));
-    void runner.stop().finally(() => {
-      process.exit(0);
-    });
+    void runner
+      .stop()
+      .then(() => ziniao.close().catch(() => undefined))
+      .finally(() => {
+        process.exit(0);
+      });
   };
 
   process.on("SIGINT", () => shutdown("SIGINT"));

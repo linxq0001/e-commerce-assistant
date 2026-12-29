@@ -65,6 +65,9 @@ export function PlatformDraftBatchDialog({
   const idempotencyKey = useRef<string | null>(null);
   const [drafts, setDrafts] = useState(initialDrafts);
   const [checkedIds, setSelectedStoreIds] = useState<string[]>([]);
+  const [immediateByStore, setImmediateByStore] = useState<Record<string, boolean>>(() =>
+    Object.fromEntries(stores.map((store) => [store.storeId, store.firstListingImmediate ?? true])),
+  );
   const [stage, setStage] = useState<"review" | "preflight" | "done">("review");
   const [results, setResults] = useState<BatchItem[]>([]);
   const [summary, setSummary] = useState<BatchSummary | null>(null);
@@ -115,7 +118,15 @@ export function PlatformDraftBatchDialog({
         platform,
         drafts: drafts.map((draft) => ({ draftId: draft.draftId, revisionId: draft.revisionId })),
         storeIds: selectedStoreIds,
-        ...(withKey ? { confirmed: true } : {}),
+        ...(withKey ? {
+          confirmed: true,
+          immediateListingByStore: Object.fromEntries(
+            selectedStoreIds.map((storeId) => {
+              const store = stores.find((item) => item.storeId === storeId);
+              return [storeId, immediateByStore[storeId] ?? store?.firstListingImmediate ?? true];
+            }),
+          ),
+        } : {}),
       }),
       signal: AbortSignal.timeout(300_000),
     });
@@ -252,43 +263,67 @@ export function PlatformDraftBatchDialog({
             </label>
             <div className="max-h-[32dvh] overflow-y-auto md:max-h-[45dvh]">
             {choices.map(({ store, disabled, disconnected, skipped, neededSkcCount, insufficientQuota }) => {
-              return <label key={store.storeId} className={`flex min-h-11 items-center gap-2 border-t border-[var(--border-cell)] px-3 py-2 ${disabled ? "cursor-not-allowed bg-[var(--bg-subtle)] text-[var(--text-muted)]" : "cursor-pointer hover:bg-[var(--bg-subtle)]"}`}>
-                <input
-                  type="checkbox"
-                  value={store.storeId}
-                  disabled={disabled}
-                  checked={selectedStoreIds.includes(store.storeId)}
-                  onChange={(event) => setSelectedStoreIds((ids) => event.target.checked
-                    ? [...ids, store.storeId]
-                    : ids.filter((id) => id !== store.storeId))}
-                  className={checkboxControlClass}
-                />
-                <span className="min-w-0 flex-1">
-                  <span className="block text-sm font-medium text-[var(--text-primary)]">{store.name}</span>
-                  {disconnected ? <span className="mt-0.5 block text-xs text-[var(--status-warning-text)]">
-                    店铺未连接：<Link href="/stores" className="font-medium underline underline-offset-2 hover:text-[var(--accent-brand)]">前往店铺管理</Link>
-                  </span> : (() => {
-                    const quota = quotas.label(store.storeId, Math.max(1, neededSkcCount));
-                    if (!quota) return null;
-                    return (
-                      <span className={`mt-0.5 block text-xs tabular-nums ${
-                        quota.tone === "danger"
-                          ? "font-medium text-[var(--status-danger-text)]"
-                          : quota.tone === "normal"
-                            ? "text-[var(--text-secondary)]"
-                            : "text-[var(--text-muted)]"
-                      }`}>
-                        {quota.text}
-                      </span>
-                    );
-                  })()}
-                </span>
-                {!disconnected ? <span className={`text-xs tabular-nums ${insufficientQuota ? "font-medium text-[var(--status-danger-text)]" : "text-[var(--text-muted)]"}`}>
-                  {drafts.length > batchPublishLimits.maxDrafts ? "请减少商品" : !drafts.length ? "未选商品" : !blocks.ready || quotas.loading ? (blocks.failed ? "状态未知" : "正在查询…") : skipped === drafts.length ? (drafts.length === 1 ? blocks.reason(drafts[0]!.draftId, store.storeId) : "全部已发布或处理中")
-                    : insufficientQuota ? `额度不满足发布 SKC 额度（需 ${neededSkcCount}），不可发布`
-                    : `可选 ${drafts.length - skipped} 件${skipped ? " · 跳过 " + skipped + " 件" : ""}`}
-                </span> : null}
-              </label>;
+              const showImmediateToggle = !disconnected
+                && store.platform === "shein-us-marketplace"
+                && Boolean(store.firstListingEnabled);
+              const immediateChecked = immediateByStore[store.storeId] ?? store.firstListingImmediate ?? true;
+              const storeSelected = selectedStoreIds.includes(store.storeId);
+              return <div key={store.storeId} className={`flex min-h-11 items-center gap-2 border-t border-[var(--border-cell)] px-3 py-2 ${disabled ? "bg-[var(--bg-subtle)] text-[var(--text-muted)]" : "hover:bg-[var(--bg-subtle)]"}`}>
+                <label className={`flex min-w-0 flex-1 items-center gap-2 ${disabled ? "cursor-not-allowed" : "cursor-pointer"}`}>
+                  <input
+                    type="checkbox"
+                    value={store.storeId}
+                    disabled={disabled}
+                    checked={storeSelected}
+                    onChange={(event) => setSelectedStoreIds((ids) => event.target.checked
+                      ? [...ids, store.storeId]
+                      : ids.filter((id) => id !== store.storeId))}
+                    className={checkboxControlClass}
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-medium text-[var(--text-primary)]">{store.name}</span>
+                    {disconnected ? <span className="mt-0.5 block text-xs text-[var(--status-warning-text)]">
+                      店铺未连接：<Link href="/stores" className="font-medium underline underline-offset-2 hover:text-[var(--accent-brand)]">前往店铺管理</Link>
+                    </span> : (() => {
+                      const quota = quotas.label(store.storeId, Math.max(1, neededSkcCount));
+                      if (!quota) return null;
+                      return (
+                        <span className={`mt-0.5 block text-xs tabular-nums ${
+                          quota.tone === "danger"
+                            ? "font-medium text-[var(--status-danger-text)]"
+                            : quota.tone === "normal"
+                              ? "text-[var(--text-secondary)]"
+                              : "text-[var(--text-muted)]"
+                        }`}>
+                          {quota.text}
+                        </span>
+                      );
+                    })()}
+                  </span>
+                  {!disconnected ? <span className={`text-xs tabular-nums ${insufficientQuota ? "font-medium text-[var(--status-danger-text)]" : "text-[var(--text-muted)]"}`}>
+                    {drafts.length > batchPublishLimits.maxDrafts ? "请减少商品" : !drafts.length ? "未选商品" : !blocks.ready || quotas.loading ? (blocks.failed ? "状态未知" : "正在查询…") : skipped === drafts.length ? (drafts.length === 1 ? blocks.reason(drafts[0]!.draftId, store.storeId) : "全部已发布或处理中")
+                      : insufficientQuota ? `额度不满足发布 SKC 额度（需 ${neededSkcCount}），不可发布`
+                      : `可选 ${drafts.length - skipped} 件${skipped ? " · 跳过 " + skipped + " 件" : ""}`}
+                  </span> : null}
+                </label>
+                {showImmediateToggle ? (
+                  <label
+                    className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-xs ${storeSelected ? "text-[var(--text-primary)]" : "text-[var(--text-muted)] opacity-75"}`}
+                    title="取消勾选后，自动完成核价、复色与改价后停在待上架（不写库存），待手动上架"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={immediateChecked}
+                      onChange={(event) => setImmediateByStore((current) => ({
+                        ...current,
+                        [store.storeId]: event.target.checked,
+                      }))}
+                      className={checkboxControlClass}
+                    />
+                    <span>马上上架</span>
+                  </label>
+                ) : null}
+              </div>;
             })}
             </div>
             {!stores.length ? <p className="px-4 py-8 text-center text-sm text-[var(--text-muted)]">当前平台还没有店铺，请先前往店铺管理添加。</p> : null}
@@ -303,12 +338,25 @@ export function PlatformDraftBatchDialog({
           </p> : null}
         </> : null}
 
-        {stage !== "review" ? <BatchMatrix
-          drafts={drafts}
-          stores={stores.filter((store) => selectedStoreIds.includes(store.storeId))}
-          results={results}
-          stage={stage === "done" ? "done" : "preflight"}
-        /> : null}
+        {stage !== "review" ? <>
+          {stage === "preflight" ? (() => {
+            const enabledStores = stores.filter((store) => selectedStoreIds.includes(store.storeId) && store.platform === "shein-us-marketplace" && store.firstListingEnabled);
+            if (!enabledStores.length) return null;
+            const immediateCount = enabledStores.filter((store) => (immediateByStore[store.storeId] ?? store.firstListingImmediate ?? true)).length;
+            const holdCount = enabledStores.length - immediateCount;
+            return (
+              <p className="mb-3 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+                首次上架策略：{immediateCount} 家马上上架 · {holdCount} 家改价后暂缓上架（不写库存）
+              </p>
+            );
+          })() : null}
+          <BatchMatrix
+            drafts={drafts}
+            stores={stores.filter((store) => selectedStoreIds.includes(store.storeId))}
+            results={results}
+            stage={stage === "done" ? "done" : "preflight"}
+          />
+        </> : null}
 
         {stage === "done" && queuedJobId ? <p role="status" className="mt-4 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)] p-3 text-sm text-[var(--status-success-text)]">
           已提交批量发布队列（共 {readyCombinations} 个可发布组合），后台正在创建并执行发布任务，可立即关闭弹窗。

@@ -39,7 +39,6 @@ import {
   requestForwarder,
   saveSelectedProduct,
   startProductSelectionCollection,
-  updateProductSelectionBackupLinks,
   type ProductSelectionCategory,
   type ProductSelectionEvaluation,
 } from "./product-selection.js";
@@ -575,6 +574,9 @@ export interface AutoSelectionRunRecord {
   updatedAt: string;
   startedAt: string | null;
   finishedAt: string | null;
+  pendingCount?: number;
+  promotedCount?: number;
+  rejectedCount?: number;
 }
 
 export interface AutoSelectionCandidateRecord {
@@ -1994,20 +1996,84 @@ export async function createTrendingProductsAutoSelectionRun(
   );
 }
 
+export interface ListAutoSelectionRunsOptions {
+  limit?: number;
+  offset?: number;
+  status?: string;
+  category?: string;
+}
+
 export async function listAutoSelectionRuns(
   database: SchemaDatabase,
-  limit = 20,
-): Promise<{ items: AutoSelectionRunRecord[] }> {
+  limitOrOptions: number | ListAutoSelectionRunsOptions = 20,
+): Promise<{ items: AutoSelectionRunRecord[]; total: number; hasMore: boolean }> {
+  const options: ListAutoSelectionRunsOptions =
+    typeof limitOrOptions === "number" ? { limit: limitOrOptions } : limitOrOptions;
+  const limit = Math.max(1, Math.min(100, options.limit ?? 20));
+  const offset = Math.max(0, options.offset ?? 0);
+
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+  const addParam = (value: unknown) => {
+    params.push(value);
+    return `$${params.length}`;
+  };
+
+  if (options.status && options.status.trim() && options.status.trim() !== "all") {
+    const statuses = options.status
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (statuses.length === 1) {
+      conditions.push(`r.status = ${addParam(statuses[0])}`);
+    } else if (statuses.length > 1) {
+      conditions.push(`r.status = ANY(${addParam(statuses)}::text[])`);
+    }
+  }
+  if (options.category && options.category.trim() && options.category.trim() !== "all") {
+    conditions.push(`r.category = ${addParam(options.category.trim())}`);
+  }
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+  const countRow = await database.queryOne<{ total: number }>(
+    `SELECT COUNT(*)::int AS total FROM auto_selection_runs r ${whereClause}`,
+    params,
+  );
+  const total = countRow?.total ?? 0;
+
+  const limitParam = addParam(limit);
+  const offsetParam = addParam(offset);
   const rows = await database.query<AutoSelectionRunRow>(
     `
-      SELECT ${runSelectColumns}
-      FROM auto_selection_runs
-      ORDER BY created_at DESC
-      LIMIT $1
+      SELECT
+        r.run_id AS "runId", r.category, r.status, r.config_json AS "configJson",
+        r.progress_json AS "progressJson", r.schedule_config_json AS "scheduleConfigJson",
+        r.pause_platform AS "pausePlatform", r.pause_reason AS "pauseReason",
+        r.pause_recovery_url AS "pauseRecoveryUrl", r.error_detail AS "errorDetail",
+        r.created_at AS "createdAt", r.updated_at AS "updatedAt",
+        r.started_at AS "startedAt", r.finished_at AS "finishedAt",
+        COALESCE(c.pending_count, 0)::int AS "pendingCount",
+        COALESCE(c.promoted_count, 0)::int AS "promotedCount",
+        COALESCE(c.rejected_count, 0)::int AS "rejectedCount"
+      FROM auto_selection_runs r
+      LEFT JOIN (
+        SELECT
+          run_id,
+          COUNT(*) FILTER (WHERE review_status = 'pending') AS pending_count,
+          COUNT(*) FILTER (WHERE review_status = 'promoted') AS promoted_count,
+          COUNT(*) FILTER (WHERE review_status = 'rejected') AS rejected_count
+        FROM auto_selection_candidates
+        GROUP BY run_id
+      ) c ON c.run_id = r.run_id
+      ${whereClause}
+      ORDER BY r.created_at DESC
+      LIMIT ${limitParam}
+      OFFSET ${offsetParam}
     `,
-    [Math.max(1, Math.min(100, limit))],
+    params,
   );
-  return { items: rows.map(mapRunRow) };
+  const items = rows.map(mapRunRow);
+  return { items, total, hasMore: offset + items.length < total };
 }
 
 export async function getAutoSelectionRun(
@@ -2095,6 +2161,117 @@ export async function cancelAutoSelectionRun(
     [timestamp, timestamp, runId],
   );
   return (await getAutoSelectionRun(database, runId))!;
+}
+
+export async function deleteAutoSelectionRun(
+  database: SchemaDatabase,
+  runId: string,
+): Promise<{ runId: string; deletedCandidates: number }> {
+  return database.transaction(async (tx) => {
+    const row = await tx.queryOne<{ runId: string; status: string }>(
+      `SELECT run_id AS "runId", status FROM auto_selection_runs WHERE run_id = $1 FOR UPDATE`,
+      [runId],
+    );
+    if (!row) {
+      throw new SelectionRequestError("not_found", "The auto selection run does not exist.", 404);
+    }
+    if (row.status === "queued" || row.status === "running") {
+      throw new SelectionRequestError(
+        "invalid_run_state",
+        "运行中或排队中的批次不能删除，请先取消任务。",
+        409,
+      );
+    }
+    const countRow = await tx.queryOne<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM auto_selection_candidates WHERE run_id = $1`,
+      [runId],
+    );
+    await tx.execute(`DELETE FROM auto_selection_runs WHERE run_id = $1`, [runId]);
+    return {
+      runId,
+      deletedCandidates: countRow?.total ?? 0,
+    };
+  });
+}
+
+export type BatchDeleteRunsMode = "completed_reviewed" | "failed_or_cancelled";
+
+export async function batchDeleteAutoSelectionRuns(
+  database: SchemaDatabase,
+  input: { runIds?: string[]; mode?: BatchDeleteRunsMode },
+): Promise<{ deletedRunIds: string[]; skippedRunIds: string[]; deletedCandidates: number }> {
+  return database.transaction(async (tx) => {
+    let deletableIds: string[] = [];
+    const skippedRunIds: string[] = [];
+
+    if (Array.isArray(input.runIds) && input.runIds.length > 0) {
+      const uniqueIds = Array.from(
+        new Set(input.runIds.map((id) => id.trim()).filter(Boolean)),
+      );
+      if (uniqueIds.length === 0) {
+        return { deletedRunIds: [], skippedRunIds: [], deletedCandidates: 0 };
+      }
+      const rows = await tx.query<{ runId: string; status: string }>(
+        `SELECT run_id AS "runId", status FROM auto_selection_runs WHERE run_id = ANY($1::text[]) FOR UPDATE`,
+        [uniqueIds],
+      );
+      for (const row of rows) {
+        if (row.status === "queued" || row.status === "running") {
+          skippedRunIds.push(row.runId);
+        } else {
+          deletableIds.push(row.runId);
+        }
+      }
+    } else if (input.mode === "completed_reviewed") {
+      const rows = await tx.query<{ runId: string }>(
+        `
+          SELECT r.run_id AS "runId"
+          FROM auto_selection_runs r
+          WHERE r.status = 'completed'
+            AND NOT EXISTS (
+              SELECT 1 FROM auto_selection_candidates c
+              WHERE c.run_id = r.run_id AND c.review_status = 'pending'
+            )
+          FOR UPDATE
+        `,
+      );
+      deletableIds = rows.map((row) => row.runId);
+    } else if (input.mode === "failed_or_cancelled") {
+      const rows = await tx.query<{ runId: string }>(
+        `
+          SELECT run_id AS "runId"
+          FROM auto_selection_runs
+          WHERE status IN ('failed', 'cancelled')
+          FOR UPDATE
+        `,
+      );
+      deletableIds = rows.map((row) => row.runId);
+    } else {
+      throw new SelectionRequestError(
+        "invalid_request",
+        "Provide runIds or a valid cleanup mode.",
+        400,
+      );
+    }
+
+    if (deletableIds.length === 0) {
+      return { deletedRunIds: [], skippedRunIds, deletedCandidates: 0 };
+    }
+
+    const countRow = await tx.queryOne<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM auto_selection_candidates WHERE run_id = ANY($1::text[])`,
+      [deletableIds],
+    );
+    await tx.execute(
+      `DELETE FROM auto_selection_runs WHERE run_id = ANY($1::text[])`,
+      [deletableIds],
+    );
+    return {
+      deletedRunIds: deletableIds,
+      skippedRunIds,
+      deletedCandidates: countRow?.total ?? 0,
+    };
+  });
 }
 
 export async function listAutoSelectionCandidates(
@@ -2514,10 +2691,23 @@ export async function promoteAutoSelectionCandidate(
   now: Date,
   collectionService: SelectionCollectionPort,
 ) {
+  const rawBody = body && typeof body === "object" && !Array.isArray(body)
+    ? body as Record<string, unknown>
+    : {};
+  const explicitForwarderId = typeof rawBody.forwarderId === "string" && rawBody.forwarderId.trim()
+    ? rawBody.forwarderId.trim()
+    : null;
+  const primaryForwarderId = explicitForwarderId
+    ? null
+    : (resolveEffectiveForwarder(await readForwarderDirectory(database), null)?.forwarderId ?? null);
+  const effectiveForwarderId = explicitForwarderId ?? primaryForwarderId;
   let candidate = await updateAutoSelectionCandidate(
     database,
     candidateId,
-    body && typeof body === "object" && !Array.isArray(body) ? body : {},
+    {
+      ...rawBody,
+      ...(effectiveForwarderId ? { forwarderId: effectiveForwarderId } : {}),
+    },
     now,
   );
   if (candidate.promotedSelectionId) {
@@ -2548,19 +2738,6 @@ export async function promoteAutoSelectionCandidate(
     now,
     { uniqueSupplier: true },
   );
-
-  const backupUrls = candidate.supplierMatches
-    .map((m) => m.canonicalUrl)
-    .filter((url) => url !== candidate.supplierProductUrl)
-    .slice(0, 10);
-  if (backupUrls.length > 0) {
-    await updateProductSelectionBackupLinks(
-      database,
-      saved.item.selectionId,
-      { backupSupplierProductUrls: backupUrls },
-      now,
-    );
-  }
 
   const collectedItem = await startProductSelectionCollection(
     database,
@@ -2893,8 +3070,19 @@ export async function loadStrategyPackForCategory(
     if (!pack) {
       pack = await readStrategyPackByCategoryCode(database, category);
     }
-    if (!pack && (category === "women_apparel" || category === "women_shoes")) {
-      const packId = category === "women_apparel" ? "shein-us-women-apparel" : "shein-us-women-shoes";
+    if (!pack && (
+      category === "women_apparel"
+      || category === "women_shoes"
+      || category === "women_bags"
+      || category === "women_brooches"
+    )) {
+      const packId = category === "women_apparel"
+        ? "shein-us-women-apparel"
+        : category === "women_bags"
+          ? "shein-us-women-bags"
+          : category === "women_brooches"
+            ? "shein-us-women-brooches"
+            : "shein-us-women-shoes";
       pack = await readStrategyPack(database, packId);
     }
   } catch {
@@ -2981,8 +3169,8 @@ async function configureAutoSelectionForwarder(
     return;
   }
   const directory = await readForwarderDirectory(database);
-  const yuntu = enabledForwarders(directory).find((item) => item.name === "云途");
-  if (yuntu) config.forwarderId = yuntu.forwarderId;
+  const primary = resolveEffectiveForwarder(directory, null);
+  if (primary) config.forwarderId = primary.forwarderId;
 }
 
 export async function selectBestForwarderForCandidate(
@@ -3000,24 +3188,6 @@ export async function selectBestForwarderForCandidate(
     return await requestForwarder(database, { forwarderId: input.lockedForwarderId });
   }
   const directory = await readForwarderDirectory(database);
-  const active = enabledForwarders(directory);
-  const yuntu = active.find((item) => item.name === "云途");
-  if (yuntu) return yuntu;
-  if (active.length <= 1) {
-    return resolveEffectiveForwarder(directory, null);
-  }
-  const sandbox = await computeCandidateProfitSandbox(database, {
-    category: input.category,
-    competitorPriceUsd: input.competitorPriceUsd,
-    supplierPriceCny: input.supplierPriceCny,
-    shippingCostCny: input.shippingCostCny,
-    weightKg: input.weightKg,
-    primaryForwarderId: directory.primaryForwarderId,
-  });
-  if (sandbox?.bestForwarderId) {
-    const best = active.find((f) => f.forwarderId === sandbox.bestForwarderId);
-    if (best) return best;
-  }
   return resolveEffectiveForwarder(directory, null);
 }
 
@@ -3545,6 +3715,9 @@ type AutoSelectionRunRow = {
   updatedAt: string;
   startedAt: string | null;
   finishedAt: string | null;
+  pendingCount?: number;
+  promotedCount?: number;
+  rejectedCount?: number;
 };
 
 const runSelectColumns = `
@@ -3572,6 +3745,9 @@ function mapRunRow(row: AutoSelectionRunRow): AutoSelectionRunRecord {
     updatedAt: row.updatedAt,
     startedAt: row.startedAt,
     finishedAt: row.finishedAt,
+    ...(typeof row.pendingCount === "number" ? { pendingCount: row.pendingCount } : {}),
+    ...(typeof row.promotedCount === "number" ? { promotedCount: row.promotedCount } : {}),
+    ...(typeof row.rejectedCount === "number" ? { rejectedCount: row.rejectedCount } : {}),
   };
 }
 

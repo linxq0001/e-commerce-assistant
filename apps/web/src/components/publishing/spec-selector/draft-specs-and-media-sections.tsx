@@ -5,11 +5,13 @@ import { DraftSection } from "./draft-section";
 import { SkcImageEditor } from "./skc-image-editor";
 import {
   type PlatformProduct,
+  type SkcImageGroup,
   type SourceVariants,
   appendSkcImage,
   customVariantValueToken,
   ghostButtonClass,
   inputClass,
+  isColorVariantAxis,
   removeSkcImage,
   reorderSkcImage,
   secondaryButtonClass,
@@ -20,10 +22,12 @@ import type { SpecSelectorState } from "./use-spec-selector-state";
 export function DraftSpecsAndMediaSections({
   platformProduct,
   variants,
+  unassignedImages = [],
   state,
 }: {
   platformProduct: PlatformProduct;
   variants: SourceVariants;
+  unassignedImages?: SkcImageGroup["images"] | undefined;
   state: SpecSelectorState;
 }) {
   const {
@@ -42,6 +46,7 @@ export function DraftSpecsAndMediaSections({
     platformAxes,
     setAxisMapping,
     setValueMapping,
+    setCustomValueLabel,
     toggleAxisValue,
     invertAxisValues,
     axisValueSelected,
@@ -70,8 +75,17 @@ export function DraftSpecsAndMediaSections({
                   const mappingCandidates = enabledAxisValues.length ? enabledAxisValues : axis.values;
                   const platformAxis = platformAxes.find((candidate) =>
                     candidate.id === variantMapping[axis.code]?.attributeId);
+                  const isColorAxis = isColorVariantAxis(axis, platformAxis);
                   const mappedCount = platformAxis
-                    ? mappingCandidates.filter((value) => Boolean(variantMapping[axis.code]?.values?.[value.valueId])).length
+                    ? mappingCandidates.filter((value) => {
+                        const mappedVal = variantMapping[axis.code]?.values?.[value.valueId];
+                        if (!mappedVal) return false;
+                        if (mappedVal === customVariantValueToken) {
+                          const customName = variantMapping[axis.code]?.customLabels?.[value.valueId] ?? value.label;
+                          return customName.trim().length > 0;
+                        }
+                        return true;
+                      }).length
                     : 0;
                   const allMapped = Boolean(platformAxis)
                     && mappingCandidates.length > 0
@@ -94,6 +108,11 @@ export function DraftSpecsAndMediaSections({
                       <div className="mt-2.5 flex flex-wrap gap-2">
                         {axis.values.map((value) => {
                           const selected = axisValueSelected(axis.code, value.valueId);
+                          const isCustom = variantMapping[axis.code]?.values?.[value.valueId] === customVariantValueToken;
+                          const customLabel = variantMapping[axis.code]?.customLabels?.[value.valueId]?.trim();
+                          const displayLabel = isCustom && customLabel && customLabel !== value.label
+                            ? `${customLabel}（${value.label}）`
+                            : value.label;
                           return (
                             <button
                               key={value.valueId}
@@ -106,11 +125,62 @@ export function DraftSpecsAndMediaSections({
                                   : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
                               }`}
                             >
-                              {value.label}
+                              {displayLabel}
                             </button>
                           );
                         })}
                       </div>
+
+                      {isColorAxis && enabledAxisValues.length > 0 ? (
+                        <div className="mt-3 rounded-lg border border-[var(--border-cell)] bg-[var(--bg-surface)] px-3.5 py-3">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <p className="text-xs font-medium text-[var(--text-primary)]">
+                              自定义颜色名称
+                            </p>
+                            <span className="text-[11px] text-[var(--text-muted)]">
+                              直接输入即可覆盖发布时的颜色显示名（如 Black / Beige）
+                            </span>
+                          </div>
+                          <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
+                            {enabledAxisValues.map((value) => {
+                              const currentMapping = variantMapping[axis.code]?.values?.[value.valueId] ?? "";
+                              const isCustom = currentMapping === customVariantValueToken;
+                              const customInputValue = isCustom
+                                ? (variantMapping[axis.code]?.customLabels?.[value.valueId] ?? value.label)
+                                : "";
+                              const matchedOption = !isCustom && currentMapping
+                                ? platformAxis?.options.find((option) => option.id === currentMapping)
+                                : undefined;
+                              return (
+                                <label
+                                  key={value.valueId}
+                                  className="flex items-center gap-2 rounded-md border border-[var(--border-cell)] bg-[var(--bg-subtle)]/45 px-2.5 py-1.5 text-xs"
+                                >
+                                  <span
+                                    className="max-w-[9rem] shrink-0 truncate font-medium text-[var(--text-secondary)]"
+                                    title={value.label}
+                                  >
+                                    {value.label}
+                                  </span>
+                                  <input
+                                    type="text"
+                                    aria-label={`自定义颜色名称 ${value.label}`}
+                                    value={customInputValue}
+                                    onChange={(event) => setCustomValueLabel(axis.code, value.valueId, event.target.value)}
+                                    placeholder={matchedOption ? `当前枚举：${matchedOption.label}（输入可自定义）` : `输入自定义名称，默认：${value.label}`}
+                                    className="h-8 min-w-0 flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-subtle)] outline-none focus:border-[var(--border-focus)]"
+                                  />
+                                  {isCustom ? (
+                                    <span className="shrink-0 rounded bg-[var(--accent-brand-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-brand)]">
+                                      自定义
+                                    </span>
+                                  ) : null}
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ) : null}
 
                       <details
                         open={platformAxes.length > 0 && !allMapped}
@@ -148,26 +218,43 @@ export function DraftSpecsAndMediaSections({
 
                           {platformAxis ? (
                             <div className="grid gap-2.5 sm:grid-cols-2">
-                              {mappingCandidates.map((value) => (
-                                <label key={value.valueId} className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-cell)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs">
-                                  <span className="shrink-0 font-medium text-[var(--text-primary)]">{value.label}</span>
-                                  <select
-                                    value={variantMapping[axis.code]?.values?.[value.valueId] ?? ""}
-                                    onChange={(event) => setValueMapping(axis.code, value.valueId, event.target.value)}
-                                    className="h-8 min-w-0 max-w-[13rem] flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-                                  >
-                                    <option value="">未映射</option>
-                                    {platformAxis.role === "main" ? (
-                                      <option value={customVariantValueToken}>自定义（{value.label}）</option>
+                              {mappingCandidates.map((value) => {
+                                const selectedVal = variantMapping[axis.code]?.values?.[value.valueId] ?? "";
+                                const isCustom = selectedVal === customVariantValueToken;
+                                const customName = variantMapping[axis.code]?.customLabels?.[value.valueId] ?? value.label;
+                                return (
+                                  <div key={value.valueId} className="space-y-1.5 rounded-md border border-[var(--border-cell)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs">
+                                    <label className="flex items-center justify-between gap-2">
+                                      <span className="shrink-0 font-medium text-[var(--text-primary)]">{value.label}</span>
+                                      <select
+                                        value={selectedVal}
+                                        onChange={(event) => setValueMapping(axis.code, value.valueId, event.target.value)}
+                                        className="h-8 min-w-0 max-w-[13rem] flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                                      >
+                                        <option value="">未映射</option>
+                                        {platformAxis.role === "main" ? (
+                                          <option value={customVariantValueToken}>自定义（{customName.trim() || value.label}）</option>
+                                        ) : null}
+                                        {platformAxis.options.map((option) => (
+                                          <option key={option.id} value={option.id}>
+                                            {option.label}{option.groupLabel ? ` · ${option.groupLabel}` : ""}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+                                    {isCustom ? (
+                                      <input
+                                        type="text"
+                                        aria-label={`映射自定义名称 ${value.label}`}
+                                        value={customName}
+                                        onChange={(event) => setCustomValueLabel(axis.code, value.valueId, event.target.value)}
+                                        placeholder={`输入自定义名称（默认：${value.label}）`}
+                                        className="h-8 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-subtle)]/40 px-2.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] focus:bg-[var(--bg-surface)]"
+                                      />
                                     ) : null}
-                                    {platformAxis.options.map((option) => (
-                                      <option key={option.id} value={option.id}>
-                                        {option.label}{option.groupLabel ? ` · ${option.groupLabel}` : ""}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </label>
-                              ))}
+                                  </div>
+                                );
+                              })}
                             </div>
                           ) : (
                             <p className="text-xs text-[var(--text-muted)]">
@@ -277,6 +364,60 @@ export function DraftSpecsAndMediaSections({
             ) : (
               <p className="text-sm text-[var(--text-muted)]">没有可发布的 SKC 图片，请先在采集商品里确认规格图片。</p>
             )}
+            {(() => {
+              const assignedIds = new Set(
+                selectedImageGroups.flatMap((group) => group.images.map((image) => image.sourceResourceId)),
+              );
+              const remaining = unassignedImages.filter((image) => !assignedIds.has(image.sourceResourceId));
+              if (!remaining.length || !selectedImageGroups.length) return null;
+              const singleGroup = selectedImageGroups.length === 1 ? selectedImageGroups[0]! : undefined;
+              const assignImage = (skcId: string, image: SkcImageGroup["images"][number]) => {
+                setIsDirty(true);
+                setSelectedImageGroups((current) => appendSkcImage(current, skcId, image));
+              };
+              return (
+                <details className="mt-4 rounded-lg border border-[var(--border-cell)] bg-[var(--bg-subtle)]/50 p-3">
+                  <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-xs font-medium text-[var(--text-secondary)]">
+                    <span>未归类采集原图（共 {remaining.length} 张，被自动过滤或待手工归入 SKC）</span>
+                    {singleGroup ? (
+                      <button
+                        type="button"
+                        className={secondaryButtonClass}
+                        onClick={(event) => {
+                          event.preventDefault();
+                          setIsDirty(true);
+                          setSelectedImageGroups((current) =>
+                            remaining.reduce((acc, image) => appendSkcImage(acc, singleGroup.skcId, image), current),
+                          );
+                        }}
+                      >
+                        全部加入 {singleGroup.label}
+                      </button>
+                    ) : null}
+                  </summary>
+                  <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4 md:grid-cols-5">
+                    {remaining.map((image) => (
+                      <div key={image.sourceResourceId} className="flex flex-col gap-1.5 rounded-md border border-[var(--border-cell)] bg-[var(--bg-surface)] p-1.5">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={image.src} alt={image.sourceResourceId} className="aspect-square w-full rounded object-cover" />
+                        <div className="flex flex-wrap gap-1">
+                          {selectedImageGroups.map((group) => (
+                            <button
+                              key={group.skcId}
+                              type="button"
+                              className="w-full truncate rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                              onClick={() => assignImage(group.skcId, image)}
+                            >
+                              加入 {group.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              );
+            })()}
           </DraftSection>
 
     </>

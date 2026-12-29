@@ -219,11 +219,45 @@ export async function evaluateDraftStatus(
   return (await evaluateDraftIssues(database, draftId, content, rules)).length ? "needs_input" : "ready";
 }
 
+export type StoreSkuOwnersByStore = Map<string, Map<string, Set<string>>>;
+
+export async function loadStoreSkuOwners(
+  database: SchemaDatabase,
+  storeIds: readonly string[],
+): Promise<StoreSkuOwnersByStore> {
+  const ownersByStore: StoreSkuOwnersByStore = new Map();
+  if (!storeIds.length) return ownersByStore;
+  const rows = await database.query<{ storeId: string; draftId: string; storeSku: string }>(`
+    SELECT other_task.store_id AS "storeId", other_draft.draft_id AS "draftId", (sku ->> 'storeSku') AS "storeSku"
+    FROM publishing_drafts other_draft
+    JOIN placement_tasks other_task ON other_task.task_id = other_draft.task_id
+    JOIN draft_revisions revision ON revision.revision_id = other_draft.current_revision_id
+    JOIN jsonb_array_elements(revision.content_json::jsonb -> 'skus') AS sku ON true
+    WHERE other_task.store_id = ANY($1::text[])
+      AND COALESCE(sku ->> 'storeSku', '') <> ''
+  `, [[...new Set(storeIds)]]);
+  for (const row of rows) {
+    let skuMap = ownersByStore.get(row.storeId);
+    if (!skuMap) {
+      skuMap = new Map();
+      ownersByStore.set(row.storeId, skuMap);
+    }
+    let drafts = skuMap.get(row.storeSku);
+    if (!drafts) {
+      drafts = new Set();
+      skuMap.set(row.storeSku, drafts);
+    }
+    drafts.add(row.draftId);
+  }
+  return ownersByStore;
+}
+
 export async function evaluateDraftIssues(
   database: SchemaDatabase,
   draftId: string,
   content: DraftContent,
   rules: RuleContent,
+  prefetched?: { storeId: string; ownersByStore: StoreSkuOwnersByStore },
 ): Promise<string[]> {
   const issues: string[] = [];
   if (!content.title?.value) issues.push("title:required");
@@ -290,7 +324,7 @@ export async function evaluateDraftIssues(
   if (rules.media?.maximumCount !== undefined && exceedsColorLimit(media, rules.media.maximumCount)) {
     issues.push("media:maximum-count");
   }
-  if (!await storeSkusAreUnique(database, draftId, content)) issues.push("skus:not-unique");
+  if (!await storeSkusAreUnique(database, draftId, content, prefetched)) issues.push("skus:not-unique");
   return [...new Set(issues)];
 }
 
@@ -396,10 +430,23 @@ async function storeSkusAreUnique(
   database: SchemaDatabase,
   draftId: string,
   content: DraftContent,
+  prefetched?: { storeId: string; ownersByStore: StoreSkuOwnersByStore },
 ): Promise<boolean> {
   const storeSkus = (content.skus ?? []).map(({ storeSku }) => String(storeSku ?? ""));
   if (storeSkus.some((storeSku) => !storeSku) || new Set(storeSkus).size !== storeSkus.length) {
     return false;
+  }
+  if (!storeSkus.length) return true;
+  if (prefetched) {
+    const skuMap = prefetched.ownersByStore.get(prefetched.storeId);
+    if (!skuMap) return true;
+    for (const storeSku of storeSkus) {
+      const owners = skuMap.get(storeSku);
+      if (owners && (owners.size > 1 || (owners.size === 1 && !owners.has(draftId)))) {
+        return false;
+      }
+    }
+    return true;
   }
   const store = await database.queryOne<{ storeId: string }>(`
     SELECT task.store_id AS "storeId" FROM publishing_drafts draft
@@ -407,21 +454,16 @@ async function storeSkusAreUnique(
     WHERE draft.draft_id = $1
   `, [draftId]);
   if (!store) return false;
-  const conflictSql = `
+  const conflict = await database.queryOne(`
     SELECT 1 FROM publishing_drafts other_draft
     JOIN placement_tasks other_task ON other_task.task_id = other_draft.task_id
     JOIN draft_revisions revision ON revision.revision_id = other_draft.current_revision_id
     JOIN jsonb_array_elements(revision.content_json::jsonb -> 'skus') AS sku ON true
     WHERE other_task.store_id = $1 AND other_draft.draft_id <> $2
-      AND (sku ->> 'storeSku') = $3
+      AND (sku ->> 'storeSku') = ANY($3::text[])
     LIMIT 1
-  `;
-  for (const storeSku of storeSkus) {
-    if (await database.queryOne(conflictSql, [store.storeId, draftId, storeSku])) {
-      return false;
-    }
-  }
-  return true;
+  `, [store.storeId, draftId, storeSkus]);
+  return !conflict;
 }
 
 function skuIdentity(content: unknown): Array<{ sourceSkuId: string; storeSku: string }> {

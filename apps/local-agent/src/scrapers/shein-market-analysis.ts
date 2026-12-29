@@ -159,16 +159,31 @@ const marketCategoryTargets: Record<string, string[]> = {
   women_shoes: ["Women Shoes", "女士鞋子"],
   women_apparel: ["Women Apparel", "Women Clothing", "女装", "女士服装"],
   women_bags: ["Women Bags", "Women's Bags", "Women Handbags", "女包", "女士包袋", "女士箱包"],
+  women_brooches: ["女士胸针", "Women Brooches", "Women's Brooches", "Brooches", "Brooches & Pins"],
+};
+
+const marketCategoryPaths: Record<string, string[][]> = {
+  women_shoes: [
+    ["鞋子", "Shoes"],
+    ["女士鞋子", "Women Shoes"],
+  ],
+  women_brooches: [
+    ["服饰装饰品", "Apparel Accessories", "Accessories", "Jewelry & Accessories"],
+    ["女士配饰", "Women Accessories", "Women's Accessories"],
+    ["女士胸针", "Women Brooches", "Women's Brooches", "Brooches", "Brooches & Pins"],
+  ],
 };
 
 export function sheinMarketAnalysisScript(options: SheinMarketKeywordsOptions): string {
   const category = options.category ?? "women_shoes";
   const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 200)));
   const categoryTargets = marketCategoryTargets[category] ?? marketCategoryTargets.women_shoes;
+  const categoryPath = marketCategoryPaths[category] ?? [];
 
   return `(async () => {
     const limit = ${JSON.stringify(limit)};
     const categoryTargets = ${JSON.stringify(categoryTargets)};
+    const categoryPath = ${JSON.stringify(categoryPath)};
     const clean = (v) => String(v == null ? '' : v).replace(/\\s+/g, ' ').trim();
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const isVisible = (el) => {
@@ -239,12 +254,144 @@ export function sheinMarketAnalysisScript(options: SheinMarketKeywordsOptions): 
     };
 
     const findTab = (patterns) => {
-      const candidates = Array.from(document.querySelectorAll('[role="tab"], .soui-tabs-tab, .el-tabs__item, button, a, div'));
-      return candidates.find((el) => {
-        if (!isVisible(el)) return false;
+      const candidates = Array.from(document.querySelectorAll('[role="tab"], .soui-tabs-tab, .el-tabs__item, button, a, div'))
+        .filter((el) => {
+          if (!isVisible(el)) return false;
+          const text = clean(el.textContent);
+          return text.length > 0 && text.length < 40;
+        });
+      for (const re of patterns) {
+        const match = candidates.find((el) => re.test(clean(el.textContent)));
+        if (match) return match;
+      }
+      return null;
+    };
+
+    const ensureSearchRankingFilters = async () => {
+      // 1. 确保位于「缺货热搜词」Tab
+      const outerTab = findTab([/^缺货热搜词$/, /缺货热搜词/]);
+      if (outerTab) {
+        const cls = String(outerTab.className || '');
+        const selected =
+          outerTab.getAttribute?.('aria-selected') === 'true' || /active|selected/i.test(cls);
+        if (!selected) {
+          outerTab.click?.();
+          await sleep(1000);
+        }
+      }
+
+      // 2. 确认站点为 shein-us
+      const selectControls = Array.from(
+        document.querySelectorAll('.soui-select, .el-select, [role="combobox"], select'),
+      ).filter(isVisible);
+      const siteSelect = selectControls.find((el) => {
         const text = clean(el.textContent);
-        return text.length > 0 && text.length < 40 && patterns.some((re) => re.test(text));
+        const rowText = clean(el.parentElement?.textContent || '');
+        return (/shein-/i.test(text) || /^站点/.test(rowText)) && !/条|页|page/i.test(text);
       });
+      if (siteSelect && !/shein-us/i.test(clean(siteSelect.textContent))) {
+        siteSelect.click?.();
+        await sleep(300);
+        const usOpt = Array.from(
+          document.querySelectorAll('.soui-select-option, [role="option"], .el-select-dropdown__item, li, option'),
+        ).find((el) => isVisible(el) && /shein-us/i.test(clean(el.textContent)));
+        if (usOpt) {
+          usOpt.click?.();
+          await sleep(1000);
+        } else {
+          document.body?.click?.();
+          await sleep(200);
+        }
+      }
+
+      // 3. 确认类目为目标类目（女鞋为「女士鞋子」，不能停留在「鞋子」）
+      const getCategoryControl = () =>
+        Array.from(document.querySelectorAll('.soui-cascader, .el-cascader')).find((el) => {
+          if (!isVisible(el)) return false;
+          const text = clean(el.textContent);
+          const rowText = clean(el.parentElement?.textContent || '');
+          return (/类目/.test(rowText) || /cascader/i.test(String(el.className || ''))) && !/条|页|page/i.test(text);
+        });
+      const getSelectedTags = (ctrl) =>
+        ctrl
+          ? Array.from(ctrl.querySelectorAll('.soui-cascader-tag'))
+            .map((t) => clean(t.textContent))
+            .filter((t) => t && t !== '+')
+          : [];
+      const hasTargetCategory = (ctrl) => {
+        const tags = getSelectedTags(ctrl);
+        if (tags.length > 0) {
+          return tags.some((tag) => categoryTargets.some((label) => tag === label || tag.includes(label)));
+        }
+        const text = clean(ctrl?.textContent || '');
+        return categoryTargets.some((label) => text.includes(label));
+      };
+      const categoryControl = getCategoryControl();
+      if (categoryControl && !hasTargetCategory(categoryControl)) {
+        const openCascader = async () => {
+          const targets = [
+            categoryControl.querySelector('input'),
+            categoryControl.querySelector('.soui-cascader-result'),
+            categoryControl.querySelector('.soui-cascader-result-wrapper'),
+            categoryControl,
+          ].filter(Boolean);
+          for (const t of targets) {
+            t.dispatchEvent?.(new PointerEvent('pointerdown', { bubbles: true }));
+            t.dispatchEvent?.(new MouseEvent('mousedown', { bubbles: true }));
+            t.focus?.();
+            t.dispatchEvent?.(new PointerEvent('pointerup', { bubbles: true }));
+            t.dispatchEvent?.(new MouseEvent('mouseup', { bubbles: true }));
+            t.click?.();
+            await sleep(250);
+            if (document.querySelector('.soui-cascader-picker-wrapper-show')) return true;
+          }
+          return false;
+        };
+        await openCascader();
+        const getMenuItems = () => {
+          const picker = document.querySelector('.soui-cascader-picker-wrapper-show');
+          if (picker) {
+            return Array.from(picker.querySelectorAll('.soui-cascader-option-inner, .soui-cascader-option')).filter(isVisible);
+          }
+          return Array.from(document.querySelectorAll('.soui-cascader-option-inner, .soui-cascader-menu-item, .soui-cascader-node, .el-cascader-node, .soui-select-option, [role="menuitem"], [role="option"], li')).filter(isVisible);
+        };
+        const findTargetNode = () =>
+          getMenuItems().find((el) => categoryTargets.some((label) => clean(el.textContent) === label));
+        let targetNode = findTargetNode();
+        if (!targetNode && Array.isArray(categoryPath) && categoryPath.length > 1) {
+          for (const levelAliases of categoryPath.slice(0, -1)) {
+            const parentNode = getMenuItems().find((el) => levelAliases.some((label) => clean(el.textContent).toLowerCase() === label.toLowerCase()));
+            if (parentNode) {
+              parentNode.dispatchEvent?.(new MouseEvent('mouseenter', { bubbles: true }));
+              parentNode.dispatchEvent?.(new MouseEvent('mouseover', { bubbles: true }));
+              parentNode.click?.();
+              await sleep(400);
+            }
+          }
+          targetNode = findTargetNode();
+        }
+        if (targetNode) {
+          targetNode.click?.();
+          const checkbox = targetNode.querySelector?.('input[type="checkbox"]');
+          if (checkbox && !checkbox.checked) {
+            checkbox.click?.();
+          }
+          await sleep(600);
+        }
+        const confirmBtn = Array.from(document.querySelectorAll('button')).find(
+          (el) => isVisible(el) && /^(?:确定|确认|OK|Confirm)$/i.test(clean(el.textContent)),
+        );
+        if (confirmBtn) {
+          confirmBtn.click?.();
+          await sleep(600);
+        } else {
+          document.body?.click?.();
+          await sleep(400);
+        }
+        await waitUntil(() => hasTargetCategory(getCategoryControl()), 5000);
+        await sleep(800);
+        await waitUntil(() => readVisibleTableRows(1, 10).length > 0, 10000);
+      }
     };
 
     const readFiberRowData = (tr) => {
@@ -319,8 +466,8 @@ export function sheinMarketAnalysisScript(options: SheinMarketKeywordsOptions): 
 
     const collectActiveRanking = async (expectedKind) => {
       const targetTab = expectedKind === 'popular'
-        ? findTab([/popular search/i, /热门搜索/, /热搜词/])
-        : findTab([/fast[- ]growing/i, /飙升/, /soaring/i]);
+        ? findTab([/^搜索人气榜$/, /搜索人气榜/, /popular search/i, /热门搜索/, /^缺货热搜词榜$/])
+        : findTab([/^搜索增速榜$/, /搜索增速榜/, /fast[- ]growing/i, /飙升/, /soaring/i]);
       if (targetTab) {
         targetTab.click();
         await sleep(1200);
@@ -417,7 +564,10 @@ export function sheinMarketAnalysisScript(options: SheinMarketKeywordsOptions): 
     };
 
     try {
-      await waitUntil(() => document.querySelector('table') || findTab([/popular search/i, /热门搜索/, /飙升/]), 15000);
+      await waitUntil(() => document.querySelector('table') || findTab([/搜索人气榜/, /搜索增速榜/, /缺货热搜词/, /popular search/i, /热门搜索/, /飙升/]), 15000);
+      await ensureSearchRankingFilters();
+      captured.popular = null;
+      captured.fastGrowing = null;
       const siteText = clean(document.body?.innerText || '').slice(0, 1500);
       const periodMatch = siteText.match(/(\\d{4}[-/]\\d{2}[-/]\\d{2}\\s*[~-]\\s*\\d{4}[-/]\\d{2}[-/]\\d{2})/);
       const matchedCategory = categoryTargets.find((label) => siteText.includes(label)) || categoryTargets[0];
@@ -582,10 +732,12 @@ export function sheinTrendingProductsScript(options: SheinMarketKeywordsOptions)
   const category = options.category ?? "women_shoes";
   const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 200)));
   const categoryTargets = marketCategoryTargets[category] ?? marketCategoryTargets.women_shoes;
+  const categoryPath = marketCategoryPaths[category] ?? [];
 
   return `(async () => {
     const limit = ${JSON.stringify(limit)};
     const categoryTargets = ${JSON.stringify(categoryTargets)};
+    const categoryPath = ${JSON.stringify(categoryPath)};
     const clean = (v) => String(v == null ? '' : v).replace(/\\s+/g, ' ').trim();
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const isVisible = (el) => {
@@ -792,46 +944,87 @@ export function sheinTrendingProductsScript(options: SheinMarketKeywordsOptions)
         }
       }
 
-      // 3. 确认类目为目标类目（如「女士鞋子」）
-      const cascaderControls = Array.from(
-        document.querySelectorAll('.soui-cascader, .soui-cascader-tag, [class*="cascader"], .soui-select, .el-cascader'),
-      ).filter(isVisible);
-      const categoryControl = cascaderControls.find((el) => {
-        const text = clean(el.textContent);
-        const rowText = clean(el.parentElement?.textContent || '');
-        return (/类目/.test(rowText) || /cascader/i.test(String(el.className || ''))) && !/条|页|page/i.test(text);
-      });
-      if (categoryControl && !categoryTargets.some((label) => clean(categoryControl.textContent).includes(label))) {
-        categoryControl.click?.();
-        await sleep(400);
-        const menuItemSelectors =
-          '.soui-cascader-menu-item, .soui-cascader-node, .el-cascader-node, .soui-select-option, [role="menuitem"], [role="option"], li';
-        if (categoryTargets.includes('女士鞋子')) {
-          const parentNode = Array.from(document.querySelectorAll(menuItemSelectors)).find(
-            (el) => isVisible(el) && /^(?:鞋子|Shoes)$/i.test(clean(el.textContent)),
-          );
-          if (parentNode) {
-            parentNode.click?.();
-            await sleep(400);
-          }
+      // 3. 确认类目为目标类目（如「女士鞋子」，不能停留在「鞋子」）
+      const getCategoryControl = () =>
+        Array.from(document.querySelectorAll('.soui-cascader, .el-cascader')).find((el) => {
+          if (!isVisible(el)) return false;
+          const text = clean(el.textContent);
+          const rowText = clean(el.parentElement?.textContent || '');
+          return (/类目/.test(rowText) || /cascader/i.test(String(el.className || ''))) && !/条|页|page/i.test(text);
+        });
+      const getSelectedTags = (ctrl) =>
+        ctrl
+          ? Array.from(ctrl.querySelectorAll('.soui-cascader-tag'))
+            .map((t) => clean(t.textContent))
+            .filter((t) => t && t !== '+')
+          : [];
+      const hasTargetCategory = (ctrl) => {
+        const tags = getSelectedTags(ctrl);
+        if (tags.length > 0) {
+          return tags.some((tag) => categoryTargets.some((label) => tag === label || tag.includes(label)));
         }
-        const targetNode = Array.from(document.querySelectorAll(menuItemSelectors)).find(
-          (el) => isVisible(el) && categoryTargets.some((label) => clean(el.textContent) === label),
-        );
+        const text = clean(ctrl?.textContent || '');
+        return categoryTargets.some((label) => text.includes(label));
+      };
+      const categoryControl = getCategoryControl();
+      if (categoryControl && !hasTargetCategory(categoryControl)) {
+        const openCascader = async () => {
+          const targets = [
+            categoryControl.querySelector('input'),
+            categoryControl.querySelector('.soui-cascader-result'),
+            categoryControl.querySelector('.soui-cascader-result-wrapper'),
+            categoryControl,
+          ].filter(Boolean);
+          for (const t of targets) {
+            t.dispatchEvent?.(new PointerEvent('pointerdown', { bubbles: true }));
+            t.dispatchEvent?.(new MouseEvent('mousedown', { bubbles: true }));
+            t.focus?.();
+            t.dispatchEvent?.(new PointerEvent('pointerup', { bubbles: true }));
+            t.dispatchEvent?.(new MouseEvent('mouseup', { bubbles: true }));
+            t.click?.();
+            await sleep(250);
+            if (document.querySelector('.soui-cascader-picker-wrapper-show')) return true;
+          }
+          return false;
+        };
+        await openCascader();
+        const getMenuItems = () => {
+          const picker = document.querySelector('.soui-cascader-picker-wrapper-show');
+          if (picker) {
+            return Array.from(picker.querySelectorAll('.soui-cascader-option-inner, .soui-cascader-option')).filter(isVisible);
+          }
+          return Array.from(document.querySelectorAll('.soui-cascader-option-inner, .soui-cascader-menu-item, .soui-cascader-node, .el-cascader-node, .soui-select-option, [role="menuitem"], [role="option"], li')).filter(isVisible);
+        };
+        const findTargetNode = () =>
+          getMenuItems().find((el) => categoryTargets.some((label) => clean(el.textContent) === label));
+        let targetNode = findTargetNode();
+        if (!targetNode && Array.isArray(categoryPath) && categoryPath.length > 1) {
+          for (const levelAliases of categoryPath.slice(0, -1)) {
+            const parentNode = getMenuItems().find((el) => levelAliases.some((label) => clean(el.textContent).toLowerCase() === label.toLowerCase()));
+            if (parentNode) {
+              parentNode.dispatchEvent?.(new MouseEvent('mouseenter', { bubbles: true }));
+              parentNode.dispatchEvent?.(new MouseEvent('mouseover', { bubbles: true }));
+              parentNode.click?.();
+              await sleep(400);
+            }
+          }
+          targetNode = findTargetNode();
+        }
         if (targetNode) {
           targetNode.click?.();
-          await sleep(800);
+          await sleep(600);
         }
         const confirmBtn = Array.from(document.querySelectorAll('button')).find(
           (el) => isVisible(el) && /^(?:确定|确认|OK|Confirm)$/i.test(clean(el.textContent)),
         );
         if (confirmBtn) {
           confirmBtn.click?.();
-          await sleep(800);
+          await sleep(600);
         } else {
           document.body?.click?.();
           await sleep(400);
         }
+        await waitUntil(() => hasTargetCategory(getCategoryControl()), 5000);
       }
     };
 

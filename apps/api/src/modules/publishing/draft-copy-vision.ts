@@ -121,7 +121,34 @@ function pickRepresentativeImages(product: CollectedProduct) {
     .slice(0, MAX_REPRESENTATIVE_IMAGES);
 }
 
-function styleExtractionPrompt(product: CollectedProduct): string {
+function isBroochProduct(product: CollectedProduct): boolean {
+  if (product.standardCategoryId?.startsWith("women-accessories")) return true;
+  const categoryText = [
+    product.sourceCategory?.name ?? "",
+    ...(product.sourceCategory?.path ?? []),
+  ].join(" ");
+  const keyword = /(?:女士胸针|胸针|胸花|领针|防走光胸针|防走光扣|丝巾扣|brooch(?:es)?|lapel[\s-]?pins?|enamel[\s-]?pins?|collar[\s-]?pins?|scarf[\s-]?pins?|badge[\s-]?pins?|breastpins?|corsages?)/i;
+  if (keyword.test(categoryText)) return true;
+  const titleWithoutGift = (product.title.text ?? "").replace(/(?:赠送|附赠|送|赠|搭配|配|含|带)(?:胸针|胸花|别针)/g, "");
+  return keyword.test(titleWithoutGift);
+}
+
+export function styleExtractionPrompt(product: CollectedProduct): string {
+  if (isBroochProduct(product)) {
+    return [
+      "你是 SHEIN US 美区女士配饰/胸针资深视觉买手。请先完整观察图片里的胸针实物，再参照中文来源标题，提炼一份用于撰写地道美区爆款英文文案的视觉买手简报。",
+      `中文来源标题（仅用于对照查错，勿盲从）：${product.title.text || "（无）"}`,
+      "输出字段要求：",
+      "1. productPositioning：用 3-7 个地道美式英文词精准定义这款胸针在 SHEIN US 的核心定位（例如 \"vintage faux pearl flower brooch pin\" 或 \"gold-tone rhinestone bow lapel pin\"），禁止使用 \"anti-exposure\"、\"niche luxury\" 等中式直译词。",
+      `2. tags：最多 ${MAX_VISUAL_TAGS} 个简短客观英文款式特征标签（1-4 个单词），描述造型母题（flower / camellia / bow / butterfly / geometric）、可见工艺与色调（faux pearl / rhinestone / enamel / gold-tone / silver-tone / fabric）及结构（safety pin / collar pin / pin-back）。`,
+      `3. silhouetteAndDetails：最多 ${MAX_BRIEF_ITEMS} 条英文视觉外观细节短语（例如花瓣层叠轮廓、仿珍珠镶嵌、密镶水钻、电镀金属边、背面别针/扣针结构）。看不清的细节省略。`,
+      "4. wearingOccasions：最多 4 条符合胸针风格的搭配或礼赠场景短语（例如 \"coat lapel\", \"blazer accent\", \"scarf pin\", \"dress styling\", \"wedding & formal gifting\"）。",
+      "5. occasionSuggestion：从胸针款式判断一个有依据的搭配场景，写成一句美式英文建议，以 Wear 或 Style 开头；证据不足时返回 null。",
+      "6. misleadingSourceTerms：列出中文来源标题中与实拍图不符、属于营销水词或未经核验的材质宣称（例如 \"防走光\"、\"小众轻奢\"、\"高档\"、\"2026新款\"、\"纯银\"、\"18K金\"、\"天然珍珠\"、\"真钻\"）。",
+      "严格约束：严禁猜测看不见的真实贵金属或宝石成分（不要写 real pearl / freshwater pearl / 18k gold / 925 sterling silver / real diamond），肉眼可见的外观质感统一用 faux pearl / rhinestone / gold-tone / silver-tone / enamel / alloy。",
+      '严格只输出 JSON：{"productPositioning":"<短语>","tags":["<tag1>"],"silhouetteAndDetails":["<detail1>"],"wearingOccasions":["<occasion1>"],"occasionSuggestion":null,"misleadingSourceTerms":["<误导词1>"]}',
+    ].join("\n");
+  }
   return [
     "你是 SHEIN US 美区女鞋/女装资深视觉买手。请先完整观察图片里的商品实物，再参照中文来源标题，提炼一份用于撰写地道美区爆款英文文案的视觉买手简报。",
     `中文来源标题（仅用于对照查错，勿盲从）：${product.title.text || "（无）"}`,

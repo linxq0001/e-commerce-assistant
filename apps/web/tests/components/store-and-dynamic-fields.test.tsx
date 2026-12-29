@@ -87,8 +87,8 @@ describe("dynamic fields and store management controls", () => {
       }}
     />);
 
-    expect(html).toContain('action="/api/publishing/stores/store-1/defaults?returnTo=/stores"');
-    expect(html).toContain('action="/api/publishing/stores/store-1/submission-mode"');
+    expect(html).not.toContain('action="/api/publishing/stores/');
+    expect(html).toContain("保存默认值");
     expect(html).toContain("发布默认值（仓库 / 币种）");
     expect(html).toContain("切换为自动提交");
     expect(html).toContain('value="west"');
@@ -168,7 +168,7 @@ describe("dynamic fields and store management controls", () => {
     expect(html).toContain("等待店铺登录");
     expect(html).toContain("先绑定紫鸟店铺");
     expect(html).toContain("重新打开登录窗口");
-    expect(html).toContain('action="/api/publishing/stores/store-waiting/cancel-recovery?returnTo=/stores"');
+    expect(html).not.toContain('action="/api/publishing/stores/');
     expect(html).toContain("取消等待");
     expect(html).toContain("紫鸟客户端未启动。");
     expect(html).toContain("紫鸟一店（已绑定）");

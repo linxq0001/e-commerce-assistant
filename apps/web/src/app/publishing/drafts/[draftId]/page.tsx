@@ -46,6 +46,7 @@ export default async function PlatformDraftEditPage({
     || loaded.product.source.sourceCategory?.name;
   const platformStores = allStores.filter((store) => store.platform === platformProduct.platform);
   const imageGroups = buildSkcImageGroups(loaded.product, platformProduct);
+  const unassignedImages = buildUnassignedCollectedImages(loaded.product, platformProduct);
   const imageClassification = platformProduct.content.mediaClassification;
   const heroImageUrl = primaryProductImageUrl(loaded.product, imageGroups);
 
@@ -139,6 +140,7 @@ export default async function PlatformDraftEditPage({
             platformProduct={platformProduct}
             variants={loaded.product.variants}
             imageGroups={imageGroups}
+            unassignedImages={unassignedImages}
             sourceEvidence={{
               productCode: collectedProductCode(loaded.product),
               sourceTitle: loaded.product.title.text,
@@ -173,6 +175,18 @@ function collectedProductCode(product: SharedProductDetails): string {
   return product.source.productId;
 }
 
+function isBroochSharedProduct(product: SharedProductDetails): boolean {
+  if (product.standardCategoryId?.startsWith("women-accessories")) return true;
+  const categoryText = [
+    product.source.sourceCategory?.name ?? "",
+    ...(product.source.sourceCategory?.path ?? []),
+  ].join(" ");
+  const keyword = /(?:女士胸针|胸针|胸花|领针|防走光胸针|防走光扣|丝巾扣|brooch(?:es)?|lapel[\s-]?pins?|enamel[\s-]?pins?|collar[\s-]?pins?|scarf[\s-]?pins?|badge[\s-]?pins?|breastpins?|corsages?)/i;
+  if (keyword.test(categoryText)) return true;
+  const titleWithoutGift = (product.title.text ?? "").replace(/(?:赠送|附赠|送|赠|搭配|配|含|带)(?:胸针|胸花|别针)/g, "");
+  return keyword.test(titleWithoutGift);
+}
+
 /**
  * 包装信息优先用草稿里存下来的商品级数据（可能被人工改过），
  * 旧草稿没有这个字段时退回来源商品的采集值；长宽高不全就整组按系统默认显示。
@@ -183,19 +197,24 @@ function sourcePackageInfo(
 ): SourcePackageInfo {
   const draft = platformProduct.content.package;
   const collected = product.package;
+  const isBrooch = isBroochSharedProduct(product);
   const sides = draft?.dimensionsCm ?? collected?.dimensionsCm;
   const dimensionsCm = sides
     && [sides.length, sides.width, sides.height].every((side) => typeof side === "number")
     ? { length: sides.length!, width: sides.width!, height: sides.height! }
-    : undefined;
-  const weightGrams = draft?.weightGrams ?? collected?.weightGrams;
-  const volumeCubicCm = draft?.volumeCubicCm ?? collected?.volumeCubicCm;
+    : isBrooch
+      ? { length: 10, width: 10, height: 5 }
+      : undefined;
+  const weightGrams = draft?.weightGrams ?? collected?.weightGrams ?? (isBrooch ? 10 : undefined);
+  const volumeCubicCm = draft?.volumeCubicCm ?? collected?.volumeCubicCm ?? (isBrooch ? 500 : undefined);
+  const weightSource = draft?.weightSource ?? (draft?.weightGrams === undefined && collected?.weightGrams === undefined && isBrooch ? "generated" : undefined);
+  const dimensionsSource = draft?.dimensionsSource ?? (!sides && isBrooch ? "generated" : undefined);
   return {
     ...(weightGrams === undefined ? {} : { weightGrams }),
     ...(dimensionsCm ? { dimensionsCm } : {}),
     ...(volumeCubicCm === undefined ? {} : { volumeCubicCm }),
-    ...(draft?.weightSource ? { weightSource: draft.weightSource } : {}),
-    ...(draft?.dimensionsSource ? { dimensionsSource: draft.dimensionsSource } : {}),
+    ...(weightSource ? { weightSource } : {}),
+    ...(dimensionsSource ? { dimensionsSource } : {}),
   };
 }
 
@@ -274,6 +293,29 @@ function buildSkcImageGroups(product: SharedProductDetails, platformProduct: Pla
     }
   }
   return [...groups.values()];
+}
+
+function buildUnassignedCollectedImages(
+  product: SharedProductDetails,
+  platformProduct: PlatformProduct,
+): SkcImageGroup["images"] {
+  const resources = new Map(product.resources.map((resource) => [resource.resourceId, resource]));
+  const seen = new Set<string>();
+  const items: SkcImageGroup["images"] = [];
+  for (const media of platformProduct.content.media ?? []) {
+    if (media.colorValueId) continue;
+    const id = media.sourceResourceId;
+    if (!id || id.includes(":pad-") || seen.has(id)) continue;
+    const resource = resources.get(id);
+    if (!resource || resource.kind !== "image") continue;
+    seen.add(id);
+    items.push({
+      sourceResourceId: id,
+      src: `/api/collection/shared-products/${encodeURIComponent(product.sourceProductId)}/assets?ref=${encodeURIComponent(resource.resourceRef)}`,
+      ...(media.sourceRole === "detail" ? { isDetail: true } : {}),
+    });
+  }
+  return items;
 }
 
 function UnavailableDraft({ message = "草稿不存在，或发布服务当前不可用。" }: { message?: string }) {

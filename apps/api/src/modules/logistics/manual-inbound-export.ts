@@ -217,6 +217,27 @@ export async function createManualInboundExport(
     }
   }
 
+  if (!input.updateOnly) {
+    const duplicateOrderNos: string[] = [];
+    for (const { existing, incomingByOrder } of existingExports) {
+      if (!existing) continue;
+      for (const orderNo of incomingByOrder.keys()) {
+        if (existing.rows.some((row) => row.orderNo === orderNo)) {
+          duplicateOrderNos.push(orderNo);
+        }
+      }
+    }
+    if (duplicateOrderNos.length > 0) {
+      return {
+        ok: false,
+        status: 409,
+        code: "duplicate_order_logistics",
+        detail: `以下订单号已存在入库单记录，新增模式不可更新已有订单：${duplicateOrderNos.join("、")}。如需修改物流，请使用「更新已有订单物流」。`,
+        duplicateOrderNos,
+      };
+    }
+  }
+
   const updatedExports: LogisticsInboundExport[] = [];
   const updatedOrderNos: string[] = [];
   const unchangedOrderNos: string[] = [];

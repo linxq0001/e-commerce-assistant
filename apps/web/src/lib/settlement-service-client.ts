@@ -73,11 +73,36 @@ export interface ReturnCase {
   }>;
 }
 
-export async function loadOrderProfitReport({ allowMissingPricing = false } = {}): Promise<OrderProfitReportResult> {
+export type OrderProfitView = "overview" | "official-orders" | "receipts" | "invalid";
+
+export async function loadOrderProfitReport({
+  allowMissingPricing = false,
+  view,
+  page,
+  pageSize,
+  q,
+  receipt,
+  sort,
+}: {
+  allowMissingPricing?: boolean;
+  view?: OrderProfitView;
+  page?: number;
+  pageSize?: number;
+  q?: string;
+  receipt?: "all" | "received" | "pending";
+  sort?: "newest" | "oldest";
+} = {}): Promise<OrderProfitReportResult> {
   try {
-    const response = await settlementServiceFetch(allowMissingPricing
-      ? "/v1/order-profits?allowMissingPricing=true"
-      : "/v1/order-profits");
+    const params = new URLSearchParams();
+    if (allowMissingPricing) params.set("allowMissingPricing", "true");
+    if (view) params.set("view", view);
+    if (page !== undefined) params.set("page", String(page));
+    if (pageSize !== undefined) params.set("pageSize", String(pageSize));
+    if (q) params.set("q", q);
+    if (receipt) params.set("receipt", receipt);
+    if (sort) params.set("sort", sort);
+    const query = params.toString();
+    const response = await settlementServiceFetch(query ? `/v1/order-profits?${query}` : "/v1/order-profits");
     if (!response.ok) {
       const detail = await readDetail(response);
       return { available: false, error: detail };
@@ -85,6 +110,23 @@ export async function loadOrderProfitReport({ allowMissingPricing = false } = {}
     return { available: true, report: await response.json() as OrderProfitReport };
   } catch {
     return { available: false, error: "结算服务当前不可用，暂时无法读取订单收益。" };
+  }
+}
+
+export async function loadSettlementImports(): Promise<{
+  available: boolean;
+  items: OrderProfitReport["imports"];
+  error?: string;
+}> {
+  try {
+    const response = await settlementServiceFetch("/v1/imports");
+    if (!response.ok) {
+      return { available: false, items: [], error: await readDetail(response) };
+    }
+    const body = await response.json() as { items?: OrderProfitReport["imports"] };
+    return { available: true, items: body.items ?? [] };
+  } catch {
+    return { available: false, items: [], error: "结算服务当前不可用，暂时无法读取导入记录。" };
   }
 }
 

@@ -1,7 +1,20 @@
 "use client";
 
 import { useState } from "react";
+import { toast } from "sonner";
 
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
 import type { PublicationTaskSummary } from "@/lib/publication-console-client";
 import { platformLabel } from "./publishing-ui-labels";
 
@@ -32,19 +45,22 @@ export function PublicationDelete({ task, scope, onDeleted }: {
   scope: "record" | "store" | "product";
   onDeleted: () => void;
 }) {
+  const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const product = task.productCode || task.title || "无货号";
   const label = scope === "product" ? "删除商品的全部发布记录"
     : scope === "store" ? "删除本店的全部该商品发布记录" : "删除本次发布记录";
-  const target = scope === "record"
+  const fields = scope === "record"
     ? publicationHistoryRemovalFields({
         platformLabel: platformLabel(task.platform), storeName: task.storeName,
         productCode: task.productCode || "", platformProductId: task.history?.platformProductId ?? null,
-      }).map(field => field.label + " " + field.value).join("\n")
-    : product + " · " + (scope === "product" ? "所有店铺（含筛选外的店铺）" : task.storeName) + " · 全部历史";
+      })
+    : [
+        { label: "商品", value: product },
+        { label: "范围", value: scope === "product" ? "所有店铺（含筛选外的店铺）· 全部历史" : `${task.storeName} · 全部历史` },
+      ];
 
   async function remove() {
-    if (!window.confirm(["确定" + label + "？", target, ...publicationHistoryRemovalRisks].join("\n"))) return;
     setPending(true);
     try {
       const response = await fetch(
@@ -53,19 +69,67 @@ export function PublicationDelete({ task, scope, onDeleted }: {
       );
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
-        window.alert(body.detail || "删除失败，请稍后重试。");
+        toast.error(body.detail || "删除失败，请稍后重试。");
         return;
       }
+      setOpen(false);
+      toast.success("已删除发布记录");
       onDeleted();
     } catch {
-      window.alert("发布服务暂不可用，请稍后重试。");
+      toast.error("发布服务暂不可用，请稍后重试。");
     } finally {
       setPending(false);
     }
   }
 
-  return <button type="button" className="shrink-0 px-2 py-2 text-xs font-medium text-red-800 disabled:opacity-60"
-    aria-label={label} disabled={pending} onClick={remove}>{pending ? "删除中…" : "删除"}</button>;
+  return (
+    <AlertDialog open={open} onOpenChange={(next) => { if (!pending) setOpen(next); }}>
+      <AlertDialogTrigger asChild>
+        <Button
+          type="button"
+          variant="danger"
+          size="xs"
+          className="shrink-0"
+          aria-label={label}
+          loading={pending}
+        >
+          {pending ? "删除中…" : "删除"}
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>确定{label}？</AlertDialogTitle>
+          <AlertDialogDescription asChild>
+            <div className="space-y-3 text-sm text-[var(--text-muted)]">
+              <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2 text-xs">
+                {fields.map(field => (
+                  <div key={field.label} className="contents">
+                    <dt className="text-[var(--text-subtle)]">{field.label}</dt>
+                    <dd className="font-medium text-[var(--text-primary)]">{field.value}</dd>
+                  </div>
+                ))}
+              </dl>
+              <ul className="list-disc space-y-1 pl-4 text-xs leading-5">
+                {publicationHistoryRemovalRisks.map(risk => <li key={risk}>{risk}</li>)}
+              </ul>
+            </div>
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={pending}>取消</AlertDialogCancel>
+          <AlertDialogAction
+            disabled={pending}
+            onClick={(event) => {
+              event.preventDefault();
+              void remove();
+            }}
+          >
+            {pending ? "删除中…" : "确认删除"}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
 }
 
 export async function deletePublicationHistories(

@@ -25,6 +25,7 @@ export interface BrowserSessionProvider {
     proxyUrl?: string;
     headless?: boolean;
   }): Promise<BrowserSessionHandle>;
+  closeProvider?(provider: "playwright" | "cloak"): Promise<void>;
   closeAll(): Promise<void>;
 }
 
@@ -374,7 +375,16 @@ export interface WorkerApiPort {
   updateLogisticsSyncNode?(
     runId: string,
     input: LogisticsSyncNodeUpdateInput,
-  ): Promise<{ ok: boolean }>;
+  ): Promise<{
+    ok: boolean;
+    bindCounts?: {
+      totalItemCount: number;
+      boundCount: number;
+      alreadyBoundCount: number;
+      failedCount: number;
+      skippedCount: number;
+    };
+  }>;
   ingestLogisticsSyncMiaoshou?(
     runId: string,
     records?: ProcurementLogistics[],

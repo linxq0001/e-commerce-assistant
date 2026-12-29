@@ -1,9 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useRouter } from "next/navigation";
+import { useState, useTransition } from "react";
+import { toast } from "sonner";
 import { PublishStoreDialog } from "@/components/product-selection-row-details";
-import { confirmDeleteSelected, SelectedProductRow } from "@/components/selection/selected-product-row";
+import { SelectedProductRow } from "@/components/selection/selected-product-row";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { PaginationNav } from "@/components/ui/pagination-nav";
 import type { SelectionProductImage } from "@/lib/collection-service-client";
 import type {
@@ -43,7 +47,11 @@ export function ProductSelectionList({
 }) {
   const { items, page } = data;
   const total = page.total;
+  const router = useRouter();
+  const [filtering, startFilterTransition] = useTransition();
+  const confirm = useConfirm();
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [deleting, setDeleting] = useState(false);
   const [publishingItem, setPublishingItem] = useState<ProductSelectionRecord>();
   const collectionImagesByProductId = new Map(collectionImages.map((image) => [image.sourceProductId, image]));
   const filters = { productCode, category, recommended, createdDate };
@@ -82,6 +90,20 @@ export function ProductSelectionList({
           key={`${productCode}|${category}|${recommended}|${createdDate}|${pageSize}`}
           action="/selections"
           method="get"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const formData = new FormData(event.currentTarget);
+            const nextLimit = Number.parseInt(String(formData.get("limit") ?? pageSize), 10) || pageSize;
+            const targetHref = selectionPageHref(1, {
+              productCode: String(formData.get("productCode") ?? "").trim(),
+              category: String(formData.get("category") ?? ""),
+              recommended: String(formData.get("recommended") ?? ""),
+              createdDate: String(formData.get("createdDate") ?? ""),
+            }, nextLimit);
+            startFilterTransition(() => {
+              router.push(targetHref);
+            });
+          }}
           className="grid w-full grid-cols-2 items-end gap-3 lg:grid-cols-[minmax(180px,1fr)_128px_128px_160px_80px_80px]"
         >
           <input type="hidden" name="limit" value={pageSize} />
@@ -95,6 +117,8 @@ export function ProductSelectionList({
               <option value="">全部类别</option>
               <option value="women_apparel">女装</option>
               <option value="women_shoes">女鞋</option>
+              <option value="women_bags">女包</option>
+              <option value="women_brooches">女士胸针</option>
             </select>
           </label>
           <label className="min-w-0 text-xs font-medium text-stone-700">
@@ -109,8 +133,8 @@ export function ProductSelectionList({
             <span className="mb-1.5 block">创建日期</span>
             <input name="createdDate" type="date" defaultValue={createdDate} className={inputClassName} />
           </label>
-          <button className={`inline-flex min-h-11 w-full items-center justify-center rounded-md bg-stone-900 px-4 text-sm font-semibold text-white hover:bg-stone-800 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${hasFilters ? "" : "col-span-2 lg:col-span-1"}`}>筛选</button>
-          {hasFilters ? <Link href={selectionPageHref(1, { productCode: "", category: "", recommended: "", createdDate: "" }, pageSize)} className="inline-flex min-h-11 w-full items-center justify-center rounded-md border border-[#d9c0c6] bg-white px-4 text-sm font-semibold text-[#835c71] hover:border-[#cbaeb5] hover:bg-[#fff0e7] hover:text-[#351b35] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffc8b4]">清除</Link> : null}
+          <Button type="submit" size="md" loading={filtering} className={`w-full ${hasFilters ? "" : "col-span-2 lg:col-span-1"}`}>{filtering ? "筛选中…" : "筛选"}</Button>
+          {hasFilters ? <Link href={selectionPageHref(1, { productCode: "", category: "", recommended: "", createdDate: "" }, pageSize)} className={buttonVariants({ variant: "outline", size: "md", className: "w-full" })}>清除</Link> : null}
         </form>
       </div>
 
@@ -134,29 +158,43 @@ export function ProductSelectionList({
           onSubmit={async (event) => {
             event.preventDefault();
             const ids = visibleSelectedIds.filter((id) => visibleIdSet.has(id));
-            if (!ids.length) return;
-            if (!window.confirm(ids.length > 1 ? `确定删除所选的 ${ids.length} 条选品吗？` : "确定删除这条选品吗？")) return;
-            const res = await fetch("/api/selection/product-selections/bulk-delete", {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ selectionIds: ids }),
+            if (!ids.length || deleting) return;
+            const ok = await confirm({
+              title: ids.length > 1 ? `确定删除所选的 ${ids.length} 条选品吗？` : "确定删除这条选品吗？",
+              description: "删除后不可恢复，采集任务不会被删除。",
+              confirmLabel: "确认删除",
+              variant: "destructive",
             });
-            if (!res.ok) {
-              const body = await res.json().catch(() => null) as { detail?: string } | null;
-              window.alert(body?.detail ?? "删除选品失败。");
-              return;
+            if (!ok) return;
+            setDeleting(true);
+            try {
+              const res = await fetch("/api/selection/product-selections/bulk-delete", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ selectionIds: ids }),
+              });
+              if (!res.ok) {
+                const body = await res.json().catch(() => null) as { detail?: string } | null;
+                toast.error(body?.detail ?? "删除选品失败。");
+                return;
+              }
+              toast.success("已删除所选选品");
+              window.location.reload();
+            } finally {
+              setDeleting(false);
             }
-            window.location.reload();
           }}
         >
           {visibleSelectedIds.filter((id) => visibleIdSet.has(id)).map((selectionId) => <input key={selectionId} type="hidden" name="selectionId" value={selectionId} />)}
-          <button
+          <Button
             type="submit"
+            variant="danger"
+            size="sm"
+            loading={deleting}
             disabled={visibleSelectedIds.length === 0}
-            className="inline-flex min-h-9 items-center justify-center rounded-md border border-[#d9c0c6] bg-white px-3 text-sm font-medium text-[#d94a62] transition-colors hover:border-[#c24b61] hover:bg-[#fff0e7] disabled:cursor-not-allowed disabled:border-[#e2cfd0] disabled:bg-white disabled:text-[#b8a7af]"
           >
-            删除所选
-          </button>
+            {deleting ? "删除中…" : "删除所选"}
+          </Button>
         </form>
       </div>
 
@@ -220,6 +258,8 @@ export function ProductSelectionList({
         page={currentPage}
         pageCount={pageCount}
         pageSize={pageSize}
+        totalCount={total}
+        selectedCount={selectedIds.size}
         hrefForPage={(target) => selectionPageHref(target, filters, pageSize)}
         formAction="/selections"
         sizeSelectId="selection-page-size"

@@ -315,7 +315,7 @@ describe("platform product pool", () => {
           { sourceSkuId: "sku-disabled", enabled: false, price: { amount: "999", confirmed: true }, inventory: 999 },
         ],
       },
-    }]} stores={stores} selectedPlatform="shein-us-marketplace" />);
+    }]} stores={stores} selectedPlatform="shein-us-marketplace" initialFilter="all" />);
     for (const label of ["商品", "草稿状态", "平台类目", "售价 / 库存", "操作"]) {
       expect(html).toContain(`>${label}</th>`);
     }
@@ -393,6 +393,7 @@ describe("platform product pool", () => {
       products={[{ ...product, validationIssues: ["category:required", "skus:incomplete"] }]}
       stores={stores}
       selectedPlatform="shein-us-marketplace"
+      initialFilter="all"
     />);
     expect(html).not.toContain("USD");
     expect(html).not.toContain("2026-09-08");
@@ -530,5 +531,25 @@ describe("platform product pool", () => {
     expect(isStoreQuotaInsufficient({
       storeId: "s1", status: "ok", isControlled: false, totalQuota: null, availableQuota: null, usedCount: null,
     }, 5)).toBe(false);
+  });
+
+  test("excludes already-published drafts from 待发布 and shows 已发布 tab and badge", () => {
+    const html = renderToStaticMarkup(<PlatformProductPool
+      products={[
+        { ...product, platformProductId: "draft-ready", validationIssues: [] },
+        { ...product, platformProductId: "draft-published", validationIssues: [], hasPublishedAttempts: true },
+        { ...product, platformProductId: "draft-missing", validationIssues: ["title:required"] },
+      ]}
+      stores={stores}
+      selectedPlatform="shein-us-marketplace"
+    />);
+    expect(html).toContain("全部草稿");
+    expect(html).toContain(">3<");
+    expect(html).toContain("待发布");
+    expect(html).toContain("已发布");
+    expect(html).toContain("仅看需人工处理");
+    expect(html).toMatch(/已发布<\/span><span[^>]*>1</);
+    expect(html).toMatch(/待发布<\/span><span[^>]*>1</);
+    expect(html).toMatch(/仅看需人工处理<\/span><span[^>]*>1</);
   });
 });

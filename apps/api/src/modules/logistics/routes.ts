@@ -195,7 +195,9 @@ export function createLogisticsRoutes(options: LogisticsRoutesOptions) {
     })
     .get("/inbound-exports", async (c) => {
       const q = c.req.query("q") ?? "";
-      return c.json({ items: await listInboundExports(database, 20, q) }, 200);
+      const rawLimit = Number.parseInt(c.req.query("limit") ?? "", 10);
+      const limit = Number.isInteger(rawLimit) && rawLimit >= 1 ? Math.min(rawLimit, 500) : 200;
+      return c.json({ items: await listInboundExports(database, limit, q) }, 200);
     })
     .post("/inbound-exports", async (c) => {
       const body = await readJsonBody<{ rows?: unknown; autoExecute?: unknown; mode?: unknown }>(c);

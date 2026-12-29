@@ -24,6 +24,10 @@ export type MediaColorClassificationResult = {
    * 本地启发式分类没有语义判断，所以这里为空。
    */
   scenes?: Map<string, "worn" | "flat">;
+  /** 被视觉模型识别为包含后期叠加文字而剔除的资源 ID 集合。 */
+  excludedTextResourceIds?: Set<string>;
+  /** 被文字剔除的图片原本对应的颜色 ID，仅在某颜色无可用非文字图时用于单张兜底。 */
+  excludedTextFallbackColors?: Map<string, string>;
 };
 
 type Feature = { color: number[]; edges: number[] };

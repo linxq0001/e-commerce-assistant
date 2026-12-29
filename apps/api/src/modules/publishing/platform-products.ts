@@ -23,6 +23,7 @@ import {
   type MediaClassification,
   type MediaColorClassificationResult,
 } from "./media-color-classifier.js";
+import { resolveClassifiedMedia } from "./media-image-dedup.js";
 import {
   VISION_CLASSIFIER_JOB_KIND,
   pendingVisionMediaResult,
@@ -45,7 +46,7 @@ import { enqueueDraftCopyJob } from "./draft-copy-job.js";
 import type { VisualStyleTagsResult } from "./draft-copy-vision.js";
 import { enqueueCategoryResolutionJob } from "./category-resolution-job.js";
 import { getDraft, saveStoreSnapshotRevision } from "./publishing-drafts.js";
-import { applyAutoConfirmedAiAttributes, evaluateRequiredAiDraftFields, evaluateSheinAiAttributes, evaluateSheinAiReviewIssues, exceedsColorLimit, isGalleryMediaRole, issueFieldLabels, sheinAiReviewMode, type DraftContent, type RuleContent } from "./publishing-draft-readiness.js";
+import { applyAutoConfirmedAiAttributes, countDraftSkcs, evaluateRequiredAiDraftFields, evaluateSheinAiAttributes, evaluateSheinAiReviewIssues, exceedsColorLimit, issueFieldLabels, sheinAiReviewMode, type DraftContent, type RuleContent } from "./publishing-draft-readiness.js";
 import { PublishingRequestError } from "./target-store.js";
 import { merchantDeclarations } from "./merchant-declarations.js";
 
@@ -207,6 +208,8 @@ export type PlatformDraftRecord = {
   content: PlatformProductContent;
   status: "ready" | "needs_input";
   validationIssues: string[];
+  fieldLabels?: Record<string, string>;
+  hasPublishedAttempts?: boolean;
   copyGeneration?: PlatformCopyGeneration;
   aiGeneratedMedia?: AiGeneratedMediaCandidate[];
 };
@@ -248,11 +251,15 @@ export async function claimPlatformProducts(
     const mediaClassification = visionConfig
       ? pendingVisionMediaResult(now, visionConfig)
       : await classifyProductMediaByColor(product, now);
+    const media = await resolveClassifiedMedia(product, mediaClassification, {
+      maxColorMedia: sheinDefaultMaxColorMedia,
+    });
     return {
       sourceProductId,
       product,
       selectionPrefill,
       mediaClassification,
+      media,
       // 视觉模式下这时还没有颜色归属，方块图和色块图由视觉精修作业生成。
       generatedSkcMedia: mediaClassification.classification.status === "ready"
         ? await generateSkcMedia(product, mediaClassification, dataDir, now)
@@ -261,9 +268,9 @@ export async function claimPlatformProducts(
   });
   return database.transaction(async (tx) => {
     const items = [];
-    for (const { sourceProductId, product, selectionPrefill, mediaClassification, generatedSkcMedia } of products) {
+    for (const { sourceProductId, product, selectionPrefill, mediaClassification, media, generatedSkcMedia } of products) {
       const item = await claimOne(
-        tx, sourceProductId, platform, product, mediaClassification, generatedSkcMedia, now, selectionPrefill,
+        tx, sourceProductId, platform, product, mediaClassification, media, generatedSkcMedia, now, selectionPrefill,
       );
       if (!item.existing) libraryPad(dataDir, { ...item, sourceCategory: product.sourceCategory?.name });
       items.push(item);
@@ -313,6 +320,16 @@ const platformDraftReadinessRules = `(
   ORDER BY rule.fetched_at DESC, rule.ctid DESC LIMIT 1
 ) AS "readinessRulesJson"`;
 
+const platformDraftHasPublishedAttempts = `EXISTS (
+  SELECT 1
+  FROM publication_attempts a
+  LEFT JOIN publishing_drafts snapshot ON snapshot.draft_id = a.draft_id
+  LEFT JOIN placement_tasks placement ON placement.task_id = snapshot.task_id
+  WHERE COALESCE(placement.platform_product_id, a.draft_id) = p.platform_product_id
+    AND a.status <> 'cancelled'
+    AND COALESCE(a.control_state, 'active') <> 'cancelled'
+) AS "hasPublishedAttempts"`;
+
 export async function listPlatformProductClaims(
   database: SchemaDatabase,
   platform?: string | null,
@@ -326,6 +343,50 @@ export async function listPlatformProductClaims(
     `,
     platform ? [platform] : [],
   );
+}
+
+export async function listPlatformProductListItems(
+  database: SchemaDatabase,
+  platform?: string | null,
+) {
+  const drafts = await listPlatformProducts(database, platform);
+  return drafts.map((draft) => {
+    const copyStatus = draft.copyGeneration?.status ?? draft.content.copyGeneration?.status;
+    const enabledSkus = draft.content.skus.filter((sku) => sku.enabled);
+    const representativeSku = enabledSkus[0] ?? draft.content.skus[0];
+    const firstMedia = draft.content.media[0];
+    return {
+      platformProductId: draft.platformProductId,
+      draftId: draft.draftId,
+      sourceProductId: draft.sourceProductId,
+      platform: draft.platform,
+      version: draft.version,
+      revisionId: draft.revisionId,
+      createdAt: draft.createdAt,
+      revisionCreatedAt: draft.revisionCreatedAt,
+      status: draft.status,
+      validationIssues: draft.validationIssues,
+      hasPublishedAttempts: draft.hasPublishedAttempts,
+      skcCount: countDraftSkcs(draft.content as unknown as DraftContent),
+      ...(draft.fieldLabels ? { fieldLabels: draft.fieldLabels } : {}),
+      ...(copyStatus ? { copyGeneration: { status: copyStatus } } : {}),
+      content: {
+        ...(draft.content.sourceTitle ? { sourceTitle: draft.content.sourceTitle } : {}),
+        ...(draft.content.productCode ? { productCode: { value: draft.content.productCode.value } } : {}),
+        title: { value: draft.content.title.value },
+        categoryId: draft.content.categoryId,
+        media: firstMedia ? [{ sourceAssetRef: firstMedia.sourceAssetRef }] : [],
+        skus: representativeSku
+          ? [{
+              sourceSkuId: representativeSku.sourceSkuId,
+              enabled: representativeSku.enabled,
+              inventory: representativeSku.inventory,
+              price: representativeSku.price,
+            }]
+          : [],
+      },
+    };
+  });
 }
 
 export async function listPlatformProductSummaries(
@@ -351,28 +412,75 @@ export async function listPlatformProducts(
   database: SchemaDatabase,
   platform?: string | null,
 ): Promise<PlatformDraftRecord[]> {
-  const orderColumn = "ctid";
   const rows = await database.query<
-    Omit<PlatformDraftRecord, "draftId" | "content" | "status" | "validationIssues">
-    & { contentJson: string; copyGenerationJson: string | null; aiGeneratedMediaJson: string | null; readinessRulesJson: string | null }
+    Omit<PlatformDraftRecord, "draftId" | "content" | "status" | "validationIssues" | "hasPublishedAttempts">
+    & { contentJson: string; copyGenerationJson: string | null; aiGeneratedMediaJson: string | null }
   >(`
     SELECT p.platform_product_id AS "platformProductId", p.source_product_id AS "sourceProductId",
       p.platform, p.created_at AS "createdAt", r.revision_id AS "revisionId", r.version,
       r.content_hash AS "contentHash", r.content_json AS "contentJson", r.created_at AS "revisionCreatedAt",
       p.copy_generation_json AS "copyGenerationJson",
-      p.ai_generated_media_json AS "aiGeneratedMediaJson",
-      ${platformDraftReadinessRules}
+      p.ai_generated_media_json AS "aiGeneratedMediaJson"
     FROM platform_products p
     JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
     ${platform ? "WHERE p.platform = $1" : ""}
-    ORDER BY p.created_at DESC, p.${orderColumn} DESC
+    ORDER BY p.created_at DESC, p.platform_product_id DESC
   `, platform ? [platform] : []);
-  return rows.map(({ contentJson, copyGenerationJson, aiGeneratedMediaJson, readinessRulesJson, ...row }) => presentPlatformDraft({
+  if (!rows.length) return [];
+
+  const parsedRows = rows.map(({ contentJson, copyGenerationJson, aiGeneratedMediaJson, ...row }) => ({
+    row,
+    copyGenerationJson,
+    aiGeneratedMediaJson,
+    content: normalizeStoredContent(JSON.parse(String(contentJson))),
+  }));
+
+  const sheinCategoryIds = [...new Set(
+    parsedRows
+      .filter(({ row, content }) => row.platform === "shein-us-marketplace" && content.categoryId)
+      .map(({ content }) => content.categoryId),
+  )];
+  const productIds = parsedRows.map(({ row }) => row.platformProductId);
+
+  const [ruleRows, publishedRows] = await Promise.all([
+    sheinCategoryIds.length
+      ? database.query<{ categoryId: string; rulesJson: string }>(`
+          SELECT DISTINCT ON (rule.category_id)
+            rule.category_id AS "categoryId",
+            rule.rules_json AS "rulesJson"
+          FROM platform_rule_versions rule
+          JOIN target_stores store ON store.store_id = rule.store_id
+          WHERE store.platform = 'shein-us-marketplace'
+            AND rule.category_id = ANY($1::text[])
+          ORDER BY rule.category_id, rule.fetched_at DESC, rule.rule_version_id DESC
+        `, [sheinCategoryIds])
+      : Promise.resolve([]),
+    database.query<{ platformProductId: string }>(`
+      SELECT DISTINCT COALESCE(placement.platform_product_id, a.draft_id) AS "platformProductId"
+      FROM publication_attempts a
+      LEFT JOIN publishing_drafts snapshot ON snapshot.draft_id = a.draft_id
+      LEFT JOIN placement_tasks placement ON placement.task_id = snapshot.task_id
+      WHERE a.status <> 'cancelled'
+        AND COALESCE(a.control_state, 'active') <> 'cancelled'
+        AND COALESCE(placement.platform_product_id, a.draft_id) = ANY($1::text[])
+    `, [productIds]),
+  ]);
+
+  const parsedRulesByCategory = new Map<string, RuleContent>();
+  for (const ruleRow of ruleRows) {
+    parsedRulesByCategory.set(ruleRow.categoryId, JSON.parse(ruleRow.rulesJson) as RuleContent);
+  }
+  const publishedSet = new Set(publishedRows.map((item) => item.platformProductId));
+
+  return parsedRows.map(({ row, copyGenerationJson, aiGeneratedMediaJson, content }) => presentPlatformDraft({
     ...row,
+    hasPublishedAttempts: publishedSet.has(row.platformProductId),
     ...optionalCopyGeneration(copyGenerationJson),
     ...optionalAiGeneratedMedia(aiGeneratedMediaJson),
-    content: normalizeStoredContent(JSON.parse(String(contentJson))),
-  }, readinessRulesJson));
+    content,
+  }, row.platform === "shein-us-marketplace" && content.categoryId
+    ? parsedRulesByCategory.get(content.categoryId) ?? null
+    : null));
 }
 
 export async function getPlatformProduct(
@@ -1209,6 +1317,7 @@ async function claimOne(
   platform: string,
   product: CollectedProduct,
   mediaClassification: MediaColorClassificationResult,
+  media: PlatformProductMedia[],
   generatedSkcMedia: GeneratedSkcMedia | undefined,
   now: Date,
   selectionPrefill?: SelectionPrefill,
@@ -1221,7 +1330,7 @@ async function claimOne(
   if (existing) return { ...(await getPlatformProduct(database, existing.platformProductId)), existing: true };
   const platformProductId = randomUUID();
   const revisionId = randomUUID();
-  const content = initialContent(product, mediaClassification, generatedSkcMedia, selectionPrefill);
+  const content = initialContent(product, mediaClassification, media, generatedSkcMedia, selectionPrefill);
   content.dynamicFields = { ...content.dynamicFields, ...merchantDeclarations(platform) };
   await database.execute(`INSERT INTO platform_products (
     platform_product_id, source_product_id, platform, current_revision_id, created_at
@@ -1249,14 +1358,16 @@ async function listPlatformProductsById(
       r.content_hash AS "contentHash", r.content_json AS "contentJson", r.created_at AS "revisionCreatedAt",
       p.copy_generation_json AS "copyGenerationJson",
       p.ai_generated_media_json AS "aiGeneratedMediaJson",
-      ${platformDraftReadinessRules}
+      ${platformDraftReadinessRules},
+      ${platformDraftHasPublishedAttempts}
     FROM platform_products p JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
     WHERE p.platform_product_id = $1
   `, [platformProductId]);
   return rows.map((row) => {
-    const { contentJson, copyGenerationJson, aiGeneratedMediaJson, ...rest } = row;
+    const { contentJson, copyGenerationJson, aiGeneratedMediaJson, hasPublishedAttempts, ...rest } = row;
     return {
       ...rest,
+      hasPublishedAttempts: Boolean(hasPublishedAttempts),
       content: JSON.parse(String(contentJson)),
       copyGenerationJson: (copyGenerationJson ?? null) as string | null,
       aiGeneratedMediaJson: (aiGeneratedMediaJson ?? null) as string | null,
@@ -1268,6 +1379,7 @@ async function listPlatformProductsById(
 function initialContent(
   product: CollectedProduct,
   result: MediaColorClassificationResult,
+  media: PlatformProductMedia[],
   generatedSkcMedia?: GeneratedSkcMedia,
   selectionPrefill?: SelectionPrefill,
 ): PlatformProductContent {
@@ -1303,7 +1415,7 @@ function initialContent(
       price: { amount: defaultSkuPrice, confirmed: true },
       selections: sku.selections ?? [],
     })),
-    media: classifiedMedia(product, result),
+    media,
     package: effectivePackage,
     mediaClassification: result.classification,
     ...(generatedSkcMedia ? { generatedSkcMedia } : {}),
@@ -1351,7 +1463,7 @@ function agreedSkuValue<T>(values: Array<T | undefined>): T | undefined {
 
 const sheinDefaultMaxColorMedia = 11;
 
-function presentPlatformDraft<T extends { platformProductId?: unknown; platform?: string; content: PlatformProductContent }>(draft: T, readinessRulesJson: string | null) {
+function presentPlatformDraft<T extends { platformProductId?: unknown; platform?: string; content: PlatformProductContent }>(draft: T, readinessRules: string | RuleContent | null) {
   const copyGeneration = (draft as { copyGeneration?: PlatformCopyGeneration }).copyGeneration
     ?? draft.content.copyGeneration;
   const validationIssues = evaluatePlatformDraftIssues(draft.content, draft.platform);
@@ -1360,8 +1472,10 @@ function presentPlatformDraft<T extends { platformProductId?: unknown; platform?
   if (draft.platform === "shein-us-marketplace") {
     const mode = sheinAiReviewMode();
     validationIssues.push(...evaluateSheinAiReviewIssues(draft.content, copyGeneration, mode));
-    if (readinessRulesJson) {
-      const rules = JSON.parse(readinessRulesJson) as RuleContent;
+    if (readinessRules) {
+      const rules = typeof readinessRules === "string"
+        ? JSON.parse(readinessRules) as RuleContent
+        : readinessRules;
       const review = evaluateSheinAiAttributes(draft.content.dynamicFields, rules, mode);
       validationIssues.push(...review.issues);
       if (draft.content.categoryResolution) {
@@ -1615,7 +1729,9 @@ function normalizeMediaSelection(value: unknown, current: PlatformProductMedia[]
     const media = currentByResourceId.get(sourceResourceId);
     if (!media) return [];
     seen.add(sourceResourceId);
-    return [media];
+    const rawColor = (item as { colorValueId?: unknown }).colorValueId;
+    const colorValueId = typeof rawColor === "string" && rawColor.trim() ? rawColor.trim() : undefined;
+    return [colorValueId ? { ...media, colorValueId } : media];
   });
 }
 
@@ -1744,6 +1860,9 @@ export async function savePlatformProductMediaClassification(
   generatedSkcMedia: GeneratedSkcMedia | undefined,
   now: Date,
 ) {
+  const nextMedia = await resolveClassifiedMedia(product, result, {
+    maxColorMedia: sheinDefaultMaxColorMedia,
+  });
   await database.transaction(async (tx) => {
     const current = await getPlatformProduct(tx, platformProductId);
     const retainedMedia = current.content.media.filter((item) =>
@@ -1751,7 +1870,7 @@ export async function savePlatformProductMediaClassification(
       || item.sourceResourceId.startsWith(AI_GENERATED_MEDIA_PREFIX));
     const content: PlatformProductContent = {
       ...current.content,
-      media: [...classifiedMedia(product, result), ...retainedMedia],
+      media: [...nextMedia, ...retainedMedia],
       mediaClassification: result.classification,
     };
     // 生成图必须跟着当前颜色归属走：新一轮分类没有产出时清掉旧图，避免上传出错色方块图。
@@ -1802,44 +1921,6 @@ export async function savePlatformProductMediaClassificationStatus(
     );
   });
   return getPlatformProduct(database, platformProductId);
-}
-
-function classifiedMedia(
-  product: CollectedProduct,
-  result: MediaColorClassificationResult,
-): PlatformProductMedia[] {
-  const seenHashesByColor = new Map<string, Set<string>>();
-  const galleryCountsByColor = new Map<string, number>();
-  const media: PlatformProductMedia[] = [];
-  for (const resource of product.resources) {
-    if (resource.kind !== "image") continue;
-    const colorValueId = result.assignments.get(resource.resourceId) ??
-      (resource.role === "sku" && resource.skcId ? resource.skcId : undefined);
-    const bucket = colorValueId ?? "";
-    const seenHashes = seenHashesByColor.get(bucket) ?? new Set<string>();
-    const hashKey = resource.sha256?.trim().toLowerCase();
-    if (hashKey && seenHashes.has(hashKey)) continue;
-    const gallery = isGalleryMediaRole(resource.role);
-    const currentCount = galleryCountsByColor.get(bucket) ?? 0;
-    if (gallery && currentCount >= sheinDefaultMaxColorMedia) continue;
-    if (hashKey) {
-      seenHashes.add(hashKey);
-      seenHashesByColor.set(bucket, seenHashes);
-    }
-    if (gallery) {
-      galleryCountsByColor.set(bucket, currentCount + 1);
-    }
-    media.push({
-      assetRef: resource.localPath,
-      sourceAssetRef: resource.resourceRef,
-      sourceResourceId: resource.resourceId,
-      sourceRole: resource.role,
-      width: resource.width ?? 0,
-      height: resource.height ?? 0,
-      ...(colorValueId ? { colorValueId } : {}),
-    });
-  }
-  return media;
 }
 
 async function mapWithConcurrency<T, R>(

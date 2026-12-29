@@ -27,7 +27,7 @@ describe("publishing draft list", () => {
         { storeId: "store-a", name: "SHEIN", platform: "shein-us-marketplace" },
         { storeId: "store-b", name: "Other", platform: "aliexpress-global" },
       ] });
-      if (url.endsWith("/api/publishing/platform-drafts")) return Response.json({ items: [
+      if (url.endsWith("/api/publishing/platform-drafts?view=list")) return Response.json({ items: [
         { platformProductId: "draft-a", sourceProductId: "older-source", platform: "shein-us-marketplace" },
         { platformProductId: "draft-b", sourceProductId: "other-source", platform: "aliexpress-global" },
       ] });
@@ -49,7 +49,7 @@ describe("publishing draft list", () => {
     expect(data.claimableProducts).toEqual([]);
     expect(loadCollectionProduct).toHaveBeenCalledExactlyOnceWith("older-source");
     expect(fetch.mock.calls.map(([url]) => String(url).split("/").at(-1))).toEqual([
-      "target-stores", "platform-drafts",
+      "target-stores", "platform-drafts?view=list",
     ]);
   });
 
@@ -57,7 +57,7 @@ describe("publishing draft list", () => {
     collectionServiceFetch.mockRejectedValue(new Error("collection offline"));
     loadCollectionProduct.mockRejectedValue(new Error("collection offline"));
     vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json({
-      items: url.endsWith("/api/publishing/platform-drafts")
+      items: url.endsWith("/api/publishing/platform-drafts?view=list")
         ? [{ platformProductId: "draft-a", sourceProductId: "older-source", platform: "shein-us-marketplace" }]
         : [],
     })));

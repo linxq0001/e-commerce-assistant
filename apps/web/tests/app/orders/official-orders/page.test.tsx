@@ -53,7 +53,12 @@ describe("official orders page", () => {
 
     const html = renderToStaticMarkup(await OfficialOrdersPage({}));
 
-    expect(loadOrderProfitReport).toHaveBeenCalledWith({ allowMissingPricing: true });
+    expect(loadOrderProfitReport).toHaveBeenCalledWith({
+      allowMissingPricing: true,
+      view: "official-orders",
+      page: 1,
+      pageSize: 20,
+    });
     expect(html).toContain("店铺自动同步");
     expect(html).toContain("GSU1SN44T0006S0");
     expect(html).toContain("采购成本和收益暂未计算");
@@ -106,15 +111,17 @@ describe("official orders page", () => {
     expect(html).toContain("2026-09-04 11:58:05");
   });
 
-  test("fits every column inside the desktop table width", async () => {
+  test("keeps full order, product, and tracking numbers readable with copy actions", async () => {
     loadOrderProfitReport.mockResolvedValue({ available: true, report: report() });
     loadSelectionProductImages.mockResolvedValue([]);
 
     const html = renderToStaticMarkup(await OfficialOrdersPage({}));
 
-    expect(html).toContain("xl:table-fixed");
-    expect(html).toContain("xl:overflow-x-hidden");
+    expect(html).toContain("overflow-x-auto");
     expect(html).toContain("<colgroup>");
+    expect(html).toContain('aria-label="复制订单号 ');
+    expect(html).toContain('aria-label="复制货号 ');
+    expect(html).toContain('aria-label="复制运单号 ');
   });
 
   test("lets the user choose how many orders to show on each page", async () => {

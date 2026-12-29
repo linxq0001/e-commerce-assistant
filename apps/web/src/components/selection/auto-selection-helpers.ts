@@ -27,6 +27,8 @@ export interface AutoSelectionWorkspaceProps {
     available: boolean;
     keywords: AutoSelectionKeywordsOverview;
     runs: AutoSelectionRunRecord[];
+    runsTotal?: number;
+    runsHasMore?: boolean;
     candidates: AutoSelectionCandidateRecord[];
     strategyPacks?: StrategyPackSummary[];
   };
@@ -65,6 +67,15 @@ export const FALLBACK_STRATEGY_PACKS: StrategyPackSummary[] = [
     platform: "shein",
     market: "US",
     categoryCode: "women_bags",
+    requiredUsSizes: [],
+    coreSizeTemplate: null,
+  },
+  {
+    id: "shein-us-women-brooches",
+    displayName: "SHEIN US 女士胸针",
+    platform: "shein",
+    market: "US",
+    categoryCode: "women_brooches",
     requiredUsSizes: [],
     coreSizeTemplate: null,
   },
@@ -374,6 +385,7 @@ export const CATEGORY_LABELS: Record<string, string> = {
   women_shoes: "女鞋",
   women_apparel: "女装",
   women_bags: "女包",
+  women_brooches: "女士胸针",
   women_clothing: "女装",
   mens_clothing: "男装",
   bags: "箱包",
@@ -702,9 +714,11 @@ export function filterAutoSelectionCandidates(
   items: AutoSelectionCandidateRecord[],
   reviewStatusFilter: ReviewStatusFilter,
   gradeFilter: CandidateGradeFilter,
+  pinnedCandidateId?: string | null,
 ): AutoSelectionCandidateRecord[] {
   return items.filter((item) => {
     if (reviewStatusFilter !== "all" && item.reviewStatus !== reviewStatusFilter) return false;
+    if (pinnedCandidateId && item.candidateId === pinnedCandidateId) return true;
     if (gradeFilter === "all") return true;
     if (gradeFilter === "estimated") return Boolean(item.weightEstimated || item.shippingEstimated);
     return classifyCandidateGrade(item) === gradeFilter;

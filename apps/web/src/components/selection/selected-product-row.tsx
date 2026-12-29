@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { toast } from "sonner";
 import { ProductSelectionPricingDrawer } from "@/components/product-selection-pricing-drawer";
 import {
   ExternalLink,
@@ -10,6 +11,8 @@ import {
   SelectionDataPanel,
 } from "@/components/product-selection-row-details";
 import { SelectedProductEditorDialog } from "@/components/selection/selected-product-editor-dialog";
+import { Button } from "@/components/ui/button";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import type { SelectionProductImage } from "@/lib/collection-service-client";
 import { moneyCny, moneyUsd, percent } from "@/lib/money-format";
 import { productSettingsForForwarder } from "@/lib/product-selection-pricing";
@@ -19,10 +22,12 @@ import type {
   ProductSelectionRecord,
 } from "@/lib/product-selection-types";
 
-const categoryLabels = {
+const categoryLabels: Record<string, string> = {
   women_apparel: "女装",
   women_shoes: "女鞋",
-} as const;
+  women_bags: "女包",
+  women_brooches: "女士胸针",
+};
 
 export function confirmDeleteSelected(event: FormEvent<HTMLFormElement>) {
   if (!window.confirm("确定删除选中的选品记录吗？采集任务不会被删除。")) event.preventDefault();
@@ -43,6 +48,7 @@ export function SelectedProductRow({
   onPublish: () => void;
   forwarders?: ForwarderDirectory | null;
 }) {
+  const confirm = useConfirm();
   const [baselineItem, setBaselineItem] = useState(savedItem);
   const [item, setItem] = useState(savedItem);
   const editorRef = useRef<HTMLDialogElement>(null);
@@ -56,6 +62,7 @@ export function SelectedProductRow({
   const [forwarderId, setForwarderId] = useState(savedItem.forwarderId ?? "");
   const [competitorProductUrl, setCompetitorProductUrl] = useState(item.input.competitorProductUrl);
   const [backupLinks, setBackupLinks] = useState<string[]>(savedItem.backupSupplierProductUrls);
+  const [backupLinksExpanded, setBackupLinksExpanded] = useState(false);
   const [backupDraft, setBackupDraft] = useState("");
   const [backupEditorOpen, setBackupEditorOpen] = useState(false);
   const [savingBackupLink, setSavingBackupLink] = useState(false);
@@ -229,6 +236,8 @@ export function SelectedProductRow({
   }
 
   const collectionFailed = item.collection.itemStatus === "failed" || item.collection.batchStatus === "failed" || Boolean(item.collection.errorDetail);
+  const visibleBackupLinks = backupLinksExpanded ? backupLinks : backupLinks.slice(0, 2);
+  const hiddenBackupCount = backupLinks.length - visibleBackupLinks.length;
   return (
     <>
       <tr className="align-middle transition-colors hover:bg-[#fffaf7]">
@@ -240,7 +249,7 @@ export function SelectedProductRow({
         </td>
         <td className="px-3 py-5">
           <p className="break-all font-mono text-sm font-semibold text-[#351b35]">{baselineItem.input.productCode}</p>
-          <p className="mt-1 text-xs text-[#835c71]">{categoryLabels[baselineItem.input.category]} · {formatDate(baselineItem.createdAt)}</p>
+          <p className="mt-1 text-xs text-[#835c71]">{categoryLabels[baselineItem.input.category] ?? baselineItem.input.category} · {formatDate(baselineItem.createdAt)}</p>
           <p className={`mt-1 text-xs font-medium ${baselineItem.recommendation.recommended ? "text-emerald-700" : "text-rose-700"}`}>{baselineItem.recommendation.recommended ? "建议入选" : "不建议入选"}</p>
         </td>
         <td className="px-3 py-5">
@@ -255,7 +264,7 @@ export function SelectedProductRow({
               <>
                 <p className="text-[11px] leading-4 font-medium text-[#835c71]">备用链接</p>
                 <ul className="space-y-0.5">
-                  {backupLinks.map((url, index) => (
+                  {visibleBackupLinks.map((url, index) => (
                     <li key={url} className="flex items-center gap-1.5">
                       <ExternalLink href={url} label={`备用 ${index + 1}`} copyable copyLabel={`复制备用 1688 链接 ${index + 1}`} />
                       <button
@@ -271,6 +280,15 @@ export function SelectedProductRow({
                     </li>
                   ))}
                 </ul>
+                {backupLinks.length > 2 ? (
+                  <button
+                    type="button"
+                    onClick={() => setBackupLinksExpanded((expanded) => !expanded)}
+                    className="block text-[11px] leading-4 font-medium text-[#835c71] underline decoration-[#d9c0c6] underline-offset-2 transition-colors hover:text-[#351b35] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffc8b4]"
+                  >
+                    {backupLinksExpanded ? "收起备用链接" : `展开其余 ${hiddenBackupCount} 个`}
+                  </button>
+                ) : null}
               </>
             ) : null}
             {backupEditorOpen ? (
@@ -342,7 +360,13 @@ export function SelectedProductRow({
             <form
               onSubmit={async (event) => {
                 event.preventDefault();
-                if (!window.confirm("确定删除这条选品吗？")) return;
+                const ok = await confirm({
+                  title: "确定删除这条选品吗？",
+                  description: "删除后不可恢复，采集任务不会被删除。",
+                  confirmLabel: "确认删除",
+                  variant: "destructive",
+                });
+                if (!ok) return;
                 const res = await fetch("/api/selection/product-selections/bulk-delete", {
                   method: "POST",
                   headers: { "content-type": "application/json" },
@@ -350,14 +374,15 @@ export function SelectedProductRow({
                 });
                 if (!res.ok) {
                   const body = await res.json().catch(() => null) as { detail?: string } | null;
-                  window.alert(body?.detail ?? "删除选品失败。");
+                  toast.error(body?.detail ?? "删除选品失败。");
                   return;
                 }
+                toast.success("已删除选品");
                 window.location.reload();
               }}
             >
               <input type="hidden" name="selectionId" value={baselineItem.selectionId} />
-              <button type="submit" className="inline-flex min-h-9 min-w-14 items-center justify-center rounded-md border border-rose-200 bg-rose-50 px-3 text-xs font-semibold text-[#c43f58] transition-colors hover:border-rose-300 hover:bg-rose-100 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-200">删除</button>
+              <Button type="submit" variant="danger" size="sm" className="min-w-14 px-3 text-xs">删除</Button>
             </form>
             <button type="button" onClick={onPublish} disabled={productChanged || savingCost} title={productChanged ? "请先更新保存修改" : undefined} className="inline-flex min-h-9 min-w-14 items-center justify-center whitespace-nowrap rounded-md bg-[#351b35] px-3 text-xs font-semibold text-[#fff0e7] transition-colors hover:bg-[#4b2c4b] active:translate-y-px disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffc8b4]">{publishing.status === "failed" ? "重试发布" : "发布"}</button>
           </div>

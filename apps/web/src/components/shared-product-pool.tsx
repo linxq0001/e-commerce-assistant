@@ -4,8 +4,10 @@ import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { MoreHorizontal } from "lucide-react";
 import { ProductSelectionDialog } from "@/components/product-selection-dialog";
 import { Button, buttonVariants } from "@/components/ui/button";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { checkboxControlClass, compactInputControlClass } from "@/components/ui/form-field";
 import { PaginationNav } from "@/components/ui/pagination-nav";
 import type { CollectionWorkspaceFilters, SharedProduct } from "@/lib/collection-service-client";
@@ -47,6 +49,7 @@ export function SharedProductPool({
   total = items.length, pending = total, selectedSupplierProductIds = [], unavailable = false,
 }: SharedProductPoolProps) {
   const router = useRouter();
+  const confirm = useConfirm();
   const [ids, setIds] = useState<string[]>([]);
   const [evaluating, setEvaluating] = useState<SharedProduct>();
   const [message, setMessage] = useState("");
@@ -110,6 +113,40 @@ export function SharedProductPool({
     router.refresh();
   }
 
+  async function removeProducts(targetIds: string[]) {
+    if (running || !targetIds.length) return;
+    setRunning(true);
+    setMessage(`正在删除 ${targetIds.length} 件商品…`);
+    try {
+      const response = await fetch(deleteUrl, {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ sourceProductIds: targetIds }),
+      });
+      const result = await response.json().catch(() => ({})) as {
+        deletedCount?: number;
+        detail?: string;
+        message?: string;
+      };
+      if (!response.ok) {
+        setMessage(result.detail || result.message || "删除失败，请稍后重试。");
+        return;
+      }
+      const deleted = new Set(targetIds);
+      setIds(current => current.filter(id => !deleted.has(id)));
+      const count = typeof result.deletedCount === "number" ? result.deletedCount : targetIds.length;
+      setMessage(`已删除 ${count} 件商品。`);
+      router.refresh();
+    } catch {
+      setMessage("删除请求中断，请稍后刷新重试。");
+    } finally {
+      setRunning(false);
+    }
+  }
+
   return <main className="mx-auto max-w-[1340px] px-4 py-5 text-[var(--text-primary)] lg:px-8">
     <header className="mb-5 flex flex-wrap items-center justify-between gap-3">
       <h1 className="text-2xl font-semibold">共享商品池</h1>
@@ -139,13 +176,22 @@ export function SharedProductPool({
         </form>
       </div>
       {chosen.length > 0 && <form method="post" action={deleteUrl} className="flex flex-wrap items-center gap-3 bg-[var(--bg-subtle)] px-4 py-2 text-sm"
-        onSubmit={e => { if (!window.confirm(`确定永久删除选中的 ${chosen.length} 件商品（含其他页）？删除后不可恢复。`)) e.preventDefault(); }}>
+        onSubmit={async (e) => {
+          e.preventDefault();
+          const ok = await confirm({
+            title: `确定永久删除选中的 ${chosen.length} 件商品（含其他页）？`,
+            description: "删除后不可恢复。",
+            confirmLabel: "确认删除",
+            variant: "destructive",
+          });
+          if (ok) void removeProducts(chosen.map(item => item.id));
+        }}>
         <input type="hidden" name="returnSearch" value={returnSearch} />
         {chosen.map(item => <input key={item.id} type="hidden" name="sourceProductId" value={item.id} />)}
         <strong>已选 {chosen.length} 件</strong>
         {chosen.length < items.length && <button type="button" className={link} disabled={running} onClick={() => setIds(items.map(i => i.id))}>全选 {items.length} 件</button>}
         <button type="button" className={muted} disabled={running} onClick={() => setIds([])}>取消选择</button>
-        <button type="submit" disabled={running} className="ml-auto text-xs text-[var(--status-danger-text)]">批量删除</button>
+        <Button type="submit" variant="danger" size="xs" disabled={running} className="ml-auto">批量删除</Button>
         <Button type="button" size="sm" variant="primary" disabled={running || unavailable || !ready.length} onClick={() => claim(ready)}>批量认领（{ready.length}）</Button>
       </form>}
       {products.length ? <>
@@ -162,11 +208,12 @@ export function SharedProductPool({
               return <ProductRow key={id} p={p} item={item} selected={selected.has(id)} running={running} unavailable={unavailable}
                 alreadySelected={isSelectedSharedProduct(p, suppliers)} returnSearch={returnSearch}
                 onToggle={() => setIds(selected.has(id) ? ids.filter(value => value !== id) : [...ids, id])}
-                onEvaluate={() => setEvaluating(p)} onClaim={() => claim([item])} />;
+                onEvaluate={() => setEvaluating(p)} onClaim={() => claim([item])}
+                onDelete={() => void removeProducts([id])} />;
             })}</tbody>
           </table>
         </div>
-        <PaginationNav ariaLabel="商品池分页" page={page} pageCount={pageCount} pageSize={pageSize} hrefForPage={pageHref}
+        <PaginationNav ariaLabel="商品池分页" page={page} pageCount={pageCount} pageSize={pageSize} totalCount={items.length} selectedCount={ids.length} hrefForPage={pageHref}
           formAction="/shared-products" sizeSelectId="shared-pool-page-size" hiddenFields={fields} />
       </> : <div className="border-t border-[var(--border-cell)] p-12 text-center text-sm">{stage === "pending" ? "暂无待认领商品" : "没有符合条件的商品"}　<Link href="/shared-products?stage=all" className={link}>查看全部</Link></div>}
     </div>}
@@ -174,21 +221,30 @@ export function SharedProductPool({
   </main>;
 }
 
-function ProductRow({ p, item, selected, running, unavailable, alreadySelected, returnSearch, onToggle, onEvaluate, onClaim }: {
+function ProductRow({ p, item, selected, running, unavailable, alreadySelected, returnSearch, onToggle, onEvaluate, onClaim, onDelete }: {
   p: SharedProduct; item: Item; selected: boolean; running: boolean; unavailable: boolean; alreadySelected: boolean;
-  returnSearch: string; onToggle: () => void; onEvaluate: () => void; onClaim: () => void;
+  returnSearch: string; onToggle: () => void; onEvaluate: () => void; onClaim: () => void; onDelete: () => void;
 }) {
+  const confirm = useConfirm();
   const source = p.source;
-  const standard = p.standardCategoryId === "women-shoes" ? "女鞋" : p.standardCategoryId === "women-apparel" ? "女装" : p.standardCategoryId;
+  const standard = p.standardCategoryId === "women-shoes"
+    ? "女鞋"
+    : p.standardCategoryId === "women-apparel"
+      ? "女装"
+      : p.standardCategoryId === "women-accessories.brooches"
+        ? "女士胸针"
+        : p.standardCategoryId === "women-accessories"
+          ? "女士配饰"
+          : p.standardCategoryId;
   const category = source.sourceCategory?.path.join(" / ") || source.sourceCategory?.name || p.standardCategoryLabel || standard || p.attributes?.find(a => a.name === "产品类别")?.value || "—";
-  const image = p.media && `/api/collection/shared-products/${encodeURIComponent(item.id)}/assets?ref=${encodeURIComponent(p.media.resourceRef)}`;
+  const image = p.media && `/api/collection/shared-products/${encodeURIComponent(item.id)}/assets?ref=${encodeURIComponent(p.media.resourceRef)}&w=128`;
   const detail = `/collection/products/${encodeURIComponent(item.id)}`;
   return <tr className={selected ? "bg-[var(--accent-brand-soft)]" : ""}>
     <td className="px-3"><input type="checkbox" name="sourceProductId" value={item.id} aria-label={`选择 ${p.title.text}`} checked={selected} disabled={running} onChange={onToggle} className={checkboxControlClass} /></td>
     <td className="px-2 py-2 sm:px-3">
       <div className="flex items-center gap-3">
         <div className="hidden shrink-0 overflow-hidden rounded-md border border-[var(--border-cell)] sm:block">
-          {image ? <Image unoptimized src={image} alt={p.title.text} width={56} height={56} className="size-14 cursor-zoom-in object-cover" /> : <span className="grid size-14 place-items-center text-xs">暂无图</span>}
+          {image ? <Image unoptimized src={image} alt={p.title.text} width={56} height={56} loading="lazy" decoding="async" fetchPriority="low" className="size-14 cursor-zoom-in object-cover" /> : <span className="grid size-14 place-items-center text-xs">暂无图</span>}
         </div>
         <div className="min-w-0">
           <Link className="line-clamp-2 break-all font-medium hover:text-[var(--accent-primary)] sm:line-clamp-1" title={p.title.text} href={detail}>{p.title.text}</Link>
@@ -206,14 +262,25 @@ function ProductRow({ p, item, selected, running, unavailable, alreadySelected, 
           <Button size="sm" variant="primary" className="w-20" disabled={running || unavailable} onClick={onClaim}>认领</Button>}
         <details className="relative" onToggle={e => { if (e.currentTarget.open) e.currentTarget.lastElementChild?.scrollIntoView({ block: "nearest" }); }}
           onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false; }}>
-          <summary className="cursor-pointer list-none p-1 font-bold sm:p-2" aria-label="更多操作">···</summary>
+          <summary className={buttonVariants({ variant: "ghost", size: "icon-sm", className: "list-none" })} aria-label="更多操作">
+            <MoreHorizontal className="size-4" aria-hidden="true" />
+          </summary>
           <div className="absolute right-0 z-10 grid min-w-28 gap-3 rounded-lg border border-[var(--border-default)] bg-white p-3 text-center shadow-lg">
             <Link className={link} href={detail}>查看详情</Link>
             {source.platform === "1688" && (alreadySelected ? <Link className={link} href={`/selections?productCode=${encodeURIComponent(item.code)}`}>已入选商品</Link> :
               <button className={link} onClick={onEvaluate}>选品评估</button>)}
-            <form action={deleteUrl} method="post" onSubmit={e => { if (!window.confirm(`确定删除“${p.title.text}”吗？删除后不可恢复。`)) e.preventDefault(); }}>
+            <form action={deleteUrl} method="post" onSubmit={async (e) => {
+              e.preventDefault();
+              const ok = await confirm({
+                title: `确定删除“${p.title.text}”吗？`,
+                description: "删除后不可恢复。",
+                confirmLabel: "确认删除",
+                variant: "destructive",
+              });
+              if (ok) onDelete();
+            }}>
               <input type="hidden" name="sourceProductId" value={item.id} /><input type="hidden" name="returnSearch" value={returnSearch} />
-              <button disabled={running} className="text-xs text-[var(--status-danger-text)]">删除</button>
+              <Button type="submit" variant="danger" size="xs" disabled={running} className="w-full">删除</Button>
             </form>
           </div>
         </details>

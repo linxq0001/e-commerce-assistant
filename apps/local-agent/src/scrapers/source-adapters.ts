@@ -431,7 +431,10 @@ function createAdapter(platform: SourcePlatform): CollectionSourceAdapter {
           : undefined;
         const finalUrl = page.url();
         const pageHtml = await page.content();
-        const pageAttributes = platform === "1688" ? parse1688AttributeTable(pageHtml) : [];
+        const pageAttributes =
+          platform === "1688"
+            ? merge1688Attributes(parse1688AttributeTable(pageHtml), attributes)
+            : [];
         const structuredFromPage =
           platform === "1688"
             ? structured1688Product(
@@ -553,7 +556,7 @@ async function withNewPage<T>(
   try {
     return await work(page);
   } finally {
-    await page.close();
+    await page.close().catch(() => undefined);
   }
 }
 
@@ -1462,9 +1465,10 @@ function parseDomFallback(html: string, platform: SourcePlatform): StructuredPro
   };
 }
 
-function parse1688AttributeTable(html: string): Array<{ name: string; value: string }> {
+export function parse1688AttributeTable(html: string): Array<{ name: string; value: string }> {
+  const featureAttributes = extract1688FeatureAttributes(html);
   const table = htmlElementById(html, "productAttributes");
-  return [...table.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)].flatMap((row) => {
+  const tableAttributes = [...table.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)].flatMap((row) => {
     const cells = [...row[1]!.matchAll(/<(?:th|td)[^>]*>([\s\S]*?)<\/(?:th|td)>/gi)]
       .map((cell) => stripTags(decodeHtml(cell[1]!)).trim())
       .filter(Boolean);
@@ -1473,6 +1477,79 @@ function parse1688AttributeTable(html: string): Array<{ name: string; value: str
       value: cells[index * 2 + 1]!,
     }));
   });
+  return merge1688Attributes(featureAttributes, tableAttributes);
+}
+
+function extract1688FeatureAttributes(html: string): Array<{ name: string; value: string }> {
+  const marker = /\\?"(?:productFeatureList|featureAttributes)\\?"\s*:/g;
+  const result: Array<{ name: string; value: string }> = [];
+  for (const match of html.matchAll(marker)) {
+    const start = html.indexOf("[", (match.index ?? 0) + match[0].length);
+    if (start < 0) continue;
+    const isEscaped = match[0].startsWith('\\"');
+    const slice = isEscaped ? html.slice(start).replaceAll('\\"', '"') : html.slice(start);
+    const end = balancedArrayEnd(slice, 0);
+    if (end < 0) continue;
+    const candidate = slice.slice(0, end + 1);
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      if (!Array.isArray(parsed)) continue;
+      for (const entry of parsed) {
+        if (!entry || typeof entry !== "object") continue;
+        const record = entry as {
+          name?: unknown;
+          value?: unknown;
+          values?: unknown;
+        };
+        const name = typeof record.name === "string" ? record.name.trim() : "";
+        const value =
+          typeof record.value === "string"
+            ? record.value.trim()
+            : Array.isArray(record.values)
+              ? record.values
+                  .map((item) => (typeof item === "string" ? item.trim() : ""))
+                  .filter(Boolean)
+                  .join(",")
+              : "";
+        if (name && value) result.push({ name, value });
+      }
+    } catch {
+      // Ignore malformed embedded JSON snippets and keep scanning.
+    }
+  }
+  return result;
+}
+
+function normalize1688AttributeName(name: string): string {
+  return name.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, "");
+}
+
+function isPlaceholderAttributeValue(value: string): boolean {
+  const trimmed = value.trim();
+  return !trimmed || /^[,，/\\\-—_]+$/.test(trimmed);
+}
+
+function merge1688Attributes(
+  ...groups: Array<Array<{ name: string; value: string }>>
+): Array<{ name: string; value: string }> {
+  const merged = new Map<string, { name: string; value: string }>();
+  for (const group of groups) {
+    for (const entry of group) {
+      const name = entry.name.trim();
+      const value = entry.value.trim();
+      if (!name) continue;
+      const key = normalize1688AttributeName(name);
+      const existing = merged.get(key);
+      if (!existing) {
+        merged.set(key, { name, value });
+        continue;
+      }
+      if (isPlaceholderAttributeValue(existing.value) && !isPlaceholderAttributeValue(value)) {
+        merged.set(key, { name: existing.name, value });
+      }
+    }
+  }
+  return [...merged.values()];
 }
 
 async function load1688DetailImages(

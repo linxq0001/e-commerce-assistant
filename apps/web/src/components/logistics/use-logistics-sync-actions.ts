@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import {
   isUnverifiedFulfillment,
   mergeInboundExports,
@@ -48,6 +49,7 @@ export function useLogisticsSyncState({
   shopmellHeadless?: boolean | undefined;
 }) {
   const router = useRouter();
+  const confirm = useConfirm();
   const [busy, setBusy] = useState<string>();
   const [headlessDraft, setHeadlessDraft] = useState<{ base: boolean; value: boolean }>();
   const [message, setMessage] = useState("");
@@ -59,6 +61,8 @@ export function useLogisticsSyncState({
   const [trackedRefreshId, setTrackedRefreshId] = useState<string>();
   const [trackedBindId, setTrackedBindId] = useState<string>();
   const [trackedImportExportId, setTrackedImportExportId] = useState<string>();
+  const [pendingConnectSystem, setPendingConnectSystem] = useState<LogisticsSystem>();
+  const [awaitingServerStart, setAwaitingServerStart] = useState(false);
   const [manualMode, setManualMode] = useState<"create" | "update">();
   const [deletedExportIds, setDeletedExportIds] = useState<string[]>([]);
   const [deleteFeedback, setDeleteFeedback] = useState<{ tone: "success" | "danger"; text: string }>();
@@ -145,17 +149,57 @@ export function useLogisticsSyncState({
     || (trackedRefreshFailed ? (trackedRefresh.errorDetail ?? "刷新入库单物流失败。") : "")
     || (trackedBindFailed ? (trackedBind.errorDetail ?? "ShopMell 商品自动绑定失败。") : "")
     || (trackedImportFailed ? (trackedImportExport.importDetail ?? "ShopMell 导入建立入库单失败。") : "");
+  const pendingConnectResolved = Boolean(
+    pendingConnectSystem
+    && connections.find((item) => item.system === pendingConnectSystem)?.status === "connected",
+  );
+  const activePendingConnectSystem = pendingConnectResolved ? undefined : pendingConnectSystem;
+  const pendingConnectMessage = pendingConnectResolved && pendingConnectSystem
+    ? `${systemLabel(pendingConnectSystem)}已连接。`
+    : undefined;
   const effectiveMessage = effectiveError
     ? ""
     : (!hasActiveRun && !hasActiveRefresh && !hasActiveBind && !hasActiveImport
-        ? (trackedImportSummary ?? trackedSummary ?? trackedRefreshSummary ?? trackedBindSummary ?? message)
-        : message);
+        ? (pendingConnectMessage ?? trackedImportSummary ?? trackedSummary ?? trackedRefreshSummary ?? trackedBindSummary ?? message)
+        : (pendingConnectMessage ?? message));
+
+  const hasActiveActivity = hasActiveRun
+    || hasActiveImport
+    || hasActiveRefresh
+    || hasActiveBind
+    || Boolean(activePendingConnectSystem);
+  const effectiveAwaitingServerStart = awaitingServerStart && !hasActiveActivity;
+  const shouldPoll = hasActiveActivity || effectiveAwaitingServerStart;
 
   useEffect(() => {
-    if (!hasActiveRun && !hasActiveImport && !hasActiveRefresh && !hasActiveBind) return;
+    if (!effectiveAwaitingServerStart) return;
+    const timeout = window.setTimeout(() => setAwaitingServerStart(false), 15_000);
+    return () => window.clearTimeout(timeout);
+  }, [effectiveAwaitingServerStart]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        router.refresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [router]);
+
+  useEffect(() => {
+    if (!shouldPoll) return;
     const timer = window.setInterval(() => router.refresh(), 2_000);
     return () => window.clearInterval(timer);
-  }, [hasActiveRun, hasActiveImport, hasActiveRefresh, hasActiveBind, router]);
+  }, [shouldPoll, router]);
+
+  useEffect(() => {
+    if (!activePendingConnectSystem) return;
+    const timeout = window.setTimeout(() => {
+      setPendingConnectSystem(undefined);
+    }, 150_000);
+    return () => window.clearTimeout(timeout);
+  }, [activePendingConnectSystem]);
 
   async function toggleHeadlessMode() {
     const nextValue = !headlessEnabled;
@@ -193,13 +237,19 @@ export function useLogisticsSyncState({
   async function connect(system: LogisticsSystem) {
     setBusy(system);
     setTrackedRunId(undefined);
+    setPendingConnectSystem(undefined);
     setMessage(`正在校验 ${systemLabel(system)} 连接；如需登录将自动弹出浏览器窗口，请在窗口中完成登录…`);
     setError("");
     try {
       const response = await fetch(`/api/logistics/connections/${system}`, { method: "POST" });
-      const body = await response.json().catch(() => ({})) as { detail?: string };
+      const body = await response.json().catch(() => ({})) as { detail?: string; queued?: boolean; status?: string };
       if (response.ok) {
-        setMessage(`${systemLabel(system)}已连接。`);
+        if (response.status === 202 || body.queued || body.status === "queued") {
+          setPendingConnectSystem(system);
+          setMessage(`已派发 ${systemLabel(system)} 连接任务，正在本地打开浏览器窗口，请在窗口中完成登录…`);
+        } else {
+          setMessage(`${systemLabel(system)}已连接。`);
+        }
       } else {
         setMessage("");
         setError(body.detail ?? `${systemLabel(system)}连接失败。`);
@@ -217,6 +267,7 @@ export function useLogisticsSyncState({
     setBusy("sync");
     setTrackedRunId(undefined);
     setTrackedRefreshId(undefined);
+    setPendingConnectSystem(undefined);
     setMessage("");
     setError("");
     try {
@@ -224,6 +275,7 @@ export function useLogisticsSyncState({
       const body = await response.json().catch(() => ({})) as { runId?: string; detail?: string };
       if (response.ok) {
         if (body.runId) setTrackedRunId(body.runId);
+        setAwaitingServerStart(true);
         setMessage("已开始执行「采集妙手 → 同步店铺订单 → 绑定商品 → 线上履行 → 导入建入库单」，请稍候…");
       } else {
         setError(body.detail ?? "无法提交同步任务。");
@@ -251,6 +303,7 @@ export function useLogisticsSyncState({
       });
       const body = await response.json().catch(() => ({})) as { detail?: string };
       if (response.ok) {
+        setAwaitingServerStart(true);
         setMessage("已开始重试失败节点，成功后将继续执行剩余节点，请稍候…");
       } else {
         setError(body.detail ?? "无法重试该失败节点。");
@@ -274,6 +327,7 @@ export function useLogisticsSyncState({
       const body = await response.json().catch(() => ({})) as { refreshId?: string; detail?: string };
       if (response.ok) {
         if (body.refreshId) setTrackedRefreshId(body.refreshId);
+        setAwaitingServerStart(true);
         setMessage("已开始刷新全部入库单任务记录的采购物流…");
       } else {
         setError(body.detail ?? "无法提交物流刷新任务。");
@@ -298,6 +352,7 @@ export function useLogisticsSyncState({
       const body = await response.json().catch(() => ({})) as { bindId?: string; detail?: string };
       if (response.ok) {
         if (body.bindId) setTrackedBindId(body.bindId);
+        setAwaitingServerStart(true);
       } else {
         setMessage("");
         setError(body.detail ?? "无法启动 ShopMell 商品自动绑定任务。");
@@ -325,6 +380,7 @@ export function useLogisticsSyncState({
       const body = await response.json().catch(() => ({})) as { bindId?: string; detail?: string };
       if (response.ok) {
         if (body.bindId) setTrackedBindId(body.bindId);
+        setAwaitingServerStart(true);
       } else {
         setMessage("");
         setError(body.detail ?? "无法启动该入库单的 ShopMell 商品绑定任务。");
@@ -342,7 +398,13 @@ export function useLogisticsSyncState({
     const orderEffect = record.importStatus === "generated"
       ? "其中的订单可在下次同步时重新建单。"
       : "这些订单仍会去重，ShopMell 已建的入库单也会保留。";
-    if (!window.confirm(`确定删除「${record.fileName}」的本地入库单记录吗？删除后将停止自动刷新该记录的采购物流。${orderEffect}`)) return;
+    const ok = await confirm({
+      title: `确定删除「${record.fileName}」的本地入库单记录吗？`,
+      description: `删除后将停止自动刷新该记录的采购物流。${orderEffect}`,
+      confirmLabel: "确认删除",
+      variant: "destructive",
+    });
+    if (!ok) return;
     setBusy(`delete:${record.exportId}`);
     setDeleteFeedback(undefined);
     try {
@@ -373,6 +435,7 @@ export function useLogisticsSyncState({
       });
       const body = await response.json().catch(() => ({})) as { detail?: string };
       if (response.ok) {
+        setAwaitingServerStart(true);
         setMessage(body.detail ?? "已提交到 ShopMell 建立入库单。");
       } else {
         setMessage("");

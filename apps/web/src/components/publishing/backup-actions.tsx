@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 
 export function PublishingBackupActions() {
@@ -14,7 +15,7 @@ export function PublishingBackupActions() {
       const res = await fetch("/api/publishing/backups", { method: "POST" });
       if (!res.ok) {
         const body = await res.json().catch(() => null) as { detail?: string } | null;
-        window.alert(body?.detail ?? "导出备份失败。");
+        toast.error(body?.detail ?? "导出备份失败。");
         return;
       }
       const blob = await res.blob();
@@ -44,9 +45,10 @@ export function PublishingBackupActions() {
       });
       if (!res.ok) {
         const body = await res.json().catch(() => null) as { detail?: string } | null;
-        window.alert(body?.detail ?? "恢复备份失败。");
+        toast.error(body?.detail ?? "恢复备份失败。");
         return;
       }
+      toast.success("备份已恢复");
       form.reset();
       router.refresh();
     } finally {

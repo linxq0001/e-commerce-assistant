@@ -592,7 +592,7 @@ describe("parseBatchInboundText", () => {
     const html = renderToStaticMarkup(
       <ManualInboundExportForm onCreated={vi.fn()} onCancel={vi.fn()} />,
     );
-    expect(html).toContain("已录入的订单只更新原记录");
+    expect(html).toContain("仅用于新增未录入的订单并生成标准 4 列建单 Excel");
     expect(html).toContain("生成 Excel 后直接导入 ShopMell 建立入库单（不走同步与商品绑定流程）");
     expect(html).toContain("生成 Excel 并直接导入 ShopMell");
     expect(html).toContain("checked");
@@ -680,5 +680,35 @@ describe("parseBatchInboundText", () => {
     expect(html).toContain("导入时已是正式运单号");
     expect(html).toContain("待回写正式单号");
     expect(html).toContain("当前为占位单号，待采购发货后自动回写");
+  });
+
+  test("paginates ShopMell inbound export records with 10 items per page by default", async () => {
+    const exportsList = Array.from({ length: 12 }, (_, index) => {
+      const num = String(index + 1).padStart(2, "0");
+      return {
+        exportId: `exp-${num}`,
+        runId: `run-${num}`,
+        fileName: `shopmell-inbound-${num}.xlsx`,
+        rowCount: 1,
+        rows: [],
+        importStatus: "imported" as const,
+        importedAt: "2026-12-28T10:00:00.000Z",
+        importDetail: "1个入库单创建成功",
+        createdAt: "2026-12-28T09:00:00.000Z",
+      };
+    });
+    loadLogisticsDashboard.mockResolvedValue({
+      available: true,
+      connections: [],
+      runs: [],
+      inboundExports: exportsList,
+    });
+
+    const html = renderToStaticMarkup(await LogisticsPage({}));
+    expect(html).toContain("入库单任务记录分页");
+    expect(html).toContain("第 1 / 2 页，共 12 条");
+    expect(html).toContain("shopmell-inbound-01.xlsx");
+    expect(html).toContain("shopmell-inbound-10.xlsx");
+    expect(html).not.toContain("shopmell-inbound-11.xlsx");
   });
 });

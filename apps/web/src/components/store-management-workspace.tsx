@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { AlertBanner } from "@/components/ui/alert-banner";
 import { StatusBadge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -79,7 +80,10 @@ export function StoreManagementWorkspace({
 
   const refreshStores = useCallback(async () => {
     try {
-      const response = await fetch("/api/stores", { cache: "no-store" });
+      const [response, publishingResponse] = await Promise.all([
+        fetch("/api/stores", { cache: "no-store" }),
+        fetch("/api/publishing/target-stores", { cache: "no-store" }).catch(() => null),
+      ]);
       if (!response.ok) return;
       const snapshot = await response.json() as {
         available?: boolean;
@@ -89,13 +93,33 @@ export function StoreManagementWorkspace({
         browserSettings?: BrowserSettings;
         ziniao?: { available: boolean; stores: ZiniaoStoreOption[]; diagnostic?: string };
       };
-      const nextStores = Array.isArray(snapshot.stores)
+      const rawStores = Array.isArray(snapshot.stores)
         ? snapshot.stores
         : Array.isArray(snapshot.items)
           ? snapshot.items
           : undefined;
-      if (!nextStores) return;
-      const newlyConnected = nextStores.filter(
+      if (!rawStores) return;
+      type PublishingStoreMeta = {
+        storeId: string;
+        submissionMode?: string;
+        firstListingEnabled?: boolean;
+        firstListingImmediate?: boolean;
+        defaults?: Record<string, string>;
+      };
+      let publishingByStore: Map<string, PublishingStoreMeta> | undefined;
+      if (publishingResponse?.ok) {
+        const pubBody = await publishingResponse.json().catch(() => null) as { items?: unknown } | null;
+        if (Array.isArray(pubBody?.items)) {
+          publishingByStore = new Map(
+            pubBody.items
+              .filter((item): item is PublishingStoreMeta =>
+                Boolean(item) && typeof item === "object" && typeof (item as PublishingStoreMeta).storeId === "string",
+              )
+              .map((item) => [item.storeId, item]),
+          );
+        }
+      }
+      const newlyConnected = rawStores.filter(
         (store) => recoveringIdsRef.current.has(store.storeId) && store.connectionStatus === "connected",
       );
       let notice: string | undefined;
@@ -106,20 +130,46 @@ export function StoreManagementWorkspace({
           window.history.replaceState(null, "", window.location.pathname);
         }
       }
-      setPolled((prev) => ({
-        baseStores: data.stores,
-        stores: nextStores,
-        ...(snapshot.browserSettings
-          ? { browserSettings: snapshot.browserSettings }
-          : prev?.browserSettings ? { browserSettings: prev.browserSettings } : {}),
-        ...(snapshot.ziniao
-          ? { ziniao: snapshot.ziniao }
-          : prev?.ziniao ? { ziniao: prev.ziniao } : {}),
-        ...(typeof snapshot.publishingAvailable === "boolean"
-          ? { publishingAvailable: snapshot.publishingAvailable }
-          : prev?.publishingAvailable !== undefined ? { publishingAvailable: prev.publishingAvailable } : {}),
-        ...(notice ? { liveNotice: notice } : prev?.liveNotice ? { liveNotice: prev.liveNotice } : {}),
-      }));
+      setPolled((prev) => {
+        const fallbackByStore = new Map((prev?.stores ?? data.stores).map((store) => [store.storeId, store]));
+        const nextStores: ManagedStore[] = rawStores.map((store) => {
+          const pub = publishingByStore?.get(store.storeId);
+          if (publishingByStore) {
+            return {
+              ...store,
+              ...(pub?.submissionMode ? { submissionMode: pub.submissionMode } : {}),
+              ...(pub?.firstListingEnabled ? { firstListingEnabled: true } : {}),
+              ...(pub?.firstListingImmediate !== undefined ? { firstListingImmediate: pub.firstListingImmediate } : {}),
+              ...(pub?.defaults ? { defaults: pub.defaults } : {}),
+            };
+          }
+          const fallback = fallbackByStore.get(store.storeId);
+          const fallbackImmediate = store.firstListingImmediate ?? fallback?.firstListingImmediate;
+          return {
+            ...store,
+            ...(store.submissionMode ?? fallback?.submissionMode ? { submissionMode: store.submissionMode ?? fallback!.submissionMode } : {}),
+            ...(store.firstListingEnabled ?? fallback?.firstListingEnabled ? { firstListingEnabled: true } : {}),
+            ...(fallbackImmediate !== undefined ? { firstListingImmediate: fallbackImmediate } : {}),
+            ...(store.defaults ?? fallback?.defaults ? { defaults: store.defaults ?? fallback!.defaults } : {}),
+          };
+        });
+        return {
+          baseStores: data.stores,
+          stores: nextStores,
+          ...(snapshot.browserSettings
+            ? { browserSettings: snapshot.browserSettings }
+            : prev?.browserSettings ? { browserSettings: prev.browserSettings } : {}),
+          ...(snapshot.ziniao
+            ? { ziniao: snapshot.ziniao }
+            : prev?.ziniao ? { ziniao: prev.ziniao } : {}),
+          ...(typeof snapshot.publishingAvailable === "boolean"
+            ? { publishingAvailable: snapshot.publishingAvailable }
+            : publishingByStore
+              ? { publishingAvailable: true }
+              : prev?.publishingAvailable !== undefined ? { publishingAvailable: prev.publishingAvailable } : {}),
+          ...(notice ? { liveNotice: notice } : prev?.liveNotice ? { liveNotice: prev.liveNotice } : {}),
+        };
+      });
     } catch {
       // 网络抖动时保留当前视图，等待下一轮检查。
     }
@@ -163,7 +213,7 @@ export function StoreManagementWorkspace({
   return (
     <PageShell
       width="narrow"
-      eyebrow="发布与店铺"
+      eyebrow="基础与系统"
       title="店铺管理"
       description="每家店独享登录态、浏览器环境与固定出口 IP；在这里创建、绑定、登录验证或移除店铺。"
       actions={
@@ -239,9 +289,10 @@ export function StoreManagementWorkspace({
                       detail?: string;
                     } | null;
                     if (!res.ok) {
-                      window.alert(body?.detail || "创建店铺失败，请检查输入。");
+                      toast.error(body?.detail || "创建店铺失败，请检查输入。");
                       return;
                     }
+                    toast.success("已创建店铺");
                     const createdStoreId = body?.storeId ?? body?.store?.storeId;
                     if (externalStoreId && createdStoreId) {
                       await fetch(`/api/stores/${encodeURIComponent(createdStoreId)}/browser-bindings/ziniao`, {

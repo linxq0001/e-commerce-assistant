@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { SchemaDatabase, SchemaQueryable } from "../../db/schema-db.js";
 
 /** 区分色块图（80×80）与普通展示图（主图/细节图/方块图），避免不同规格混用同一 URL。 */
@@ -22,6 +24,33 @@ export async function migrateStoreImageCache(database: SchemaDatabase): Promise<
   `);
 }
 
+export function resolveLocalMediaPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed) || existsSync(trimmed)) return trimmed;
+
+  const productMediaRoot = process.env.PRODUCT_MEDIA_DIR?.trim();
+  if (productMediaRoot) {
+    const legacyMatch =
+      /(?:^|\/)(?:product\/1688|product-1688|data\/collection-service-v2)\/(.+)$/.exec(trimmed)
+      ?? /(?:^|\/)((?:resources|publishing)\/.+)$/.exec(trimmed);
+    if (legacyMatch?.[1]) {
+      const candidate = join(productMediaRoot, legacyMatch[1]);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+
+  const mediaDataRoot = process.env.MEDIA_DATA_DIR?.trim();
+  if (mediaDataRoot) {
+    const mediaMatch = /(?:^|\/)data\/media\/(.+)$/.exec(trimmed);
+    if (mediaMatch?.[1]) {
+      const candidate = join(mediaDataRoot, mediaMatch[1]);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+
+  return trimmed;
+}
+
 export async function computeTaskImageHash(
   assetRef: string,
   inlineMedia?: Record<string, string>,
@@ -40,7 +69,7 @@ export async function computeTaskImageHash(
     return createHash("sha256").update(buffer).digest("hex");
   }
   try {
-    const buffer = await readFile(trimmed);
+    const buffer = await readFile(resolveLocalMediaPath(trimmed));
     return createHash("sha256").update(buffer).digest("hex");
   } catch {
     return null;

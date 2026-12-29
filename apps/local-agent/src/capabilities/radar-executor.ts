@@ -46,9 +46,13 @@ export function createRealRadarExecutor(): RadarCommandExecutor {
           typeof payload.body.storeId === "string" && payload.body.storeId.trim()
             ? payload.body.storeId.trim()
             : "default-radar-store";
+        const externalStoreId =
+          typeof payload.body.externalStoreId === "string" && payload.body.externalStoreId.trim()
+            ? payload.body.externalStoreId.trim()
+            : storeId;
         try {
           liveAnalysis = await ctx.ziniao.runMarketAnalysis({
-            externalStoreId: storeId,
+            externalStoreId,
             storeId,
             mode: "keywords",
             query: payload.body,
@@ -57,7 +61,13 @@ export function createRealRadarExecutor(): RadarCommandExecutor {
           forwardBody.mode = "live_store";
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          if (/ziniao|captcha|login|profile.*busy|profile.*use/i.test(message)) {
+          const errorCode = error && typeof error === "object" && "code" in error
+            ? String((error as { code?: unknown }).code ?? "")
+            : "";
+          if (
+            errorCode === "store_connection_required"
+            || /needs_login|login_required|login required|unauth|captcha|profile.*busy|profile.*use|store.*not.*open|store_connection_required|账号登录|扫码登录|安全验证/i.test(message)
+          ) {
             throw new PausedAuthError({
               reason: message,
               code: "ziniao_radar_auth_required",

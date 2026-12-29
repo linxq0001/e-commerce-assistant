@@ -5,6 +5,7 @@ import {
   buildSheinAuthorizeUrl,
   buildSheinPublishPayload,
   collectPublicationMediaTasks,
+  createSheinOpenApiClient,
   decryptSheinSecretKey,
   flattenSheinCategoryTree,
   formatSheinUtc8DateTime,
@@ -16,7 +17,23 @@ import {
   signSheinOpenApiRequest,
   splitSheinOrderWindows,
 } from "../../../src/modules/store/openapi/index.js";
-import { createCipheriv } from "node:crypto";
+import { createCipheriv, createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  computeTaskImageHash,
+  resolveLocalMediaPath,
+} from "../../../src/modules/store/image-cache.js";
+import {
+  extractShelfFailureReason,
+  isListingQuotaExhaustedMessage,
+} from "../../../src/modules/store/openapi/pricing-stock.js";
+import {
+  listingSchedule,
+  nextFirstListingCheckAt,
+  QUOTA_EXHAUSTED_CHECK_INTERVAL_MS,
+} from "../../../src/modules/publishing/first-listing-schedule.js";
 
 describe("shein-openapi pure functions", () => {
   test("signs requests, decrypts AES-128 secret keys, and builds authorize URLs", () => {
@@ -58,8 +75,10 @@ describe("shein-openapi pure functions", () => {
   test("maps order details and after-sales returns into commerce models", () => {
     const lines = mapOrderDetailToLines({
       orderNo: "GSH001",
-      orderStatus: "2",
+      orderStatus: "5",
+      deliveryType: "2",
       orderTime: "2026-10-01 10:00:00",
+      signTime: "2026-11-02 18:30:00",
       orderCurrency: "USD",
       receiveMsg: { province: "CA", city: "Los Angeles" },
       packageWaybillList: [
@@ -76,6 +95,7 @@ describe("shein-openapi pure functions", () => {
           goodsTitle: "Women Sandals",
           goodsSn: "ITEM-100",
           skc: "SKC-1",
+          spuPicURL: "https://img.example.com/sandals.jpg",
           estimatedIncome: "19.80",
           saleTax: "1.2",
           performanceServiceCharge: "3.5",
@@ -90,6 +110,9 @@ describe("shein-openapi pure functions", () => {
       spec: "黑色-CN38",
       trackingNumber: "1Z999AA101",
       expectedIncome: 19.8,
+      fulfillmentMode: "商家自发货",
+      signedAt: "2026-11-02T10:30:00.000Z",
+      productImageUrl: "https://img.example.com/sandals.jpg",
       state: "CA",
     });
 
@@ -309,5 +332,106 @@ describe("shein-openapi pure functions", () => {
     ]);
     const tickets = mapSheinDiscussToNegotiationTickets(discuss, "SPU-1");
     expect(tickets[0]).toMatchObject({ id: "D-1", status: "actionable" });
+  });
+
+  test("resolves legacy Mac media paths under PRODUCT_MEDIA_DIR", async () => {
+    const root = await mkdtemp(join(tmpdir(), "eca-media-fallback-"));
+    const previous = process.env.PRODUCT_MEDIA_DIR;
+    try {
+      const targetDir = join(root, "resources", "foo");
+      const targetFile = join(targetDir, "bar.jpg");
+      const bytes = Buffer.from("fake-image-bytes");
+      await mkdir(targetDir, { recursive: true });
+      await writeFile(targetFile, bytes);
+      process.env.PRODUCT_MEDIA_DIR = root;
+
+      const legacyPath = "/Users/xiaoqiang/Documents/images/product/1688/resources/foo/bar.jpg";
+      expect(resolveLocalMediaPath(legacyPath)).toBe(targetFile);
+      expect(await computeTaskImageHash(legacyPath)).toBe(
+        createHash("sha256").update(bytes).digest("hex"),
+      );
+    } finally {
+      if (previous === undefined) delete process.env.PRODUCT_MEDIA_DIR;
+      else process.env.PRODUCT_MEDIA_DIR = previous;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("extracts shelf failure reasons and schedules awaiting_listing_quota with 6h backoff and no timeout alert", () => {
+    const reason = extractShelfFailureReason({
+      success_count: 0,
+      failure_count: 1,
+      fail_reason_list: [{ reason: "当前店铺在售商品数量已达上限，无法上架" }],
+    });
+    expect(reason).toBe("当前店铺在售商品数量已达上限，无法上架");
+    const failureResultsReason = extractShelfFailureReason({
+      success_count: 0,
+      failure_count: 1,
+      failure_results: [{ code: "123", identity: "SKC1", msg: "在售商品数量已达上限" }],
+    });
+    expect(failureResultsReason).toBe("在售商品数量已达上限");
+    expect(isListingQuotaExhaustedMessage(reason)).toBe(true);
+    expect(isListingQuotaExhaustedMessage("上下架操作失败")).toBe(true);
+    expect(isListingQuotaExhaustedMessage("商品尺码信息异常")).toBe(false);
+
+    const now = new Date("2026-12-26T00:00:00.000Z");
+    expect(nextFirstListingCheckAt("awaiting_listing_quota", now.toISOString(), now, 0)).toBe(
+      new Date(now.getTime() + QUOTA_EXHAUSTED_CHECK_INTERVAL_MS).toISOString(),
+    );
+
+    const schedule = listingSchedule(
+      {
+        enteredAt: "2026-12-20T00:00:00.000Z",
+        listingEnabled: 1,
+        manualRequired: 0,
+        alertedAt: "2026-12-21T00:00:00.000Z",
+        nextCheckAt: "2026-12-26T06:00:00.000Z",
+      },
+      "awaiting_listing_quota",
+      null,
+    );
+    expect(schedule.timedOut).toBe(false);
+    expect(schedule.nextStep).toContain("等待上线额度");
+  });
+
+  test("retries transient fetch failed errors in readCategories", async () => {
+    let calls = 0;
+    const client = createSheinOpenApiClient({
+      env: "prod",
+      baseUrl: "https://openapi.sheincorp.com",
+      authorizeBaseUrl: "https://openapi-sem.sheincorp.com",
+      appId: "app-id",
+      appSecret: "app-secret",
+      fetchImpl: async () => {
+        calls += 1;
+        if (calls === 1) {
+          throw new TypeError("fetch failed");
+        }
+        return new Response(
+          JSON.stringify({
+            code: "0",
+            msg: "ok",
+            info: {
+              data: [
+                {
+                  category_id: 1751,
+                  category_name: "Women Flats",
+                  product_type_id: 99,
+                  last_category: true,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const catalog = await client.readCategories({
+      openKeyId: "ok-retry-test",
+      secretKey: "secret-key",
+    });
+    expect(calls).toBe(2);
+    expect(catalog.categories).toHaveLength(1);
+    expect(catalog.categories[0]?.id).toBe("1751");
   });
 });

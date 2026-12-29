@@ -41,10 +41,18 @@ export function CandidatePoolSection({ state }: { state: AutoSelectionWorkspaceS
   } = state;
 
   return (
-      <Card className="p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">2. 候选商品审核池</h2>
+      <Card className="p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+              候选审核池 · 入池 {poolSummary.total} 款
+            </h2>
+            <span className="text-[var(--text-secondary)]">
+              绿 {poolSummary.green} · 黄 {poolSummary.yellow} · 红 {poolSummary.red} · 无货源 {poolSummary.unmatched}
+              {poolScope === "run" && activeRun && activeRun.progress.filteredOutCompetitors > 0
+                ? ` · 淘汰 ${activeRun.progress.filteredOutCompetitors}`
+                : ""}
+            </span>
             {poolScope === "all_pending" ? (
               <StatusBadge tone="info">归属：全部历史待审核</StatusBadge>
             ) : activeRun ? (
@@ -53,10 +61,11 @@ export function CandidatePoolSection({ state }: { state: AutoSelectionWorkspaceS
               </StatusBadge>
             ) : null}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <Button
               type="button"
               size="sm"
+              className="h-7 text-xs px-2.5"
               variant={viewMode === "rapid" ? "default" : "outline"}
               onClick={() => setViewMode("rapid")}
             >
@@ -65,6 +74,7 @@ export function CandidatePoolSection({ state }: { state: AutoSelectionWorkspaceS
             <Button
               type="button"
               size="sm"
+              className="h-7 text-xs px-2.5"
               variant={viewMode === "table" ? "default" : "outline"}
               onClick={() => setViewMode("table")}
             >
@@ -73,70 +83,56 @@ export function CandidatePoolSection({ state }: { state: AutoSelectionWorkspaceS
           </div>
         </div>
 
-        <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3.5 py-2.5 space-y-2">
-          <div className="text-xs text-[var(--text-secondary)]">
-            <span className="font-medium text-[var(--text-primary)]">
-              入池 {poolSummary.total} 款
-            </span>{" "}
-            = 绿灯 {poolSummary.green} · 黄灯 {poolSummary.yellow} · 红灯 {poolSummary.red} · 无货源 {poolSummary.unmatched}
-            {poolScope === "run" && activeRun && activeRun.progress.filteredOutCompetitors > 0 && (
-              <span> · 另有 {activeRun.progress.filteredOutCompetitors} 款已被规则前置淘汰（未入池）</span>
-            )}
-          </div>
-          <div className="flex flex-col gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-medium text-[var(--text-secondary)] mr-1">审核状态：</span>
-              {(
-                [
-                  ["pending", `待审核 (${poolSummary.pending})`],
-                  ["promoted", `已入选 (${poolSummary.promoted})`],
-                  ["rejected", `已淘汰 (${poolSummary.rejected})`],
-                  ["all", `全部 (${poolSummary.total})`],
-                ] as const
-              ).map(([mode, label]) => (
-                <Button
-                  key={mode}
-                  type="button"
-                  size="sm"
-                  variant={reviewStatusFilter === mode ? "default" : "outline"}
-                  onClick={() => {
-                    setReviewStatusFilter(mode);
-                    setRapidIndex(0);
-                    setSelectedCandidateIds([]);
-                  }}
-                >
-                  {label}
-                </Button>
-              ))}
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-medium text-[var(--text-secondary)] mr-1">AI 评级与货源：</span>
-              {(
-                [
-                  ["all", `全部 (${gradeSummary.total})`],
-                  ["green", `绿灯推荐 (${gradeSummary.green})`],
-                  ["yellow", `黄灯复核 (${gradeSummary.yellow})`],
-                  ["red", `红灯拦截 (${gradeSummary.red})`],
-                  ["unmatched", `无货源 (${gradeSummary.unmatched})`],
-                  ["estimated", `含估算 (${gradeSummary.estimated})`],
-                ] as const
-              ).map(([mode, label]) => (
-                <Button
-                  key={mode}
-                  type="button"
-                  size="sm"
-                  variant={gradeFilter === mode ? "default" : "outline"}
-                  onClick={() => {
-                    setGradeFilter(mode);
-                    setRapidIndex(0);
-                    setSelectedCandidateIds([]);
-                  }}
-                >
-                  {label}
-                </Button>
-              ))}
-            </div>
-          </div>
+        <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-2">
+          {(
+            [
+              ["pending", `待审核 (${poolSummary.pending})`],
+              ["promoted", `已入选 (${poolSummary.promoted})`],
+              ["rejected", `已淘汰 (${poolSummary.rejected})`],
+              ["all", `全部 (${poolSummary.total})`],
+            ] as const
+          ).map(([mode, label]) => (
+            <Button
+              key={mode}
+              type="button"
+              size="sm"
+              className="h-7 text-xs px-2"
+              variant={reviewStatusFilter === mode ? "default" : "outline"}
+              onClick={() => {
+                setReviewStatusFilter(mode);
+                setRapidIndex(0);
+                setSelectedCandidateIds([]);
+              }}
+            >
+              {label}
+            </Button>
+          ))}
+          <span className="mx-1 text-[var(--border)]">|</span>
+          {(
+            [
+              ["all", `全部 (${gradeSummary.total})`],
+              ["green", `绿灯推荐 (${gradeSummary.green})`],
+              ["yellow", `黄灯复核 (${gradeSummary.yellow})`],
+              ["red", `红灯拦截 (${gradeSummary.red})`],
+              ["unmatched", `无货源 (${gradeSummary.unmatched})`],
+              ["estimated", `含估算 (${gradeSummary.estimated})`],
+            ] as const
+          ).map(([mode, label]) => (
+            <Button
+              key={mode}
+              type="button"
+              size="sm"
+              className="h-7 text-xs px-2"
+              variant={gradeFilter === mode ? "default" : "outline"}
+              onClick={() => {
+                setGradeFilter(mode);
+                setRapidIndex(0);
+                setSelectedCandidateIds([]);
+              }}
+            >
+              {label}
+            </Button>
+          ))}
         </div>
 
         {filteredCandidates.length === 0 ? (

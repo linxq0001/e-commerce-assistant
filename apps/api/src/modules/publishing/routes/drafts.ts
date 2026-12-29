@@ -28,6 +28,7 @@ import {
   dispatchPlatformProduct,
   getPlatformProduct,
   listPlatformProductClaims,
+  listPlatformProductListItems,
   listPlatformProducts,
   listPlatformProductSummaries,
   savePlatformProductRevision,
@@ -85,7 +86,9 @@ export function createPublishingDraftRoutes(deps: PublishingDraftRouteDeps) {
         ? await listPlatformProductClaims(deps.database, platform)
         : view === "summary"
           ? await listPlatformProductSummaries(deps.database, platform)
-          : await listPlatformProducts(deps.database, platform);
+          : view === "list"
+            ? await listPlatformProductListItems(deps.database, platform)
+            : await listPlatformProducts(deps.database, platform);
     return c.json({ items }, 200);
   };
 
@@ -111,8 +114,9 @@ export function createPublishingDraftRoutes(deps: PublishingDraftRouteDeps) {
     return c.json(result, result.idempotent ? 200 : 201);
   };
 
-  const handlePad = async (c: Context, isPost: boolean) => {
-    const draft = await getPlatformProduct(deps.database, decodeURIComponent(c.req.param("draftId") ?? ""));
+  const handlePad = async (c: Context, isPost: boolean, explicitDraftId?: string) => {
+    const draftId = explicitDraftId ?? decodeURIComponent(c.req.param("draftId") ?? "");
+    const draft = await getPlatformProduct(deps.database, draftId);
     const choice = isPost
       ? String((asObject(await readJsonBody(c)) as { choice?: unknown }).choice ?? "")
       : undefined;
@@ -263,8 +267,14 @@ export function createPublishingDraftRoutes(deps: PublishingDraftRouteDeps) {
       return c.json(result, 202);
     })
     // Pad library
-    .get("/pad-library", (c) => c.json({ path: libraryPath(deps.dataDir) }, 200))
+    .get("/pad-library", (c) => {
+      const draftId = c.req.query("draft")?.trim();
+      if (draftId) return handlePad(c, false, draftId);
+      return c.json({ path: libraryPath(deps.dataDir) }, 200);
+    })
     .post("/pad-library", async (c) => {
+      const draftId = c.req.query("draft")?.trim();
+      if (draftId) return handlePad(c, true, draftId);
       const body = asObject(await readJsonBody(c));
       const path = String(body.path ?? "").trim();
       return c.json({ path: libraryPath(deps.dataDir, path) }, 200);
@@ -569,7 +579,8 @@ export function createPublishingDraftRoutes(deps: PublishingDraftRouteDeps) {
       return c.json(result, 200);
     })
     .post("/platform-drafts/:draftId/publish", async (c) => {
-      const idempotencyKey = requireIdempotencyKey(c);
+      const body = await readJsonBody(c);
+      const idempotencyKey = requireIdempotencyKey(c, body);
       const draftId = decodeURIComponent(c.req.param("draftId"));
       if (deps.storePort) {
         await syncTargetStoreConnections(deps.database, deps.storePort, {
@@ -582,7 +593,7 @@ export function createPublishingDraftRoutes(deps: PublishingDraftRouteDeps) {
         deps.adapters,
         deps.collectionPort,
         draftId,
-        await readJsonBody(c),
+        body,
         idempotencyKey,
         deps.now(),
         deps.selectionPort,

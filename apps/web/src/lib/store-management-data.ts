@@ -30,6 +30,7 @@ export async function loadStoreManagementData(): Promise<Omit<StoreManagementSna
       ...store,
       ...(pub?.submissionMode ? { submissionMode: pub.submissionMode } : {}),
       ...(pub?.firstListingEnabled ? { firstListingEnabled: true } : {}),
+      ...(pub?.firstListingImmediate !== undefined ? { firstListingImmediate: pub.firstListingImmediate } : {}),
       ...(pub?.defaults ? { defaults: pub.defaults } : {}),
     };
   });

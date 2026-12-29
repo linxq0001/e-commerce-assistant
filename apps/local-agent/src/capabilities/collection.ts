@@ -119,7 +119,7 @@ export function createCollectionHandlers(
         const session = await ctx.browsers.acquireSession({
           profileKey: `collection-${payload.platform}`,
           provider: payload.platform === "shein" ? "cloak" : "playwright",
-          headless: payload.forceVisible ? false : ctx.config.headless,
+          headless: payload.forceVisible !== false ? false : ctx.config.headless,
         });
         const targetUrl = payload.recoveryUrl ?? buildDefaultPlatformUrl(payload.platform);
         const nav = await session.openUrl(targetUrl);

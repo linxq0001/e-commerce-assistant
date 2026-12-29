@@ -19,6 +19,7 @@ export interface ManagedStore {
   createdAt: string;
   submissionMode?: string;
   firstListingEnabled?: boolean;
+  firstListingImmediate?: boolean;
   defaults?: Record<string, string>;
   browserBindings?: Record<string, {
     externalStoreId: string;

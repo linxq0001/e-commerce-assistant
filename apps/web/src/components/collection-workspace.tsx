@@ -33,7 +33,7 @@ export function CollectionWorkspace({
 
   return (
     <PageShell
-      eyebrow="采集与商品池"
+      eyebrow="选品与采集"
       title="商品采集工作台"
       description="从授权页面采集商品信息，下载本地图片与视频，并按 SKC 分类保存后进入共有商品池。"
       banner={error || notice ? banners : undefined}

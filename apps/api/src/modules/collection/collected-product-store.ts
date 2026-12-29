@@ -7,8 +7,10 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import type { SchemaDatabase } from "../../db/schema-db.js";
+import { remoteAssetFetchSemaphore } from "./asset-delivery.js";
 import { productMediaDir } from "./media-helpers.js";
 import { recordCollectionOperation } from "./operation-log.js";
 import type { PackageParameters } from "./package-parameters.js";
@@ -382,15 +384,22 @@ export function readCollectedResource(dataDir: string, storagePath: string): Uin
   return readFileSync(join(productMediaDir(dataDir), storagePath));
 }
 
+const inflightRemoteResources = new Map<string, Promise<Uint8Array>>();
+
 export async function readOrFetchCollectedResource(
   dataDir: string,
   storagePath: string,
   sourceUrl?: string | null,
   fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
+  const fullPath = join(productMediaDir(dataDir), storagePath);
   try {
-    return readCollectedResource(dataDir, storagePath);
+    return new Uint8Array(await readFile(fullPath));
   } catch (readError) {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
     const trimmedUrl = sourceUrl?.trim();
     let parsedUrl: URL;
     try {
@@ -403,40 +412,55 @@ export async function readOrFetchCollectedResource(
       throw readError;
     }
 
-    const response = await fetchImpl(parsedUrl.href, {
-      signal: AbortSignal.timeout(15_000),
-      headers: {
-        "user-agent":
-          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        accept: "image/*,video/*,*/*;q=0.8",
-      },
-    });
-    if (!response.ok) {
-      throw new Error(`Failed to fetch collected resource (${response.status}).`);
-    }
-    const body = new Uint8Array(await response.arrayBuffer());
-    if (body.byteLength === 0) {
-      throw new Error("Fetched collected resource is empty.");
+    const inflightKey = `${fullPath}\0${parsedUrl.href}`;
+    const existing = inflightRemoteResources.get(inflightKey);
+    if (existing) {
+      return await existing;
     }
 
-    const mediaDir = resolve(productMediaDir(dataDir));
-    const finalPath = resolve(mediaDir, storagePath);
-    if (
-      finalPath !== mediaDir
-      && finalPath.startsWith(`${mediaDir}${sep}`)
-      && !existsSync(finalPath)
-    ) {
-      const temporaryPath = join(mediaDir, "staging", randomUUID());
-      try {
-        mkdirSync(dirname(finalPath), { recursive: true });
-        mkdirSync(dirname(temporaryPath), { recursive: true });
-        writeFileSync(temporaryPath, body);
-        renameSync(temporaryPath, finalPath);
-      } catch {
-        rmSync(temporaryPath, { force: true });
+    const task = remoteAssetFetchSemaphore.run(async () => {
+      const timeoutSignal = AbortSignal.timeout(8_000);
+      const requestSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
+      const response = await fetchImpl(parsedUrl.href, {
+        signal: requestSignal,
+        headers: {
+          "user-agent":
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          accept: "image/*,video/*,*/*;q=0.8",
+        },
+      });
+      if (!response.ok) {
+        throw new Error(`Failed to fetch collected resource (${response.status}).`);
+      }
+      const body = new Uint8Array(await response.arrayBuffer());
+      if (body.byteLength === 0) {
+        throw new Error("Fetched collected resource is empty.");
+      }
+
+      const mediaDir = resolve(productMediaDir(dataDir));
+      const finalPath = resolve(mediaDir, storagePath);
+      if (finalPath !== mediaDir && finalPath.startsWith(`${mediaDir}${sep}`)) {
+        const temporaryPath = join(mediaDir, "staging", randomUUID());
+        try {
+          await mkdir(dirname(finalPath), { recursive: true });
+          await mkdir(dirname(temporaryPath), { recursive: true });
+          await writeFile(temporaryPath, body);
+          await rename(temporaryPath, finalPath);
+        } catch {
+          await rm(temporaryPath, { force: true }).catch(() => undefined);
+        }
+      }
+      return body;
+    }, signal);
+
+    inflightRemoteResources.set(inflightKey, task);
+    try {
+      return await task;
+    } finally {
+      if (inflightRemoteResources.get(inflightKey) === task) {
+        inflightRemoteResources.delete(inflightKey);
       }
     }
-    return body;
   }
 }
 

@@ -59,6 +59,8 @@ export interface ProfitSimulationResult {
 const DEFAULT_ESTIMATED_WEIGHT_KG: Record<CategoryStrategyPack["categoryCode"], number> = {
   women_shoes: 0.65,
   women_apparel: 0.35,
+  women_bags: 0.45,
+  women_brooches: 0.03,
 };
 
 function computeSingleForwarder(input: {
@@ -201,7 +203,7 @@ export function simulateFullChainProfit(input: ProfitSimulationInput): ProfitSim
     }];
 
   const actualWeightKg = weightEstimated
-    ? (DEFAULT_ESTIMATED_WEIGHT_KG[input.strategyPack.categoryCode] ?? 0.5)
+    ? (input.strategyPack.defaultWeightKg ?? DEFAULT_ESTIMATED_WEIGHT_KG[input.strategyPack.categoryCode] ?? 0.5)
     : input.weightGrams! / 1000;
   const volumetricWeightKg = input.dimensionsCm
     && input.dimensionsCm.length > 0

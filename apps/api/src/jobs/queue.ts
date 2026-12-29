@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import type pg from "pg";
 import type {
   CheckpointPayload,
@@ -332,11 +332,22 @@ export async function reportJobProgress(
       result: nextResult,
       updatedAt: now,
     })
-    .where(eq(platformJobs.id, jobId))
+    .where(
+      and(
+        eq(platformJobs.id, jobId),
+        eq(platformJobs.status, "running"),
+        eq(platformJobs.workerId, input.workerId),
+      ),
+    )
     .returning();
 
   if (!updated) {
-    throw new Error("Failed to update job progress.");
+    throw new AppError({
+      status: 409,
+      code: "job_not_running",
+      title: "Job is not running",
+      detail: `Job ${jobId} is no longer running for worker '${input.workerId}'.`,
+    });
   }
   return mapDrizzleJob(updated);
 }

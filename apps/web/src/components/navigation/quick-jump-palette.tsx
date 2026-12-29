@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { navigationGroups } from "@/components/app-navigation-model";
+import { quickJumpTargets } from "@/components/app-navigation-model";
 import { NavIcon, SearchIcon } from "@/components/navigation/nav-icons";
 
 export function QuickJumpPalette({ onClose }: { onClose: () => void }) {
@@ -14,17 +14,15 @@ export function QuickJumpPalette({ onClose }: { onClose: () => void }) {
   }, []);
 
   const normalized = query.trim().toLowerCase();
-  const allItems = navigationGroups.flatMap((group) =>
-    group.items.map((item) => ({ ...item, groupLabel: group.label })),
-  );
   const matchedItems = normalized
-    ? allItems.filter(
+    ? quickJumpTargets.filter(
         (item) =>
           item.label.toLowerCase().includes(normalized) ||
           item.groupLabel.toLowerCase().includes(normalized) ||
-          item.href.toLowerCase().includes(normalized),
+          item.href.toLowerCase().includes(normalized) ||
+          (item.keywords?.toLowerCase().includes(normalized) ?? false),
       )
-    : allItems;
+    : quickJumpTargets;
 
   const trimmed = query.trim();
 
@@ -33,7 +31,7 @@ export function QuickJumpPalette({ onClose }: { onClose: () => void }) {
       role="dialog"
       aria-modal="true"
       aria-label="快速跳转工作区或按货号搜索"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 px-4 pt-16 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/35 px-4 pt-16 backdrop-blur-[2px]"
     >
       <button type="button" aria-label="关闭快速跳转" className="absolute inset-0 cursor-default" onClick={onClose} />
       <div className="relative w-full max-w-lg overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-[var(--shadow-panel)]">
@@ -44,7 +42,7 @@ export function QuickJumpPalette({ onClose }: { onClose: () => void }) {
             type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="输入工作区名称（如 选品、订单、物流）或商品货号…"
+            placeholder="输入工作区名称（如 雷达、自动选品、草稿、订单）或货号…"
             className="h-7 w-full bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-subtle)] focus:outline-none"
           />
           <button

@@ -72,8 +72,12 @@ export function createRadarHandlers(executor?: RadarCommandExecutor): JobHandler
             typeof payload.body.storeId === "string" && payload.body.storeId.trim()
               ? payload.body.storeId.trim()
               : "default-radar-store";
+          const externalStoreId =
+            typeof payload.body.externalStoreId === "string" && payload.body.externalStoreId.trim()
+              ? payload.body.externalStoreId.trim()
+              : storeId;
           const analysis = await ctx.ziniao.runMarketAnalysis({
-            externalStoreId: storeId,
+            externalStoreId,
             storeId,
             mode: "keywords",
             query: payload.body,

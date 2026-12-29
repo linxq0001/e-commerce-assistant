@@ -20,7 +20,7 @@ async function ServicesSection() {
 export default function HomePage() {
   return (
     <PageShell
-      eyebrow="运营总览"
+      eyebrow="工作台"
       title="运营驾驶舱"
       description="集中查看商品选品、平台资料、官方订单及七个底层工作区运行态势。"
       actions={

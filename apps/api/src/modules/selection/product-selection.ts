@@ -48,12 +48,14 @@ import {
   updatePricingPlan,
 } from "./pricing-plans.js";
 
-export type KnownProductSelectionCategory = "women_apparel" | "women_shoes";
+export type KnownProductSelectionCategory = "women_apparel" | "women_shoes" | "women_bags" | "women_brooches";
 export type ProductSelectionCategory = KnownProductSelectionCategory | (string & {});
 
 const originalProductDiscountRates: Record<string, number> = {
   women_apparel: 0.8,
   women_shoes: 0.8,
+  women_bags: 0.8,
+  women_brooches: 0.8,
 };
 
 function resolveOriginalDiscountRate(category: ProductSelectionCategory): number {
@@ -69,6 +71,7 @@ export const globalSelectionParameters = {
   shippingSubsidyCny: 21,
   womenApparelPurchaseLimitCny: 60,
   womenShoesPurchaseLimitCny: 50,
+  womenBroochesPurchaseLimitCny: 35,
   minimumWeightKg: 0.05,
   maximumWeightKg: 0.8,
   minimumCompetitorMargin: 0.2,
@@ -845,7 +848,9 @@ function evaluateProductSelectionWithForwarder(
   const purchaseLimitCny =
     input.category === "women_shoes"
       ? parameters.womenShoesPurchaseLimitCny
-      : parameters.womenApparelPurchaseLimitCny;
+      : input.category === "women_brooches"
+        ? parameters.womenBroochesPurchaseLimitCny
+        : parameters.womenApparelPurchaseLimitCny;
   const competitorPriceCny = input.competitorPriceUsd * parameters.exchangeRateCnyPerUsd;
   const competitorShippingSubsidyCny =
     input.competitorPriceUsd < parameters.shippingSubsidyThresholdUsd ? parameters.shippingSubsidyCny : 0;
@@ -881,9 +886,10 @@ function evaluateProductSelectionWithForwarder(
     suggestedSalePriceUsd,
   );
   const failedChecks: ProductSelectionEvaluation["recommendation"]["failedChecks"] = [];
+  const minimumWeightKg = input.category === "women_brooches" ? 0.005 : parameters.minimumWeightKg;
   if (includeShippingSubsidy || input.category !== "women_bags") {
     if (input.supplierPriceCny > purchaseLimitCny) failedChecks.push("purchase_price");
-    if (input.weightKg < parameters.minimumWeightKg || input.weightKg > parameters.maximumWeightKg) {
+    if (input.weightKg < minimumWeightKg || input.weightKg > parameters.maximumWeightKg) {
       failedChecks.push("weight");
     }
   }

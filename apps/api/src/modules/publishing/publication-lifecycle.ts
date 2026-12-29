@@ -140,6 +140,7 @@ export async function confirmPublication(
   now: Date,
   firstListing?: FirstListingPlan,
   openApi = false,
+  immediateListing = true,
 ) {
   if ((body as { confirmed?: unknown })?.confirmed !== true) {
     throw new PublishingRequestError("publication_confirmation_required", "Confirm this revision explicitly.", 400);
@@ -195,7 +196,7 @@ export async function confirmPublication(
     openApi ? "openapi" : null,
     now.toISOString(),
   ]);
-    if (result.rowCount === 1 && firstListing) await enrollFirstListing(tx, attemptId, draft.storeId, firstListing);
+    if (result.rowCount === 1 && firstListing) await enrollFirstListing(tx, attemptId, draft.storeId, firstListing, immediateListing);
     return result;
   });
   if (inserted.rowCount === 1) return { attemptId, idempotent: false };
@@ -961,7 +962,34 @@ async function processClaimedPublication(
       return true;
     }
     // 已经进入提交流程的失败可能是平台已经收单，只能记成结果未知。
-    const failed = (await currentStatus(database, attemptId)) === "submitting" ? "result_unknown" : "failed";
+    const statusNow = await currentStatus(database, attemptId);
+    if (
+      statusNow !== "submitting"
+      && error instanceof PublishingRequestError
+      && error.code === "shein_openapi_network_error"
+    ) {
+      const priorRetries = await database.queryOne<{ count: number }>(
+        `SELECT COUNT(*)::int AS count FROM publishing_operations
+         WHERE target_type = 'publication_attempt' AND target_id = $1 AND action = 'publication_network_retry'`,
+        [attemptId],
+      );
+      const retryCount = priorRetries?.count ?? 0;
+      if (retryCount < 3) {
+        await setAttemptStatus(database, attemptId, "queued", null);
+        await recordPublishingOperation(
+          database,
+          "publication_network_retry",
+          "publication_attempt",
+          attemptId,
+          { reason: errorMessage(error), retry: retryCount + 1 },
+          failNow,
+          "pending",
+        );
+        release = defer(failNow, "waiting_for_store_lane");
+        return true;
+      }
+    }
+    const failed = statusNow === "submitting" ? "result_unknown" : "failed";
     await setAttemptStatus(database, attemptId, failed, errorMessage(error));
     await recordPublishingOperation(database, "publication_browser_failed", "publication_attempt", attemptId, {
       status: failed,

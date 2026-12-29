@@ -3,6 +3,9 @@ import { Geist, Geist_Mono } from "next/font/google";
 import { AppNavigation } from "@/components/app-navigation";
 import { ImageLightbox } from "@/components/image-lightbox";
 import { QueryProvider } from "@/components/providers/query-provider";
+import { ConfirmDialogProvider } from "@/components/ui/confirm-dialog";
+import { Toaster } from "@/components/ui/sonner";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import "./globals.css";
 
 const geist = Geist({
@@ -25,15 +28,20 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
     <html lang="zh-CN" suppressHydrationWarning>
       <body className={`${geist.variable} ${geistMono.variable}`}>
         <QueryProvider>
-          <AppNavigation />
-          <ImageLightbox />
-          <div
-            id="main-content"
-            tabIndex={-1}
-            className="min-h-[100dvh] pt-12 outline-none transition-[padding] duration-200 xl:pl-[var(--app-sidebar-width,15.5rem)]"
-          >
-            {children}
-          </div>
+          <TooltipProvider delayDuration={300}>
+            <ConfirmDialogProvider>
+              <AppNavigation />
+              <ImageLightbox />
+              <div
+                id="main-content"
+                tabIndex={-1}
+                className="min-h-[100dvh] min-w-0 overflow-x-clip pt-13 outline-none transition-[padding] duration-200 xl:pl-[var(--app-sidebar-width,15rem)]"
+              >
+                {children}
+              </div>
+              <Toaster />
+            </ConfirmDialogProvider>
+          </TooltipProvider>
         </QueryProvider>
       </body>
     </html>

@@ -1,9 +1,24 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AppDatabase } from "../src/db/pool.js";
 import type { SchemaDatabase } from "../src/db/schema-db.js";
+import type { CollectionServiceConnection } from "../src/modules/publishing/collection-service-import.js";
+import type { DraftCopyAiBoundary } from "../src/modules/publishing/draft-copy-ai.js";
+import type { DraftCopyVisionBoundary } from "../src/modules/publishing/draft-copy-vision.js";
+import type { processScheduledFirstListings } from "../src/modules/publishing/first-listing-workflow.js";
+import type { ImageGenAiBoundary } from "../src/modules/publishing/image-gen-ai.js";
+import type { PlatformDraftAiBoundary } from "../src/modules/publishing/platform-draft-ai.js";
+import type { PublishingAdapters } from "../src/modules/publishing/publishing-browser.js";
+import type { StoreServiceClient } from "../src/modules/publishing/store-service-client.js";
 import {
+  drainBounded,
   parseNonNegativeInt,
   tickLogisticsRefreshScheduler,
+  tickPublishingCategoryScheduler,
+  tickPublishingDraftCopyScheduler,
+  tickPublishingImageGenScheduler,
+  tickPublishingMediaScheduler,
+  tickPublishingScheduler,
+  tickSettlementOrderSyncScheduler,
 } from "../src/schedulers.js";
 
 const fakeLogisticsDb = {} as SchemaDatabase;
@@ -110,5 +125,261 @@ describe("tickLogisticsRefreshScheduler", () => {
 
     expect(res).toEqual({ enqueued: false, refreshId: "ref-existing" });
     expect(enqueue).not.toHaveBeenCalled();
+  });
+});
+
+describe("tickPublishingScheduler", () => {
+  const now = new Date("2026-12-25T10:00:00.000Z");
+  const fakePublishingDb = {} as SchemaDatabase;
+  const fakeAdapters = {} as PublishingAdapters;
+
+  it("passes observeFirstListing to sync and scans scheduled first listings when storePort supports it", async () => {
+    const observeFirstListing = vi.fn(async () => null);
+    const applyFirstListing = vi.fn(async () => "submitted" as const);
+    const storePort = {
+      observeFirstListing,
+      applyFirstListing,
+    } as unknown as StoreServiceClient;
+    const processFn = vi.fn(async () => true);
+    const syncFn = vi.fn(async () => false);
+    const scanFn = vi.fn<typeof processScheduledFirstListings>(async () => true);
+
+    const res = await tickPublishingScheduler({
+      publishingDb: fakePublishingDb,
+      publishingDataDir: "/tmp/pub",
+      adapters: fakeAdapters,
+      storePort,
+      now,
+      processPublicationBatchFn: processFn,
+      syncDueApiPublicationsFn: syncFn,
+      processScheduledFirstListingsFn: scanFn,
+    });
+
+    expect(res).toEqual({ processed: true, synced: false, firstListingScanned: true });
+    expect(syncFn).toHaveBeenCalledWith(
+      fakePublishingDb,
+      "/tmp/pub",
+      fakeAdapters,
+      now,
+      observeFirstListing,
+    );
+    expect(scanFn).toHaveBeenCalledTimes(1);
+    const [dbArg, browserArg, nowArg] = scanFn.mock.calls[0]!;
+    expect(dbArg).toBe(fakePublishingDb);
+    expect(nowArg).toBe(now);
+    expect(browserArg.observeFirstListing).toBe(observeFirstListing);
+    expect(browserArg.applyFirstListing).toBe(applyFirstListing);
+    expect(typeof browserArg.review).toBe("function");
+    expect(browserArg.now?.()).toBe(now);
+  });
+
+  it("skips scheduled first listings when storePort is missing or lacks first-listing methods", async () => {
+    const processFn = vi.fn(async () => false);
+    const syncFn = vi.fn(async () => true);
+    const scanFn = vi.fn<typeof processScheduledFirstListings>(async () => true);
+
+    const resWithoutPort = await tickPublishingScheduler({
+      publishingDb: fakePublishingDb,
+      publishingDataDir: "/tmp/pub",
+      adapters: fakeAdapters,
+      now,
+      processPublicationBatchFn: processFn,
+      syncDueApiPublicationsFn: syncFn,
+      processScheduledFirstListingsFn: scanFn,
+    });
+
+    expect(resWithoutPort).toEqual({ processed: false, synced: true, firstListingScanned: false });
+    expect(syncFn).toHaveBeenCalledWith(fakePublishingDb, "/tmp/pub", fakeAdapters, now, undefined);
+    expect(scanFn).not.toHaveBeenCalled();
+
+    const partialPort = {
+      observeFirstListing: vi.fn(async () => null),
+    } as unknown as StoreServiceClient;
+    const resPartial = await tickPublishingScheduler({
+      publishingDb: fakePublishingDb,
+      publishingDataDir: "/tmp/pub",
+      adapters: fakeAdapters,
+      storePort: partialPort,
+      now,
+      processPublicationBatchFn: processFn,
+      syncDueApiPublicationsFn: syncFn,
+      processScheduledFirstListingsFn: scanFn,
+    });
+
+    expect(resPartial).toEqual({ processed: false, synced: true, firstListingScanned: false });
+    expect(scanFn).not.toHaveBeenCalled();
+  });
+});
+
+describe("drainBounded", () => {
+  it("stops immediately when step returns false", async () => {
+    const step = vi
+      .fn<() => Promise<boolean>>()
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
+
+    const batches = await drainBounded(step, 10);
+
+    expect(batches).toBe(2);
+    expect(step).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops at maxBatches when step keeps returning true", async () => {
+    const step = vi.fn<() => Promise<boolean>>().mockResolvedValue(true);
+
+    const batches = await drainBounded(step, 3);
+
+    expect(batches).toBe(3);
+    expect(step).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("publishing draft AI tick schedulers", () => {
+  const now = new Date("2026-12-25T10:00:00.000Z");
+  const fakePublishingDb = {} as SchemaDatabase;
+  const fakeAdapters = {} as PublishingAdapters;
+  const fakeCollectionPort = {} as CollectionServiceConnection;
+
+  it("tickPublishingDraftCopyScheduler forwards all dependencies to processDraftCopyJobs", async () => {
+    const draftCopyAi = {} as DraftCopyAiBoundary;
+    const draftCopyVision = {} as DraftCopyVisionBoundary;
+    const processFn = vi.fn(async () => true);
+
+    const result = await tickPublishingDraftCopyScheduler({
+      publishingDb: fakePublishingDb,
+      draftCopyAi,
+      collectionPort: fakeCollectionPort,
+      now,
+      concurrency: 5,
+      maxAttempts: 4,
+      draftCopyVision,
+      processDraftCopyJobsFn: processFn,
+    });
+
+    expect(result).toBe(true);
+    expect(processFn).toHaveBeenCalledWith(
+      fakePublishingDb,
+      draftCopyAi,
+      fakeCollectionPort,
+      now,
+      5,
+      4,
+      draftCopyVision,
+    );
+  });
+
+  it("tickPublishingCategoryScheduler forwards all dependencies to processCategoryResolution", async () => {
+    const categoryAi = {} as PlatformDraftAiBoundary;
+    const processFn = vi.fn(async () => true);
+
+    const result = await tickPublishingCategoryScheduler({
+      publishingDb: fakePublishingDb,
+      publishingDataDir: "/tmp/pub",
+      adapters: fakeAdapters,
+      collectionPort: fakeCollectionPort,
+      now,
+      categoryAi,
+      processCategoryResolutionFn: processFn,
+    });
+
+    expect(result).toBe(true);
+    expect(processFn).toHaveBeenCalledWith(
+      fakePublishingDb,
+      "/tmp/pub",
+      fakeAdapters,
+      fakeCollectionPort,
+      now,
+      categoryAi,
+    );
+  });
+
+  it("tickPublishingMediaScheduler follows vision -> swatch -> color priority order", async () => {
+    const visionFn = vi.fn(async () => true);
+    const swatchFn = vi.fn(async () => true);
+    const colorFn = vi.fn(async () => true);
+
+    expect(
+      await tickPublishingMediaScheduler({
+        publishingDb: fakePublishingDb,
+        collectionPort: fakeCollectionPort,
+        publishingDataDir: "/tmp/pub",
+        now,
+        processMediaColorVisionBackfillFn: visionFn,
+        processGeneratedSwatchRefreshFn: swatchFn,
+        processMediaColorBackfillFn: colorFn,
+      }),
+    ).toBe(true);
+    expect(visionFn).toHaveBeenCalledWith(fakePublishingDb, fakeCollectionPort, "/tmp/pub", now);
+    expect(swatchFn).not.toHaveBeenCalled();
+    expect(colorFn).not.toHaveBeenCalled();
+
+    visionFn.mockResolvedValueOnce(false);
+    expect(
+      await tickPublishingMediaScheduler({
+        publishingDb: fakePublishingDb,
+        collectionPort: fakeCollectionPort,
+        publishingDataDir: "/tmp/pub",
+        now,
+        processMediaColorVisionBackfillFn: visionFn,
+        processGeneratedSwatchRefreshFn: swatchFn,
+        processMediaColorBackfillFn: colorFn,
+      }),
+    ).toBe(true);
+    expect(swatchFn).toHaveBeenCalledWith(fakePublishingDb, fakeCollectionPort, "/tmp/pub", now);
+    expect(colorFn).not.toHaveBeenCalled();
+
+    visionFn.mockResolvedValueOnce(false);
+    swatchFn.mockResolvedValueOnce(false);
+    expect(
+      await tickPublishingMediaScheduler({
+        publishingDb: fakePublishingDb,
+        collectionPort: fakeCollectionPort,
+        publishingDataDir: "/tmp/pub",
+        now,
+        processMediaColorVisionBackfillFn: visionFn,
+        processGeneratedSwatchRefreshFn: swatchFn,
+        processMediaColorBackfillFn: colorFn,
+      }),
+    ).toBe(true);
+    expect(colorFn).toHaveBeenCalledWith(fakePublishingDb, fakeCollectionPort, "/tmp/pub", now);
+  });
+
+  it("tickPublishingImageGenScheduler forwards all dependencies to processImageGenJobs", async () => {
+    const imageGenAi = {} as ImageGenAiBoundary;
+    const processFn = vi.fn(async () => false);
+
+    const result = await tickPublishingImageGenScheduler({
+      publishingDb: fakePublishingDb,
+      imageGenAi,
+      publishingDataDir: "/tmp/pub",
+      now,
+      concurrency: 2,
+      maxAttempts: 3,
+      processImageGenJobsFn: processFn,
+    });
+
+    expect(result).toBe(false);
+    expect(processFn).toHaveBeenCalledWith(
+      fakePublishingDb,
+      imageGenAi,
+      "/tmp/pub",
+      now,
+      2,
+      3,
+    );
+  });
+});
+
+describe("tickSettlementOrderSyncScheduler", () => {
+  it("invokes orderSync.tick and returns its boolean result", async () => {
+    const tick = vi.fn(async () => true);
+
+    const result = await tickSettlementOrderSyncScheduler({
+      orderSync: { tick },
+    });
+
+    expect(result).toBe(true);
+    expect(tick).toHaveBeenCalledTimes(1);
   });
 });

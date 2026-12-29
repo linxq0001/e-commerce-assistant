@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { StatusBadge } from "@/components/ui/badge";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { parseSheinCallbackInput } from "@/lib/shein-callback-parser";
 import type { ManagedStore } from "@/lib/store-service-client";
 
@@ -35,6 +36,7 @@ export function StoreOpenApiSection({
   store: ManagedStore;
   onUpdated: () => Promise<void>;
 }) {
+  const confirm = useConfirm();
   const openApi = store.openApi ?? null;
   const [panelOpen, setPanelOpen] = useState(false);
   const [redirectUrl, setRedirectUrl] = useState("");
@@ -169,12 +171,13 @@ export function StoreOpenApiSection({
   }
 
   async function handleRevoke() {
-    if (typeof window !== "undefined") {
-      const confirmed = window.confirm(
-        `确认解除「${store.name}（${store.platformStoreId}）」的 SHEIN OpenAPI 授权？解除后该店铺将自动回退到浏览器通道。`,
-      );
-      if (!confirmed) return;
-    }
+    const confirmed = await confirm({
+      title: `确认解除「${store.name}（${store.platformStoreId}）」的 SHEIN OpenAPI 授权？`,
+      description: "解除后该店铺将自动回退到浏览器通道。",
+      confirmLabel: "确认解除",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setBusyAction("revoke");
     setNotice(null);
     try {

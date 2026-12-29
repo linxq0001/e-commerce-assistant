@@ -23,6 +23,7 @@ export interface PublicationTaskSummary {
   mediaUpload?: { total: number; completed: number; current: string; resourceId?: string };
   listingSchedule?: ListingSchedule;
   listingStage?: string;
+  listingImmediate?: boolean;
   listingQuoteCents?: number;
   listingPlanQuoteCents?: number;
   listingPendingAction?: string;
@@ -79,7 +80,7 @@ export interface PublicationHistoryRecord {
   deletable: boolean;
   firstListing?: {
     schedule?: ListingSchedule;
-    stage: string; pendingAction?: string; quoteCents: number | null; planQuoteCents: number; reason: string | null; canList: boolean; spu: string | null;
+    stage: string; pendingAction?: string; quoteCents: number | null; planQuoteCents: number; reason: string | null; canList: boolean; spu: string | null; immediateListing?: boolean;
   };
 }
 
@@ -101,6 +102,7 @@ export interface PublicationConsoleData {
   stores?: PublishingStoreOption[];
   eligibility?: PublicationEligibility | null;
   page?: number;
+  pageSize?: number;
   total?: number;
   hasMore?: boolean;
 }
@@ -111,6 +113,7 @@ export interface PublicationHistoryFilters {
   productCode?: string;
   result?: string;
   page?: string;
+  limit?: string;
 }
 
 interface PublicationEligibility {
@@ -127,7 +130,7 @@ export type ManagementParams = PublicationHistoryFilters & {
 export async function loadPublicationConsole(params: ManagementParams): Promise<PublicationConsoleData> {
   const empty = { available: false, tasks: [] };
   const query = new URLSearchParams({ view: params.view === "records" ? "records" : "products" });
-  for (const key of ["platform", "storeId", "productCode", "result", "page", "stage", "range", "tab", "attemptId"] as const) {
+  for (const key of ["platform", "storeId", "productCode", "result", "page", "limit", "stage", "range", "tab", "attemptId"] as const) {
     const value = params[key];
     if (value) query.set(key, value);
   }

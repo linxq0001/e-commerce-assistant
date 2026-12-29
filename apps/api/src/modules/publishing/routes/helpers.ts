@@ -28,8 +28,11 @@ export function parseBoundedInteger(raw: string | undefined, fallback: number, m
   return parsed;
 }
 
-export function requireIdempotencyKey(c: Context): string {
-  const key = c.req.header("idempotency-key")?.trim();
+export function requireIdempotencyKey(c: Context, body?: unknown): string {
+  const fromHeader = c.req.header("idempotency-key")?.trim();
+  const bodyObj = asObject(body);
+  const fromBody = typeof bodyObj.idempotencyKey === "string" ? bodyObj.idempotencyKey.trim() : "";
+  const key = fromHeader || fromBody;
   if (!key) {
     throw new PublishingRequestError("idempotency_key_required", "Provide Idempotency-Key.", 400);
   }

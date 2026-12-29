@@ -6,7 +6,7 @@ import {
 } from "./image-gen-ai-config.js";
 
 export type ImageGenTemplate = "studio_cleanup" | "model_wear";
-export type ImageGenCategoryScope = "women_shoes" | "women_apparel" | "general";
+export type ImageGenCategoryScope = "women_shoes" | "women_apparel" | "women_brooches" | "general";
 
 export const imageGenPromptVersion = "image-gen-v1";
 
@@ -44,9 +44,11 @@ export class ImageGenAiError extends Error {
 export function imageGenPrompt(request: ImageGenRequest): string {
   const categorySubject = request.categoryScope === "women_shoes"
     ? "women's footwear product"
-    : request.categoryScope === "women_apparel"
-      ? "women's apparel garment"
-      : "fashion product";
+    : request.categoryScope === "women_brooches"
+      ? "women's fashion brooch pin"
+      : request.categoryScope === "women_apparel"
+        ? "women's apparel garment"
+        : "fashion product";
   const colorHint = request.colorLabel ? ` Color specification: ${request.colorLabel}.` : "";
   const extra = request.customPrompt?.trim() ? ` Additional styling instruction: ${request.customPrompt.trim()}.` : "";
   if (request.template === "model_wear") {

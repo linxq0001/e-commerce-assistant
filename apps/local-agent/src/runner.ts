@@ -199,22 +199,43 @@ export class LocalAgentRunner {
       return "failed";
     }
 
+    const leaseRenewIntervalMs = Math.max(
+      1_000,
+      this.config.leaseRenewIntervalMs && this.config.leaseRenewIntervalMs > 0
+        ? this.config.leaseRenewIntervalMs
+        : Math.floor((this.config.leaseSeconds * 1000) / 3),
+    );
     let renewTimer: NodeJS.Timeout | null = null;
+    let leaseRenewalStopped = false;
+    let inFlightRenewal: Promise<void> | null = null;
     const startLeaseRenewal = () => {
       renewTimer = setInterval(() => {
-        void this.workerApi
+        if (leaseRenewalStopped || inFlightRenewal) {
+          return;
+        }
+        inFlightRenewal = this.workerApi
           .reportProgress(job.id, {
             status: "running",
             leaseSeconds: this.config.leaseSeconds,
           })
-          .catch(() => undefined);
-      }, this.config.leaseRenewIntervalMs);
+          .then(
+            () => undefined,
+            () => undefined,
+          )
+          .finally(() => {
+            inFlightRenewal = null;
+          });
+      }, leaseRenewIntervalMs);
     };
 
-    const stopLeaseRenewal = () => {
+    const stopLeaseRenewal = async (): Promise<void> => {
+      leaseRenewalStopped = true;
       if (renewTimer) {
         clearInterval(renewTimer);
         renewTimer = null;
+      }
+      if (inFlightRenewal) {
+        await inFlightRenewal;
       }
     };
 
@@ -246,9 +267,9 @@ export class LocalAgentRunner {
       });
 
       result = await handler.execute(ctx);
-      stopLeaseRenewal();
+      await stopLeaseRenewal();
     } catch (error) {
-      stopLeaseRenewal();
+      await stopLeaseRenewal();
 
       if (error instanceof PausedAuthError) {
         let screenshotMediaId: string | undefined;

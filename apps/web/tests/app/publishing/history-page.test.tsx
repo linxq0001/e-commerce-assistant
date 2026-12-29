@@ -5,7 +5,7 @@ const { loadPublicationConsole } = vi.hoisted(() => ({
   loadPublicationConsole: vi.fn(),
 }));
 vi.mock("@/lib/publication-console-client", () => ({ loadPublicationConsole }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => undefined }) }));
+vi.mock("next/navigation", () => ({ usePathname: () => "/publishing/history", useRouter: () => ({ refresh: () => undefined }) }));
 
 import { ProductThumbnail } from "../../../src/components/publication-record.js";
 import PublishingHistoryPage from "../../../src/app/publishing/history/page.js";
@@ -91,7 +91,13 @@ describe("publishing history page", () => {
     expect(html).toContain("已发布，不可重复发布");
     expect(html).toContain("先同步状态");
     expect(html).toContain("可发起发布");
-    expect(html).toContain("共 21 条");
+    expect(html).toContain("第 1 / 2 页，共 21 条");
+    expect(html).toContain("每页显示");
+    expect(html).toContain('name="limit"');
+    expect(html).toContain(">1<");
+    expect(html).toContain(">2<");
+    expect(html).toContain('name="platform" value="shein-us-marketplace"');
+    expect(html).toContain('name="productCode" value="M59-82"');
     expect(html).toContain("下一页");
     // 第一页没有上一页，只给出一个禁用的占位而不是链接。
     expect(html).toContain('aria-disabled="true"');
@@ -155,7 +161,8 @@ describe("publishing history page", () => {
       ],
     });
     const html = renderToStaticMarkup(await PublishingHistoryPage({ searchParams: Promise.resolve({ attemptId: "rejected" }) }));
-    expect(html).toContain('action="/api/publishing/publication-attempts/ready/first-listing"');
+    expect(html).toContain('data-action="first-listing-list"');
+    expect(html).not.toContain('action="/api/publishing/publication-attempts/ready/first-listing"');
     expect(html).toMatch(/待人工上架.*>上架</s);
     expect(html).toMatch(/bg-red-50.*尺码不符.*查询审核.*发布详情.*失败原因.*尺码不符/s);
   });
@@ -180,6 +187,33 @@ describe("publishing history page", () => {
 
     expect(html).toContain("失败原因");
     expect(html).toContain("平台拒绝了缺少尺码图的商品。");
+    expect(html).toContain("第 1 / 1 页，共 1 条");
+    expect(html).toContain("每页显示");
+  });
+
+  test("forwards limit query param to loadPublicationConsole", async () => {
+    mockManagement({
+      available: true,
+      stores: [],
+      records: [record({ historyId: "h-1" })],
+      page: 1,
+      pageSize: 50,
+      total: 1,
+      hasMore: false,
+    });
+
+    const html = renderToStaticMarkup(await PublishingHistoryPage({
+      searchParams: Promise.resolve({ limit: "50", platform: "shein-us-marketplace" }),
+    }));
+
+    expect(loadPublicationConsole).toHaveBeenCalledWith({
+      view: "records",
+      range: "all",
+      limit: "50",
+      platform: "shein-us-marketplace",
+    });
+    expect(html).toContain('name="limit" value="50"');
+    expect(html).toContain("第 1 / 1 页，共 1 条");
   });
 });
 

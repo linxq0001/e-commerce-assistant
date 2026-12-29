@@ -102,11 +102,25 @@ export function createPublishingPublicationRoutes(deps: PublishingPublicationRou
         const searchParams = new URL(c.req.url, "http://api.local").searchParams;
         return c.json(await publicationManagement(deps.database, searchParams, deps.now()), 200);
       }
+      const parseQueryIds = (key: string) => [
+        ...new Set(
+          (c.req.queries(key) ?? [])
+            .flatMap((value) => value.split(","))
+            .map((value) => value.trim())
+            .filter(Boolean),
+        ),
+      ].slice(0, 200);
+      const draftIds = parseQueryIds("draftId");
+      const attemptIds = parseQueryIds("attemptId");
       return c.json(
         {
           items: await listPublicationTasks(deps.database, {
             limit: Number(c.req.query("limit") ?? "200"),
             includePublished: c.req.query("includePublished") === "1",
+            compact: c.req.query("compact") === "1",
+            ...(draftIds.length ? { draftIds } : {}),
+            ...(attemptIds.length ? { attemptIds } : {}),
+            latestPerStore: c.req.query("latestPerStore") === "1",
           }),
         },
         200,

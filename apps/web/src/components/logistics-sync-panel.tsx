@@ -1,11 +1,13 @@
 "use client";
 
 import Link from "next/link";
+import { useState } from "react";
 import { AlertBanner } from "@/components/ui/alert-banner";
 import { StatusBadge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { ManualInboundExportForm } from "@/components/manual-inbound-export-form";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { PaginationNav } from "@/components/ui/pagination-nav";
 import {
   connectionStatusLabel,
   formatLogisticsTime,
@@ -61,6 +63,20 @@ export function LogisticsSyncPanel({
     miaoshouSourceMode,
     shopmellHeadless,
   });
+
+  const [pageState, setPageState] = useState<{ query: string; page: number }>({
+    query: inboundQuery,
+    page: 1,
+  });
+  const [pageSize, setPageSize] = useState(10);
+  const totalExports = state.visibleExports.length;
+  const pageCount = Math.max(1, Math.ceil(totalExports / pageSize));
+  const rawPage = pageState.query === inboundQuery ? pageState.page : 1;
+  const currentPage = Math.min(Math.max(1, rawPage), pageCount);
+  const pagedExports = state.visibleExports.slice(
+    (currentPage - 1) * pageSize,
+    currentPage * pageSize,
+  );
 
   return (
     <div className="space-y-4">
@@ -276,7 +292,7 @@ export function LogisticsSyncPanel({
           ) : state.visibleExports.length === 0 ? (
             <p className="text-sm text-[var(--text-muted)]">暂无待建入库单任务记录；点击右上角「立即同步」读取妙手物流清单后会自动生成。</p>
           ) : (
-            state.visibleExports.map((record) => {
+            pagedExports.map((record) => {
               const latestExportBindRun = bindRuns.find((run) => run.exportId === record.exportId);
               const originSyncRun = runs.find((run) => run.runId === record.runId);
               const originFailedNode = record.importStatus !== "imported"
@@ -308,6 +324,23 @@ export function LogisticsSyncPanel({
             })
           )}
         </CardContent>
+        {!inboundSearchError && totalExports > 0 ? (
+          <PaginationNav
+            ariaLabel="入库单任务记录分页"
+            page={currentPage}
+            pageCount={pageCount}
+            pageSize={pageSize}
+            pageSizes={[10, 20, 50, 100]}
+            totalCount={totalExports}
+            itemUnit="条"
+            sizeSelectId="inbound-exports-page-size"
+            onPageChange={(nextPage) => setPageState({ query: inboundQuery, page: nextPage })}
+            onPageSizeChange={(nextSize) => {
+              setPageSize(nextSize);
+              setPageState({ query: inboundQuery, page: 1 });
+            }}
+          />
+        ) : null}
       </Card>
     </div>
   );

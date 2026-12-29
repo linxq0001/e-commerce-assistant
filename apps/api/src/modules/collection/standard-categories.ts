@@ -22,7 +22,9 @@ export type StandardCategoryId =
   | "women-apparel.skirts"
   | "women-apparel.jumpsuits"
   | "women-apparel.loungewear"
-  | "women-apparel.swimwear";
+  | "women-apparel.swimwear"
+  | "women-accessories"
+  | "women-accessories.brooches";
 
 export interface StandardCategoryDefinition {
   id: StandardCategoryId;
@@ -208,24 +210,58 @@ export const standardCategories: StandardCategoryDefinition[] = [
     sourceAliases: ["泳衣", "泳装", "比基尼", "连体泳衣", "swimsuit", "bikini"],
     keyword: /(?:泳衣|泳装|比基尼|swimsuits?|bikinis?|swimwear|beachwear)/,
   },
+  {
+    id: "women-accessories.brooches",
+    label: "女士胸针",
+    labelEn: "Women Brooches",
+    sourceAliases: [
+      "女士胸针",
+      "胸针",
+      "胸花",
+      "领针",
+      "西装胸针",
+      "丝巾扣",
+      "防走光胸针",
+      "防走光扣",
+      "服饰胸针",
+      "brooch",
+      "brooches",
+      "women brooches",
+      "enamel pin",
+      "enamel pins",
+      "lapel pin",
+      "collar pin",
+      "scarf pin",
+      "badge pin",
+      "breastpin",
+      "corsage",
+    ],
+    keyword: /(?:女士胸针|胸针|胸花|领针|防走光胸针|防走光扣|丝巾扣|brooch(?:es)?|lapel[\s-]?pins?|enamel[\s-]?pins?|collar[\s-]?pins?|scarf[\s-]?pins?|badge[\s-]?pins?|breastpins?|corsages?)/,
+  },
 ];
 
 const familySignals: Record<string, RegExp> = {
   "women-shoes": /(?:女鞋|女士鞋|女款鞋|女靴|鞋|靴|shoes?|heels?|boots?|sandals?|footwear)/,
   "women-apparel":
     /(?:女装|女士服装|women'?s?[\s-]?(?:clothing|apparel)|ladies[\s-]?(?:clothing|wear)|裙|衬衫|衬衣|卫衣|毛衣|针织|西服|西装|外套|夹克|皮衣|大衣|羽绒|棉服|风衣|裤|t恤|体恤|上衣|背心|吊带|睡衣|家居服|浴袍|泳衣|泳装|比基尼|连体衣|dress|skirt|blouse|shirt|hoodie|sweater|sweatshirt|jacket|coat|pants|trousers|jeans|shorts|jumpsuit|romper|pajama|swimsuit|bikini)/,
+  "women-accessories":
+    /(?:服饰装饰品|女士配饰|女配饰|女士胸针|胸针|胸花|领针|防走光胸针|防走光扣|丝巾扣|brooch(?:es)?|lapel[\s-]?pins?|enamel[\s-]?pins?|collar[\s-]?pins?|scarf[\s-]?pins?|badge[\s-]?pins?|breastpins?|corsages?|women'?s?[\s-]?accessories)/,
 };
 
 const womenShoesKeyword =
   /(?:女鞋|女士鞋|女款鞋|女靴|women'?s?[\s-]?(?:shoes?|footwear)|womens[\s-]?(?:shoes?))/;
 const womenApparelKeyword =
   /(?:女装|女士服装|女款|women'?s?[\s-]?(?:clothing|apparel)|womens[\s-]?(?:clothing|wear)|ladies[\s-]?(?:wear|clothing))/;
+const womenAccessoriesKeyword =
+  /(?:服饰装饰品|女士配饰|女配饰|women'?s?[\s-]?accessories|apparel[\s-]?accessories)/;
+const explicitBroochKeyword =
+  /(?:女士胸针|胸针|胸花|领针|防走光胸针|防走光扣|丝巾扣|brooch(?:es)?|lapel[\s-]?pins?|enamel[\s-]?pins?|collar[\s-]?pins?|scarf[\s-]?pins?|badge[\s-]?pins?|breastpins?|corsages?)/;
 const excludedDemographicContext =
   /(?:童装|童鞋|儿童|婴童|男装|男鞋|男士|男款|情侣|亲子|宠物)/;
 const excludedAccessoryContext =
   /(?:鞋垫|鞋架|鞋柜|鞋带|鞋盒|鞋套|鞋刷|袜子|帽子|围巾|手套|箱包|背包|抱枕|床品)/;
 const giftOrPairingMention =
-  /(?:赠送|附赠|送|赠|搭配|配|含|带)(?:鞋垫|鞋架|鞋柜|鞋带|鞋盒|鞋套|鞋刷|袜子|帽子|围巾|手套|箱包|背包)/g;
+  /(?:赠送|附赠|送|赠|搭配|配|含|带)(?:鞋垫|鞋架|鞋柜|鞋带|鞋盒|鞋套|鞋刷|袜子|帽子|围巾|手套|箱包|背包|胸针|胸花|别针)/g;
 
 export interface StandardCategoryEvidence {
   title?: string;
@@ -256,6 +292,9 @@ export function inferStandardCategory(
   );
   const categoryContext = `${categoryName} ${pathText}`;
   const titleWithoutGiftMentions = title.replace(giftOrPairingMention, "");
+  const isExplicitBroochProduct =
+    explicitBroochKeyword.test(titleWithoutGiftMentions)
+    || explicitBroochKeyword.test(categoryContext);
   if (
     excludedDemographicContext.test(searchText)
     || excludedAccessoryContext.test(categoryContext)
@@ -266,6 +305,8 @@ export function inferStandardCategory(
 
   const scored: ScoredCategory[] = standardCategories.flatMap((definition) => {
     const family = definition.id.split(".")[0]!;
+    // 胸针标题常含“大衣/毛衣/西装/开衫”等穿搭场景词，明确为胸针时禁止女装子类抢占。
+    if (isExplicitBroochProduct && family === "women-apparel") return [];
     const signal = familySignals[family];
     if (signal && !signal.test(searchText)) return [];
     if (definition.excludedKeyword?.test(`${searchText} ${attributeText}`)) {
@@ -290,7 +331,8 @@ export function inferStandardCategory(
     }
     if (!title && !categoryName && !pathText) return [];
     const keywordMatch =
-      definition.keyword.exec(title)?.[0] ?? definition.keyword.exec(categoryName)?.[0];
+      definition.keyword.exec(titleWithoutGiftMentions)?.[0]
+      ?? definition.keyword.exec(categoryName)?.[0];
     if (keywordMatch) {
       score = Math.max(score, 2);
       matchLength = Math.max(matchLength, keywordMatch.length);
@@ -310,6 +352,12 @@ export function inferStandardCategory(
 
   const best = highestScore(scored);
   if (!best) {
+    if (isExplicitBroochProduct) {
+      return "women-accessories.brooches";
+    }
+    if (womenAccessoriesKeyword.test(categoryContext)) {
+      return "women-accessories";
+    }
     if (womenShoesKeyword.test(searchText) || familySignals["women-shoes"]!.test(searchText)) {
       return "women-shoes";
     }

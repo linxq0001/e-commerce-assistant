@@ -186,6 +186,14 @@ export interface LogisticsProductCreationPayload {
     supplierProductUrl: string;
     weightKg: number;
   } | null;
+  selectionCandidates?: Array<{
+    selectionId: string;
+    decision: string;
+    productCode: string;
+    supplierProductUrl: string;
+    supplierPriceCny: number;
+    backupSupplierProductUrls: string[];
+  }>;
   images: Array<{
     resourceId: string;
     name: string;

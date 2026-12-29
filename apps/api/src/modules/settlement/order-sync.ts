@@ -20,6 +20,7 @@ import {
 export interface OrderSyncController {
   tick(): Promise<boolean>;
   trigger(storeId: string): Promise<{ runId: string; reused: boolean }>;
+  triggerAll(): Promise<Array<{ storeId: string; storeName: string; runId: string; reused: boolean }>>;
 }
 
 export function createOrderSyncController(
@@ -65,6 +66,26 @@ export function createOrderSyncController(
       const created = await createOrderSyncRun(database, store, "manual", now());
       schedule(created.runId);
       return created;
+    },
+    async triggerAll() {
+      const stores = await source.listStores();
+      const timestamp = now();
+      const runs: Array<{ storeId: string; storeName: string; runId: string; reused: boolean }> = [];
+      for (const store of stores) {
+        await ensureOrderSyncStatus(database, store, timestamp);
+        if (store.connectionStatus !== "connected" || store.connectionRecoveryActive) {
+          continue;
+        }
+        const created = await createOrderSyncRun(database, store, "manual", timestamp);
+        schedule(created.runId);
+        runs.push({
+          storeId: store.storeId,
+          storeName: store.storeName,
+          runId: created.runId,
+          reused: created.reused,
+        });
+      }
+      return runs;
     },
   };
 }

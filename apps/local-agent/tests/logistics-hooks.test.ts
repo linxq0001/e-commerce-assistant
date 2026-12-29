@@ -3,6 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { createRealLogisticsHooks } from "../src/capabilities/logistics-hooks.js";
+import {
+  createBrowserLogisticsAutomation,
+  rankShopmellWaybillCandidates,
+} from "../src/logistics/browser-automation.js";
 import { PausedAuthError } from "../src/errors.js";
 import { KeyedMutex } from "../src/locks.js";
 import {
@@ -262,5 +266,280 @@ describe("createRealLogisticsHooks", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("serializes logistics browser lifecycle with the browser:cloak lock", async () => {
+    const locks = new KeyedMutex();
+    const events: string[] = [];
+    let releaseHolder!: () => void;
+    const holderDone = new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+
+    const holder = locks.runExclusive("browser:cloak", async () => {
+      events.push("holder:start");
+      await holderDone;
+      events.push("holder:end");
+    });
+
+    const fakePage = {
+      isClosed: () => false,
+      bringToFront: vi.fn().mockResolvedValue(undefined),
+      goto: vi.fn().mockResolvedValue(undefined),
+      url: () => "https://erp.shopmell.com/#/wms/put-in",
+      locator: () => ({
+        count: async () => 1,
+        first: () => ({ isVisible: async () => true }),
+      }),
+    };
+    const fakeContext = {
+      pages: () => [fakePage],
+      newPage: vi.fn().mockResolvedValue(fakePage),
+      cookies: vi.fn().mockResolvedValue([]),
+      close: vi.fn().mockImplementation(async () => {
+        events.push("logistics:close");
+      }),
+    };
+
+    const automation = createBrowserLogisticsAutomation(
+      {
+        async open() {
+          events.push("logistics:open");
+          return fakeContext as never;
+        },
+      },
+      {
+        headlessCheckMs: 50,
+        runExclusive: (fn) => locks.runExclusive("browser:cloak", fn),
+      },
+    );
+
+    const connectPromise = automation.connect("shopmell", false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(events).toEqual(["holder:start"]);
+
+    releaseHolder();
+    await holder;
+    await connectPromise;
+
+    expect(events).toEqual([
+      "holder:start",
+      "holder:end",
+      "logistics:open",
+      "logistics:close",
+    ]);
+  });
+
+  it("skips ingestLogisticsSyncMiaoshou when existingExport is already present on retry", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "eca-logistics-retry-"));
+    try {
+      const existingExport = {
+        exportId: "exp-existing",
+        fileName: "existing.xlsx",
+        rowCount: 1,
+        rows: [{ orderNo: "GSU-1", carrier: "YTO", tracking: "YT1", quantity: 1 }],
+        fileContentBase64: Buffer.from("fake-xlsx-bytes").toString("base64"),
+      };
+      const automation: LogisticsAutomation = {
+        connect: vi.fn().mockResolvedValue("connected"),
+        collectMiaoshou: vi.fn().mockResolvedValue([]),
+        syncShopmellOrders: vi.fn().mockResolvedValue({ detail: "synced" }),
+        bindShopmellOrderProducts: vi.fn().mockResolvedValue([
+          {
+            orderNo: "GSU-1",
+            itemIndex: 0,
+            orderSku: "SPU-1",
+            spec: "38",
+            status: "already_bound",
+            detail: "ok",
+          },
+        ]),
+        onlineFulfillShopmellOrders: vi.fn().mockResolvedValue({
+          fulfilledOrderNos: ["GSU-1"],
+          alreadyFulfilledOrderNos: [],
+          failedItems: [],
+          detail: "fulfilled",
+        }),
+        importShopmellInboundExcel: vi.fn().mockResolvedValue({
+          fileName: "existing.xlsx",
+          rowCount: 1,
+          detail: "imported",
+        }),
+      };
+      const hooks = createRealLogisticsHooks({ createAutomation: () => automation });
+      const ctx = createTestContext(dir, {
+        prepareLogisticsSyncRun: vi.fn().mockResolvedValue({
+          started: true,
+          run: null,
+          settings: { shopmellHeadless: true },
+          historicalColorPairs: [],
+          miaoshouSourceMode: "openapi",
+          existingExport,
+        }),
+      });
+
+      const result = await hooks.onSyncRun!(ctx, { runId: "run-retry" });
+      expect(result.status).toBe("completed");
+      expect(ctx.workerApi.ingestLogisticsSyncMiaoshou).not.toHaveBeenCalled();
+      expect(automation.collectMiaoshou).not.toHaveBeenCalled();
+      expect(automation.importShopmellInboundExcel).toHaveBeenCalledOnce();
+      expect(ctx.workerApi.updateLogisticsSyncNode).toHaveBeenCalledWith(
+        "run-retry",
+        expect.objectContaining({
+          nodeKey: "online_fulfill_shopmell",
+          status: "completed",
+          data: expect.objectContaining({
+            verifiedByShopmell: true,
+            fulfilledOrderNos: ["GSU-1"],
+          }),
+        }),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips online fulfill and inbound import when any item fails binding in onSyncRun", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "eca-logistics-partial-bind-"));
+    try {
+      const onlineFulfill = vi.fn().mockResolvedValue({
+        fulfilledOrderNos: ["GSU-OK"],
+        alreadyFulfilledOrderNos: [],
+        failedItems: [],
+        detail: "fulfilled 1",
+      });
+      const importInbound = vi.fn().mockResolvedValue({
+        fileName: "inbound.xlsx",
+        rowCount: 2,
+        detail: "imported",
+      });
+      const automation: LogisticsAutomation = {
+        connect: vi.fn().mockResolvedValue("connected"),
+        collectMiaoshou: vi.fn().mockResolvedValue([]),
+        syncShopmellOrders: vi.fn().mockResolvedValue({ detail: "synced" }),
+        bindShopmellOrderProducts: vi.fn().mockResolvedValue([
+          { orderNo: "GSU-PARTIAL", itemIndex: 0, orderSku: "A", spec: "38", status: "bound", detail: "ok" },
+          { orderNo: "GSU-PARTIAL", itemIndex: 1, orderSku: "B", spec: "39", status: "failed", detail: "no match" },
+          { orderNo: "GSU-OK", itemIndex: 0, orderSku: "C", spec: "38", status: "already_bound", detail: "ok" },
+        ]),
+        onlineFulfillShopmellOrders: onlineFulfill,
+        importShopmellInboundExcel: importInbound,
+      };
+      const hooks = createRealLogisticsHooks({ createAutomation: () => automation });
+      const ctx = createTestContext(dir);
+
+      await hooks.onSyncRun!(ctx, { runId: "run-partial" });
+      expect(onlineFulfill).not.toHaveBeenCalled();
+      expect(importInbound).not.toHaveBeenCalled();
+      expect(ctx.workerApi.updateLogisticsSyncNode).toHaveBeenCalledWith(
+        "run-partial",
+        expect.objectContaining({
+          nodeKey: "online_fulfill_shopmell",
+          status: "skipped",
+          summary: "存在未绑定成功的订单，已跳过线上履行。",
+        }),
+      );
+      expect(ctx.workerApi.updateLogisticsSyncNode).toHaveBeenCalledWith(
+        "run-partial",
+        expect.objectContaining({
+          nodeKey: "import_shopmell_inbound",
+          status: "skipped",
+          summary: "存在未绑定成功的订单，已跳过导入入库单。",
+        }),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("gates online fulfill in onBindRun until all items are bound", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "eca-logistics-bind-gate-"));
+    try {
+      const onlineFulfill = vi.fn().mockResolvedValue({
+        fulfilledOrderNos: ["GSU-1", "GSU-2"],
+        alreadyFulfilledOrderNos: [],
+        failedItems: [],
+        detail: "fulfilled 2",
+      });
+      const partialAutomation: LogisticsAutomation = {
+        connect: vi.fn().mockResolvedValue("connected"),
+        collectMiaoshou: vi.fn().mockResolvedValue([]),
+        syncShopmellOrders: vi.fn().mockResolvedValue({ detail: "synced" }),
+        bindShopmellOrderProducts: vi.fn().mockResolvedValue([
+          { orderNo: "GSU-1", itemIndex: 0, orderSku: "A", spec: "38", status: "bound", detail: "ok" },
+          { orderNo: "GSU-2", itemIndex: 0, orderSku: "B", spec: "39", status: "failed", detail: "no match" },
+        ]),
+        onlineFulfillShopmellOrders: onlineFulfill,
+      };
+      const ctx = createTestContext(dir);
+      const partialHooks = createRealLogisticsHooks({ createAutomation: () => partialAutomation });
+      const partialRes = (await partialHooks.onBindRun!(ctx, {
+        bindId: "bind-partial",
+        orderNos: ["GSU-1", "GSU-2"],
+      })) as { status: string; fulfillSummary?: string };
+      expect(onlineFulfill).not.toHaveBeenCalled();
+      expect(partialRes.status).toBe("completed_with_errors");
+      expect(partialRes.fulfillSummary).toBe("存在未绑定成功的订单，已跳过线上履行。");
+
+      const okAutomation: LogisticsAutomation = {
+        ...partialAutomation,
+        bindShopmellOrderProducts: vi.fn().mockResolvedValue([
+          { orderNo: "GSU-1", itemIndex: 0, orderSku: "A", spec: "38", status: "bound", detail: "ok" },
+          { orderNo: "GSU-2", itemIndex: 0, orderSku: "B", spec: "39", status: "already_bound", detail: "ok" },
+        ]),
+      };
+      const okHooks = createRealLogisticsHooks({ createAutomation: () => okAutomation });
+      const okRes = (await okHooks.onBindRun!(ctx, {
+        bindId: "bind-ok",
+        orderNos: ["GSU-1", "GSU-2"],
+      })) as { status: string; fulfillSummary?: string };
+      expect(onlineFulfill).toHaveBeenCalledWith({ orderNos: ["GSU-1", "GSU-2"] });
+      expect(okRes.status).toBe("completed");
+      expect(okRes.fulfillSummary).toBe("fulfilled 2");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("marks the active sync node as failed when a step throws", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "eca-logistics-node-fail-"));
+    try {
+      const automation: LogisticsAutomation = {
+        connect: vi.fn().mockResolvedValue("connected"),
+        collectMiaoshou: vi.fn().mockResolvedValue([]),
+        syncShopmellOrders: vi.fn().mockResolvedValue({ detail: "synced" }),
+        bindShopmellOrderProducts: vi.fn().mockResolvedValue([
+          { orderNo: "GSU-1", itemIndex: 0, orderSku: "A", spec: "38", status: "bound", detail: "ok" },
+        ]),
+        onlineFulfillShopmellOrders: vi.fn().mockRejectedValue(new Error("dialog exploded")),
+        importShopmellInboundExcel: vi.fn(),
+      };
+      const hooks = createRealLogisticsHooks({ createAutomation: () => automation });
+      const ctx = createTestContext(dir);
+
+      await expect(hooks.onSyncRun!(ctx, { runId: "run-fail" })).rejects.toThrow("dialog exploded");
+      expect(ctx.workerApi.updateLogisticsSyncNode).toHaveBeenCalledWith("run-fail", {
+        nodeKey: "online_fulfill_shopmell",
+        status: "failed",
+        summary: "dialog exploded",
+        errorDetail: "dialog exploded",
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ranks duplicate ShopMell waybill plans newest-first and deduplicates planNos", () => {
+    const ranked = rankShopmellWaybillCandidates([
+      { planNo: "SPF20261224001", text: "SPF20261224001 2026-12-24 10:00:00", index: 0 },
+      { planNo: "SPF20261225002", text: "SPF20261225002 2026-12-25 12:30:00", index: 1 },
+      { planNo: "SPF20261225002", text: "SPF20261225002 duplicate clone", index: 2 },
+      { planNo: "SPF20261223003", text: "SPF20261223003 2026-12-23 09:00:00", index: 3 },
+    ]);
+    expect(ranked.map((item) => item.planNo)).toEqual([
+      "SPF20261225002",
+      "SPF20261224001",
+      "SPF20261223003",
+    ]);
   });
 });

@@ -297,7 +297,23 @@ export function toggleAxisValueSelection(
   return { ...selectedValues, [axisCode]: values };
 }
 
-export type VariantMappingState = Record<string, { attributeId: string; values: Record<string, string> }>;
+export type VariantMappingState = Record<
+  string,
+  {
+    attributeId: string;
+    values: Record<string, string>;
+    customLabels?: Record<string, string>;
+  }
+>;
+
+export function isColorVariantAxis(
+  axis: SourceVariants["axes"][number],
+  platformAxis: PlatformVariantAxis | undefined,
+): boolean {
+  if (platformAxis?.role === "main") return true;
+  const text = `${axis.code} ${axis.name ?? ""}`.toLowerCase();
+  return text.includes("color") || text.includes("colour") || text.includes("颜色") || text.includes("主规格");
+}
 
 export function variantMappingFromAxes(axes: VariantAxisMappingEntry[] | undefined): VariantMappingState {
   return Object.fromEntries((axes ?? []).flatMap((axis) => typeof axis.axisCode !== "string" ? [] : [[
@@ -310,11 +326,15 @@ export function variantMappingFromAxes(axes: VariantAxisMappingEntry[] | undefin
               ? customVariantValueToken
               : value.platformValueId ?? ""]]
           : [])),
+      customLabels: Object.fromEntries((axis.values ?? []).flatMap((value) =>
+        typeof value.valueId === "string" && value.platformValueSource === "custom"
+          ? [[value.valueId, value.platformValueLabel ?? value.sourceLabel ?? ""]]
+          : [])),
     },
   ] as const]));
 }
 
-/** 把界面上的映射写成草稿的 variantAxes；标签取平台规则里的原文，便于复核。 */
+/** 把界面上的映射写成草稿的 variantAxes；标签取平台规则里的原文或用户自定义名，便于复核。 */
 export function variantAxesFromMapping(
   variants: SourceVariants,
   mapping: VariantMappingState,
@@ -339,12 +359,17 @@ export function variantAxesFromMapping(
         const custom = optionId === customVariantValueToken;
         const option = platformAxis?.options.find((candidate) => candidate.id === optionId);
         const before = previousValues.get(value.valueId);
+        const rawCustomLabel = entry.customLabels && Object.hasOwn(entry.customLabels, value.valueId)
+          ? entry.customLabels[value.valueId] ?? ""
+          : before?.platformValueSource === "custom" && before.platformValueLabel
+            ? before.platformValueLabel
+            : value.label;
         return {
           valueId: value.valueId,
           sourceLabel: value.label,
           platformValueId: custom ? "" : option?.id ?? (optionId || ""),
           platformValueLabel: custom
-            ? value.label
+            ? rawCustomLabel.trim()
             : option?.label ?? (optionId ? before?.platformValueLabel ?? "" : ""),
           ...(custom ? { platformValueSource: "custom" as const } : {}),
         };
@@ -392,6 +417,7 @@ export type PlatformProductSpecSelectorProps = {
   sourceEvidence?: SourcePublishingEvidence | undefined;
   sourcePackage?: SourcePackageInfo | undefined;
   imageGroups?: SkcImageGroup[] | undefined;
+  unassignedImages?: SkcImageGroup["images"] | undefined;
   stores?: PublishingStoreOption[] | undefined;
   returnPath: string;
 };

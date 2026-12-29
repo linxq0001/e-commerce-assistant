@@ -120,17 +120,21 @@ export function buildSheinDiscoveryUrl(input: SheinSearchInput): string {
         ? "https://us.shein.com/Women-Clothing-c-2030.html"
         : rawCategory === "women_shoes"
           ? "https://us.shein.com/Shoes-c-1745.html"
-          : `https://us.shein.com/pdsearch/${encodeURIComponent(
-              (input.keyword?.trim() || rawCategory).replace(/[_\s]+/g, "-"),
-            )}/`);
+          : rawCategory === "women_brooches"
+            ? "https://us.shein.com/pdsearch/women-brooches/"
+            : `https://us.shein.com/pdsearch/${encodeURIComponent(
+                (input.keyword?.trim() || rawCategory).replace(/[_\s]+/g, "-"),
+              )}/`);
   const promoSlug = input.promoSlug?.trim()
     || (rawCategory === "women_bags"
       ? "women-bags-sale"
-      : rawCategory === "women_apparel"
-      ? "women-clothing-sale"
-      : rawCategory === "women_shoes"
-        ? "women-shoes-sale"
-        : `${rawCategory.replace(/[_\s]+/g, "-").toLowerCase()}-sale`);
+      : rawCategory === "women_brooches"
+        ? "women-brooches-sale"
+        : rawCategory === "women_apparel"
+          ? "women-clothing-sale"
+          : rawCategory === "women_shoes"
+            ? "women-shoes-sale"
+            : `${rawCategory.replace(/[_\s]+/g, "-").toLowerCase()}-sale`);
   const separator = categoryBase.includes("?") ? "&" : "?";
 
   if (channel === "new_arrivals") {

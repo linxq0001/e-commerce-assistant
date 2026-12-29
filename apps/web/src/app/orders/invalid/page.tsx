@@ -5,7 +5,7 @@ import { loadOrderProfitReport } from "@/lib/settlement-service-client";
 export const dynamic = "force-dynamic";
 
 export default async function InvalidOrdersPage() {
-  const result = await loadOrderProfitReport({ allowMissingPricing: true });
+  const result = await loadOrderProfitReport({ allowMissingPricing: true, view: "invalid" });
   if (!result.available || !result.report) return <OrderProfitUnavailable message={result.error} />;
   const { invalid, summary } = result.report;
 

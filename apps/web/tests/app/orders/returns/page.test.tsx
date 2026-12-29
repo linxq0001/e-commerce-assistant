@@ -73,4 +73,55 @@ describe("returns page", () => {
     expect(html).toContain("USD 20.00");
     expect(html).toContain("RET-1");
   });
+
+  test("paginates returns with unified controls, clamps out-of-range page, and preserves limit on tab links", async () => {
+    const items = Array.from({ length: 25 }, (_, index) => {
+      const id = String(index + 1).padStart(2, "0");
+      return {
+        returnId: `store-1|AS-${id}`,
+        storeId: "store-1",
+        storeName: "女鞋-001",
+        returnNumber: `RET-CASE-${id}`,
+        orderNumber: `SO-${id}`,
+        status: "待买家退货",
+        reason: "尺码不合适",
+        createdAt: "2026-11-20T01:00:00.000Z",
+        updatedAt: "2026-11-21T01:00:00.000Z",
+        completedAt: "",
+        currency: "USD",
+        refundAmount: 20,
+        carrier: "USPS",
+        trackingNumber: `TRK-${id}`,
+        syncedAt: "2026-11-22T01:00:00.000Z",
+        items: [],
+      };
+    });
+    loadReturns.mockResolvedValue({ available: true, items });
+
+    const page1 = renderToStaticMarkup(await ReturnsPage({}));
+    expect(page1).toContain("第 1 / 2 页，共 25 单");
+    expect(page1).toContain("每页显示");
+    expect(page1).toContain('name="limit"');
+    expect(page1).toContain('href="/orders/returns?status=pending&amp;page=2"');
+    expect(page1).toContain("RET-CASE-01");
+    expect(page1).toContain("RET-CASE-20");
+    expect(page1).not.toContain("RET-CASE-21");
+
+    const customPage = renderToStaticMarkup(await ReturnsPage({
+      searchParams: Promise.resolve({ status: "pending", page: "2", limit: "10" }),
+    }));
+    expect(customPage).toContain("第 2 / 3 页，共 25 单");
+    expect(customPage).toContain("RET-CASE-11");
+    expect(customPage).toContain("RET-CASE-20");
+    expect(customPage).not.toContain("RET-CASE-10");
+    expect(customPage).not.toContain("RET-CASE-21");
+    expect(customPage).toContain('href="/orders/returns?status=shipped&amp;limit=10"');
+
+    const clamped = renderToStaticMarkup(await ReturnsPage({
+      searchParams: Promise.resolve({ status: "pending", page: "99", limit: "10" }),
+    }));
+    expect(clamped).toContain("第 3 / 3 页，共 25 单");
+    expect(clamped).toContain("RET-CASE-21");
+    expect(clamped).toContain("RET-CASE-25");
+  });
 });

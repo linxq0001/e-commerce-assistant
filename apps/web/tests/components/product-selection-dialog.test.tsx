@@ -49,6 +49,25 @@ describe("product selection dialog", () => {
   test("uses the standard category to preselect the evaluation category", () => {
     expect(defaultSelectionCategory("women-shoes.boots")).toBe("women_shoes");
     expect(defaultSelectionCategory("women-apparel.dresses")).toBe("women_apparel");
+    expect(defaultSelectionCategory("women-accessories.brooches")).toBe("women_brooches");
     expect(defaultSelectionCategory(null)).toBe("women_apparel");
+  });
+
+  test("includes 女士胸针 option and prefills 0.01 kg default weight for brooch products", () => {
+    const html = renderToStaticMarkup(
+      <ProductSelectionDialog
+        product={{
+          ...product,
+          title: { language: "zh-CN", text: "高档珍珠山茶花胸针" },
+          standardCategoryId: "women-accessories.brooches",
+          package: null,
+        }}
+        onClose={() => {}}
+        onSaved={() => {}}
+      />,
+    );
+    expect(html).toContain('value="women_brooches"');
+    expect(html).toContain("服饰装饰品 &gt; 女士配饰 &gt; 女士胸针");
+    expect(html).toMatch(/name="weightKg"[^>]*value="0.01"/);
   });
 });

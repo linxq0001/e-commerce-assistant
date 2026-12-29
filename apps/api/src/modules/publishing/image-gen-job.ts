@@ -330,6 +330,9 @@ function resolveTargetMedia(
 
 function detectScope(product: Awaited<ReturnType<typeof getPlatformProduct>>): ImageGenCategoryScope {
   const text = `${product.content.sourceTitle} ${product.content.title.value}`;
+  if (/胸针|胸花|领针|丝巾扣|防走光扣|brooch|lapel[\s-]?pin|enamel[\s-]?pin|collar[\s-]?pin|scarf[\s-]?pin|badge[\s-]?pin|breastpin|corsage/i.test(text)) {
+    return "women_brooches";
+  }
   if (/鞋|靴|拖|凉鞋|乐福|高跟|shoe|heel|boot|sandal|loafer|slipper|sneaker|pump|flat/i.test(text)) {
     return "women_shoes";
   }

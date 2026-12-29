@@ -18,7 +18,7 @@ export function CardHeader({ className, ...props }: ComponentProps<"div">) {
   return (
     <div
       data-slot="card-header"
-      className={cn("flex items-start justify-between gap-4 border-b border-[var(--border-default)] px-5 py-4", className)}
+      className={cn("flex items-start justify-between gap-4 border-b border-[var(--border-default)] px-5 py-3.5", className)}
       {...props}
     />
   );
@@ -28,7 +28,7 @@ export function CardTitle({ className, ...props }: ComponentProps<"h2">) {
   return (
     <h2
       data-slot="card-title"
-      className={cn("text-lg font-semibold tracking-tight text-[var(--text-primary)]", className)}
+      className={cn("text-base font-semibold tracking-tight text-[var(--text-primary)]", className)}
       {...props}
     />
   );
@@ -38,7 +38,7 @@ export function CardDescription({ className, ...props }: ComponentProps<"p">) {
   return (
     <p
       data-slot="card-description"
-      className={cn("mt-1 text-sm leading-6 text-[var(--text-secondary)]", className)}
+      className={cn("mt-0.5 text-sm leading-5 text-[var(--text-secondary)]", className)}
       {...props}
     />
   );

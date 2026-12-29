@@ -5,36 +5,111 @@ import type { PublicationTaskSummary } from "@/lib/publication-console-client";
 import { publicationStepLabel, publicationTaskStatusLabel } from "./publishing-ui-labels";
 import { listingProgress, stages } from "@/lib/first-listing-progress";
 
-export function usePublicationProgress(enabled = true) {
+export interface UsePublicationProgressOptions {
+  enabled?: boolean;
+  draftIds?: readonly string[];
+  attemptIds?: readonly string[];
+  latestPerStore?: boolean;
+}
+
+export function hasActivePublicationTask(
+  tasks: readonly PublicationTaskSummary[],
+  trackPlatformProcessing = false,
+): boolean {
+  return tasks.some((task) => {
+    if (task.group === "running" || task.group === "queued") return true;
+    if (["queued", "filling", "submitting"].includes(task.status)) return true;
+    if (
+      trackPlatformProcessing
+      && task.status === "platform_processing"
+      && !task.listingSchedule?.manualRequired
+      && task.listingStage !== "listed"
+      && task.listingStage !== "rejected"
+    ) {
+      return true;
+    }
+    return false;
+  });
+}
+
+export function usePublicationProgress(input: boolean | UsePublicationProgressOptions = true) {
+  const options: UsePublicationProgressOptions = typeof input === "boolean" ? { enabled: input } : input;
+  const enabled = options.enabled ?? true;
+  const latestPerStore = options.latestPerStore ?? false;
+  const draftIdsKey = options.draftIds ? [...new Set(options.draftIds)].slice(0, 100).sort().join(",") : undefined;
+  const attemptIdsKey = options.attemptIds ? [...new Set(options.attemptIds)].slice(0, 100).sort().join(",") : undefined;
+  const hasExplicitEmptyFilter =
+    (options.draftIds !== undefined && !draftIdsKey)
+    || (options.attemptIds !== undefined && !attemptIdsKey);
   const [tasks, setTasks] = useState<PublicationTaskSummary[]>([]);
+
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || hasExplicitEmptyFilter) return;
     const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let loading = false;
+    let cancelled = false;
+    let lastLoadedAt = 0;
+    const trackPlatformProcessing = Boolean(attemptIdsKey);
+    const pollIntervalMs = trackPlatformProcessing ? 3000 : 5000;
+
+    const params = new URLSearchParams({
+      limit: "500",
+      includePublished: "1",
+      compact: "1",
+    });
+    if (latestPerStore) params.set("latestPerStore", "1");
+    if (draftIdsKey) params.set("draftId", draftIdsKey);
+    if (attemptIdsKey) params.set("attemptId", attemptIdsKey);
+    const requestUrl = `/api/publishing/publication-tasks?${params.toString()}`;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => { void refresh(); }, delayMs);
+    };
+
     const refresh = async () => {
-      if (loading || document.hidden) return;
+      if (cancelled || loading || document.hidden) return;
       loading = true;
+      let shouldContinue = false;
       try {
-        const response = await fetch("/api/publishing/publication-tasks?limit=500&includePublished=1", {
-          cache: "no-store", signal: controller.signal,
+        const response = await fetch(requestUrl, {
+          cache: "no-store",
+          signal: controller.signal,
         });
         if (response.ok) {
           const body = await response.json();
-          if (Array.isArray(body.items)) setTasks(body.items);
+          if (Array.isArray(body.items)) {
+            setTasks(body.items);
+            lastLoadedAt = Date.now();
+            shouldContinue = hasActivePublicationTask(body.items, trackPlatformProcessing);
+          }
         }
       } catch {
-        // 下次刷新继续读取已经持久化的进度。
-      } finally { loading = false; }
+        // 下次切回可见或手动刷新时继续读取已经持久化的进度。
+      } finally {
+        loading = false;
+        if (shouldContinue) scheduleNext(pollIntervalMs);
+      }
     };
+
+    const onVisibilityChange = () => {
+      if (!document.hidden && Date.now() - lastLoadedAt > 30_000) {
+        void refresh();
+      }
+    };
+
     void refresh();
-    const timer = setInterval(refresh, 3000);
-    document.addEventListener("visibilitychange", refresh);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
       controller.abort();
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [enabled]);
+  }, [enabled, hasExplicitEmptyFilter, draftIdsKey, attemptIdsKey, latestPerStore]);
+
   return tasks;
 }
 

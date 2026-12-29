@@ -10,6 +10,8 @@ export type PlatformProduct = {
   revisionCreatedAt?: string;
   status?: "ready" | "needs_input";
   validationIssues?: string[];
+  hasPublishedAttempts?: boolean;
+  skcCount?: number;
   fieldLabels?: Record<string, string>;
   copyGeneration?: {
     status: "queued" | "running" | "pending_confirmation" | "confirmed" | "auto_confirmed" | "manual_confirmed" | "failed" | "stale";
@@ -112,9 +114,11 @@ export type PoolStore = {
   name: string;
   platform: string;
   connectionStatus?: string;
+  firstListingEnabled?: boolean;
+  firstListingImmediate?: boolean;
 };
 
-export type DraftFilter = "all" | "ready" | "needs_input";
+export type DraftFilter = "all" | "ready" | "published" | "needs_input";
 
 export type StorePublicationResult = {
   storeId: string;
@@ -155,13 +159,12 @@ export function isDraftReady(product: PlatformProduct): boolean {
   return draftMissingLabels(product).length === 0;
 }
 
-export async function deleteFromPool(url: string, values: Record<string, string>): Promise<void> {
-  const form = new FormData();
-  for (const [key, value] of Object.entries(values)) form.set(key, value);
-  const response = await fetch(url, { method: "POST", body: form, headers: { Accept: "application/json" } });
-  if (response.ok) return;
-  const body = await response.json().catch(() => null) as { detail?: unknown } | null;
-  throw new Error(typeof body?.detail === "string" ? body.detail : "删除失败，请重试。");
+export function isDraftPublished(
+  product: PlatformProduct,
+  tasks?: ReadonlyArray<{ status?: string; controlState?: string }>,
+): boolean {
+  if (product.hasPublishedAttempts) return true;
+  return Boolean(tasks?.some((task) => task.status !== "cancelled" && task.controlState !== "cancelled"));
 }
 
 export function draftPrice(content: PlatformProduct["content"]): string {
@@ -195,8 +198,8 @@ export function claimTime(value?: string): string {
   return `${part("month")}-${part("day")} ${part("hour")}:${part("minute")}`;
 }
 
-export function assetUrl(sourceProductId: string, resourceRef: string) {
-  return `/api/collection/shared-products/${encodeURIComponent(sourceProductId)}/assets?ref=${encodeURIComponent(resourceRef)}`;
+export function assetUrl(sourceProductId: string, resourceRef: string, width = 128) {
+  return `/api/collection/shared-products/${encodeURIComponent(sourceProductId)}/assets?ref=${encodeURIComponent(resourceRef)}&w=${width}`;
 }
 
 export function platformLabel(platform: string) {

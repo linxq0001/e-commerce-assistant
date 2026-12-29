@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import { SelectionCenterSubnav } from "@/components/navigation/domain-subnav";
 import { StatusBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -8,7 +8,8 @@ import {
   formatCategoryLabel,
 } from "./selection/auto-selection-helpers";
 import { useAutoSelectionWorkspace } from "./selection/use-auto-selection-workspace";
-import { TaskLauncherPanel } from "./selection/task-launcher-panel";
+import { RunHistorySidebar } from "./selection/run-history-sidebar";
+import { TaskLauncherDrawer } from "./selection/task-launcher-drawer";
 import { RunProgressPanel } from "./selection/run-progress-panel";
 import { CandidatePoolSection } from "./selection/candidate-pool-section";
 
@@ -36,18 +37,27 @@ export function AutoSelectionWorkspace({
     strategyPacks,
     notice,
     error,
-    showLauncher,
+    sidebarOpen,
+    setSidebarOpen,
     setShowLauncher,
     poolScope,
     activeRun,
   } = state;
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+    <div className="mx-auto max-w-[1440px] space-y-4 px-4 py-4 sm:px-6 sm:py-5 lg:px-7">
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setSidebarOpen((v) => !v)}
+            >
+              {sidebarOpen ? "收起批次栏" : "展开批次栏"}
+            </Button>
+            <h1 className="text-xl font-semibold tracking-tight text-[var(--text-primary)] sm:text-[22px]">
               自动选品工作台
             </h1>
             {poolScope === "all_pending" ? (
@@ -56,68 +66,49 @@ export function AutoSelectionWorkspace({
               </StatusBadge>
             ) : activeRun ? (
               <StatusBadge tone="neutral">
-                当前批次 · {formatCategoryLabel(activeRun.config.category, strategyPacks)} · {activeRun.createdAt.slice(5, 16).replace("T", " ")}
+                {formatCategoryLabel(activeRun.config.category, strategyPacks)} · {activeRun.createdAt.slice(5, 16).replace("T", " ")}
               </StatusBadge>
             ) : null}
           </div>
-          <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            清晰追踪每批选品的数据来源、4 阶段执行进度与货源匹配状态，避免空抓或漏抓
-          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="default"
+              onClick={() => setShowLauncher(true)}
+            >
+              + 新建选品任务
+            </Button>
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            size="sm"
-            variant={showLauncher ? "outline" : "default"}
-            onClick={() => setShowLauncher((v) => !v)}
-          >
-            {showLauncher ? "收起新建面板" : "+ 新建选品任务"}
-          </Button>
-          <Link
-            href="/selection-radar"
-            className="inline-flex min-h-9 items-center rounded-md border border-[var(--border)] px-3 text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
-          >
-            选品雷达 · 找方向
-          </Link>
-          <Link
-            href="/selection"
-            className="inline-flex min-h-9 items-center rounded-md border border-[var(--border)] px-3 text-sm text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
-          >
-            手工评估
-          </Link>
-          <Link
-            href="/selections"
-            className="inline-flex min-h-9 items-center rounded-md bg-stone-900 px-3 text-sm font-medium text-white hover:bg-stone-800"
-          >
-            已入选商品
-          </Link>
-        </div>
+        <SelectionCenterSubnav />
       </div>
 
       {!initialData.available && (
-        <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+        <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
           选品服务当前未连接，请确认 `selection-service` 与对应 worker 已启动。
         </div>
       )}
       {notice && (
-        <div className="rounded-lg border border-emerald-300 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+        <div className="rounded-lg border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-900">
           {notice}
         </div>
       )}
       {error && (
-        <div className="rounded-lg border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+        <div className="rounded-lg border border-rose-300 bg-rose-50 px-4 py-2.5 text-sm text-rose-900">
           {error}
         </div>
       )}
 
+      <div className="flex flex-col lg:flex-row items-start gap-4">
+        {sidebarOpen && <RunHistorySidebar state={state} />}
+        <div className="flex-1 min-w-0 w-full space-y-3">
+          <RunProgressPanel state={state} />
+          <CandidatePoolSection state={state} />
+        </div>
+      </div>
 
-      {showLauncher && (
-        <TaskLauncherPanel forwarders={forwarders} stores={stores} state={state} />
-      )}
-
-      <RunProgressPanel state={state} />
-
-      <CandidatePoolSection state={state} />
+      <TaskLauncherDrawer forwarders={forwarders} stores={stores} state={state} />
     </div>
   );
 }

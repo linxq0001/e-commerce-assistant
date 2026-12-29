@@ -3,6 +3,23 @@ import type { CollectedProduct } from "./collection-service-import.js";
 /** 采集端没有件重尺或数据不完整时使用的默认值：重量 500 g，长宽高 25×15×10 cm。 */
 const defaultDimensionsCm = [25, 15, 10] as const;
 const defaultWeightGrams = 500;
+/** 女士胸针在采集端缺失件重尺时的默认值：重量 10 g，长宽高 10×10×5 cm。 */
+const broochDefaultDimensionsCm = [10, 10, 5] as const;
+const broochDefaultWeightGrams = 10;
+const broochProductKeyword = /(?:女士胸针|胸针|胸花|领针|防走光胸针|防走光扣|丝巾扣|brooch(?:es)?|lapel[\s-]?pins?|enamel[\s-]?pins?|collar[\s-]?pins?|scarf[\s-]?pins?|badge[\s-]?pins?|breastpins?|corsages?)/i;
+const giftBroochMention = /(?:赠送|附赠|送|赠|搭配|配|含|带)(?:胸针|胸花|别针)/g;
+
+function isBroochProduct(product?: CollectedProduct): boolean {
+  if (!product) return false;
+  if (product.standardCategoryId?.startsWith("women-accessories")) return true;
+  const categoryText = [
+    product.sourceCategory?.name ?? "",
+    ...(product.sourceCategory?.path ?? []),
+  ].join(" ");
+  if (broochProductKeyword.test(categoryText)) return true;
+  const titleWithoutGift = (product.title?.text ?? "").replace(giftBroochMention, "");
+  return broochProductKeyword.test(titleWithoutGift);
+}
 
 export type ResolvedPackage = {
   weightGrams: number;
@@ -106,7 +123,7 @@ export function resolveSnapshotPackage(
   current: unknown,
   product: CollectedProduct | undefined,
 ): ResolvedPackage {
-  return readPackage(current) ?? (product ? resolvePackage(product) : defaultPackage());
+  return readPackage(current) ?? (product ? resolvePackage(product) : defaultPackage(product));
 }
 
 /** 读取一份已经物化的包装快照；缺项或非法时不返回半成品。 */
@@ -135,10 +152,11 @@ function packageValueSource(value: unknown): PackageValueSource {
 }
 
 /** 采集端完全没有件重尺时的整组默认值；体积按默认长宽高算。 */
-export function defaultPackage(): ResolvedPackage {
-  const [length, width, height] = defaultDimensionsCm;
+export function defaultPackage(product?: CollectedProduct): ResolvedPackage {
+  const isBrooch = isBroochProduct(product);
+  const [length, width, height] = isBrooch ? broochDefaultDimensionsCm : defaultDimensionsCm;
   return {
-    weightGrams: defaultWeightGrams,
+    weightGrams: isBrooch ? broochDefaultWeightGrams : defaultWeightGrams,
     dimensionsCm: { length, width, height },
     volumeCubicCm: length * width * height,
     weightSource: "generated",
@@ -211,9 +229,10 @@ function collectedDimensions(product: CollectedProduct): {
   const attribute = product.attributes?.find(({ name }) =>
     /(包装体积|包装尺寸|含包装尺寸|packagevolume|packagedimensions?)/i.test(normalize(name)));
   const parsed = attribute ? parsePackageDimensions(attribute.value) : undefined;
+  const fallbackDimensions = isBroochProduct(product) ? broochDefaultDimensionsCm : defaultDimensionsCm;
   return parsed
     ? { value: parsed, source: "collected_product" }
-    : { value: defaultDimensionsCm, source: "generated" };
+    : { value: fallbackDimensions, source: "generated" };
 }
 
 function collectedWeightGrams(product: CollectedProduct): {
@@ -227,8 +246,9 @@ function collectedWeightGrams(product: CollectedProduct): {
   const attribute = product.attributes?.find(({ name }) =>
     /^(包装重量|含包装重量|毛重|packageweight)$/i.test(normalize(name)));
   const parsed = attribute ? parseWeightGrams(attribute.value) : undefined;
+  const fallbackWeight = isBroochProduct(product) ? broochDefaultWeightGrams : defaultWeightGrams;
   return parsed === undefined
-    ? { value: defaultWeightGrams, source: "generated" }
+    ? { value: fallbackWeight, source: "generated" }
     : { value: parsed, source: "collected_product" };
 }
 

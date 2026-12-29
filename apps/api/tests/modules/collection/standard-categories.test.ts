@@ -43,6 +43,29 @@ describe("standard category inference (women shoes & apparel, jewelry removed)",
     expect(inferStandardCategory({ title: "女鞋防磨脚硅胶鞋垫" })).toBeUndefined();
   });
 
+  test("infers women brooches and does not let apparel wearing-context words hijack it", () => {
+    expect(
+      inferStandardCategory({
+        title: "高档珍珠山茶花胸针女大衣毛衣开衫配饰防走光别针",
+        categoryPath: ["服饰装饰品", "女士配饰", "女士胸针"],
+      }),
+    ).toBe("women-accessories.brooches");
+
+    expect(
+      inferStandardCategory({
+        title: "复古珍珠胸针女西装大衣毛衣开衫别针",
+      }),
+    ).toBe("women-accessories.brooches");
+
+    // 服装标题中的“送胸针”赠品描述不应把女装误判为胸针
+    expect(
+      inferStandardCategory({
+        title: "法式毛呢大衣女冬季送胸针",
+        categoryPath: ["女装", "大衣"],
+      }),
+    ).toBe("women-apparel.coats");
+  });
+
   test("does NOT infer any adult-fashion-jewelry category after ADR-0025 removal", () => {
     expect(
       inferStandardCategory({

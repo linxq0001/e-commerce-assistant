@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn(), replace: vi.fn() }) }));
+vi.mock("next/navigation", () => ({ usePathname: () => "/publishing", useRouter: () => ({ refresh: vi.fn(), replace: vi.fn() }) }));
 import PublishingPage from "../../../src/app/publishing/page.js";
 import { PublishingWorkspace } from "../../../src/components/publishing-workspace.js";
 import {
@@ -134,6 +134,9 @@ describe("publishing dispatch console", () => {
     expect(html).toContain("已暂停");
     expect(html).toContain('href="/publishing/history?view=records"');
     expect(html).toContain('href="/publishing/drafts"');
+    expect(html).toContain("第 1 / 1 页，共 3 款");
+    expect(html).toContain("每页显示");
+    expect(html).toContain('name="limit"');
   });
 
   test("renders the selected task progress window with Chinese steps and copyable ids", () => {
@@ -227,7 +230,7 @@ describe("publishing dispatch console", () => {
 
     expect(html).toContain("SHEIN 店铺登录已失效");
     expect(html).not.toContain("The SHEIN store session needs login.");
-    expect(html).toContain('action="/api/publishing/stores/store-1/connect"');
+    expect(html).not.toContain('action="/api/publishing/stores/store-1/connect"');
     expect(html).toContain("重新登录并自动继续");
     expect(html).toContain("登录验证成功后，这条任务会自动回到队列并从当前步骤继续");
   });
@@ -241,6 +244,7 @@ describe("publishing dispatch console", () => {
     ["pricing", undefined, "待改价", "按锁定方案更新各尺码供货价"],
     ["stock", "stock", "等待库存确认", "回读美东 JFK 仓库存"],
     ["ready_to_list", undefined, "待上架", "提交美国站上架"],
+    ["awaiting_listing_quota", undefined, "等待上线额度", "店铺暂无可用上线额度"],
     ["listed", undefined, "已上架", "首次上架流程已完成"],
     ["rejected", undefined, "已拒绝上新", "停止复色、改价和补库存"],
   ] as const)("%s 显示当前商品状态和处理动作", (listingStage, listingPendingAction, label, action) => {
@@ -251,6 +255,31 @@ describe("publishing dispatch console", () => {
     expect(html).toContain(label);
     expect(html).toContain(action);
     expect(html.includes("立即复核并复色")).toBe(["checking_recolor", "awaiting_recolor"].includes(listingStage));
+  });
+
+  test("awaiting_listing_quota 展示重试按钮、店铺批量重试且不弹 24 小时红警", () => {
+    const html = renderToStaticMarkup(<PublicationTaskConsole initialAttemptId="attempt-1" initialTasks={[task({
+      status: "published",
+      openApi: true,
+      storeId: "store-7",
+      listingStage: "awaiting_listing_quota",
+      listingReason: "当前店铺在售商品数量已达上限",
+      listingSchedule: {
+        enteredAt: "2026-12-20T00:00:00.000Z",
+        lastCheckedAt: "2026-12-25T18:00:00.000Z",
+        nextCheckAt: "2026-12-26T00:00:00.000Z",
+        waitingMinutes: 2000,
+        manualRequired: false,
+        paused: false,
+        timedOut: false,
+        nextStep: "等待上线额度（每 6 小时自动重试）",
+      },
+    })]} />);
+    expect(html).toContain("等待上线额度");
+    expect(html).toContain("当前店铺在售商品数量已达上限");
+    expect(html).toContain("立即重试上架");
+    expect(html).toContain("重试该店全部待额度商品");
+    expect(html).not.toContain("已等待超过 24 小时");
   });
 
   test("单款复核展示等待时长、复查时间和人工处理入口", () => {

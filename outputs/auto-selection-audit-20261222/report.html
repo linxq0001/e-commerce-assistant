@@ -1,0 +1,2233 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>自动选品规则体检与女包筛选方案</title>
+<style>
+:root{--ink:#17323a;--teal:#006d66;--line:#d5e2df;--wash:#f1f6f5;--rust:#a33819}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:#f5f7f6;font:16px/1.77 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}header{background:#0c363c;color:white;padding:42px 0 39px}
+.wrap,main{width:min(1160px,94%);margin:auto}header small{color:#a5d7cf;letter-spacing:1px}h1{font-size:clamp(25px,4vw,40px);line-height:1.3;margin:12px 0 25px}nav{position:sticky;top:0;z-index:5;background:white;border-bottom:1px solid var(--line)}nav .wrap{display:flex;overflow:auto;gap:clamp(20px,3vw,46px)}nav a{white-space:nowrap;padding:13px 0;font-weight:600;color:#34535a;font-size:15px;text-decoration:none}nav a:hover,nav a.active{color:#007365;box-shadow:inset 0 -3px var(--teal)}a{color:var(--teal)}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.cards div{padding:3px 18px;border-left:2px solid #39807e}.cards small{display:block;letter-spacing:0;font-size:14px}.cards strong{display:block;font-size:38px;line-height:1.4;font-weight:550}.cards div:last-child{border-color:#ffb78d}.cards div:last-child strong{color:#ffc09c}
+section,.intro{background:white;padding:30px 40px;margin:22px 0;scroll-margin-top:60px;border:1px solid var(--line);border-radius:10px}.intro{border-left:5px solid var(--teal)}p{margin:12px 0}p:first-child{margin-top:0}p:last-child{margin-bottom:0}h2{font-size:25px;margin:0 0 20px;line-height:1.35}h2 span{color:var(--teal);font-size:18px;letter-spacing:1px;margin-right:14px}h3{font-size:19px;margin:32px 0 12px;border-top:1px solid var(--line);padding-top:24px}li+li{margin-top:10px}li::marker{color:var(--teal)}code{font-size:.9em;overflow-wrap:anywhere;background:var(--wash);padding:1px 4px;border-radius:3px}
+.scroll{margin:18px 0;overflow:auto;border:1px solid var(--line);border-radius:7px}table{border-collapse:collapse;width:100%;min-width:650px;font-size:14px;line-height:1.6}th,td{text-align:left;vertical-align:top;padding:12px 13px;border-bottom:1px solid #e3ebe9}th{background:#e4efec;color:#194d4b;white-space:nowrap}tbody tr:last-child td{border:0}tbody tr:nth-child(even){background:#f7faf9}tbody tr:hover{background:#edf6f4}td:first-child{font-weight:550;min-width:105px}td[align=right],th[align=right]{text-align:right;white-space:nowrap}#s2 td:first-child,#s8 td:first-child{min-width:0}#s3 td:last-child{min-width:116px}#s8 .scroll{max-height:72vh}#s8 th{position:sticky;top:0}#s8 td,#s8 th{padding:10px 8px;white-space:nowrap}#s8 td:nth-child(3){font-weight:600}.negative{color:var(--rust);font-weight:600}.positive{color:var(--teal);font-weight:600}.tools{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.tools b{color:var(--teal)}select,input{max-width:100%;background:white;color:var(--ink);font:inherit;font-size:15px;padding:8px;border:1px solid #aec6c2;border-radius:5px}.tools label{max-width:100%}footer{padding:12px 0 48px}
+@media(max-width:760px){.cards{grid-template-columns:1fr 1fr;gap:15px}.cards div{padding-left:10px}.cards strong{font-size:30px}.cards small{font-size:12px}header{padding:22px 0}section,.intro{padding:19px 15px;margin:12px 0}body{font-size:15px}h2{font-size:21px}th,td{padding:9px}.scroll{border-radius:4px}#s3 table,#s5 table,#s6 table{min-width:800px}ul{padding-left:20px}}
+@media print{@page{size:A4 landscape;margin:12mm}header{background:white;color:var(--ink);padding:0}header small,.cards div:last-child strong{color:var(--teal)}body{background:white;font-size:11pt}section,.intro{border:none;padding:0;margin:12px 0}nav,.tools,footer{display:none}table{font-size:9pt}tr{break-inside:avoid}h2,h3{break-after:avoid}.scroll,#s8 .scroll{overflow:visible;max-height:none}.wrap,main{width:100%}#s8 th{position:static}}
+</style>
+<header id="top"><div class="wrap"><small>SHEIN 美国站　 /　女鞋、女装、女包　 /　2026.12.22</small><h1>自动选品规则体检与女包筛选方案</h1><div class="cards"><div><small>入库记录</small><strong>955</strong><small>初筛通过 436 条</small></div><div><small>完成评分</small><strong>280</strong><small>逐条按云途复算</small></div><div><small>云途仍达标</small><strong>63</strong><small>原推荐 67 条</small></div><div><small>达标但模拟净利为负</small><strong>36</strong><small>占云途达标的 57.1%</small></div></div></div></header>
+<nav><div class="wrap"><a href="#s1">云途重算</a><a href="#s2">历史数据</a><a href="#s3">规则清单</a><a href="#s4">鞋装差异</a><a href="#s5">优化顺序</a><a href="#s6">女包方案</a><a href="#s7">复核依据</a><a href="#s8">商品明细</a></div></nav><main><div class="intro"><p><strong>先修复图片比对和成本判断，再调销量、价格或评论门槛。</strong> 历史 67 条推荐中，图片比对成功的记录为 0。固定货源改用云途后，63 条仍达到现有推荐标准，其中 36 条模拟净利为负。若把“净利为正”增加为一项复核条件，剩余 27 条仍需验证同款、重量和供货情况。</p>
+<p>当前最值得复核的是 <strong>42 条待处理的原推荐</strong>。其中 3 条换云途后不再达标，22 条仍达标但模拟净利为负，另 17 条模拟净利为正。后 17 条全部使用估重，只有 6 条记录了完整核心尺码覆盖。建议先补齐这 6 条的重量和图片比对，再核其余 11 条的尺码。报告末尾可按商品 ID 查阅。</p>
+</div><section id="s1"><h2><span>01</span>云途重算</h2><p>本地启用的云途报价更新于 2026-11-03。国际物流 80 元/kg，打包 2 元、操作 4 元、尾程 42 元。按一件一票计算，<strong>总成本（元）＝采购价＋国内运费＋80 × 计费重量（kg）＋48</strong>。这是系统档案中的情景报价，未核实外部最新价卡。历史 280 条已评分记录均采用零界限，固定费相同、国际物流 75 元/kg。原推荐平均成本增加 2.54 元。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>样本</th>
+<th align="right">已评分</th>
+<th align="right">原推荐</th>
+<th align="right">云途仍达标</th>
+<th align="right">其中模拟净利为负</th>
+<th align="right">其中九种情景均未盈利</th>
+<th align="right">其中模拟净利为正</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>女鞋</td>
+<td align="right">244</td>
+<td align="right">55</td>
+<td align="right">52</td>
+<td align="right">30</td>
+<td align="right">10</td>
+<td align="right">22</td>
+</tr>
+<tr>
+<td>女装</td>
+<td align="right">36</td>
+<td align="right">12</td>
+<td align="right">11</td>
+<td align="right">6</td>
+<td align="right">3</td>
+<td align="right">5</td>
+</tr>
+<tr>
+<td>合计</td>
+<td align="right">280</td>
+<td align="right">67</td>
+<td align="right">63</td>
+<td align="right">36（57.1%）</td>
+<td align="right">13</td>
+<td align="right">27</td>
+</tr>
+</tbody></table></div>
+<p>“九种情景均未盈利”包含在负净利中。原 67 条推荐按原货代有 36 条模拟净利为负，按云途为 40 条，其中 4 条同时失去推荐资格。两个不同分母下的 36 条不能混用。</p>
+<h3>哪些商品会改变推荐结果</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>SHEIN 商品 ID</th>
+<th>审核状态</th>
+<th align="right">原分→云途分</th>
+<th align="right">云途毛利率</th>
+<th align="right">压价后毛利率</th>
+<th>首先需要处理的问题</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>535106161</td>
+<td>待处理</td>
+<td align="right">60 → 56</td>
+<td align="right">22.21%</td>
+<td align="right">14.83%</td>
+<td>压价后低于 15%，且总分不足</td>
+</tr>
+<tr>
+<td>326231213</td>
+<td>待处理</td>
+<td align="right">64 → 60</td>
+<td align="right">22.05%</td>
+<td align="right">14.65%</td>
+<td>分数够，压价后未达标</td>
+</tr>
+<tr>
+<td>583910413</td>
+<td>待处理</td>
+<td align="right">65 → 61</td>
+<td align="right">21.39%</td>
+<td align="right">14.17%</td>
+<td>分数够，压价后未达标</td>
+</tr>
+<tr>
+<td>30157558</td>
+<td>已入选</td>
+<td align="right">62 → 58</td>
+<td align="right">23.68%</td>
+<td align="right">16.45%</td>
+<td>压价后毛利跨评分档，分数低于 60</td>
+</tr>
+</tbody></table></div>
+<h3>为什么毛利达标仍可能模拟亏损</h3>
+<p>以女鞋 535106161 为例，竞品售价 20.95 美元、估重 0.65 kg、国内运费为估算值。云途成本为 123.90 元。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>计算环节</th>
+<th>按系统当前公式代入</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>选品毛利</td>
+<td>收入为 20.95 × 6.6 ＋ 21 ＝ 159.27 元</td>
+<td>毛利 35.37 元，毛利率 22.21%</td>
+</tr>
+<tr>
+<td>压价 10%</td>
+<td>按代码保留两位售价，再重新判断补贴</td>
+<td>毛利率 14.83%，未达标</td>
+</tr>
+<tr>
+<td>利润模拟</td>
+<td>20.95 × 85% × 90% × 85% ≈ 13.62 美元，成本 123.90 ÷ 6.6 ≈ 18.77 美元</td>
+<td>净利约 −5.15 美元，9 种情景均未盈利</td>
+</tr>
+</tbody></table></div>
+<p><strong>两处需要先核实。</strong> 选品毛利对低于 29 美元的竞品价加 21 元补贴，模拟器对折后价达到 29 美元才加补贴。模拟器还会再打 85 折，扣除 10% 佣金和女鞋 15%／女装 18% 的退货预留。若输入已经是折后成交价，应核对是否重复折扣。不能仅凭代码判断哪种补贴条件符合店铺结算。</p>
+<ul>
+<li>云途仍达标的 63 条中，取消补贴、保持其余条件不变，6 条会跌破 20% 的基础毛利线。另有 6 条在压价后毛利率反而升高，需要检查跨 29 美元边界的情形。两组可能重叠。</li>
+<li>其中 44 条缺少已命中的核心尺码，43 条为估重。只将估重增加 100 g，每条多 8 元，有 3 条会跌破基础毛利线。实际压力还可能来自包装、体积和阶梯运费。</li>
+<li>9 种情景指价格为基准的 90%、100%、110%，分别叠加退货预留下调 5 个百分点、维持不变、上调 7 个百分点。结果为模型估算，未使用订单结算数据，不能解释为真实亏损。</li>
+<li>当前代码即便锁定货代，利润模拟仍会遍历所有启用货代并展示最佳货代净利。报告将模拟器货代列表也限定为云途，避免用其他货代的结果判断云途。依据见 F、P、X。</li>
+</ul>
+<h3>重算方法与边界</h3>
+<p>保留每条记录的竞品价、已选货源、重量、国内运费、非成本门槛、市场分、价格带、供应分和视觉分。调用仓库的 <code>evaluateWithForwarder</code> 和 <code>simulateFullChainProfit</code>，重算基础门槛、压价后毛利和对应分档。新总分＝原总分－原压价分＋云途压价分。历史尺码与季节门槛按记录保留。</p>
+<p>先以原货代回算 280 条，基础毛利率、压价毛利率、总分、推荐状态、净利及盈利情景数逐条一致。再切换云途，并核对每条成本差等于重量 × 5 元。没有重新搜图或改选供应商，因此结果只回答“同一货源换云途会怎样”。初筛未过、无报价或未完成评分的记录没有推算利润。</p>
+</section><section id="s2"><h2><span>02</span>历史选品与审核</h2><p>样本为本地选品库截至 2026-12-22 的全部 10 个任务，创建时间从北京时间 12 月 18 日 23:12 到 12 月 21 日 15:51。8 个完成、2 个因认证暂停。下文按候选记录计数，同一商品跨批次可重复出现。以下均为库内原始口径，云途重算另列于第 01 节。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>阶段与分母</th>
+<th align="right">女鞋</th>
+<th align="right">女装</th>
+<th align="right">合计</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>入库候选记录</td>
+<td align="right">694</td>
+<td align="right">261</td>
+<td align="right">955</td>
+</tr>
+<tr>
+<td>初筛淘汰</td>
+<td align="right">406</td>
+<td align="right">113</td>
+<td align="right">519</td>
+</tr>
+<tr>
+<td>初筛通过 / 入库</td>
+<td align="right">288（41.5%）</td>
+<td align="right">148（56.7%）</td>
+<td align="right">436（45.7%）</td>
+</tr>
+<tr>
+<td>寻源报错 / 通过</td>
+<td align="right">44（15.3%）</td>
+<td align="right">48（32.4%）</td>
+<td align="right">92（21.1%）</td>
+</tr>
+<tr>
+<td>无评分且无报错 / 通过</td>
+<td align="right">0</td>
+<td align="right">64（43.2%）</td>
+<td align="right">64（14.7%）</td>
+</tr>
+<tr>
+<td>已评分 / 通过</td>
+<td align="right">244（84.7%）</td>
+<td align="right">36（24.3%）</td>
+<td align="right">280（64.2%）</td>
+</tr>
+<tr>
+<td>推荐 / 已评分</td>
+<td align="right">55（22.5%）</td>
+<td align="right">12（33.3%）</td>
+<td align="right">67（23.9%）</td>
+</tr>
+<tr>
+<td>推荐 / 入库</td>
+<td align="right">7.9%</td>
+<td align="right">4.6%</td>
+<td align="right">7.0%</td>
+</tr>
+</tbody></table></div>
+<p>女鞋按商品 ID 去重有 614 个、按同款关系有 564 组；女装分别为 236 个和 232 组。初筛通过的商品 ID 分别为 250、144 个。采集前置丢弃、同批次已见 ID、达到配额后未处理的卡片不在 955 条中。女包暂无独立任务或历史候选，不能给出通过率。</p>
+<h3>逐批核对</h3>
+<p>批次按任务创建时间排序。评分、推荐取候选当前状态。“异常”是有寻源错误的记录，“待算”是初筛已过且无评分、无报错。入选和拒绝是审核状态，与推荐并非严格上下级关系。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>批次</th>
+<th>北京时间</th>
+<th>类目</th>
+<th align="right">入库</th>
+<th align="right">通过</th>
+<th align="right">异常</th>
+<th align="right">待算</th>
+<th align="right">评分</th>
+<th align="right">推荐</th>
+<th align="right">入选</th>
+<th align="right">拒绝</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>01</td>
+<td>12-18 23:12</td>
+<td>鞋</td>
+<td align="right">182</td>
+<td align="right">50</td>
+<td align="right">0</td>
+<td align="right">0</td>
+<td align="right">50</td>
+<td align="right">12</td>
+<td align="right">6</td>
+<td align="right">3</td>
+</tr>
+<tr>
+<td>02</td>
+<td>12-19 00:51</td>
+<td>鞋</td>
+<td align="right">154</td>
+<td align="right">19</td>
+<td align="right">0</td>
+<td align="right">0</td>
+<td align="right">19</td>
+<td align="right">4</td>
+<td align="right">1</td>
+<td align="right">1</td>
+</tr>
+<tr>
+<td>03</td>
+<td>12-19 01:29</td>
+<td>鞋</td>
+<td align="right">90</td>
+<td align="right">49</td>
+<td align="right">0</td>
+<td align="right">0</td>
+<td align="right">49</td>
+<td align="right">12</td>
+<td align="right">5</td>
+<td align="right">4</td>
+</tr>
+<tr>
+<td>04</td>
+<td>12-19 23:20</td>
+<td>鞋</td>
+<td align="right">78</td>
+<td align="right">50</td>
+<td align="right">44</td>
+<td align="right">0</td>
+<td align="right">6</td>
+<td align="right">1</td>
+<td align="right">1</td>
+<td align="right">1</td>
+</tr>
+<tr>
+<td>05</td>
+<td>12-20 16:25</td>
+<td>装 · 暂停</td>
+<td align="right">87</td>
+<td align="right">50</td>
+<td align="right">0</td>
+<td align="right">34</td>
+<td align="right">16</td>
+<td align="right">6</td>
+<td align="right">0</td>
+<td align="right">0</td>
+</tr>
+<tr>
+<td>06</td>
+<td>12-20 16:27</td>
+<td>鞋</td>
+<td align="right">25</td>
+<td align="right">20</td>
+<td align="right">0</td>
+<td align="right">0</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">4</td>
+<td align="right">0</td>
+</tr>
+<tr>
+<td>07</td>
+<td>12-20 23:36</td>
+<td>装 · 暂停</td>
+<td align="right">70</td>
+<td align="right">50</td>
+<td align="right">0</td>
+<td align="right">30</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">0</td>
+<td align="right">0</td>
+</tr>
+<tr>
+<td>08</td>
+<td>12-20 23:41</td>
+<td>鞋</td>
+<td align="right">74</td>
+<td align="right">50</td>
+<td align="right">0</td>
+<td align="right">0</td>
+<td align="right">50</td>
+<td align="right">9</td>
+<td align="right">13</td>
+<td align="right">1</td>
+</tr>
+<tr>
+<td>09</td>
+<td>12-21 00:38</td>
+<td>装</td>
+<td align="right">104</td>
+<td align="right">48</td>
+<td align="right">48</td>
+<td align="right">0</td>
+<td align="right">0</td>
+<td align="right">0</td>
+<td align="right">0</td>
+<td align="right">0</td>
+</tr>
+<tr>
+<td>10</td>
+<td>12-21 15:51</td>
+<td>鞋</td>
+<td align="right">91</td>
+<td align="right">50</td>
+<td align="right">0</td>
+<td align="right">0</td>
+<td align="right">50</td>
+<td align="right">11</td>
+<td align="right">4</td>
+<td align="right">0</td>
+</tr>
+</tbody></table></div>
+<p>04 的 44 条异常为 1688 搜图服务失败；09 的 48 条为原图及备用图无法下载。05、07 共 64 条未评分。<strong>女装仅新品渠道完成过评分</strong>，其 33.3% 推荐率无法代表其他渠道。任务完成不代表所有商品寻源成功。当前连续搜图接口异常默认 3 次暂停，但图片不可用有单独分支，不计入该条件。核对 R 1253–1291。</p>
+<h3>各入口表现</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>类目与来源</th>
+<th align="right">入库</th>
+<th align="right">通过</th>
+<th align="right">评分</th>
+<th align="right">推荐</th>
+<th align="right">入选</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>女鞋 · 新品</td>
+<td align="right">280</td>
+<td align="right">84</td>
+<td align="right">60</td>
+<td align="right">11</td>
+<td align="right">12</td>
+</tr>
+<tr>
+<td>女鞋 · 促销</td>
+<td align="right">168</td>
+<td align="right">118</td>
+<td align="right">98</td>
+<td align="right">27</td>
+<td align="right">13</td>
+</tr>
+<tr>
+<td>女鞋 · 畅销</td>
+<td align="right">75</td>
+<td align="right">50</td>
+<td align="right">50</td>
+<td align="right">10</td>
+<td align="right">5</td>
+</tr>
+<tr>
+<td>女鞋 · 市场榜</td>
+<td align="right">17</td>
+<td align="right">17</td>
+<td align="right">17</td>
+<td align="right">3</td>
+<td align="right">3</td>
+</tr>
+<tr>
+<td>女鞋 · 关键词等</td>
+<td align="right">154</td>
+<td align="right">19</td>
+<td align="right">19</td>
+<td align="right">4</td>
+<td align="right">1</td>
+</tr>
+<tr>
+<td>女装 · 新品</td>
+<td align="right">120</td>
+<td align="right">68</td>
+<td align="right">36</td>
+<td align="right">12</td>
+<td align="right">0</td>
+</tr>
+<tr>
+<td>女装 · 促销</td>
+<td align="right">117</td>
+<td align="right">63</td>
+<td align="right">0</td>
+<td align="right">0</td>
+<td align="right">0</td>
+</tr>
+<tr>
+<td>女装 · 畅销</td>
+<td align="right">24</td>
+<td align="right">17</td>
+<td align="right">0</td>
+<td align="right">0</td>
+<td align="right">0</td>
+</tr>
+</tbody></table></div>
+<p>女鞋促销入口贡献 27/55 条推荐，但样本跨任务、阈值和配额。关键词等来源集中在第 02 批，不能把差异归因于入口本身。先在同参数、同窗口下比较。</p>
+<h3>初筛首个失败原因</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>首因</th>
+<th align="right">女鞋</th>
+<th align="right">女装</th>
+<th align="right">合计</th>
+<th align="right">占 519 条淘汰</th>
+<th>判断</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>价格超界</td>
+<td align="right">116</td>
+<td align="right">46</td>
+<td align="right">162</td>
+<td align="right">31.2%</td>
+<td>136 条低于下限，26 条高于上限</td>
+</tr>
+<tr>
+<td>销量未知且评论不足</td>
+<td align="right">118</td>
+<td align="right">0</td>
+<td align="right">118</td>
+<td align="right">22.7%</td>
+<td>84 条来自早期新品批次</td>
+</tr>
+<tr>
+<td>评论超过上限</td>
+<td align="right">48</td>
+<td align="right">29</td>
+<td align="right">77</td>
+<td align="right">14.8%</td>
+<td>其中 11 条价格也越界</td>
+</tr>
+<tr>
+<td>类目不符</td>
+<td align="right">62</td>
+<td align="right">6</td>
+<td align="right">68</td>
+<td align="right">13.1%</td>
+<td>女鞋中 30 条被 dress 或 dresses 拦截</td>
+</tr>
+<tr>
+<td>风险规则</td>
+<td align="right">34</td>
+<td align="right">11</td>
+<td align="right">45</td>
+<td align="right">8.7%</td>
+<td>女鞋 34 条均命中 CUCCOO</td>
+</tr>
+<tr>
+<td>已知竞品</td>
+<td align="right">14</td>
+<td align="right">13</td>
+<td align="right">27</td>
+<td align="right">5.2%</td>
+<td>可能包含冷却或近期候选</td>
+</tr>
+<tr>
+<td>同款关系重复</td>
+<td align="right">13</td>
+<td align="right">1</td>
+<td align="right">14</td>
+<td align="right">2.7%</td>
+<td>与商品 ID 去重目的不同</td>
+</tr>
+<tr>
+<td>品牌黑名单</td>
+<td align="right">0</td>
+<td align="right">6</td>
+<td align="right">6</td>
+<td align="right">1.2%</td>
+<td>首因排在风险规则之前</td>
+</tr>
+<tr>
+<td>图片相似或冷却</td>
+<td align="right">1</td>
+<td align="right">1</td>
+<td align="right">2</td>
+<td align="right">0.4%</td>
+<td>哈希缺失限制了判断</td>
+</tr>
+</tbody></table></div>
+<p><strong>先后顺序会遮住重叠。</strong> 即使删除评论上限，77 条中至多 66 条可能再往下走，其余至少 11 条仍会因价格失败。即便进入下一步也未必通过。初筛没有留下所有次要原因，现有记录不能推算完整误淘汰率。</p>
+<h3>评分与人工判断</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>硬性条件，允许重叠</th>
+<th align="right">女鞋 / 244</th>
+<th align="right">女装 / 36</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>基础采购价、重量或毛利未达标</td>
+<td align="right">154</td>
+<td align="right">20</td>
+</tr>
+<tr>
+<td>压价 10% 后毛利不足</td>
+<td align="right">129</td>
+<td align="right">19</td>
+</tr>
+<tr>
+<td>以上两项同时失败</td>
+<td align="right">122</td>
+<td align="right">19</td>
+</tr>
+<tr>
+<td>明显反季</td>
+<td align="right">11</td>
+<td align="right">0</td>
+</tr>
+<tr>
+<td>历史尺码门槛</td>
+<td align="right">3</td>
+<td align="right">4</td>
+</tr>
+<tr>
+<td>至少一项未过</td>
+<td align="right">166</td>
+<td align="right">24</td>
+</tr>
+<tr>
+<td>无硬性失败但不足 60 分</td>
+<td align="right">23</td>
+<td align="right">0</td>
+</tr>
+<tr>
+<td>无硬性失败且至少 60 分</td>
+<td align="right">55</td>
+<td align="right">12</td>
+</tr>
+</tbody></table></div>
+<p>女鞋 154 条基础失败中，88 条只因毛利、32 条只因采购价、32 条同时受两者影响、2 条还叠加重量。女装 19 条只因毛利、1 条只因采购价。历史有 7 条尺码拦截，当前硬性条件函数不再产生该项。不能把不同版本视为同一规则。共 61 条虽然总分达到 60，却未通过硬性条件。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>女鞋已审核记录</th>
+<th align="right">人工入选</th>
+<th align="right">人工拒绝</th>
+<th align="right">合计</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>当前推荐</td>
+<td align="right">19</td>
+<td align="right">6</td>
+<td align="right">25</td>
+</tr>
+<tr>
+<td>当前未推荐且已评分</td>
+<td align="right">15</td>
+<td align="right">3</td>
+<td align="right">18</td>
+</tr>
+<tr>
+<td>未评分</td>
+<td align="right">0</td>
+<td align="right">1</td>
+<td align="right">1</td>
+</tr>
+<tr>
+<td>合计</td>
+<td align="right">34</td>
+<td align="right">10</td>
+<td align="right">44</td>
+</tr>
+</tbody></table></div>
+<ul>
+<li>女鞋 44 条已审核记录对应 44 个不同的同款关系，本样本按款合并后数量不变。其余 244 条已通过初筛的女鞋及 148 条女装均未给出审核结果。拒绝原因中工艺不支持 5 条、暂不考虑 5 条，其中各有 2、4 条为当前推荐。</li>
+<li>34 条入选中 15 条当前未推荐。13 条未过基础条件，2 条仅分数不足。按云途复算，全部 34 条入选中有 27 条模拟净利为负，建议核对人工改价、重量和补贴。不能据此判定这些入选是错误决策。</li>
+<li>编辑、确认入选和重新寻源可改写评分与推荐结果。04、06、08 批次的任务推荐计数为 0、7、11，当前分别为 1、6、9。记录缺少首次推荐快照，不能把 19/25 当作模型准确率，也不能把 15/34 当作误淘汰率。</li>
+</ul>
+</section><section id="s3"><h2><span>03</span>现行规则清单</h2><p>以当前工作区为准。下文的字母和数字指第 07 节的文件及行号。历史批次保存了任务参数，未保存全部代码、策略和风险词版本。将现行行为与历史证据分开看。</p>
+<h3>默认值、界面值和历史值</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>参数</th>
+<th>服务缺省</th>
+<th>网页初值</th>
+<th>10 批实际情况</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>排序 / 评论下限与上限</td>
+<td>最新 / 5、50</td>
+<td>推荐 / 5、200</td>
+<td>01–02 最新、5–50；03 推荐、1–200；其余推荐、5–200</td>
+</tr>
+<tr>
+<td>美元价格范围</td>
+<td>10–45</td>
+<td>10–65</td>
+<td>01–02 为 10–45，其余 10–65</td>
+</tr>
+<tr>
+<td>销量下限、上限 / 上架天数</td>
+<td>50、1000 / 90 天</td>
+<td>相同</td>
+<td>全部相同，但两个字段均缺失</td>
+</tr>
+<tr>
+<td>每批通过目标 / 每入口抓取量</td>
+<td>20 / 25</td>
+<td>20 / 30</td>
+<td>目标 20、50 或 60；每入口 20、25 或 30</td>
+</tr>
+<tr>
+<td>每图寻源上限 / 最大起批量</td>
+<td>20 / 2</td>
+<td>20 / 2</td>
+<td>全部 5 / 2</td>
+</tr>
+<tr>
+<td>图片距离 / 临时拒绝冷却</td>
+<td>8 / 30 天</td>
+<td>沿用服务参数</td>
+<td>8 / 30 天</td>
+</tr>
+<tr>
+<td>视觉比对 / 反季判断</td>
+<td>均开</td>
+<td>以任务为准</td>
+<td>均开，不代表成功执行</td>
+</tr>
+</tbody></table></div>
+<p>依据 A 69–132、S 2660–2808、W 769–783。女鞋历史品牌词 41 个、女装 20 个。前端默认值、服务缺省值、任务实际值不能互换。</p>
+<h3>A. 发现商品与初筛</h3>
+<p>按下表顺序核对。第一个失败条件决定初筛主因，入库时还会检查主图地址。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>顺序</th>
+<th>判断条件与例外</th>
+<th>结果与缺失处理</th>
+<th>依据</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>1 来源</td>
+<td>关键词、平台新品、促销、畅销、市场榜、导入。关键词缺类目词时补搜索锚点，商品编号例外。搜索解析要求 ID、链接、标题、主图、正价格，促销过滤非促销项</td>
+<td>缺必要字段、同页重复可在入库前消失。评论解析失败记 0，销量与日期可缺失</td>
+<td>C 151–214、323–364、456–465；A 340–355</td>
+</tr>
+<tr>
+<td>2 配额</td>
+<td>正常入口目标为剩余名额与总目标除以入口数向上取整的较小值。关键词不补页，新品最多补 4 页，其他频道最多补 3 页</td>
+<td>整页后判断目标。新品当页已知数 ≥8 或通过 0 且有已知项时停止。达到总目标跳过余下来源，重试另算</td>
+<td>R 104–116、278–294、540–562</td>
+</tr>
+<tr>
+<td>3 市场榜</td>
+<td>先按类目过滤。比较前十同位置同商品，比较长度至少 3，阈值为当前前十长度的 90% 向下取整并限制在 3–9。新一期新上榜标记 new_entry，上升 ≥20 位标记 surging</td>
+<td>同一期有未消费名次时仅取新增，否则可再次取原列表。缺价格先查历史再用基准价，估计项寻源时尝试补价</td>
+<td>A 255–320；S 1472–1486、1563–1701；R 791–835</td>
+</tr>
+<tr>
+<td>4 评论上限</td>
+<td>评论数大于上限淘汰，等于可过。促销和畅销豁免，市场榜走畅销入口</td>
+<td>新品仍受上限约束。来源不同可能有意针对不同竞争阶段</td>
+<td>A 408–414；S 1482–1485</td>
+</tr>
+<tr>
+<td>5 价格</td>
+<td>低于下限或高于上限淘汰，包含两端</td>
+<td>榜单基准价可能先影响初筛，后续应根据补价复核</td>
+<td>A 415–420</td>
+</tr>
+<tr>
+<td>6 类目</td>
+<td>标题与平台类目名称中先匹配排除词，再看允许的平台类目 ID，最后匹配包含词。英文按词边界，中文按子串</td>
+<td>命中排除词可覆盖正确 ID。缺 ID 走文本，未配范围则通过</td>
+<td>A 324–399</td>
+</tr>
+<tr>
+<td>7 品牌与风险</td>
+<td>标题或来源词命中品牌黑名单即拦截，再查风险词，只有 block 级别拦截</td>
+<td>warn 不触发该门槛。风险表读取异常时当前按空列表继续，需单独告警</td>
+<td>A 425–444；S 1045–1057</td>
+</tr>
+<tr>
+<td>8 去重</td>
+<td>同批 ID 重复直接跳过。对历史 ID、标准化链接、同款 SPU、主图感知哈希距离 ≤8 和相同主图键分别检查</td>
+<td>缺哈希跳过相似图判断。已入选、冷却中及其他批次 14 天内已通过且无寻源错误的待审候选参与去重。近期出现只作已知统计时不一定淘汰</td>
+<td>S 1060–1152、2550–2618；A 445–472</td>
+</tr>
+<tr>
+<td>9 销量可用</td>
+<td>非新品须高于下限，刚好等于下限仅在销量文字带 + 时通过；达到上限即淘汰。新品免下限，仍有上限</td>
+<td>默认条件下 50 失败、50+ 通过、1000+ 失败。0 是已知销量，区别于缺失。上下限设为 0 时各自停用</td>
+<td>A 473–495</td>
+</tr>
+<tr>
+<td>10 销量缺失</td>
+<td>普通来源评论少于下限才失败；新品、市场榜指定来源免此兜底。促销、畅销仍需看下限</td>
+<td>缺销量不等于无销量。历史 118 条命名含 zero_sales，实际对应缺失路径</td>
+<td>A 495–510</td>
+</tr>
+<tr>
+<td>11 上架期</td>
+<td>可解析时间且距今大于配置天数才淘汰；正好 90 天可过</td>
+<td>日期无效、缺失或天数开关为 0 时跳过。商品卡片提取未提供明确上架时间</td>
+<td>A 510–521；C 332–354</td>
+</tr>
+</tbody></table></div>
+<h3>B. 寻源、利润与图片比对</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>当前执行规则</th>
+<th>风险或例外</th>
+<th>依据</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>搜图</td>
+<td>只处理初筛通过、无匹配结果且无寻源错误的记录。1688 卡片须有有效 offer ID 和正价格，包邮为 0，未知运费为空</td>
+<td>默认读取缓存，详情视情况补采。登录或验证暂停，搜图异常与无匹配分开</td>
+<td>R 575–590、836–925；B 160–190</td>
+</tr>
+<tr>
+<td>占用与拒绝</td>
+<td>正式选品、其他候选已入选或待审且被推荐的同一 1688 商品不可复用。因侵权、工艺两类拒绝累计 ≥2 次的货源后排</td>
+<td>后排仍可能被选。临时拒绝通常 30 天，侵权、工艺、错类通常 180 天，可显式覆盖。同批同款待处理项联动拒绝</td>
+<td>S 2418–2455、2642–2658、2963–2988；A 229–242</td>
+</tr>
+<tr>
+<td>货源初排</td>
+<td>先看是否因历史拒绝而被降权，再看起批量合格，再按采购价加国内运费升序；同价看销量分、是否有有效重量</td>
+<td>未知起批量按合格排。国内运费缺失预估 5 元。初排没计国际运费</td>
+<td>A 524–584</td>
+</tr>
+<tr>
+<td>成本与货代</td>
+<td>无有效重量按竞品和货源标题估算。指定货代则锁定；否则比较启用货代的模拟净利率，失败回主货代</td>
+<td>本报告锁云途。实重和体积重取较大值的模拟功能需传入包装尺寸，当前候选流程未传</td>
+<td>F 2880–2957；X 188–225</td>
+</tr>
+<tr>
+<td>基础判断</td>
+<td>采购价女鞋 ≤50 元、其余类目 ≤60 元，重量 0.05–0.8 kg，竞品毛利 ≥20%，必须全部通过</td>
+<td>女包也会落入 60 元分支。目标毛利 40% 用于建议价；基础失败合并为 GATE_MARGIN，含重量异常</td>
+<td>P 66–80、726–790；A 762–766</td>
+</tr>
+<tr>
+<td>压价与季节</td>
+<td>售价 ×0.9 保留两位且最低 1 美元，重算毛利 ≥15%。已知起批量不得超过上限。季节开关启用时按预计销售月判断</td>
+<td>降价可能跨补贴线。前置失败暂不比图，后置使用补全成本复算，两次判断用途不同</td>
+<td>A 723–788；R 961–1006；F 3114–3156</td>
+</tr>
+<tr>
+<td>图片比对</td>
+<td>最多比 3 家，收集前 2 家非明确错款的候选。若没有合适候选，保留最后错款或首个硬性失败项作回退评估</td>
+<td>报错、关闭、未配置也可能进入后续处理。回退评估不等于推荐。错款、高风险、低质量会使最终判定为红色</td>
+<td>R 1007–1055；A 819–838</td>
+</tr>
+<tr>
+<td>补详情与定货源</td>
+<td>对前 1–2 家缺重量或运费的候选尝试补详情。优先选择能推荐者，同状态比较 65 × 最低基础成本 ÷ 本款基础成本 ＋ 0.35 × 综合分，同分看排序分</td>
+<td>基础成本仅采购加国内运费。若只缺尺码，可能不补。最低报价不一定对应最低云途成本</td>
+<td>R 1046–1170；A 586–588</td>
+</tr>
+<tr>
+<td>审核</td>
+<td>推荐只决定候选顺序。人工可编辑货源和成本、拒绝或确认入选，确认会重新计算并生成正式记录</td>
+<td>推荐、入选和上架是不同事件。联动拒绝与重新计算需保留痕迹</td>
+<td>S 2112–2121、2300–2406、2418–2530</td>
+</tr>
+</tbody></table></div>
+<h3>C. 100 分推荐与列表顺序</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>维度</th>
+<th>计分方式</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>市场 30</td>
+<td>起始 16。新上榜 +8 或跃升 +7，快速增长词 +4 或热门词 +2，新品标记 +2。评论 ≤30 加 4，31–150 加 2，151–500 不变，501–1000 减 4，超过 1000 减 7。</td>
+</tr>
+<tr>
+<td>价格 25</td>
+<td>压价后毛利 ≥35%、≥25%、≥18%、≥15%、更低，依次得 18、14、10、6、2。最近最多 100 条同类型非估价记录至少 3 条时，售价在第 25 百分位至中位数的 1.15 倍间加 7，其余不高于中位数的 1.35 倍加 4，更高加 1。样本不足时 15–38 美元加 5，其余加 3。</td>
+</tr>
+<tr>
+<td>供应 20</td>
+<td>销量分为 2.5 × log₁₀(1＋销量) 四舍五入、最高 10，无法识别为 5。起批量未知或 ≤1 加 7，其余未超限加 5。有效重量加 3，否则加 1。大码覆盖有记录，当前不直接加分。</td>
+</tr>
+<tr>
+<td>视觉 25</td>
+<td>未完成统一 15。已完成按升级、持平、降级给 24、17、6，同款 +2、错款 −12，质量好 +1、差 −10，风险中 −6、高 −20。硬性失败优先。</td>
+</tr>
+</tbody></table></div>
+<p>各项限制在 0 至各项满分。无硬性失败且总分 ≥80 为绿，60–79 为黄，低于 60 为红。当前绿灯或通过基础评估且至少 60 分的黄灯可推荐。<strong>黄灯也会进入推荐列表。</strong> 净利模拟结果不直接构成推荐门槛。</p>
+<p>列表依次按推荐、综合分、排序分、创建时间降序。排序分另算，基础推荐 +1000，起批量未知或合格 +200，重量非空 +40，加毛利率 ×300 后四舍五入所得分数、评论少于 50 的差值、快速增长词 +30 和新品 +20。依据 A 550–615、790–944，F 2810–2832、3192–3197，S 2119。多处使用同一信号可能有不同目的，应检查是否重复放大，而非直接删除。</p>
+</section><section id="s4"><h2><span>04</span>女鞋和女装的区别</h2><div class="scroll"><table>
+<thead>
+<tr>
+<th>检查项</th>
+<th>女鞋</th>
+<th>女装</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>内置估重</td>
+<td>拖鞋 0.35、凉鞋 0.45、靴 0.75、运动鞋 0.65、单鞋或其他 0.55 kg</td>
+<td>上衣 0.22、外套 0.65、裤装 0.48、裙装或默认 0.35 kg</td>
+</tr>
+<tr>
+<td>内置核心码</td>
+<td>36–40，大码 41–43</td>
+<td>S、M、L、XL，大码 XL、XXL、2XL</td>
+</tr>
+<tr>
+<td>内置季节规则</td>
+<td>提前 45 天，4–8 月挡明显冬靴，11–2 月挡明显沙滩款</td>
+<td>提前 35 天，4–8 月挡厚冬装，11–2 月挡泳装、沙滩裙等</td>
+</tr>
+<tr>
+<td>实际配置差异</td>
+<td>现库缺模板，回退到 US6–US11；估重回退鞋型函数；季节回退提前 35 天</td>
+<td>现库缺模板，回退 S–XL；缺分类估重，落入 other、0.4 kg；缺季节规则时不触发反季拦截</td>
+</tr>
+<tr>
+<td>验证重点</td>
+<td>统一美码、欧码、国内码映射，区分无数据与断码；按鞋型校准包装重</td>
+<td>补齐版型、面料、厚薄、尺码表与季节数据；不同款式分开估重</td>
+</tr>
+</tbody></table></div>
+<p><strong>为何系统有规则，实际没有用上。</strong> 数据库初始化遇到已有策略会保留旧值，读取时只补类目范围。两个已存策略都缺少核心尺码模板、估重规则和反季规则。内置文件与运行时加载的策略存在差异。不能直接覆盖已有自定义配置，应先展示差异，补缺失字段并保留明确设置为空的情况。依据 K 124–166、379–416、632–638，D 244–252、323–330，A 174–194、710–746。</p>
+<h3>女鞋</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>鞋型</th>
+<th align="right">评分记录</th>
+<th align="right">估重</th>
+<th align="right">原推荐</th>
+<th align="right">人工入选</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>靴</td>
+<td align="right">86</td>
+<td align="right">72</td>
+<td align="right">15</td>
+<td align="right">10</td>
+</tr>
+<tr>
+<td>拖鞋</td>
+<td align="right">59</td>
+<td align="right">48</td>
+<td align="right">14</td>
+<td align="right">6</td>
+</tr>
+<tr>
+<td>凉鞋</td>
+<td align="right">50</td>
+<td align="right">38</td>
+<td align="right">17</td>
+<td align="right">12</td>
+</tr>
+<tr>
+<td>单鞋或高跟</td>
+<td align="right">27</td>
+<td align="right">21</td>
+<td align="right">4</td>
+<td align="right">5</td>
+</tr>
+<tr>
+<td>运动鞋</td>
+<td align="right">19</td>
+<td align="right">18</td>
+<td align="right">5</td>
+<td align="right">1</td>
+</tr>
+<tr>
+<td>其他</td>
+<td align="right">3</td>
+<td align="right">3</td>
+<td align="right">0</td>
+<td align="right">0</td>
+</tr>
+</tbody></table></div>
+<ul>
+<li>早期 118 条评分记录使用 5 个核心码，其中 66 条没有可用尺码。后续 126 条使用 6 个核心码，<strong>126 条的已选货源尺码列表均为空</strong>。原 55 条推荐中 43 条列表为空。先检查供应端明细采集与码制映射，恢复前直接强制覆盖率会将无数据商品一并淘汰。</li>
+<li>女鞋中 30 条因 dress 或 dresses 被排除，对应 27 个商品 ID。30 条标题均含鞋类词，其中 16 条直接命中 Dress Shoes、Dress Boots 等组合。现行函数用正确女鞋类目 ID 1745 和标题 Women Dress Shoes 复现了误拦截。建议优先识别完整鞋类短语，保留鞋垫、鞋带等明确配件排除词。对 27 个 ID 人工分层复核后再决定修正规则。</li>
+<li>凉鞋 50 条全部估重，17 条原推荐中 16 条没有可用尺码。靴类默认 0.75 kg 接近 0.8 kg 上限，应优先获取包装重。相同云途报价下，估重误差 100 g 就相差 8 元。</li>
+</ul>
+<h3>女装</h3>
+<ul>
+<li>36 条评分全部归为 other、估重 0.4 kg，并非所有女装实际同重。云途下，若按内置上衣 0.22 kg，当前多估 14.4 元；若为外套 0.65 kg，会少估 20 元。只是分类假设，不能据此单方面改价。</li>
+<li>36 条中 25 条核心码命中为 0，其中 24 条尺码列表为空。12 条原推荐中 4 条为空。建议按版型与弹性区分均码、常规码、大码，尺寸表不完整时列为待核；货源面料、里衬、长度差异先提示，实质改变用途时再判错款。</li>
+<li>目前没有女装人工审核样本。应先恢复促销和畅销入口的寻源，分上衣、外套、裤装、裙装验证估重与供货可用性，再评估评论或销量阈值。</li>
+</ul>
+</section><section id="s5"><h2><span>05</span>优化优先级与验收</h2><p>以下均为建议，未更改代码、系统配置或审核状态。P0 影响当前推荐可信度，P1 影响候选质量或类目扩展，P2 需在数据可用后验证收益。</p>
+<h3>P0　先让推荐有可靠依据</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>问题与证据</th>
+<th>建议动作、代价</th>
+<th>如何验收</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>01 图片比对失败仍获分。280 条已评分中，183 条因硬性条件跳过，97 条记录 JSON 解析报错，0 条成功。67 条推荐全在报错组</td>
+<td>把失败、未配置与明确通过分开。不可用时标待核，保留候选，禁止自动标为已核同款。校验必填枚举，记录错误类型，补重试及人工复核。短期自动推荐量会下降</td>
+<td>有效同款、错款、空对象、非 JSON、超时和缺图逐项回放。空或无效结果不能变成低风险。分别展示请求成功率与有效比对率</td>
+</tr>
+<tr>
+<td>02 选品毛利与利润模拟采用相反的补贴边界；锁定货代时模拟结果还可能属于另一货代</td>
+<td>明确竞品价、成交价、折扣、补贴和退货预留各自的含义。主结果固定云途，其他货代只作比较。基准净利 ≤0 或九格全负先转人工核价。需要业务核实补贴合同与结算，避免一刀切淘汰</td>
+<td>同一货源在 28.99、29.00、29.01 美元、折后跨界、压价跨界和无补贴情景逐项对账；展示实际采用的货代及费用明细</td>
+</tr>
+<tr>
+<td>03 寻源失败掩盖筛选表现。04、09 两批留下 92 条报错，另有 64 条暂停未算</td>
+<td>将认证暂停、图片失效、接口异常、确无货源分栏。按来源保存可恢复位置，图片批量失效时暂停该来源，避免反复无效调用。代价是增加恢复和复核工作</td>
+<td>用报错样例验证能区分故障和无货源，恢复后不重复入库。报告必须满足通过＝已评分＋异常＋待算</td>
+</tr>
+<tr>
+<td>04 规则与配置不一致。女装 36/36 全部估重 0.4 kg，后期女鞋 126/126 尺码空</td>
+<td>启动及任务创建时展示最终生效的策略，补齐旧配置缺失项，区分缺失和明确关闭。针对价格临界、尺码空、估重偏差大的货源增加详情复核。额外采集会增加时长</td>
+<td>保存策略版本和参数快照；用厚外套、上衣、靴、无尺码包款验证。空尺码不得解释为缺货，前后评分差异要能追溯</td>
+</tr>
+</tbody></table></div>
+<p><strong>图片比对的影响可以复现。</strong> 错误文本为 <code>VLM output did not contain a JSON object.</code>，记录的模型为 <code>deepseek-flash</code>。这只说明最终内容未被解析为对象，无法仅据此判断接口、模型或响应结构哪个环节出错。当前解析器还会把空对象解释为近似款、无风险、质量可接受。固定其他分数，只抽掉默认 15 分，原 67 条推荐中 62 条会低于 60 分。此计算仅显示对默认分的依赖，不代表应该直接扣 15 分。</p>
+<h3>P1　修正错拦截和成本偏差</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>项目</th>
+<th>证据和判断</th>
+<th>动作、代价与验证</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>05 销量、上架时间与新品标记</td>
+<td>955 条销量、销量原文和上架日期均空。84 条历史新品因评论少被拦，当前新品入口已豁免。常规寻源重建竞品时把新品标记写为 false，市场 +2 和排序 +20 无法按此标记触发</td>
+<td>逐入口核对源页面、采集输出与入库字段，区分缺失和真实 0。用 50、50+、1000+、90 天边界和新品样例测试。先看可用率，字段可靠前不调整上下限。保留来源和原始文案会增加存储</td>
+</tr>
+<tr>
+<td>06 类目与风险词</td>
+<td>dress/dresses 有误伤证据。标题和来源词同时参与判断，品牌黑名单与风险表可能覆盖相同词，风险表读取失败会被忽略</td>
+<td>按完整组合词、平台类目和商品主体复核有歧义的词；明确禁用项继续阻断。相同风险只记一次决定，保存全部触发源。读取失败进入待核。用鞋、裙、鞋袋、包挂件、品牌词各做正反例，关注漏放</td>
+</tr>
+<tr>
+<td>07 起批量与预估成本</td>
+<td>未知起批量和确认一件起批都加 7 分。280 条评分均有起批量，历史影响尚无法量化。估重或估运费可能让货源在详情补采前失败</td>
+<td>未知起批量不享受单件奖励。对临界货源用乐观与保守成本分别算，跨线者补详情。比较同款时按云途总落地成本排序。代价为多读明细；用便宜但重、贵但轻两家及未知起批量样例测试</td>
+</tr>
+<tr>
+<td>08 价格带与备选货源</td>
+<td>同类型价格带未按类目分组，other 可混入鞋、装、包。多次因侵权或工艺拒绝的货源只是降序，回退仍可能选中</td>
+<td>价格带先按站点、类目、子类分组，样本不足退回本类目并标低可信。区分明确禁用与软降权，回退不得绕过明确禁用。代价是冷启动样本变少；用三类同名 other 和仅剩禁用货源验证</td>
+</tr>
+<tr>
+<td>09 审核可追溯性</td>
+<td>当前评价可能覆盖原值，同款拒绝可联动。初筛只存首因，11 条评论拦截还超出价格范围</td>
+<td>保留首次结果、重算结果、审核动作与原因；在离线回放中记录所有命中项。代价是事件记录增多。按批次与同款分组后可复算每次决定，不把联动拒绝扩大为多次人工判断</td>
+</tr>
+</tbody></table></div>
+<h3>P2　数据恢复后再调阈值</h3>
+<ul>
+<li><strong>价格与竞争度。</strong> 保留价格初筛，优先回看低于 10 美元的 136 条。按当时口径，云途固定费已达 48 元，10 美元竞品加 21 元补贴、要求 20% 毛利时，采购、国内运费与国际费用合计预算只有 21.60 元。0.35 kg 的国际费用已达 28 元。建议按真实成本反推最低售价，轻小款另测，不宜统一放宽价格下限。</li>
+<li><strong>重复检查。</strong> 保留商品 ID、SPU 和图片三种去重，以及补采前后的两次利润判断。将基础失败拆成采购价、重量和毛利原因，避免同一结果重复计数。将首轮估算用于安排补采，最终门槛使用复核结果。对 115 条初筛已过但无图片哈希的记录补查图片可用性，不能仅凭相似图首因 2 条就删除去重。</li>
+<li><strong>分值与阈值。</strong> 评论数既影响初筛也影响评分，压价毛利既决定硬门槛也影响价格分，采购成本同时影响货源比选和利润。保留合理分工，按同一批次每次只移除一项影响，比较新增候选、人工接受、成本变化和误放案例。不要用任务日不同的通过率直接归因。样本不足时保留原参数并说明证据缺口。</li>
+</ul>
+</section><section id="s6"><h2><span>06</span>女包完整筛选方案</h2><p><strong>建议试行，尚未配置。</strong> 只覆盖时尚女包、通勤包和双肩包。女包无历史样本，以下价格、分数、重量示例及审核阈值都是可验证的初始方案。使用独立女包策略，避免套用鞋服的 handbag 排除词、鞋码、反季窗口、60 元采购上限和 0.8 kg 重量上限。</p>
+<h3>包型与同款标准</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>规则</th>
+<th>时尚女包</th>
+<th>通勤包</th>
+<th>双肩包</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>检索与判类</td>
+<td>肩背、斜挎、腋下、手提、水桶等，以实际包型为主</td>
+<td>托特、通勤、文件或电脑包，要求有用途证据</td>
+<td>双肩背负结构明确，含日常、通勤双肩</td>
+</tr>
+<tr>
+<td>同款必核</td>
+<td>轮廓、绗缝或纹路、翻盖、锁扣、链条、肩带数量</td>
+<td>包口、底宽、内袋、拉链、提手、可容纳物品</td>
+<td>背带固定点、背板、主仓、前袋、侧袋、拉链布局</td>
+</tr>
+<tr>
+<td>关键尺寸</td>
+<td>包身长宽高、肩带长度、可否拆卸</td>
+<td>有效开口、内部可用尺寸、底部支撑、提手高度</td>
+<td>主仓与隔层内尺寸、背带长度、空包重、包装三边</td>
+</tr>
+<tr>
+<td>重点风险</td>
+<td>装饰相似但五金不同；品牌标识、字母纹样、标志性锁扣</td>
+<td>承重或电脑兼容只写在标题里；不同尺寸共用主图</td>
+<td>儿童款、户外专用品、薄款与加厚款混用图片、体积重</td>
+</tr>
+<tr>
+<td>季节判断</td>
+<td>草编、毛绒、节庆款只作时间提示</td>
+<td>日常款常年评估，开学或返工活动仅作需求信号</td>
+<td>开学季和通勤用途分开标记，不按鞋服季节拦截</td>
+</tr>
+</tbody></table></div>
+<p><strong>重叠归类。</strong> 先按背负结构判断双肩包，再按可验证的通勤功能判断通勤包，剩余符合范围的归时尚女包。通勤双肩包的主类是双肩包，通勤是用途标签，同一属性不重复给分。多用途转换包缺少背面图时进入待核。独立肩带、包挂、内胆、钱包、旅行箱、化妆收纳包等非本期主体排除；标题提到附送小包不应自动淘汰主包。</p>
+<h3>从发现到推荐的决策顺序</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>建议规则</th>
+<th>缺失值与处理结果</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>1 发现</td>
+<td>三个包型分别建立关键词、新品、促销、畅销和市场榜样本。先校验站点实际类目 ID，初期每型等量抽样，不让某一入口占满配额</td>
+<td>数据源不支持时记录缺口。新品用来源和商品标记分别保存，不用零评论证明新品</td>
+</tr>
+<tr>
+<td>2 市场初筛</td>
+<td>正售价、有效链接和主图为基础。沿用 50+ 至不足 1000 的销量区间、5 条评论和 90 天作对照标签，先不当作女包硬门槛。普通来源缺销量看评论，新品单独观察</td>
+<td>销量、日期和评论缺失标未知。只在售价无法覆盖已知最低成本时否决当前报价，不套用鞋服 10–65 美元范围</td>
+</tr>
+<tr>
+<td>3 风险与去重</td>
+<td>明确类目不符、独立配件、已确认禁用的品牌或图案、重复商品 ID 拦截。SPU 合并，同图或哈希距离 ≤8 标疑似同款，再比较尺寸、肩带和配件</td>
+<td>同图不同容量保留变体，颜色归并。同类外观相似、低清图和疑似风险转人工，不把无法识别视为安全</td>
+</tr>
+<tr>
+<td>4 1688 寻源</td>
+<td>试行每图取 5 家，优先核对两家实际可下单 SKU，确认对应尺寸、材质、配件、库存、单件价、国内费和起批量。已知起批量大于 2 先排除该货源</td>
+<td>仅有最高配图与最低配价、起批未知、包装不明均补资料。优先一件起批。没有有效货源时标记寻源不足，允许换源</td>
+</tr>
+<tr>
+<td>5 同款复核</td>
+<td>按上表比对正面、背面、内部、五金细节。关键结构或用途明确不符，淘汰该货源。高风险图案待人工确认，确认禁止后不推荐</td>
+<td>识别失败、仅一张图或关键视角缺失不自动通过。材质成分、承重、容量和精确尺寸须有规格或实测支持</td>
+</tr>
+<tr>
+<td>6 云途成本</td>
+<td>先核包装重和三边，再算落地成本。基准毛利 ≥20%、压价 10% 后 ≥15% 暂作试行门槛；模拟净利须为正，九格全不盈利须重新核价</td>
+<td>估重、补贴未核、尺寸未证实或成本上下界跨线时转人工。已核数据仍不达标则换源或放弃该报价。不得因存在低价小号而用它给大号算利润</td>
+</tr>
+<tr>
+<td>7 评分与审核</td>
+<td>明确通过关键条件再评分。每个包型保留同款证据、规格、成本、扣分和复核原因。人工确认后才转正式选品</td>
+<td>缺关键证据统一列入待核并说明补什么；不让总分抵消结构不符或亏损。人工修改保留原始快照</td>
+</tr>
+</tbody></table></div>
+<h3>云途预算与包型样例</h3>
+<p>按当前货代档案计算实重费用。包装体积敏感时，可用系统模拟器的长 × 宽 × 高（cm）÷ 6000 作附加压力测试，取实重与体积重较大者。<strong>6000 仅是模拟器参数</strong>，还需核实所用云途线路是否计泡、进位和最低计费重量。包装尺寸不能用包身平铺尺寸替代。</p>
+<p>把基准、压价后的可确认收入记作 R、R₉₀（元），计费重量记作 W（kg），国内运费为 D。采购预算上限取 <strong>min(0.80 × R，0.85 × R₉₀) − D − 80 × W − 48</strong>。净利复核另算，补贴未确定时同时看无补贴结果。预算为负表示按该售价和重量无法满足门槛。</p>
+<p>以下为示例输入，均假定国内运费 5 元、汇率 6.6、无补贴。模拟净利按折后保留 85%、佣金 10%、退货预留 15% 试算。实际成交价若已含折扣，应替换对应假设。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>包型</th>
+<th>假设售价 / 采购 / 计费重</th>
+<th align="right">云途总成本</th>
+<th align="right">无补贴模拟净利</th>
+<th>判例</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>时尚女包</td>
+<td>$32 / ¥36 / 0.35 kg</td>
+<td align="right">¥117</td>
+<td align="right">约 +$3.08</td>
+<td>肩带与锁扣均一致、资料完整可评分；五金或标识疑似不同先核图</td>
+</tr>
+<tr>
+<td>通勤包</td>
+<td>$39 / ¥48 / 0.65 kg</td>
+<td align="right">¥153</td>
+<td align="right">约 +$2.18</td>
+<td>可装电脑只见于标题，未给内尺寸时待核；若计费重增加 0.20 kg，净利转负</td>
+</tr>
+<tr>
+<td>双肩包</td>
+<td>$46 / ¥52 / 0.90 kg</td>
+<td align="right">¥177</td>
+<td align="right">约 +$3.09</td>
+<td>按实重有利润。若包装 40 × 30 × 10 cm，按模拟体积重 2 kg，成本升至 ¥265，净利约 −$10.24，核实线路后再决定</td>
+</tr>
+</tbody></table></div>
+<h3>试行评分与样本验证</h3>
+<p>建议先沿用 100 分结构，便于与原流程对照。以下为女包提案，未用女包交易数据校准。不在维度间重复奖励同一特征。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>维度</th>
+<th>分值分配与判法</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>市场 30</td>
+<td>已知销量合乎观察区间 10 分，有交易但区间外 5 分，缺销量时有至少 5 条评论给 5 分，否则 0 分；新上榜或上升 ≥20 位给 10 分，其他有榜单记录给 5 分，无记录 0 分；上架 ≤90 天或有可靠新品标记给 10 分，超过或未知 0 分。新品数据不足时另列探索名单。</td>
+</tr>
+<tr>
+<td>经济性 25</td>
+<td>压价后毛利分档沿用第 03 节的 6、10、14、18 分；另按九格盈利数 7–9、4–6、1–3 分别加 7、4、1 分。无有效测算不发正式推荐。</td>
+</tr>
+<tr>
+<td>供应 20</td>
+<td>单件可买 7 分、两件起批 4 分；有两家及以上合格来源 5 分、一家 2 分；可核对的包装重量与三边各 4 分。资料未知不加对应分。</td>
+</tr>
+<tr>
+<td>同款与用途 25</td>
+<td>按包型核对轮廓、开合与五金、肩带或背带、内部结构、用途与尺寸五项，各 5 分。证据一致给 5 分，非关键差异且已说明给 2 分，未知 0 分；关键不一致按前述规则处理。</td>
+</tr>
+</tbody></table></div>
+<p><strong>推荐试行分层。</strong> 通过全部必核项且 ≥80 分进入优先人工审核，60–79 分列普通复核，低于 60 暂不推荐。新品证据不足单列观察，不靠补默认分晋级。成本、货源和图片缺证据时显示待核，已证实不合格的货源退出，其他货源可以继续。</p>
+<p><strong>验证办法。</strong> 每类先以 30 款为试行目标，覆盖三种状态并纳入被筛掉的样本。每类抽取优先、普通、待核或未推荐各 10 款，按同款去重，先由人工独立判断再揭示分数。记录误放、误拦、关键属性缺失、原估重与实测差额、云途预算偏差和人工耗时。样本不满要标明缺口。首轮用于发现规则漏洞，不能把均衡抽样结果当作总体准确率。</p>
+</section><section id="s7"><h2><span>07</span>依据与复核</h2><p>范围为本地工作区 2026-12-22 快照，Git 基线 <code>1d57e90</code>，包含工作区中已有的未提交调整。代码行号对应读取时版本。数据库只读查询，未运行线上选品、调用外部模型、变更默认货代或修改商品记录。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>索引</th>
+<th>文件和重点位置</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>A</td>
+<td>选品服务 <code>auto-selection-rules.ts</code> 69–242、255–521、524–615、710–944，筛选、成本、评分</td>
+</tr>
+<tr>
+<td>S / F</td>
+<td>选品服务 <code>auto-selection-store.ts</code> 1028–1180、1375–1486、1563–1701、1860–1893、2076–2658、2660–2877、2880–3197，入库、货代、审核、推荐</td>
+</tr>
+<tr>
+<td>R</td>
+<td>选品服务 <code>auto-selection-runner.ts</code> 104–295、540–665、784–868、899–1210、1253–1291，执行顺序与回退；第 936 行重建新品标记</td>
+</tr>
+<tr>
+<td>P / X</td>
+<td>选品服务 <code>product-selection.ts</code> 66–80、689–790 和 <code>radar/scoring/profit-simulator.ts</code> 77–117、188–277，成本与利润模拟</td>
+</tr>
+<tr>
+<td>K / D</td>
+<td>选品服务 <code>radar/strategy-packs.ts</code> 124–193、379–443、547–638 和 <code>radar/radar-schema.ts</code> 244–255、278–330，策略与兼容逻辑</td>
+</tr>
+<tr>
+<td>V</td>
+<td>选品服务 <code>auto-selection-vlm.ts</code> 68–96、110–125、156–212，图片比对输入与错误解析；<code>collection-service-client.ts</code> 15–56，字段边界</td>
+</tr>
+<tr>
+<td>C / B</td>
+<td>采集服务 <code>shein-search-discovery.ts</code> 151–214、323–364、456–465；<code>alibaba-image-search.ts</code> 66–96、160–190、213–249，采集与尺码</td>
+</tr>
+<tr>
+<td>W</td>
+<td>前端 <code>apps/web/src/components/auto-selection-workspace.tsx</code> 769–783、1189–1221、1360–1375，界面参数与审核</td>
+</tr>
+</tbody></table></div>
+<p>选品和采集服务的文件分别位于 <code>services/selection-service/src/</code>、<code>services/collection-service/src/</code>。随附 <a href="checks.sql">只读核对 SQL</a> 使用 PostgreSQL 18 的可重复读事务，按候选当前状态汇总。第 15 组列出历史推荐输入，第 16 组复查货代，第 17 组用 SQL 独立复算云途推荐数和净利正负分布，与应用函数重算结果一致。若数据更新，重跑结果可能变化。</p>
+<p><strong>验证记录。</strong> 在隔离的 Vitest 配置下运行选品服务的 <code>auto-selection-rules.test.ts</code> 与 <code>auto-selection-vlm.test.ts</code>，共 15 个测试通过。另直接运行纯函数验证销量下限的加号、新品豁免、上限、类目排除、女装估重和视觉错误。错误状态样例在评论数 0、压价后毛利约 22.2%、起批量和重量均未知时得到 63 分，其中市场 20、价格 15、供应 13、视觉 15。未执行全仓测试或真实外部采集。</p>
+</section><section id="s8"><h2><span>08</span>原推荐复核清单</h2><p>共 67 条，全部未获得有效的图片比对结果。排序优先展示待处理商品。云途推荐依据第 01 节重算，模拟净利为美元，盈利情景为 9 格中的正值数量。尺码表示已采到的核心码命中数与目标数，0 不代表断码。列表保留当前审核状态，不触发任何操作。</p>
+<p>建议优先补图、补重的 6 个商品 ID 为女鞋 145053043、126820613、589822171，女装 521336962、586946736、585436476。它们仅满足云途复算达标、净利为正、核心码记录齐全且仍待审。</p>
+<div class="tools"><label>查看 <select id="sel"><option>全部推荐</option><option>待处理</option><option>云途不达标</option><option>云途达标但模拟净利为负</option><option>待处理且云途达标、净利为正</option><option>优先补图、补重</option><option>九种情景均未盈利</option></select></label><input id="search" placeholder="按商品 ID 搜索" aria-label="商品编号"><b id="n" aria-live="polite"></b></div><div class="scroll"><table>
+<thead>
+<tr>
+<th align="right">批次</th>
+<th>类目</th>
+<th>商品 ID</th>
+<th>审核</th>
+<th align="right">售价 $</th>
+<th align="right">kg</th>
+<th align="right">尺码</th>
+<th align="right">原→新</th>
+<th align="right">毛利</th>
+<th align="right">压价后</th>
+<th align="right">净利 $</th>
+<th align="right">盈利</th>
+<th>云途复算</th>
+</tr>
+</thead>
+<tbody><tr>
+<td align="right">5</td>
+<td>装</td>
+<td>591860680</td>
+<td>待处理</td>
+<td align="right">20.02</td>
+<td align="right">0.4 估</td>
+<td align="right">4/4</td>
+<td align="right">66→66</td>
+<td align="right">22.9%</td>
+<td align="right">15.7%</td>
+<td align="right">-5.32</td>
+<td align="right">0/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td>装</td>
+<td>586671061</td>
+<td>待处理</td>
+<td align="right">20.27</td>
+<td align="right">0.4 估</td>
+<td align="right">4/4</td>
+<td align="right">66→66</td>
+<td align="right">23.8%</td>
+<td align="right">16.5%</td>
+<td align="right">-5.16</td>
+<td align="right">0/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td>鞋</td>
+<td>535106161</td>
+<td>待处理</td>
+<td align="right">20.95</td>
+<td align="right">0.65 估</td>
+<td align="right">0/5</td>
+<td align="right">60→56</td>
+<td align="right">22.2%</td>
+<td align="right">14.8%</td>
+<td align="right">-5.15</td>
+<td align="right">0/9</td>
+<td>压价未过</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td>鞋</td>
+<td>326231213</td>
+<td>待处理</td>
+<td align="right">20.71</td>
+<td align="right">0.65 估</td>
+<td align="right">5/5</td>
+<td align="right">64→60</td>
+<td align="right">22.0%</td>
+<td align="right">14.7%</td>
+<td align="right">-5.15</td>
+<td align="right">0/9</td>
+<td>压价未过</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td>装</td>
+<td>583910413</td>
+<td>待处理</td>
+<td align="right">16.67</td>
+<td align="right">0.4 估</td>
+<td align="right">0/4</td>
+<td align="right">65→61</td>
+<td align="right">21.4%</td>
+<td align="right">14.2%</td>
+<td align="right">-5.15</td>
+<td align="right">0/9</td>
+<td>压价未过</td>
+</tr>
+<tr>
+<td align="right">10</td>
+<td>鞋</td>
+<td>419391061</td>
+<td>待处理</td>
+<td align="right">31.07</td>
+<td align="right">0.75 估</td>
+<td align="right">0/6</td>
+<td align="right">67→67</td>
+<td align="right">20.6%</td>
+<td align="right">20.7%</td>
+<td align="right">-4.48</td>
+<td align="right">2/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td>装</td>
+<td>590039674</td>
+<td>待处理</td>
+<td align="right">23.69</td>
+<td align="right">0.4 估</td>
+<td align="right">4/4</td>
+<td align="right">71→71</td>
+<td align="right">32.3%</td>
+<td align="right">25.8%</td>
+<td align="right">-3.32</td>
+<td align="right">0/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td>鞋</td>
+<td>546577600</td>
+<td>待处理</td>
+<td align="right">26.33</td>
+<td align="right">0.75 估</td>
+<td align="right">0/5</td>
+<td align="right">68→68</td>
+<td align="right">32.3%</td>
+<td align="right">25.7%</td>
+<td align="right">-2.86</td>
+<td align="right">0/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">10</td>
+<td>鞋</td>
+<td>481300248</td>
+<td>待处理</td>
+<td align="right">25.22</td>
+<td align="right">0.65 估</td>
+<td align="right">0/6</td>
+<td align="right">63→63</td>
+<td align="right">32.6%</td>
+<td align="right">26.1%</td>
+<td align="right">-2.73</td>
+<td align="right">0/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">8</td>
+<td>鞋</td>
+<td>568380156</td>
+<td>待处理</td>
+<td align="right">20.87</td>
+<td align="right">0.35 估</td>
+<td align="right">0/6</td>
+<td align="right">67→67</td>
+<td align="right">32.6%</td>
+<td align="right">26.2%</td>
+<td align="right">-2.64</td>
+<td align="right">0/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">7</td>
+<td>装</td>
+<td>577594522</td>
+<td>待处理</td>
+<td align="right">23.87</td>
+<td align="right">0.4 估</td>
+<td align="right">4/4</td>
+<td align="right">71→71</td>
+<td align="right">35.7%</td>
+<td align="right">29.5%</td>
+<td align="right">-2.43</td>
+<td align="right">1/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">6</td>
+<td>鞋</td>
+<td>568380156</td>
+<td>待处理</td>
+<td align="right">20.87</td>
+<td align="right">0.35 估</td>
+<td align="right">0/6</td>
+<td align="right">67→67</td>
+<td align="right">33.9%</td>
+<td align="right">27.6%</td>
+<td align="right">-2.34</td>
+<td align="right">0/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">10</td>
+<td>鞋</td>
+<td>21911697</td>
+<td>待处理</td>
+<td align="right">22.68</td>
+<td align="right">0.45 估</td>
+<td align="right">0/6</td>
+<td align="right">60→60</td>
+<td align="right">35.0%</td>
+<td align="right">28.7%</td>
+<td align="right">-2.07</td>
+<td align="right">1/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">6</td>
+<td>鞋</td>
+<td>591891406</td>
+<td>待处理</td>
+<td align="right">28.56</td>
+<td align="right">0.45 估</td>
+<td align="right">0/6</td>
+<td align="right">65→65</td>
+<td align="right">36.0%</td>
+<td align="right">29.7%</td>
+<td align="right">-1.73</td>
+<td align="right">2/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">8</td>
+<td>鞋</td>
+<td>591891406</td>
+<td>待处理</td>
+<td align="right">28.56</td>
+<td align="right">0.45 估</td>
+<td align="right">0/6</td>
+<td align="right">65→65</td>
+<td align="right">36.0%</td>
+<td align="right">29.7%</td>
+<td align="right">-1.73</td>
+<td align="right">2/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">10</td>
+<td>鞋</td>
+<td>592808654</td>
+<td>待处理</td>
+<td align="right">21.07</td>
+<td align="right">0.5</td>
+<td align="right">0/6</td>
+<td align="right">74→74</td>
+<td align="right">36.4%</td>
+<td align="right">30.4%</td>
+<td align="right">-1.71</td>
+<td align="right">1/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td>装</td>
+<td>588007170</td>
+<td>待处理</td>
+<td align="right">30.59</td>
+<td align="right">0.4 估</td>
+<td align="right">4/4</td>
+<td align="right">71→71</td>
+<td align="right">33.1%</td>
+<td align="right">33.4%</td>
+<td align="right">-1.26</td>
+<td align="right">2/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td>鞋</td>
+<td>32107902</td>
+<td>待处理</td>
+<td align="right">23.76</td>
+<td align="right">0.45 估</td>
+<td align="right">5/5</td>
+<td align="right">71→67</td>
+<td align="right">40.4%</td>
+<td align="right">34.7%</td>
+<td align="right">-0.60</td>
+<td align="right">3/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td>鞋</td>
+<td>558764056</td>
+<td>待处理</td>
+<td align="right">16.15</td>
+<td align="right">0.25</td>
+<td align="right">0/5</td>
+<td align="right">71→71</td>
+<td align="right">42.9%</td>
+<td align="right">37.7%</td>
+<td align="right">-0.53</td>
+<td align="right">3/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td>鞋</td>
+<td>11316331</td>
+<td>待处理</td>
+<td align="right">23.98</td>
+<td align="right">0.35 估</td>
+<td align="right">0/6</td>
+<td align="right">66→66</td>
+<td align="right">41.0%</td>
+<td align="right">35.3%</td>
+<td align="right">-0.44</td>
+<td align="right">3/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">10</td>
+<td>鞋</td>
+<td>446991227</td>
+<td>待处理</td>
+<td align="right">23.16</td>
+<td align="right">0.35 估</td>
+<td align="right">0/6</td>
+<td align="right">67→67</td>
+<td align="right">41.4%</td>
+<td align="right">35.7%</td>
+<td align="right">-0.38</td>
+<td align="right">3/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">10</td>
+<td>鞋</td>
+<td>45049759</td>
+<td>待处理</td>
+<td align="right">27.64</td>
+<td align="right">0.45 估</td>
+<td align="right">0/6</td>
+<td align="right">69→69</td>
+<td align="right">41.3%</td>
+<td align="right">35.6%</td>
+<td align="right">-0.11</td>
+<td align="right">4/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">7</td>
+<td>装</td>
+<td>588351353</td>
+<td>待处理</td>
+<td align="right">25.81</td>
+<td align="right">0.4 估</td>
+<td align="right">0/4</td>
+<td align="right">71→71</td>
+<td align="right">43.8%</td>
+<td align="right">38.3%</td>
+<td align="right">-0.10</td>
+<td align="right">3/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">6</td>
+<td>鞋</td>
+<td>462647690</td>
+<td>待处理</td>
+<td align="right">22.08</td>
+<td align="right">0.35 估</td>
+<td align="right">0/6</td>
+<td align="right">68→68</td>
+<td align="right">43.0%</td>
+<td align="right">37.6%</td>
+<td align="right">-0.03</td>
+<td align="right">4/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">8</td>
+<td>鞋</td>
+<td>462647690</td>
+<td>待处理</td>
+<td align="right">22.08</td>
+<td align="right">0.35 估</td>
+<td align="right">0/6</td>
+<td align="right">68→68</td>
+<td align="right">43.0%</td>
+<td align="right">37.6%</td>
+<td align="right">-0.03</td>
+<td align="right">4/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">7</td>
+<td>装</td>
+<td>588030905</td>
+<td>待处理</td>
+<td align="right">22.55</td>
+<td align="right">0.4 估</td>
+<td align="right">0/4</td>
+<td align="right">74→74</td>
+<td align="right">45.5%</td>
+<td align="right">40.3%</td>
+<td align="right">0.13</td>
+<td align="right">5/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td>鞋</td>
+<td>589822171</td>
+<td>待处理</td>
+<td align="right">31.08</td>
+<td align="right">0.35 估</td>
+<td align="right">5/5</td>
+<td align="right">70→70</td>
+<td align="right">38.1%</td>
+<td align="right">38.2%</td>
+<td align="right">0.97</td>
+<td align="right">6/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td>鞋</td>
+<td>145053043</td>
+<td>待处理</td>
+<td align="right">34.20</td>
+<td align="right">0.75 估</td>
+<td align="right">5/5</td>
+<td align="right">70→70</td>
+<td align="right">29.6%</td>
+<td align="right">21.7%</td>
+<td align="right">1.33</td>
+<td align="right">5/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">10</td>
+<td>鞋</td>
+<td>13879218</td>
+<td>待处理</td>
+<td align="right">28.27</td>
+<td align="right">0.45 估</td>
+<td align="right">0/6</td>
+<td align="right">67→67</td>
+<td align="right">48.0%</td>
+<td align="right">42.8%</td>
+<td align="right">2.02</td>
+<td align="right">8/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">8</td>
+<td>鞋</td>
+<td>535429788</td>
+<td>待处理</td>
+<td align="right">30.00</td>
+<td align="right">0.55 估</td>
+<td align="right">0/6</td>
+<td align="right">70→70</td>
+<td align="right">41.9%</td>
+<td align="right">42.3%</td>
+<td align="right">2.09</td>
+<td align="right">8/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td>鞋</td>
+<td>20365519</td>
+<td>待处理</td>
+<td align="right">26.83</td>
+<td align="right">0.45 估</td>
+<td align="right">0/5</td>
+<td align="right">61→61</td>
+<td align="right">49.5%</td>
+<td align="right">44.6%</td>
+<td align="right">2.30</td>
+<td align="right">8/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">7</td>
+<td>装</td>
+<td>585436476</td>
+<td>待处理</td>
+<td align="right">32.99</td>
+<td align="right">0.4 估</td>
+<td align="right">4/4</td>
+<td align="right">75→75</td>
+<td align="right">44.4%</td>
+<td align="right">38.3%</td>
+<td align="right">2.36</td>
+<td align="right">8/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">10</td>
+<td>鞋</td>
+<td>91727818</td>
+<td>待处理</td>
+<td align="right">30.82</td>
+<td align="right">0.45 估</td>
+<td align="right">0/6</td>
+<td align="right">77→77</td>
+<td align="right">42.7%</td>
+<td align="right">42.9%</td>
+<td align="right">2.39</td>
+<td align="right">8/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td>鞋</td>
+<td>559213085</td>
+<td>待处理</td>
+<td align="right">34.54</td>
+<td align="right">0.75 估</td>
+<td align="right">0/5</td>
+<td align="right">70→70</td>
+<td align="right">35.1%</td>
+<td align="right">27.9%</td>
+<td align="right">3.22</td>
+<td align="right">6/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">7</td>
+<td>装</td>
+<td>589525101</td>
+<td>待处理</td>
+<td align="right">33.95</td>
+<td align="right">0.4 估</td>
+<td align="right">0/4</td>
+<td align="right">71→71</td>
+<td align="right">51.4%</td>
+<td align="right">46.0%</td>
+<td align="right">4.80</td>
+<td align="right">9/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td>鞋</td>
+<td>467781390</td>
+<td>待处理</td>
+<td align="right">34.84</td>
+<td align="right">0.45 估</td>
+<td align="right">0/5</td>
+<td align="right">64→64</td>
+<td align="right">43.0%</td>
+<td align="right">36.7%</td>
+<td align="right">5.99</td>
+<td align="right">8/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td>鞋</td>
+<td>126820613</td>
+<td>待处理</td>
+<td align="right">37.74</td>
+<td align="right">0.75 估</td>
+<td align="right">5/5</td>
+<td align="right">77→77</td>
+<td align="right">42.6%</td>
+<td align="right">36.3%</td>
+<td align="right">6.07</td>
+<td align="right">8/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td>装</td>
+<td>521336962</td>
+<td>待处理</td>
+<td align="right">34.34</td>
+<td align="right">0.4 估</td>
+<td align="right">4/4</td>
+<td align="right">75→75</td>
+<td align="right">47.5%</td>
+<td align="right">41.7%</td>
+<td align="right">6.71</td>
+<td align="right">8/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">10</td>
+<td>鞋</td>
+<td>592981817</td>
+<td>待处理</td>
+<td align="right">40.48</td>
+<td align="right">0.75 估</td>
+<td align="right">0/6</td>
+<td align="right">71→71</td>
+<td align="right">44.7%</td>
+<td align="right">38.5%</td>
+<td align="right">7.11</td>
+<td align="right">9/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">10</td>
+<td>鞋</td>
+<td>449037763</td>
+<td>待处理</td>
+<td align="right">38.10</td>
+<td align="right">0.65 估</td>
+<td align="right">0/6</td>
+<td align="right">72→72</td>
+<td align="right">48.9%</td>
+<td align="right">43.2%</td>
+<td align="right">8.49</td>
+<td align="right">9/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">7</td>
+<td>装</td>
+<td>586946736</td>
+<td>待处理</td>
+<td align="right">38.87</td>
+<td align="right">0.4 估</td>
+<td align="right">4/4</td>
+<td align="right">75→75</td>
+<td align="right">55.8%</td>
+<td align="right">50.8%</td>
+<td align="right">10.36</td>
+<td align="right">9/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td>鞋</td>
+<td>562582274</td>
+<td>待处理</td>
+<td align="right">50.84</td>
+<td align="right">0.75 估</td>
+<td align="right">0/5</td>
+<td align="right">62→62</td>
+<td align="right">56.0%</td>
+<td align="right">51.1%</td>
+<td align="right">13.88</td>
+<td align="right">9/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">8</td>
+<td>鞋</td>
+<td>548695024</td>
+<td>入选</td>
+<td align="right">25.07</td>
+<td align="right">0.75</td>
+<td align="right">0/6</td>
+<td align="right">64→60</td>
+<td align="right">23.5%</td>
+<td align="right">16.1%</td>
+<td align="right">-5.31</td>
+<td align="right">0/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">8</td>
+<td>鞋</td>
+<td>560371902</td>
+<td>入选</td>
+<td align="right">21.64</td>
+<td align="right">0.45</td>
+<td align="right">0/6</td>
+<td align="right">60→60</td>
+<td align="right">22.5%</td>
+<td align="right">15.1%</td>
+<td align="right">-5.17</td>
+<td align="right">0/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">8</td>
+<td>鞋</td>
+<td>30157558</td>
+<td>入选</td>
+<td align="right">20.52</td>
+<td align="right">0.55</td>
+<td align="right">0/6</td>
+<td align="right">62→58</td>
+<td align="right">23.7%</td>
+<td align="right">16.5%</td>
+<td align="right">-4.75</td>
+<td align="right">0/9</td>
+<td>分数不足</td>
+</tr>
+<tr>
+<td align="right">10</td>
+<td>鞋</td>
+<td>593085985</td>
+<td>入选</td>
+<td align="right">24.08</td>
+<td align="right">0.45</td>
+<td align="right">0/6</td>
+<td align="right">67→67</td>
+<td align="right">26.6%</td>
+<td align="right">19.5%</td>
+<td align="right">-4.34</td>
+<td align="right">0/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">6</td>
+<td>鞋</td>
+<td>582356892</td>
+<td>入选</td>
+<td align="right">22.50</td>
+<td align="right">0.45</td>
+<td align="right">0/6</td>
+<td align="right">66→66</td>
+<td align="right">29.8%</td>
+<td align="right">23.1%</td>
+<td align="right">-3.40</td>
+<td align="right">0/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td>鞋</td>
+<td>546577600</td>
+<td>拒绝</td>
+<td align="right">26.33</td>
+<td align="right">0.75 估</td>
+<td align="right">0/5</td>
+<td align="right">68→64</td>
+<td align="right">31.2%</td>
+<td align="right">24.5%</td>
+<td align="right">-3.18</td>
+<td align="right">0/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td>鞋</td>
+<td>189843736</td>
+<td>入选</td>
+<td align="right">22.27</td>
+<td align="right">0.65</td>
+<td align="right">0/5</td>
+<td align="right">66→62</td>
+<td align="right">30.9%</td>
+<td align="right">24.2%</td>
+<td align="right">-3.12</td>
+<td align="right">0/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">8</td>
+<td>鞋</td>
+<td>437312285</td>
+<td>入选</td>
+<td align="right">25.38</td>
+<td align="right">0.45</td>
+<td align="right">0/6</td>
+<td align="right">64→64</td>
+<td align="right">33.7%</td>
+<td align="right">27.2%</td>
+<td align="right">-2.44</td>
+<td align="right">1/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td>鞋</td>
+<td>sx251204361073878696</td>
+<td>入选</td>
+<td align="right">24.04</td>
+<td align="right">0.55</td>
+<td align="right">5/5</td>
+<td align="right">74→74</td>
+<td align="right">34.9%</td>
+<td align="right">28.6%</td>
+<td align="right">-2.10</td>
+<td align="right">1/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td>鞋</td>
+<td>337494103</td>
+<td>入选</td>
+<td align="right">25.60</td>
+<td align="right">0.55</td>
+<td align="right">5/5</td>
+<td align="right">72→72</td>
+<td align="right">36.3%</td>
+<td align="right">30.1%</td>
+<td align="right">-1.68</td>
+<td align="right">1/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td>鞋</td>
+<td>44114402</td>
+<td>入选</td>
+<td align="right">26.16</td>
+<td align="right">0.35</td>
+<td align="right">5/5</td>
+<td align="right">62→62</td>
+<td align="right">36.5%</td>
+<td align="right">30.3%</td>
+<td align="right">-1.63</td>
+<td align="right">2/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td>鞋</td>
+<td>91630952</td>
+<td>入选</td>
+<td align="right">21.48</td>
+<td align="right">0.35</td>
+<td align="right">5/5</td>
+<td align="right">61→61</td>
+<td align="right">36.8%</td>
+<td align="right">30.8%</td>
+<td align="right">-1.62</td>
+<td align="right">1/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">6</td>
+<td>鞋</td>
+<td>438999654</td>
+<td>入选</td>
+<td align="right">22.46</td>
+<td align="right">0.35</td>
+<td align="right">0/6</td>
+<td align="right">62→62</td>
+<td align="right">37.1%</td>
+<td align="right">31.1%</td>
+<td align="right">-1.52</td>
+<td align="right">1/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">8</td>
+<td>鞋</td>
+<td>225576598</td>
+<td>入选</td>
+<td align="right">26.24</td>
+<td align="right">0.45</td>
+<td align="right">0/6</td>
+<td align="right">66→66</td>
+<td align="right">39.2%</td>
+<td align="right">33.3%</td>
+<td align="right">-0.82</td>
+<td align="right">3/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td>鞋</td>
+<td>32107902</td>
+<td>拒绝</td>
+<td align="right">23.76</td>
+<td align="right">0.45 估</td>
+<td align="right">0/5</td>
+<td align="right">63→63</td>
+<td align="right">41.1%</td>
+<td align="right">35.4%</td>
+<td align="right">-0.43</td>
+<td align="right">3/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td>鞋</td>
+<td>590883753</td>
+<td>入选</td>
+<td align="right">32.40</td>
+<td align="right">0.75</td>
+<td align="right">5/5</td>
+<td align="right">72→72</td>
+<td align="right">35.5%</td>
+<td align="right">28.4%</td>
+<td align="right">0.18</td>
+<td align="right">5/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td>鞋</td>
+<td>567548387</td>
+<td>拒绝</td>
+<td align="right">19.66</td>
+<td align="right">0.35 估</td>
+<td align="right">0/5</td>
+<td align="right">64→64</td>
+<td align="right">46.9%</td>
+<td align="right">41.9%</td>
+<td align="right">0.65</td>
+<td align="right">6/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td>鞋</td>
+<td>134304037</td>
+<td>拒绝</td>
+<td align="right">25.37</td>
+<td align="right">0.45 估</td>
+<td align="right">0/5</td>
+<td align="right">70→70</td>
+<td align="right">46.4%</td>
+<td align="right">41.2%</td>
+<td align="right">1.20</td>
+<td align="right">6/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">6</td>
+<td>鞋</td>
+<td>590964276</td>
+<td>入选</td>
+<td align="right">29.28</td>
+<td align="right">0.35</td>
+<td align="right">0/6</td>
+<td align="right">68→68</td>
+<td align="right">42.6%</td>
+<td align="right">43.1%</td>
+<td align="right">2.24</td>
+<td align="right">8/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td>鞋</td>
+<td>sx260104154760030522537</td>
+<td>入选</td>
+<td align="right">28.45</td>
+<td align="right">0.45</td>
+<td align="right">0/5</td>
+<td align="right">71→71</td>
+<td align="right">49.0%</td>
+<td align="right">44.0%</td>
+<td align="right">2.38</td>
+<td align="right">8/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td>鞋</td>
+<td>44268074</td>
+<td>拒绝</td>
+<td align="right">33.24</td>
+<td align="right">0.75 估</td>
+<td align="right">0/5</td>
+<td align="right">64→64</td>
+<td align="right">46.7%</td>
+<td align="right">40.8%</td>
+<td align="right">3.88</td>
+<td align="right">9/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td>鞋</td>
+<td>21445199</td>
+<td>入选</td>
+<td align="right">40.61</td>
+<td align="right">0.75</td>
+<td align="right">5/5</td>
+<td align="right">61→61</td>
+<td align="right">40.0%</td>
+<td align="right">33.3%</td>
+<td align="right">5.21</td>
+<td align="right">9/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td>鞋</td>
+<td>126820613</td>
+<td>拒绝</td>
+<td align="right">37.74</td>
+<td align="right">0.75 估</td>
+<td align="right">0/5</td>
+<td align="right">66→66</td>
+<td align="right">42.2%</td>
+<td align="right">35.8%</td>
+<td align="right">5.92</td>
+<td align="right">8/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td>鞋</td>
+<td>sx2411181711695541</td>
+<td>入选</td>
+<td align="right">44.52</td>
+<td align="right">0.75</td>
+<td align="right">5/5</td>
+<td align="right">65→65</td>
+<td align="right">43.8%</td>
+<td align="right">37.6%</td>
+<td align="right">7.13</td>
+<td align="right">9/9</td>
+<td>达标</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td>鞋</td>
+<td>25634190</td>
+<td>入选</td>
+<td align="right">39.84</td>
+<td align="right">0.75</td>
+<td align="right">0/5</td>
+<td align="right">60→60</td>
+<td align="right">45.1%</td>
+<td align="right">39.0%</td>
+<td align="right">7.23</td>
+<td align="right">9/9</td>
+<td>达标</td>
+</tr>
+</tbody></table></div>
+</section><footer><a href="#top">返回顶部 ↑</a>　　 <a href="report.md">查看 Markdown 原文</a>　　 <a href="checks.sql">只读核对 SQL</a></footer></main>
+<script>
+const rows=Array.from(document.querySelectorAll('#s8 tbody tr')),sel=document.querySelector('#sel'),search=document.querySelector('#search')
+function filter(){let n=0;for(let row of rows){const c=Array.from(row.cells,x=>x.textContent),pending=c[3]==='待处理',pass=c[12]==='达标',positive=Number(c[10])>0,sz=c[6].split('/'),ready=pending&&pass&&positive
+row.cells[10].className=positive?'positive':'negative'
+if(!pass)row.cells[12].className='negative'
+row.hidden=![true,pending,!pass,pass&&Number(c[10])<0,ready,ready&&sz[0]===sz[1],c[11]==='0/9'][sel.selectedIndex]||!c[2].includes(search.value.trim());if(!row.hidden)n++}
+document.querySelector('#n').textContent=n+' / '+rows.length+' 条';document.querySelector('#s8 .scroll').scrollTop=0}
+sel.onchange=filter;search.oninput=filter;filter()
+const links=Array.from(document.querySelectorAll('nav a'))
+function current(){let idx=0;document.querySelectorAll('section').forEach((s,i)=>{if(s.getBoundingClientRect().top<115)idx=i});links.forEach((a,i)=>a.classList.toggle('active',i===idx))}
+addEventListener('scroll',current,{passive:true});current()
+</script></html>

@@ -4,6 +4,7 @@ import {
   extractPresentedControlPlaneToken,
   isControlPlaneTokenValid,
   isPublicControlPlanePath,
+  sanitizeReturnTo,
 } from "@/lib/control-plane-auth";
 
 export function proxy(request: NextRequest) {
@@ -12,7 +13,7 @@ export function proxy(request: NextRequest) {
     return NextResponse.next();
   }
 
-  const { pathname } = request.nextUrl;
+  const { pathname, search } = request.nextUrl;
   if (isPublicControlPlanePath(pathname)) {
     return NextResponse.next();
   }
@@ -35,6 +36,18 @@ export function proxy(request: NextRequest) {
       },
       { status: 401 },
     );
+  }
+
+  const accept = request.headers.get("accept") ?? "";
+  if (accept.includes("text/html")) {
+    const loginUrl = request.nextUrl.clone();
+    loginUrl.pathname = "/login";
+    loginUrl.search = "";
+    const target = sanitizeReturnTo(`${pathname}${search}`);
+    if (target !== "/") {
+      loginUrl.searchParams.set("next", target);
+    }
+    return NextResponse.redirect(loginUrl);
   }
 
   return new NextResponse(

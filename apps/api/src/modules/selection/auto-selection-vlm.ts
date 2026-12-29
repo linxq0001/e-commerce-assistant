@@ -111,7 +111,7 @@ async function callModelOnce(
   timer.unref?.();
 
   const prompt = [
-    "你是 SHEIN 美国站女鞋、女装和女包选品买手。女包需比对轮廓、开合、五金、背带及可见内部结构，不得从图片断定容量、尺寸或材质成分。请对比图 1（SHEIN 对标竞品）和图 2（1688 候选货源），只输出严格 JSON，不要包含 Markdown 代码块之外的多余文字：",
+    "你是 SHEIN 美国站女鞋、女装、女包和女士胸针选品买手。女包需比对轮廓、开合、五金、背带及可见内部结构，不得从图片断定容量、尺寸或材质成分。请对比图 1（SHEIN 对标竞品）和图 2（1688 候选货源），只输出严格 JSON，不要包含 Markdown 代码块之外的多余文字：",
     `SHEIN 标题: ${input.competitorTitle}（售价 $${input.competitorPriceUsd.toFixed(2)}）`,
     `1688 标题: ${input.supplierTitle}`,
     "",
@@ -131,6 +131,9 @@ async function callModelOnce(
     '}',
     ...(input.category === "women_bags" ? [
       "bagChecks 的每一项用 match、minor_difference、mismatch 或 unknown。尺寸只能依据明确规格。缺少背面、内部或尺寸证据时保留 unknown。",
+    ] : []),
+    ...(input.category === "women_brooches" ? [
+      "女士胸针重点比对：主造型与轮廓（花朵/蝴蝶结/动物/几何等）、工艺与材质（珍珠/水钻/滴油珐琅/合金/布艺）、电镀色系（金/银/玫瑰金）、背面别针/扣合结构；同时重点排查大牌饰品 IP 风险（如双C、四叶草、土星、山茶花等标志性造型）。",
     ] : []),
   ].join("\n");
 

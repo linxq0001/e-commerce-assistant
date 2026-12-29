@@ -38,7 +38,42 @@ export function CollectionProgress({
     base: CollectionBatch[];
     items: CollectionBatch[];
   } | null>(null);
+  const [pendingItemId, setPendingItemId] = useState<string | undefined>();
+  const [actionError, setActionError] = useState<string | undefined>();
   const batches = polledState?.base === initialBatches ? polledState.items : initialBatches;
+
+  async function runItemAction(itemId: string, action: "retry" | "cancel") {
+    if (pendingItemId) return;
+    setPendingItemId(itemId);
+    setActionError(undefined);
+    try {
+      const response = await fetch(
+        `/api/collection/items/${encodeURIComponent(itemId)}/${action}`,
+        { method: "POST" },
+      );
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as {
+          detail?: unknown;
+          title?: unknown;
+        } | null;
+        const message =
+          typeof body?.detail === "string" && body.detail.trim()
+            ? body.detail
+            : typeof body?.title === "string" && body.title.trim()
+              ? body.title
+              : action === "retry"
+                ? "重试失败"
+                : "取消失败";
+        setActionError(message);
+        return;
+      }
+      window.location.reload();
+    } catch {
+      setActionError(action === "retry" ? "重试请求失败，请稍后重试。" : "取消请求失败，请稍后重试。");
+    } finally {
+      setPendingItemId(undefined);
+    }
+  }
   const progress = batches.map((batch) => ({
     batch,
     summary: describeCollectionProgress(batch),
@@ -89,6 +124,9 @@ export function CollectionProgress({
           {batch.discoveryErrorDetail ? (
             <p className="mt-3 rounded-xl bg-[#fff0e7] px-3 py-2 text-xs text-[#7b283a]">{batch.discoveryErrorDetail}</p>
           ) : null}
+          {actionError ? (
+            <p role="alert" className="mt-3 rounded-xl bg-[#fff0e7] px-3 py-2 text-xs text-[#7b283a]">{actionError}</p>
+          ) : null}
           {batch.items.length ? (
             <div className="mt-3 space-y-2 border-t border-[#eadfdf] pt-3">
               {batch.items.map((item) => (
@@ -97,14 +135,24 @@ export function CollectionProgress({
                   <span className="min-w-0 flex-1 truncate text-[#835c71]">{item.errorDetail ?? item.submittedUrl}</span>
                   <span className="shrink-0 font-medium">{itemStatusLabels[item.status] ?? item.status}</span>
                   {item.status === "failed" || item.status === "interrupted" || item.status === "needs_login" ? (
-                    <form action={`/api/collection/items/${encodeURIComponent(item.itemId)}/retry`} method="post">
-                      <button className="rounded-full border border-[#cbaeb5] px-2 py-1 hover:bg-white">重试</button>
-                    </form>
+                    <button
+                      type="button"
+                      disabled={pendingItemId === item.itemId}
+                      onClick={() => void runItemAction(item.itemId, "retry")}
+                      className="rounded-full border border-[#cbaeb5] px-2 py-1 hover:bg-white disabled:opacity-50"
+                    >
+                      重试
+                    </button>
                   ) : null}
                   {item.status === "queued" ? (
-                    <form action={`/api/collection/items/${encodeURIComponent(item.itemId)}/cancel`} method="post">
-                      <button className="rounded-full border border-[#e47a55]/50 px-2 py-1 text-[#7b283a] hover:bg-white">取消</button>
-                    </form>
+                    <button
+                      type="button"
+                      disabled={pendingItemId === item.itemId}
+                      onClick={() => void runItemAction(item.itemId, "cancel")}
+                      className="rounded-full border border-[#e47a55]/50 px-2 py-1 text-[#7b283a] hover:bg-white disabled:opacity-50"
+                    >
+                      取消
+                    </button>
                   ) : null}
                 </div>
               ))}

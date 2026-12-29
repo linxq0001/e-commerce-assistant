@@ -43,6 +43,7 @@ import {
   type MiaoshouOpenApiConfig,
 } from "../modules/logistics/miaoshou-openapi.js";
 import {
+  clearSyncRunItems,
   createInboundExport,
   createRunningExportBindRun,
   finishBindRun,
@@ -307,7 +308,13 @@ const workerRadarExecuteSchema = z.object({
 });
 
 const LOGISTICS_EXCLUDED_ORDER = "GSU19543U000BW8";
-const SHOPMELL_RETRYABLE_STATUSES = new Set(["pending", "failed", "needs_login", "not_editable"]);
+const SHOPMELL_RETRYABLE_STATUSES = new Set([
+  "pending",
+  "failed",
+  "needs_login",
+  "not_editable",
+  "ambiguous",
+]);
 
 const logisticsNodeKeySchema = z.enum(logisticsNodeKeys);
 const logisticsNodeStatusSchema = z.enum(["pending", "running", "completed", "failed", "skipped"]);
@@ -831,7 +838,7 @@ export function createWorkerRoutes(
           WHERE source_product_id = $1
              OR LOWER(platform_product_id) = LOWER($2)
              OR LOWER(title_text) LIKE LOWER($3)
-          ORDER BY updated_at DESC
+          ORDER BY archived ASC, updated_at DESC
           LIMIT 1
         `,
         [sourceProductIdCandidate, spu, `%${spu}%`],
@@ -844,6 +851,63 @@ export function createWorkerRoutes(
           title: "Product creation source not found",
           detail: `No collected product found for SPU ${spu}.`,
         });
+      }
+
+      const parseJson = <T,>(raw: string | null, fallback: T): T => {
+        if (!raw) return fallback;
+        try {
+          return JSON.parse(raw) as T;
+        } catch {
+          return fallback;
+        }
+      };
+
+      const selectionCandidates: Array<{
+        selectionId: string;
+        decision: string;
+        productCode: string;
+        supplierProductUrl: string;
+        supplierPriceCny: number;
+        backupSupplierProductUrls: string[];
+      }> = [];
+      if (options.selectionDb) {
+        const candidateRows = await options.selectionDb.query<{
+          selectionId: string;
+          decision: string;
+          productCode: string;
+          supplierProductUrl: string;
+          supplierPriceCny: number;
+          backupSupplierProductUrlsJson: string | null;
+        }>(
+          `
+            SELECT selection_id AS "selectionId",
+              decision,
+              product_code AS "productCode",
+              supplier_product_url AS "supplierProductUrl",
+              supplier_price_cny AS "supplierPriceCny",
+              backup_supplier_product_urls_json AS "backupSupplierProductUrlsJson"
+            FROM product_selections
+            WHERE decision = 'selected'
+              AND LOWER(product_code) = LOWER($1)
+            ORDER BY updated_at DESC
+            LIMIT 201
+          `,
+          [productRow.platformProductId],
+        );
+        for (const row of candidateRows) {
+          const parsedBackups = parseJson<unknown>(row.backupSupplierProductUrlsJson, []);
+          const backupSupplierProductUrls = Array.isArray(parsedBackups)
+            ? parsedBackups.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+            : [];
+          selectionCandidates.push({
+            selectionId: row.selectionId,
+            decision: row.decision,
+            productCode: row.productCode,
+            supplierProductUrl: row.supplierProductUrl,
+            supplierPriceCny: Number(row.supplierPriceCny),
+            backupSupplierProductUrls,
+          });
+        }
       }
 
       const resources = await options.collectionDb.query<{
@@ -891,15 +955,6 @@ export function createWorkerRoutes(
         }
       }
 
-      const parseJson = <T,>(raw: string | null, fallback: T): T => {
-        if (!raw) return fallback;
-        try {
-          return JSON.parse(raw) as T;
-        } catch {
-          return fallback;
-        }
-      };
-
       const purchasePrice = parseJson<Record<string, unknown> | null>(
         productRow.purchasePriceJson,
         null,
@@ -934,6 +989,7 @@ export function createWorkerRoutes(
             variants: { axes, skus },
           },
           selection,
+          selectionCandidates,
           images,
         },
         200,
@@ -1016,15 +1072,49 @@ export function createWorkerRoutes(
         const runId = c.req.param("runId");
         const body = c.req.valid("json");
         const timestamp = now();
+        let nodeStatus = body.status;
+        let nodeSummary = body.summary;
+        let bindCounts: Awaited<ReturnType<typeof recordBindResults>> | undefined;
+        if (body.bindResults) {
+          const bindId = await createRunningExportBindRun(
+            options.logisticsDb,
+            body.bindResults.exportId,
+            timestamp,
+          );
+          const mappedItems: ShopmellBindItemResult[] = body.bindResults.items.map((item) => ({
+            orderNo: item.orderNo,
+            orderSku: item.orderSku,
+            ...(item.spu ? { spu: item.spu } : {}),
+            ...(item.matchedSku0 ? { matchedSku0: item.matchedSku0 } : {}),
+            ...(item.matchedSpsku ? { matchedSpsku: item.matchedSpsku } : {}),
+            status: item.status,
+            detail: item.detail,
+          }));
+          const counts = await recordBindResults(options.logisticsDb, bindId, mappedItems, timestamp);
+          bindCounts = counts;
+          await finishBindRun(
+            options.logisticsDb,
+            bindId,
+            body.bindResults.status ?? (counts.failedCount > 0 ? "completed_with_errors" : "completed"),
+            counts,
+            timestamp,
+            undefined,
+            body.bindResults.fulfillSummary,
+          );
+          if (body.nodeKey === "bind_shopmell_products") {
+            nodeStatus = counts.failedCount > 0 ? "failed" : "completed";
+            nodeSummary = `已绑定 ${counts.boundCount}，原已绑定 ${counts.alreadyBoundCount}，失败 ${counts.failedCount}。`;
+          }
+        }
         await updateSyncNode(
           options.logisticsDb,
           {
             runId,
             nodeKey: body.nodeKey,
-            status: body.status,
+            status: nodeStatus,
             ...(body.processedCount !== undefined ? { processedCount: body.processedCount } : {}),
             ...(body.totalCount !== undefined ? { totalCount: body.totalCount } : {}),
-            ...(body.summary !== undefined ? { summary: body.summary } : {}),
+            ...(nodeSummary !== undefined ? { summary: nodeSummary } : {}),
             ...(body.data !== undefined ? { data: body.data } : {}),
             ...(body.errorDetail !== undefined ? { errorDetail: body.errorDetail } : {}),
           },
@@ -1053,33 +1143,7 @@ export function createWorkerRoutes(
             timestamp,
           );
         }
-        if (body.bindResults) {
-          const bindId = await createRunningExportBindRun(
-            options.logisticsDb,
-            body.bindResults.exportId,
-            timestamp,
-          );
-          const mappedItems: ShopmellBindItemResult[] = body.bindResults.items.map((item) => ({
-            orderNo: item.orderNo,
-            orderSku: item.orderSku,
-            ...(item.spu ? { spu: item.spu } : {}),
-            ...(item.matchedSku0 ? { matchedSku0: item.matchedSku0 } : {}),
-            ...(item.matchedSpsku ? { matchedSpsku: item.matchedSpsku } : {}),
-            status: item.status,
-            detail: item.detail,
-          }));
-          const counts = await recordBindResults(options.logisticsDb, bindId, mappedItems, timestamp);
-          await finishBindRun(
-            options.logisticsDb,
-            bindId,
-            body.bindResults.status ?? (counts.failedCount > 0 ? "completed_with_errors" : "completed"),
-            counts,
-            timestamp,
-            undefined,
-            body.bindResults.fulfillSummary,
-          );
-        }
-        return c.json({ ok: true }, 200);
+        return c.json({ ok: true, ...(bindCounts ? { bindCounts } : {}) }, 200);
       },
     )
     .post(
@@ -1128,6 +1192,7 @@ export function createWorkerRoutes(
           errorCount: 0,
         };
         const exportRows: LogisticsInboundExportRow[] = [];
+        await clearSyncRunItems(options.logisticsDb, runId);
 
         for (const record of filtered) {
           const purchaseOrderNo = record.purchaseNos[0]?.trim() ?? "";

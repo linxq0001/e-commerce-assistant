@@ -121,14 +121,16 @@ export function ProductImage({
           {placeholder}
         </button>
         {collectionError ? (
-          <p role="alert" className="mt-1 text-[11px] leading-4 text-rose-700">
+          <p role="alert" className="mt-1 max-w-28 break-words text-[11px] leading-4 text-rose-700">
             {collectionError.includes("404")
               ? "原图不存在（404）"
-              : /Timeout|ETIMEDOUT/.test(collectionError)
-                ? "来源响应超时，请重试"
-                : /ERR_CONNECTION/.test(collectionError)
-                  ? "来源连接断开，请重试"
-                  : collectionError.split("\n")[0]}
+              : /Target page, context or browser has been closed|Browser has been closed/i.test(collectionError)
+                ? "采集浏览器已关闭，请点击重试"
+                : /Timeout|ETIMEDOUT/.test(collectionError)
+                  ? "来源响应超时，请重试"
+                  : /ERR_CONNECTION/.test(collectionError)
+                    ? "来源连接断开，请重试"
+                    : collectionError.split("\n")[0]}
           </p>
         ) : null}
       </div>
@@ -136,7 +138,7 @@ export function ProductImage({
   }
   const cacheBust = imageVersion > 0 ? `&v=${imageVersion}` : "";
   // eslint-disable-next-line @next/next/no-img-element -- local authenticated media uses a resource query string.
-  return <img src={`/api/collection/shared-products/${encodeURIComponent(displayedImage.sourceProductId)}/assets?ref=${encodeURIComponent(displayedImage.resourceRef)}${cacheBust}`} alt={displayedImage.alt} width={64} height={64} onError={() => setFailedImageKey(currentImageKey)} className="size-16 rounded-md border border-[#e2cfd0] object-cover" />;
+  return <img src={`/api/collection/shared-products/${encodeURIComponent(displayedImage.sourceProductId)}/assets?ref=${encodeURIComponent(displayedImage.resourceRef)}&w=128${cacheBust}`} alt={displayedImage.alt} width={64} height={64} loading="lazy" decoding="async" onError={() => setFailedImageKey(currentImageKey)} className="size-16 rounded-md border border-[#e2cfd0] object-cover" />;
 }
 
 export function PublishStoreDialog({
@@ -150,6 +152,45 @@ export function PublishStoreDialog({
 }) {
   const platforms = [...new Set(["shein-us-marketplace", ...stores.map((store) => store.platform)])];
   const [platform, setPlatform] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | undefined>();
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!platform || submitting) return;
+    setSubmitting(true);
+    setError(undefined);
+    try {
+      const response = await fetch(
+        `/api/selection/product-selections/${encodeURIComponent(item.selectionId)}/publish`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ platform }),
+        },
+      );
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as {
+          detail?: unknown;
+          title?: unknown;
+        } | null;
+        setError(
+          typeof body?.detail === "string" && body.detail.trim()
+            ? body.detail
+            : typeof body?.title === "string" && body.title.trim()
+              ? body.title
+              : "生成发布草稿失败",
+        );
+        return;
+      }
+      onClose();
+      window.location.reload();
+    } catch {
+      setError("请求失败，请检查网络连接后重试。");
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
   return (
     <div role="presentation" className="fixed inset-0 z-50 grid place-items-center bg-[#351b35]/45 p-4" onMouseDown={onClose}>
@@ -159,7 +200,7 @@ export function PublishStoreDialog({
         <p className="mt-2 text-sm leading-6 text-[#835c71]">货号 {item.input.productCode} 只采集一次，完成后会生成该平台的发布草稿。店铺在真正发布时再选择。</p>
 
         {platforms.length ? (
-          <form action={`/api/collection/product-selections/${encodeURIComponent(item.selectionId)}/publish`} method="post" className="mt-5 space-y-3">
+          <form onSubmit={handleSubmit} className="mt-5 space-y-3">
             <div className="space-y-2">
               {platforms.map((option) => (
                 <label key={option} className="flex cursor-pointer items-center gap-3 rounded-xl border border-[#e2cfd0] bg-white px-4 py-3 text-sm font-semibold text-[#351b35] hover:bg-[#fff4f0]">
@@ -168,9 +209,12 @@ export function PublishStoreDialog({
                 </label>
               ))}
             </div>
+            {error ? <p role="alert" className="text-xs text-rose-700">{error}</p> : null}
             <div className="flex items-center justify-end gap-2 pt-2">
               <button type="button" onClick={onClose} className="inline-flex min-h-10 items-center rounded-lg px-4 text-sm font-medium text-[#835c71] hover:bg-[#f4e4df]">取消</button>
-              <button type="submit" disabled={!platform} className="inline-flex min-h-10 items-center rounded-lg bg-[#351b35] px-4 text-sm font-semibold text-[#fff0e7] hover:bg-[#4b2c4b] disabled:cursor-not-allowed disabled:bg-stone-300">生成发布草稿</button>
+              <button type="submit" disabled={!platform || submitting} className="inline-flex min-h-10 items-center rounded-lg bg-[#351b35] px-4 text-sm font-semibold text-[#fff0e7] hover:bg-[#4b2c4b] disabled:cursor-not-allowed disabled:bg-stone-300">
+                {submitting ? "生成中..." : "生成发布草稿"}
+              </button>
             </div>
           </form>
         ) : (

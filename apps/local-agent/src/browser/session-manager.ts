@@ -14,6 +14,19 @@ interface ManagedSession {
   page: Page;
   profileDir: string;
   provider: "playwright" | "cloak";
+  headless: boolean;
+  closed: boolean;
+}
+
+function isSessionAlive(managed: ManagedSession): boolean {
+  if (managed.closed) {
+    return false;
+  }
+  const browser = managed.context.browser?.();
+  if (browser && browser.isConnected?.() === false) {
+    return false;
+  }
+  return true;
 }
 
 export class LocalBrowserSessionManager implements BrowserSessionProvider {
@@ -34,9 +47,23 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
   }): Promise<BrowserSessionHandle> {
     const safeKey = sanitizeProfileKey(options.profileKey);
     const cacheKey = `${options.provider}:${safeKey}`;
+    const headless = options.headless ?? this.defaultHeadless;
     const existing = this.sessions.get(cacheKey);
     if (existing) {
-      return this.wrapSession(cacheKey, safeKey, existing);
+      if (existing.headless === headless && isSessionAlive(existing)) {
+        try {
+          if (existing.page.isClosed?.()) {
+            existing.page =
+              existing.context.pages().find((p) => !p.isClosed?.())
+              ?? (await existing.context.newPage());
+          }
+          return this.wrapSession(cacheKey, safeKey, existing);
+        } catch {
+          // Stale or closed context; fall through to evict and relaunch.
+        }
+      }
+      this.sessions.delete(cacheKey);
+      await existing.context.close().catch(() => undefined);
     }
 
     // CloakBrowser Pro allows only 1 concurrent session per plan; close other cloak sessions first.
@@ -51,7 +78,6 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
 
     const profileDir = this.resolveProfileDir(options.provider, safeKey);
     await mkdir(profileDir, { recursive: true });
-    const headless = options.headless ?? this.defaultHeadless;
 
     const context = await this.launchPersistentContext({
       provider: options.provider,
@@ -66,31 +92,41 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
       page,
       profileDir,
       provider: options.provider,
+      headless,
+      closed: false,
     };
+    const markClosed = () => {
+      managed.closed = true;
+      if (this.sessions.get(cacheKey) === managed) {
+        this.sessions.delete(cacheKey);
+      }
+    };
+    context.on?.("close", markClosed);
+    context.browser?.()?.on?.("disconnected", markClosed);
     this.sessions.set(cacheKey, managed);
     return this.wrapSession(cacheKey, safeKey, managed);
   }
 
-  private async launchPersistentContext(options: {
+  protected async launchPersistentContext(options: {
     provider: "playwright" | "cloak";
     profileDir: string;
     headless: boolean;
     proxyUrl?: string;
   }): Promise<BrowserContext> {
-    const launchOptions: Record<string, unknown> = {
-      headless: options.headless,
-      ...(options.proxyUrl ? { proxy: { server: options.proxyUrl } } : {}),
-    };
-
     if (options.provider === "cloak") {
       const cloakModule = (await import("cloakbrowser")) as unknown as {
-        launchPersistentContext?: (
-          userDataDir: string,
-          opts?: Record<string, unknown>,
-        ) => Promise<BrowserContext>;
+        launchPersistentContext?: (opts: {
+          userDataDir: string;
+          headless?: boolean;
+          proxy?: string;
+        }) => Promise<BrowserContext>;
       };
       if (typeof cloakModule.launchPersistentContext === "function") {
-        return await cloakModule.launchPersistentContext(options.profileDir, launchOptions);
+        return await cloakModule.launchPersistentContext({
+          userDataDir: options.profileDir,
+          headless: options.headless,
+          ...(options.proxyUrl ? { proxy: options.proxyUrl } : {}),
+        });
       }
     }
 
@@ -119,20 +155,30 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
     profileKey: string,
     managed: ManagedSession,
   ): BrowserSessionHandle {
+    const ensurePage = async (): Promise<Page> => {
+      if (managed.page.isClosed?.()) {
+        managed.page =
+          managed.context.pages().find((p) => !p.isClosed?.())
+          ?? (await managed.context.newPage());
+      }
+      return managed.page;
+    };
     return {
       profileKey,
       profileDir: managed.profileDir,
       provider: managed.provider,
       context: managed.context,
       openUrl: async (url: string) => {
-        await managed.page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+        const page = await ensurePage();
+        await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
         return {
-          finalUrl: managed.page.url(),
-          title: await managed.page.title(),
+          finalUrl: page.url(),
+          title: await page.title(),
         };
       },
       screenshot: async () => {
-        const buffer = await managed.page.screenshot({ type: "png", fullPage: false });
+        const page = await ensurePage();
+        const buffer = await page.screenshot({ type: "png", fullPage: false });
         return new Uint8Array(buffer);
       },
       close: async () => {
@@ -140,6 +186,17 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
         await managed.context.close().catch(() => undefined);
       },
     };
+  }
+
+  async closeProvider(provider: "playwright" | "cloak"): Promise<void> {
+    const matching: ManagedSession[] = [];
+    for (const [key, entry] of Array.from(this.sessions.entries())) {
+      if (entry.provider === provider) {
+        this.sessions.delete(key);
+        matching.push(entry);
+      }
+    }
+    await Promise.all(matching.map((entry) => entry.context.close().catch(() => undefined)));
   }
 
   async closeAll(): Promise<void> {

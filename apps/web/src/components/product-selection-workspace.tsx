@@ -2,7 +2,9 @@
 
 import Link from "next/link";
 import { useEffect, useState, type FormEvent } from "react";
+import { SelectionCenterSubnav } from "@/components/navigation/domain-subnav";
 import { Button } from "@/components/ui/button";
+import { PageShell } from "@/components/ui/page-shell";
 import { ForwarderSelect, ProductSelectionEvaluationDetails } from "@/components/product-selection-evaluation";
 import { ProductSelectionList } from "@/components/product-selection-list";
 import { ProductImage } from "@/components/product-selection-row-details";
@@ -98,38 +100,44 @@ export function ProductSelectionWorkspace({
   }
 
   return (
-    <main className="garden-page min-h-[100dvh] bg-[#f9f0ed] px-4 py-5 text-[#351b35] sm:px-7 sm:py-7 lg:px-10">
-      <div className="mx-auto max-w-[1500px]">
-        <header className="flex flex-col gap-5 border-b border-stone-300 pb-6 lg:flex-row lg:items-end lg:justify-between">
-          <div>
-            <h1 className="font-[Iowan_Old_Style,Songti_SC,serif] text-4xl tracking-[-0.05em] sm:text-5xl">选品评估</h1>
-            <p className="mt-3 max-w-2xl text-sm leading-6 text-stone-600">
-              录入供货商品和 SHEIN 竞品数据，系统计算成本、毛利与建议价。系统只给建议，最终入选由你确认。
-            </p>
+    <PageShell
+      eyebrow="选品与采集"
+      title="选品评估"
+      description="录入供货商品和 SHEIN 竞品数据，系统计算成本、毛利与建议价。系统只给建议，最终入选由你确认。"
+      subnav={<SelectionCenterSubnav />}
+      actions={
+        <Link
+          href="/selections"
+          prefetch={false}
+          className="inline-flex min-h-9 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 text-sm font-medium text-[var(--text-primary)] shadow-2xs transition-colors hover:bg-[var(--bg-subtle)]"
+        >
+          查看已入选商品
+        </Link>
+      }
+      banner={
+        notice || error ? (
+          <>
+            {notice ? <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">{notice}</p> : null}
+            {error ? <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">{error}</p> : null}
+          </>
+        ) : undefined
+      }
+    >
+      <section className="grid gap-6 lg:grid-cols-[minmax(0,1.1fr)_minmax(360px,0.9fr)]">
+        <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+          <div className="border-b border-[var(--border-default)] px-5 py-4 sm:px-6">
+            <h2 className="text-base font-semibold text-[var(--text-primary)]">录入观察值</h2>
+            <p className="mt-0.5 text-sm text-[var(--text-secondary)]">黄色输入带对应原表中需要人工填写的数据。</p>
           </div>
-          <div className="flex flex-wrap gap-3">
-            <Link href="/selections" className="inline-flex min-h-10 items-center justify-center rounded-md bg-stone-900 px-4 text-sm font-medium text-stone-50 hover:bg-stone-800">
-              查看已入选商品
-            </Link>
-          </div>
-        </header>
-
-        {notice ? <p role="status" className="mt-5 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">{notice}</p> : null}
-        {error ? <p role="alert" className="mt-5 rounded-md border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">{error}</p> : null}
-
-        <section className="mt-7 grid gap-6 lg:grid-cols-[minmax(0,1.1fr)_minmax(360px,0.9fr)]">
-          <div className="rounded-xl border border-stone-200 bg-white shadow-[0_18px_45px_-35px_rgba(28,25,23,0.38)]">
-            <div className="border-b border-stone-200 px-5 py-4 sm:px-6">
-              <h2 className="text-lg font-semibold">录入观察值</h2>
-              <p className="mt-1 text-sm text-stone-600">黄色输入带对应原表中需要人工填写的数据。</p>
-            </div>
-            <form onSubmit={preview} className="space-y-6 p-5 sm:p-6">
+          <form onSubmit={preview} className="space-y-6 p-5 sm:p-6">
               <fieldset className="grid gap-4 border-l-4 border-amber-400 pl-4 sm:grid-cols-2">
                 <legend className="mb-3 text-sm font-semibold text-stone-800">供货商品</legend>
                 <Field label="品类">
                   <select name="category" required value={category} onChange={(event) => selectCategory(event.target.value as ProductSelectionInput["category"])} className={inputClassName}>
                     <option value="women_apparel">女装</option>
                     <option value="women_shoes">女鞋</option>
+                    <option value="women_bags">女包</option>
+                    <option value="women_brooches">服饰装饰品 &gt; 女士配饰 &gt; 女士胸针</option>
                   </select>
                 </Field>
                 <Field label="1688 供货链接（保存时必填）" className="sm:col-span-2">
@@ -172,17 +180,16 @@ export function ProductSelectionWorkspace({
           <EvaluationPanel key={selectionKey} evaluation={evaluation} selectionKey={selectionKey} forwarderId={forwarderId} />
         </section>
 
-        <section className="mt-6 flex flex-col gap-4 rounded-xl border border-amber-200 bg-amber-50 px-5 py-5 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+        <section className="mt-6 flex flex-col gap-4 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-5 py-4 shadow-[var(--shadow-card)] sm:flex-row sm:items-center sm:justify-between sm:px-6">
           <div>
-            <h2 className="text-lg font-semibold text-amber-950">已入选商品</h2>
-            <p className="mt-1 text-sm leading-6 text-amber-900">查看已确认保存的选品、最终 SHEIN 报价和供货商品采集进度。</p>
+            <h2 className="text-base font-semibold text-[var(--text-primary)]">已入选商品</h2>
+            <p className="mt-0.5 text-sm leading-5 text-[var(--text-secondary)]">查看已确认保存的选品、最终 SHEIN 报价和供货商品采集进度。</p>
           </div>
-          <Link href="/selections" className="inline-flex min-h-10 shrink-0 items-center justify-center rounded-md bg-amber-700 px-4 text-sm font-medium text-white hover:bg-amber-800">
+          <Link href="/selections" prefetch={false} className="inline-flex min-h-9 shrink-0 items-center justify-center rounded-md bg-[var(--accent-primary)] px-4 text-sm font-medium text-white shadow-2xs transition-colors hover:bg-[var(--accent-primary-hover)]">
             进入已入选商品
           </Link>
         </section>
-      </div>
-    </main>
+    </PageShell>
   );
 }
 

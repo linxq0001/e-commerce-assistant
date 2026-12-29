@@ -7,12 +7,14 @@ import { inputControlClass } from "@/components/ui/form-field";
 type State = { path?: string; category?: string; categories?: string[]; name?: string; options?: string[]; error?: string };
 
 export function PadLibrary({ draft }: { draft?: string }) {
-  const url = "/api/publishing/pad-library" + (draft ? "?draft=" + encodeURIComponent(draft) : "");
+  const url = draft
+    ? `/api/publishing/platform-drafts/${encodeURIComponent(draft)}/pad`
+    : "/api/publishing/pad-library";
   const [category, setCategory] = useState("");
   const [state, setState] = useState<State>({});
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
-  const selectionUrl = category ? url + "&category=" + encodeURIComponent(category) : url;
+  const selectionUrl = category ? url + "?category=" + encodeURIComponent(category) : url;
   useEffect(() => {
     const controller = new AbortController();
     fetch(selectionUrl, { signal: controller.signal }).then(r => r.json()).then(data => {
@@ -51,7 +53,7 @@ export function PadLibrary({ draft }: { draft?: string }) {
     {draft ? <div className="mt-2 flex flex-wrap items-center gap-3">
       {state.name ? <>
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src={url + "&preview=" + encodeURIComponent(state.name)} alt="当前垫图" className="h-20 w-16 object-contain" />
+        <img src={url + "?preview=" + encodeURIComponent(state.name)} alt="当前垫图" className="h-20 w-16 object-contain" />
         <span>每个颜色上传同一张图三次</span>
       </> : null}
       <select aria-label="垫图分类" value={category || state.category || ""} disabled={busy}

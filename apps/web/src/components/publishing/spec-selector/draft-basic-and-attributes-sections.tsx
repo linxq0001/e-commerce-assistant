@@ -232,7 +232,13 @@ export function DraftBasicAndAttributesSections({
                 value={searchKeywordsText}
                 onChange={(event) => { setSearchKeywordsText(event.target.value); setIsDirty(true); }}
                 rows={2}
-                placeholder="例如：women pointed toe pumps, block heel office shoes, casual slingback heels"
+                placeholder={
+                  /(?:胸针|胸花|领针|丝巾扣|防走光扣|brooch|lapel[\s-]?pin|enamel[\s-]?pin|collar[\s-]?pin|scarf[\s-]?pin|badge[\s-]?pin|breastpin|corsage)/i.test(
+                    `${sourceEvidence?.categoryLabel ?? ""} ${sourceEvidence?.sourceTitle ?? ""} ${resolution?.candidates?.find((c) => c.categoryId === categoryId)?.label ?? ""}`,
+                  )
+                    ? "例如：women pearl flower brooch pin, gold tone lapel pin for coat, vintage rhinestone brooch"
+                    : "例如：women pointed toe pumps, block heel office shoes, casual slingback heels"
+                }
                 className={`${inputClass} h-auto min-h-16 resize-y py-2 leading-6`}
               />
               {(platformProduct.content.visualStyleTags?.tags?.length

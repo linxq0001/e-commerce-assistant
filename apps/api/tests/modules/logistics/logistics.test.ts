@@ -133,11 +133,57 @@ describe("logistics Hono module", () => {
     });
     expect(dupRes.status).toBe(409);
 
+    const createExistingDiffRes = await app.request("/api/logistics/inbound-exports", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        mode: "create",
+        rows: [
+          {
+            orderNo: "GSH-ORDER-001",
+            carrier: "中通快递",
+            tracking: "ZTO999888777",
+            quantity: 3,
+            purchaseOrderNo: "PO-9001",
+          },
+        ],
+      }),
+    });
+    expect(createExistingDiffRes.status).toBe(409);
+    const createExistingDiffBody = (await createExistingDiffRes.json()) as {
+      code?: string;
+      duplicateOrderNos?: string[];
+    };
+    expect(createExistingDiffBody.code).toBe("duplicate_order_logistics");
+    expect(createExistingDiffBody.duplicateOrderNos).toEqual(["GSH-ORDER-001"]);
+
     const searchRes = await app.request("/api/logistics/inbound-exports?q=SF100200");
     expect(searchRes.status).toBe(200);
     const searchBody = (await searchRes.json()) as { items: Array<{ exportId: string }> };
     expect(searchBody.items).toHaveLength(1);
     expect(searchBody.items[0]?.exportId).toBe(exportId);
+
+    const updateExistingRes = await app.request("/api/logistics/inbound-exports", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        mode: "update",
+        rows: [
+          {
+            orderNo: "GSH-ORDER-001",
+            carrier: "中通快递",
+            tracking: "ZTO999888777",
+            quantity: 3,
+            purchaseOrderNo: "PO-9001",
+          },
+        ],
+      }),
+    });
+    expect(updateExistingRes.status).toBe(200);
+    const updateExistingBody = (await updateExistingRes.json()) as {
+      updatedOrderNos: string[];
+    };
+    expect(updateExistingBody.updatedOrderNos).toEqual(["GSH-ORDER-001"]);
 
     const downloadRes = await app.request(`/api/logistics/inbound-exports/${exportId}/download`);
     expect(downloadRes.status).toBe(200);

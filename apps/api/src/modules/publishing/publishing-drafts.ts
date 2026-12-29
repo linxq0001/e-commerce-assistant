@@ -6,8 +6,10 @@ import {
   enforceSubmittedSkuLock,
   evaluateDraftIssues,
   evaluateDraftStatus,
+  loadStoreSkuOwners,
   prepareDraftContent,
   type DraftContent,
+  type RuleContent,
 } from "./publishing-draft-readiness.js";
 import { normalizePackageSnapshot } from "./package-field-defaults.js";
 
@@ -93,32 +95,86 @@ export async function listDrafts(
     ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
     ORDER BY d.created_at DESC, d.${orderColumn} DESC LIMIT $${values.length}
   `, values);
-  return Promise.all(rows.map(async ({ contentJson, suggestionJson, suggestionId, ...row }) => {
-    const latest = await database.queryOne<{ ruleVersionId: string; rulesJson: string }>(`
+  if (!rows.length) return [];
+
+  const draftIds = rows.map((row) => String(row.draftId));
+  const storeIds = [...new Set(rows.map((row) => String(row.storeId)))];
+  const categoryIds = [...new Set(rows.map((row) => String(row.categoryId)))];
+  const currentRuleVersionIds = [...new Set(rows.map((row) => String(row.currentRuleVersionId)))];
+
+  const [latestRuleRows, currentRuleRows, revisionRows, ownersByStore] = await Promise.all([
+    database.query<{ storeId: string; categoryId: string; ruleVersionId: string; rulesJson: string }>(`
+      SELECT DISTINCT ON (store_id, category_id)
+        store_id AS "storeId",
+        category_id AS "categoryId",
+        rule_version_id AS "ruleVersionId",
+        rules_json AS "rulesJson"
+      FROM platform_rule_versions
+      WHERE store_id = ANY($1::text[]) AND category_id = ANY($2::text[])
+      ORDER BY store_id, category_id, fetched_at DESC, rule_version_id DESC
+    `, [storeIds, categoryIds]),
+    database.query<{ ruleVersionId: string; rulesJson: string }>(`
       SELECT rule_version_id AS "ruleVersionId", rules_json AS "rulesJson"
-      FROM platform_rule_versions WHERE store_id = $1 AND category_id = $2
-      ORDER BY fetched_at DESC, ${orderColumn} DESC LIMIT 1
-    `, [String(row.storeId), String(row.categoryId)]);
-    const current = await database.queryOne<{ rulesJson: string }>(`
-      SELECT rules_json AS "rulesJson" FROM platform_rule_versions WHERE rule_version_id = $1
-    `, [String(row.currentRuleVersionId)]);
-    const enriched = enrichContentWithCurrentRules(
-      JSON.parse(String(contentJson)) as Record<string, unknown>,
-      latest,
-      String(row.currentRuleVersionId),
-      current?.rulesJson,
-    );
-    const revisions = await database.query<{
+      FROM platform_rule_versions
+      WHERE rule_version_id = ANY($1::text[])
+    `, [currentRuleVersionIds]),
+    database.query<{
+      draftId: string;
       version: number;
       contentHash: string;
       contentJson: string;
       ruleVersionId: string;
       createdAt: string;
     }>(`
-      SELECT version, content_hash AS "contentHash", content_json AS "contentJson",
+      SELECT draft_id AS "draftId", version, content_hash AS "contentHash", content_json AS "contentJson",
         rule_version_id AS "ruleVersionId", created_at AS "createdAt"
-      FROM draft_revisions WHERE draft_id = $1 ORDER BY version DESC LIMIT 10
-    `, [String(row.draftId)]);
+      FROM (
+        SELECT draft_id, version, content_hash, content_json, rule_version_id, created_at,
+          ROW_NUMBER() OVER (PARTITION BY draft_id ORDER BY version DESC) AS rn
+        FROM draft_revisions
+        WHERE draft_id = ANY($1::text[])
+      ) ranked
+      WHERE rn <= 10
+      ORDER BY draft_id, version DESC
+    `, [draftIds]),
+    loadStoreSkuOwners(database, storeIds),
+  ]);
+
+  const latestByStoreCategory = new Map<string, { ruleVersionId: string; rulesJson: string; parsed: RuleContent }>();
+  for (const rule of latestRuleRows) {
+    latestByStoreCategory.set(`${rule.storeId}\0${rule.categoryId}`, {
+      ruleVersionId: rule.ruleVersionId,
+      rulesJson: rule.rulesJson,
+      parsed: JSON.parse(rule.rulesJson) as RuleContent,
+    });
+  }
+  const currentRulesById = new Map(currentRuleRows.map((rule) => [rule.ruleVersionId, rule.rulesJson]));
+  const revisionsByDraftId = new Map<string, Array<{
+    version: number;
+    contentHash: string;
+    contentJson: string;
+    ruleVersionId: string;
+    createdAt: string;
+  }>>();
+  for (const { draftId, ...revision } of revisionRows) {
+    const list = revisionsByDraftId.get(draftId);
+    if (list) list.push(revision);
+    else revisionsByDraftId.set(draftId, [revision]);
+  }
+
+  return Promise.all(rows.map(async ({ contentJson, suggestionJson, suggestionId, ...row }) => {
+    const storeId = String(row.storeId);
+    const categoryId = String(row.categoryId);
+    const currentRuleVersionId = String(row.currentRuleVersionId);
+    const latest = latestByStoreCategory.get(`${storeId}\0${categoryId}`);
+    const currentRulesJson = currentRulesById.get(currentRuleVersionId);
+    const enriched = enrichContentWithCurrentRules(
+      JSON.parse(String(contentJson)) as Record<string, unknown>,
+      latest,
+      currentRuleVersionId,
+      currentRulesJson,
+    );
+    const revisions = revisionsByDraftId.get(String(row.draftId)) ?? [];
     return {
       ...row,
       ...enriched,
@@ -126,7 +182,8 @@ export async function listDrafts(
         database,
         String(row.draftId),
         enriched.content as DraftContent,
-        latest ? JSON.parse(latest.rulesJson) : {},
+        latest ? latest.parsed : {},
+        { storeId, ownersByStore },
       ),
       suggestions: suggestionId ? [{
         suggestionId,

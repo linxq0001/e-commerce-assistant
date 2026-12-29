@@ -82,6 +82,8 @@ const historyColumns = `
   a.control_state AS "controlState", f.stage_entered_at AS "enteredAt", f.checked_at AS "lastCheckedAt", f.next_check_at AS "nextCheckAt",
   f.manual_required AS "manualRequired", f.alerted_at AS "alertedAt", settings.enabled AS "listingEnabled",
   f.pending_action AS "firstListingPendingAction", f.plan_json AS "firstListingPlan", f.reason AS "firstListingReason", f.spu AS "firstListingSpu",
+  COALESCE(f.immediate_listing, 1) AS "immediateListing",
+  COALESCE(f.immediate_listing, 1) AS "firstListingImmediate",
   CASE WHEN settings.enabled = 1 AND f.pending_action IS NULL AND f.reason IS NULL THEN f.can_list ELSE 0 END AS "firstListingCanList"`;
 
 /**
@@ -326,7 +328,10 @@ function projectHistoryRecord(row: Record<string, unknown>): PublicationHistoryR
     planQuoteCents: plan.quoteCents,
     reason: typeof row.firstListingReason === "string" ? row.firstListingReason : null,
     spu: typeof row.firstListingSpu === "string" ? row.firstListingSpu : null,
-    canList: row.firstListingCanList === 1 && row.firstListingStage === "ready_to_list",
+    canList: row.firstListingCanList === 1
+      && (row.firstListingStage === "ready_to_list"
+        || (row.firstListingStage === "stock" && row.firstListingImmediate === 0)),
+    immediateListing: row.firstListingImmediate !== 0,
   } : undefined;
   return {
     historyId: String(row.historyId),

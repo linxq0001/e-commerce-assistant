@@ -1,14 +1,24 @@
 import Link from "next/link";
+import { PublishingCenterSubnav } from "@/components/navigation/domain-subnav";
 import { PublishingBackupActions } from "@/components/publishing/backup-actions";
 import { AlertBanner } from "@/components/ui/alert-banner";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { PageShell } from "@/components/ui/page-shell";
+import { PaginationNav } from "@/components/ui/pagination-nav";
 import type { ManagementParams, PublicationConsoleData } from "@/lib/publication-console-client";
 import { compactInputControlClass, compactSelectControlClass } from "./ui/form-field";
 import { publicationEligibilityLabel, publicationEligibilityLabels, publicationStepLabels } from "./publishing-ui-labels";
 import { stages } from "@/lib/first-listing-progress";
 import { PublicationTaskConsole } from "./publication-task-console";
+
+const defaultPageSize = 20;
+const allowedPageSizes = [10, 20, 50, 100, 200] as const;
+
+function parsePageSize(raw?: string): number {
+  const parsed = Number(raw);
+  return (allowedPageSizes as readonly number[]).includes(parsed) ? parsed : defaultPageSize;
+}
 
 export function PublishingWorkspace({
   data,
@@ -24,7 +34,13 @@ export function PublishingWorkspace({
   error?: string;
 }) {
   const records = params.view === "records";
+  const currentPage = data.page ?? 1;
+  const pageSize = data.pageSize ?? parsePageSize(params.limit);
+  const totalCount = data.total ?? data.tasks.length;
+  const pageCount = Math.max(1, Math.ceil(totalCount / pageSize));
   const { eligibility } = data;
+  const paginationHiddenFields = (["tab", "platform", "storeId", "productCode", "result", "stage", "range"] as const)
+    .flatMap((key) => (params[key] ? [{ name: key, value: params[key] }] : []));
   const url = (changes: ManagementParams) => {
     const query = new URLSearchParams();
     const filters = { ...params, attemptId: "", success: "", error: "", ...changes };
@@ -40,18 +56,15 @@ export function PublishingWorkspace({
 
   return (
     <PageShell
+      eyebrow="发布与履约"
       title="发布管理"
       description={data.available ? `共 ${data.total ?? data.tasks.length} ${records ? "条记录" : "款商品"}` : ""}
+      subnav={<PublishingCenterSubnav />}
       actions={
-        <>
-          <Link href="/publishing/drafts" prefetch={false} className={buttonVariants({ variant: "primary" })}>
-            发布草稿
-          </Link>
-          <details className="relative">
-            <summary className={`${buttonVariants({ variant: "outline" })} cursor-pointer list-none`}>更多操作 ▾</summary>
-            <PublishingBackupActions />
-          </details>
-        </>
+        <details className="relative">
+          <summary className={`${buttonVariants({ variant: "outline" })} cursor-pointer list-none`}>更多操作 ▾</summary>
+          <PublishingBackupActions />
+        </details>
       }
       banner={success || error ? banners : undefined}
     >
@@ -82,7 +95,7 @@ export function PublishingWorkspace({
               ))}
             </div>
             <div className="flex w-full justify-between text-xs sm:w-auto sm:gap-1 sm:text-sm">
-              {Object.entries({ all: "全部", attention: "待处理", active: "进行中", done: "已完成", ended: "已结束" }).map(([key, label]) => (
+              {Object.entries({ all: "全部", ready_to_list: "待上架", attention: "待处理", active: "进行中", done: "已完成", ended: "已结束" }).map(([key, label]) => (
                 <Link key={key} href={url({ tab: key, page: "" })} prefetch={false}
                   aria-current={(params.tab || "all") === key ? "page" : undefined}
                   className="rounded-md px-1 py-2 sm:px-2 hover:bg-white aria-[current=page]:bg-white aria-[current=page]:font-semibold aria-[current=page]:text-[var(--accent-brand)]">
@@ -94,6 +107,7 @@ export function PublishingWorkspace({
           <form method="get" action={records ? "/publishing/history" : "/publishing"}
             className="grid grid-cols-2 gap-2 rounded-lg border border-[var(--border-default)] bg-white p-2 md:grid-cols-3 xl:grid-cols-[1fr_1.3fr_1.25fr_1fr_1fr_1.2fr_auto] [&>*]:min-w-0">
             <input type="hidden" name="tab" value={params.tab || "all"} />
+            {params.limit ? <input type="hidden" name="limit" value={params.limit} /> : null}
             <select aria-label="目标平台" name="platform" defaultValue={params.platform ?? ""} className={compactSelectControlClass}>
               <option value="">全部平台</option><option value="shein-us-marketplace">SHEIN US</option><option value="aliexpress-global">AliExpress</option>
             </select>
@@ -144,11 +158,20 @@ export function PublishingWorkspace({
           ) : null}
 
           <PublicationTaskConsole initialTasks={data.tasks} initialAttemptId={attemptId} records={records} data={{ ...(data.selected ? { selected: data.selected } : {}), ...(data.timeline ? { timeline: data.timeline } : {}) }} />
-          {(data.page ?? 1) > 1 || data.hasMore ? <nav aria-label="发布管理分页" className="flex justify-end gap-4 text-sm">
-            {(data.page ?? 1) > 1 ? <Link href={url({ page: String(data.page! - 1) })}>上一页</Link> : <span aria-disabled="true">上一页</span>}
-            第 {data.page} 页
-            {data.hasMore ? <Link href={url({ page: String(data.page! + 1) })}>下一页</Link> : <span aria-disabled="true">下一页</span>}
-          </nav> : null}
+          {totalCount > 0 || currentPage > 1 ? (
+            <PaginationNav
+              variant="standalone"
+              ariaLabel="发布管理分页"
+              page={currentPage}
+              pageCount={pageCount}
+              pageSize={pageSize}
+              totalCount={totalCount}
+              itemUnit={records ? "条" : "款"}
+              formAction={records ? "/publishing/history" : "/publishing"}
+              sizeSelectId="publishing-page-size"
+              hiddenFields={paginationHiddenFields}
+            />
+          ) : null}
         </div>
       )}
     </PageShell>

@@ -1,4 +1,4 @@
-export type ProductSelectionCategory = "women_apparel" | "women_shoes";
+export type ProductSelectionCategory = "women_apparel" | "women_shoes" | "women_bags" | "women_brooches";
 
 export interface ForwarderSummary {
   forwarderId: string;
@@ -29,6 +29,8 @@ export interface ForwarderDirectory {
     lastMileFeeCny: number;
     enabled: boolean;
     isPrimary: boolean;
+    createdAt?: string;
+    updatedAt?: string;
   }>;
 }
 

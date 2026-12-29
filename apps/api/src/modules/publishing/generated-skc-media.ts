@@ -5,6 +5,7 @@ import sharp from "sharp";
 import { productMediaDir } from "../collection/media-helpers.js";
 import type { CollectedProduct } from "./collection-service-import.js";
 import { isColorAxis, type MediaColorClassificationResult } from "./media-color-classifier.js";
+import { resolveFallbackResourceForColor } from "./media-image-dedup.js";
 
 type CollectedResource = CollectedProduct["resources"][number];
 
@@ -127,9 +128,16 @@ function colorImages(
   };
   for (const resource of product.resources) {
     if (resource.kind !== "image") continue;
+    if (result.excludedTextResourceIds?.has(resource.resourceId)) continue;
     const colorValueId = result.assignments.get(resource.resourceId)
       ?? (resource.role === "sku" ? resource.skcId ?? undefined : undefined);
     if (colorValueId) add(colorValueId, resource);
+  }
+  const colorAxis = product.variants.axes.find(isColorAxis);
+  for (const value of colorAxis?.values ?? []) {
+    if ((imagesByColor.get(value.valueId)?.length ?? 0) > 0) continue;
+    const fallback = resolveFallbackResourceForColor(product, result, value.valueId);
+    if (fallback) add(value.valueId, fallback);
   }
   return imagesByColor;
 }

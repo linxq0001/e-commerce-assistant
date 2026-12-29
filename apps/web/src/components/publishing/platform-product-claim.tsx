@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { checkboxControlClass } from "@/components/ui/form-field";
@@ -32,6 +33,8 @@ export function ProductImage({ src, alt, compact = false, large = false }: { src
     <img
       src={src}
       alt={alt}
+      loading="lazy"
+      decoding="async"
       onError={() => setFailed(true)}
       className={`${size} shrink-0 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] object-cover`}
     />
@@ -71,7 +74,7 @@ export function PlatformProductClaimForm({
           });
           if (!res.ok) {
             const body = await res.json().catch(() => null) as { detail?: string } | null;
-            window.alert(body?.detail ?? "领取商品失败。");
+            toast.error(body?.detail ?? "领取商品失败。");
             return;
           }
           setSelected([]);

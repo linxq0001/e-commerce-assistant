@@ -1,8 +1,22 @@
 import Link from "next/link";
 import { OrderProfitSection, OrderProfitTableShell, OrderProfitUnavailable } from "@/components/order-profit-states";
+import { PaginationNav } from "@/components/ui/pagination-nav";
 import { loadReturns, type ReturnCase } from "@/lib/settlement-service-client";
 
 export const dynamic = "force-dynamic";
+
+const defaultPageSize = 20;
+const allowedPageSizes = [10, 20, 50, 100, 200] as const;
+
+function parsePageSize(raw?: string): number {
+  const parsed = Number(raw);
+  return (allowedPageSizes as readonly number[]).includes(parsed) ? parsed : defaultPageSize;
+}
+
+function parsePage(raw?: string): number {
+  const parsed = Math.floor(Number(raw));
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
+}
 
 const returnCategories = [
   ["pending", "退货未寄出"],
@@ -10,6 +24,13 @@ const returnCategories = [
   ["refund-only", "仅退款"],
 ] as const;
 type ReturnCategory = (typeof returnCategories)[number][0];
+
+function returnsPageHref(status: ReturnCategory, page: number, pageSize: number): string {
+  const params = new URLSearchParams({ status });
+  if (page > 1) params.set("page", String(page));
+  if (pageSize !== defaultPageSize) params.set("limit", String(pageSize));
+  return `/orders/returns?${params.toString()}`;
+}
 
 const pendingReturnPattern = /^(待买家退货|等待买家退货|待买家寄回|待寄回|未寄出|待卖家上传面单|待揽收)$/;
 
@@ -53,19 +74,28 @@ function MultilineCell({ lines, secondary = false }: { lines: Array<string | nul
   );
 }
 
-export default async function ReturnsPage({ searchParams }: { searchParams?: Promise<{ status?: string }> }) {
-  const requested = (await searchParams)?.status;
+export default async function ReturnsPage({
+  searchParams,
+}: {
+  searchParams?: Promise<{ status?: string; page?: string; limit?: string }>;
+}) {
+  const params = (await searchParams) ?? {};
+  const requested = params.status;
   const [selected, label] = returnCategories.find(([key]) => requested === key) ?? returnCategories[0];
   const result = await loadReturns();
   if (!result.available) return <OrderProfitUnavailable message={result.error} />;
   const cases = result.items.map((item) => ({ item, category: returnCategory(item) }));
   const rows = cases.filter(({ category }) => category === selected);
+  const pageSize = parsePageSize(params.limit);
+  const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
+  const currentPage = Math.min(parsePage(params.page), pageCount);
+  const visibleRows = rows.slice((currentPage - 1) * pageSize, currentPage * pageSize);
   const unclassified = cases.filter(({ category }) => category === undefined).length;
   return (
     <div className="flex flex-col gap-3">
       <nav aria-label="售后状态筛选" className="flex flex-wrap gap-2">
         {returnCategories.map(([key, name]) => (
-          <Link key={key} href={`/orders/returns?status=${key}`} aria-current={selected === key ? "page" : undefined}
+          <Link key={key} href={returnsPageHref(key, 1, pageSize)} aria-current={selected === key ? "page" : undefined}
             className={`inline-flex min-h-9 items-center gap-2 rounded-md border border-stone-300 px-3 text-sm font-medium ${selected === key ? "bg-stone-900 text-white" : "bg-white/70"}`}>
             {name}<span className="tabular-nums">{cases.filter(({ category }) => category === key).length}</span>
           </Link>
@@ -75,7 +105,7 @@ export default async function ReturnsPage({ searchParams }: { searchParams?: Pro
         <OrderProfitTableShell
           headers={["店铺", "退货单 / 订单", "商品", "平台状态 / 原因", "退款金额", "退货物流", "更新时间"]}
           emptyText={cases.length ? "这个状态下暂无售后单。" : "还没有同步到售后退货单。"}
-          rows={rows.map(({ item }) => [
+          rows={visibleRows.map(({ item }) => [
             item.storeName,
             <MultilineCell key="ids" lines={[item.returnNumber, item.orderNumber]} secondary />,
             <MultilineCell key="items" lines={item.items.map((line) => `${line.productCode || line.sku} × ${line.quantity}`)} />,
@@ -88,6 +118,20 @@ export default async function ReturnsPage({ searchParams }: { searchParams?: Pro
           ])}
         />
       </OrderProfitSection>
+      {rows.length > 0 ? (
+        <PaginationNav
+          variant="standalone"
+          ariaLabel="售后退货分页"
+          page={currentPage}
+          pageCount={pageCount}
+          pageSize={pageSize}
+          totalCount={rows.length}
+          itemUnit="单"
+          formAction="/orders/returns"
+          sizeSelectId="returns-page-size"
+          hiddenFields={[{ name: "status", value: selected }]}
+        />
+      ) : null}
       {unclassified > 0 ? <p className="text-xs text-stone-600">{unclassified} 单未计入上方统计。</p> : null}
     </div>
   );

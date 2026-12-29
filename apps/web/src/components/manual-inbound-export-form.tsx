@@ -215,7 +215,7 @@ export function ManualInboundExportForm({
           <p className="text-xs text-[var(--text-muted)]">
             {updateOnly
               ? "按订单号更新原入库单任务及 Excel。已导入的订单在物流发生变化后标记为待回写。"
-              : "新订单会生成标准 4 列建单 Excel，已录入的订单只更新原记录。"}
+              : "仅用于新增未录入的订单并生成标准 4 列建单 Excel，已存在的订单请使用「更新已有订单物流」。"}
             承运商与运单号留空时，若填写了采购单号将自动以 <code className="font-mono">xxx</code> + 采购单号占位。
           </p>
         </div>

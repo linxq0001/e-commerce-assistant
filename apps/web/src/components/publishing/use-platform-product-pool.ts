@@ -2,20 +2,28 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { countDraftSkcs } from "@/components/store-publish-quotas";
+import type { PublicationTaskSummary } from "@/lib/publication-console-client";
 import {
-  deleteFromPool,
+  isDraftPublished,
   isDraftReady,
   type DraftFilter,
   type PlatformProduct,
 } from "./platform-product-pool-types";
 
-export function usePlatformProductPool(products: PlatformProduct[], selectedPlatform: string) {
+export function usePlatformProductPool(
+  products: PlatformProduct[],
+  selectedPlatform: string,
+  progress: PublicationTaskSummary[] = [],
+  initialFilter: DraftFilter = "ready",
+) {
   const router = useRouter();
+  const confirm = useConfirm();
   const [deletedIds, setDeletedIds] = useState<string[]>([]);
   const currentProducts = products.filter((product) => !deletedIds.includes(product.platformProductId));
   const [query, setQuery] = useState("");
-  const [draftFilter, setDraftFilter] = useState<DraftFilter>("all");
+  const [draftFilter, setDraftFilter] = useState<DraftFilter>(initialFilter);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [selection, setSelection] = useState<{ platform: string; ids: string[] }>({
@@ -74,15 +82,28 @@ export function usePlatformProductPool(products: PlatformProduct[], selectedPlat
     };
   }, [generatingIdsKey, router]);
 
-  const needsInputCount = currentProducts.filter((product) => !isDraftReady(product)).length;
+  const tasksByDraftId = new Map<string, PublicationTaskSummary[]>();
+  for (const task of progress) {
+    const existing = tasksByDraftId.get(task.draftId);
+    if (existing) existing.push(task);
+    else tasksByDraftId.set(task.draftId, [task]);
+  }
+  const publishedFor = (product: PlatformProduct) =>
+    isDraftPublished(product, tasksByDraftId.get(product.platformProductId));
+  const publishedCount = currentProducts.filter(publishedFor).length;
+  const readyCount = currentProducts.filter((product) => !publishedFor(product) && isDraftReady(product)).length;
+  const needsInputCount = currentProducts.filter((product) => !publishedFor(product) && !isDraftReady(product)).length;
   const draftFilters: Array<{ value: DraftFilter; label: string; count: number }> = [
     { value: "all", label: "全部草稿", count: currentProducts.length },
-    { value: "ready", label: "待发布", count: currentProducts.length - needsInputCount },
+    { value: "ready", label: "待发布", count: readyCount },
+    { value: "published", label: "已发布", count: publishedCount },
     { value: "needs_input", label: "仅看需人工处理", count: needsInputCount },
   ];
   const visibleProducts = currentProducts.filter((product) => {
-    if (draftFilter === "ready" && !isDraftReady(product)) return false;
-    if (draftFilter === "needs_input" && isDraftReady(product)) return false;
+    const published = publishedFor(product);
+    if (draftFilter === "ready" && (published || !isDraftReady(product))) return false;
+    if (draftFilter === "published" && !published) return false;
+    if (draftFilter === "needs_input" && (published || isDraftReady(product))) return false;
     const haystack = [
       product.content.title?.value,
       product.content.productCode?.value,
@@ -103,21 +124,34 @@ export function usePlatformProductPool(products: PlatformProduct[], selectedPlat
       revisionId: product.revisionId ?? "",
       productCode: product.content.productCode?.value ?? "",
       title: product.content.title?.value || product.content.sourceTitle || product.sourceProductId,
-      skcCount: countDraftSkcs(product.content, product.sourceProduct?.variants.axes),
+      skcCount: product.skcCount ?? countDraftSkcs(product.content, product.sourceProduct?.variants.axes),
       status: isDraftReady(product) ? "ready" as const : "needs_input" as const,
       validationIssues: product.validationIssues ?? [],
     }));
 
   async function deleteDrafts(ids: string[], label: string) {
     if (!ids.length || batchActionPending) return;
-    if (!window.confirm(`确定删除${label}？将同时清理未发布的店铺草稿，已有发布任务仍会继续，平台商品不受影响。`)) return;
+    const ok = await confirm({
+      title: `确定删除${label}？`,
+      description: "将同时清理未发布的店铺草稿，已有发布任务仍会继续，平台商品不受影响。",
+      confirmLabel: "确认删除",
+      variant: "destructive",
+    });
+    if (!ok) return;
     setBatchActionPending("delete");
     setBatchActionNotice(null);
     const deleted: string[] = [];
     let reason = "";
     for (const id of ids) {
       try {
-        await deleteFromPool(`/api/publishing/platform-products/${encodeURIComponent(id)}/delete`, { platform: selectedPlatform });
+        const response = await fetch(`/api/publishing/platform-products/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+          headers: { Accept: "application/json" },
+        });
+        if (!response.ok) {
+          const body = await response.json().catch(() => null) as { detail?: unknown } | null;
+          throw new Error(typeof body?.detail === "string" ? body.detail : "删除失败，请重试。");
+        }
         deleted.push(id);
       } catch (error) {
         reason ||= error instanceof Error ? error.message : "删除失败，请重试。";

@@ -203,6 +203,9 @@ export interface StoreOrderLine {
   consumptionTaxCny: number;
   fulfillmentServiceFeeCny: number;
   stockMark: string;
+  fulfillmentMode?: string;
+  signedAt?: string;
+  productImageUrl?: string;
   state: string;
   city: string;
 }
@@ -277,7 +280,7 @@ export type MaintenanceSubmissionResult = (
 ) & { verification?: Cn46Verification };
 
 export interface StoreMarketAnalysisQuery {
-  category: "women_shoes" | "women_apparel" | "women_bags";
+  category: "women_shoes" | "women_apparel" | "women_bags" | "women_brooches";
   site: "US";
   limit: number;
 }

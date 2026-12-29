@@ -6,28 +6,78 @@ import {
   createRefreshRun,
   getLatestRefreshActivityTime,
 } from "./modules/logistics/store.js";
-import { createInProcessCloudPublishingAdapters } from "./modules/publishing/ports.js";
 import {
+  processScheduledFirstListings,
+  type FirstListingBrowser,
+} from "./modules/publishing/first-listing-workflow.js";
+import {
+  createInProcessCloudPublishingAdapters,
+  createInProcessPublishingCollectionPort,
+  createInProcessPublishingStorePort,
+} from "./modules/publishing/ports.js";
+import type { CollectionServiceConnection } from "./modules/publishing/collection-service-import.js";
+import {
+  createDraftCopyAi,
+  type DraftCopyAiBoundary,
+} from "./modules/publishing/draft-copy-ai.js";
+import { readDraftCopyAiConfig } from "./modules/publishing/draft-copy-ai-config.js";
+import {
+  enqueueMissingDraftCopyJobs,
+  processDraftCopyJobs,
+} from "./modules/publishing/draft-copy-job.js";
+import {
+  createDraftCopyVision,
+  type DraftCopyVisionBoundary,
+} from "./modules/publishing/draft-copy-vision.js";
+import {
+  createImageGenAi,
+  type ImageGenAiBoundary,
+} from "./modules/publishing/image-gen-ai.js";
+import { readImageGenAiConfig } from "./modules/publishing/image-gen-ai-config.js";
+import { processImageGenJobs } from "./modules/publishing/image-gen-job.js";
+import {
+  enqueueMissingMediaColorJobs,
+  enqueueMissingMediaColorVisionJobs,
+  processGeneratedSwatchRefresh,
+  processMediaColorBackfill,
+  processMediaColorVisionBackfill,
+} from "./modules/publishing/media-color-backfill.js";
+import {
+  enqueueMissingCategoryResolutionJobs,
+  processCategoryResolution,
+} from "./modules/publishing/platform-category-resolution.js";
+import {
+  createPlatformDraftAi,
+  type PlatformDraftAiBoundary,
+} from "./modules/publishing/platform-draft-ai.js";
+import {
+  listingReviewer,
   processPublicationBatch,
   syncDueApiPublications,
 } from "./modules/publishing/publication-lifecycle.js";
 import type { PublishingAdapters } from "./modules/publishing/publishing-browser.js";
+import type { StoreServiceClient } from "./modules/publishing/store-service-client.js";
 import { processAutoSelectionRuns } from "./modules/selection/auto-selection-runner.js";
 import { triggerScheduledAutoSelectionRuns } from "./modules/selection/auto-selection-store.js";
 import {
   createInProcessSelectionCollectionPort,
   createInProcessSelectionStorePort,
 } from "./modules/selection/ports.js";
+import { createOrderSyncController } from "./modules/settlement/order-sync.js";
 import {
   createSheinOpenApiClient,
   createSheinOpenApiConfigFromEnv,
 } from "./modules/store/openapi/index.js";
+import { createInProcessSettlementStoreCommercePort } from "./modules/store/ports.js";
 
 const DEFAULT_AUTO_SELECTION_CRON_POLL_INTERVAL_MS = 60_000;
 const DEFAULT_AUTO_SELECTION_RUNNER_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_LOGISTICS_SCHEDULER_POLL_INTERVAL_MS = 30_000;
 const DEFAULT_LOGISTICS_REFRESH_INTERVAL_MS = 60 * 60_000;
+const DEFAULT_SETTLEMENT_ORDER_SYNC_POLL_INTERVAL_MS = 30_000;
 const DEFAULT_PUBLISHING_SCHEDULER_POLL_INTERVAL_MS = 5_000;
+const DEFAULT_PUBLISHING_DRAFT_SCHEDULER_POLL_INTERVAL_MS = 2_000;
+const DEFAULT_PUBLISHING_DRAFT_MAX_DRAIN_BATCHES = 20;
 
 /**
  * Parses a non-negative integer environment value, returning `fallback` when unset or invalid.
@@ -109,28 +159,197 @@ export interface PublishingTickDeps {
   publishingDb: SchemaDatabase;
   publishingDataDir: string;
   adapters: PublishingAdapters;
+  storePort?: StoreServiceClient;
   now: Date;
   processPublicationBatchFn?: typeof processPublicationBatch;
   syncDueApiPublicationsFn?: typeof syncDueApiPublications;
+  processScheduledFirstListingsFn?: typeof processScheduledFirstListings;
 }
 
 /**
- * Runs one cloud publishing scheduler cycle for due OpenAPI publications and status syncs.
+ * Runs one cloud publishing scheduler cycle for due OpenAPI publications, status syncs,
+ * and scheduled first-listing checks.
  */
 export async function tickPublishingScheduler(deps: PublishingTickDeps): Promise<{
   processed: boolean;
   synced: boolean;
+  firstListingScanned: boolean;
 }> {
   const processFn = deps.processPublicationBatchFn ?? processPublicationBatch;
   const syncFn = deps.syncDueApiPublicationsFn ?? syncDueApiPublications;
   const processed = await processFn(deps.publishingDb, deps.publishingDataDir, deps.adapters, deps.now);
-  const synced = await syncFn(deps.publishingDb, deps.publishingDataDir, deps.adapters, deps.now);
-  return { processed, synced };
+  const synced = await syncFn(
+    deps.publishingDb,
+    deps.publishingDataDir,
+    deps.adapters,
+    deps.now,
+    deps.storePort?.observeFirstListing,
+  );
+  let firstListingScanned = false;
+  if (deps.storePort?.observeFirstListing && deps.storePort?.applyFirstListing) {
+    const browser: FirstListingBrowser = {
+      now: () => deps.now,
+      review: listingReviewer(deps.publishingDb, deps.publishingDataDir, deps.adapters),
+      observeFirstListing: deps.storePort.observeFirstListing,
+      applyFirstListing: deps.storePort.applyFirstListing,
+    };
+    const scanFn = deps.processScheduledFirstListingsFn ?? processScheduledFirstListings;
+    firstListingScanned = await scanFn(deps.publishingDb, browser, deps.now);
+  }
+  return { processed, synced, firstListingScanned };
+}
+
+/**
+ * Repeatedly executes `step` until it returns `false` or `maxBatches` is reached,
+ * allowing queued batches to drain continuously without waiting a full poll interval.
+ */
+export async function drainBounded(
+  step: () => Promise<boolean>,
+  maxBatches = DEFAULT_PUBLISHING_DRAFT_MAX_DRAIN_BATCHES,
+): Promise<number> {
+  let processedBatches = 0;
+  for (let i = 0; i < maxBatches; i += 1) {
+    const progressed = await step();
+    if (!progressed) break;
+    processedBatches += 1;
+  }
+  return processedBatches;
+}
+
+export interface PublishingDraftCopyTickDeps {
+  publishingDb: SchemaDatabase;
+  draftCopyAi: DraftCopyAiBoundary | undefined;
+  collectionPort: CollectionServiceConnection | undefined;
+  now: Date;
+  concurrency?: number;
+  maxAttempts?: number;
+  draftCopyVision?: DraftCopyVisionBoundary | undefined;
+  processDraftCopyJobsFn?: typeof processDraftCopyJobs;
+}
+
+export async function tickPublishingDraftCopyScheduler(
+  deps: PublishingDraftCopyTickDeps,
+): Promise<boolean> {
+  const processFn = deps.processDraftCopyJobsFn ?? processDraftCopyJobs;
+  return processFn(
+    deps.publishingDb,
+    deps.draftCopyAi,
+    deps.collectionPort,
+    deps.now,
+    deps.concurrency,
+    deps.maxAttempts,
+    deps.draftCopyVision,
+  );
+}
+
+export interface PublishingCategoryTickDeps {
+  publishingDb: SchemaDatabase;
+  publishingDataDir: string;
+  adapters: PublishingAdapters;
+  collectionPort: CollectionServiceConnection | undefined;
+  now: Date;
+  categoryAi?: PlatformDraftAiBoundary | undefined;
+  processCategoryResolutionFn?: typeof processCategoryResolution;
+}
+
+export async function tickPublishingCategoryScheduler(
+  deps: PublishingCategoryTickDeps,
+): Promise<boolean> {
+  const processFn = deps.processCategoryResolutionFn ?? processCategoryResolution;
+  return processFn(
+    deps.publishingDb,
+    deps.publishingDataDir,
+    deps.adapters,
+    deps.collectionPort,
+    deps.now,
+    deps.categoryAi,
+  );
+}
+
+export interface PublishingMediaTickDeps {
+  publishingDb: SchemaDatabase;
+  collectionPort: CollectionServiceConnection | undefined;
+  publishingDataDir: string;
+  now: Date;
+  processMediaColorVisionBackfillFn?: typeof processMediaColorVisionBackfill;
+  processGeneratedSwatchRefreshFn?: typeof processGeneratedSwatchRefresh;
+  processMediaColorBackfillFn?: typeof processMediaColorBackfill;
+}
+
+export async function tickPublishingMediaScheduler(
+  deps: PublishingMediaTickDeps,
+): Promise<boolean> {
+  const processVision = deps.processMediaColorVisionBackfillFn ?? processMediaColorVisionBackfill;
+  if (
+    await processVision(
+      deps.publishingDb,
+      deps.collectionPort,
+      deps.publishingDataDir,
+      deps.now,
+    )
+  ) {
+    return true;
+  }
+  const processSwatch = deps.processGeneratedSwatchRefreshFn ?? processGeneratedSwatchRefresh;
+  if (
+    await processSwatch(
+      deps.publishingDb,
+      deps.collectionPort,
+      deps.publishingDataDir,
+      deps.now,
+    )
+  ) {
+    return true;
+  }
+  const processColor = deps.processMediaColorBackfillFn ?? processMediaColorBackfill;
+  return processColor(
+    deps.publishingDb,
+    deps.collectionPort,
+    deps.publishingDataDir,
+    deps.now,
+  );
+}
+
+export interface PublishingImageGenTickDeps {
+  publishingDb: SchemaDatabase;
+  imageGenAi: ImageGenAiBoundary | undefined;
+  publishingDataDir: string;
+  now: Date;
+  concurrency?: number;
+  maxAttempts?: number;
+  processImageGenJobsFn?: typeof processImageGenJobs;
+}
+
+export async function tickPublishingImageGenScheduler(
+  deps: PublishingImageGenTickDeps,
+): Promise<boolean> {
+  const processFn = deps.processImageGenJobsFn ?? processImageGenJobs;
+  return processFn(
+    deps.publishingDb,
+    deps.imageGenAi,
+    deps.publishingDataDir,
+    deps.now,
+    deps.concurrency,
+    deps.maxAttempts,
+  );
+}
+
+export interface SettlementOrderSyncTickDeps {
+  orderSync: Pick<ReturnType<typeof createOrderSyncController>, "tick">;
+}
+
+/**
+ * Triggers one settlement official-order and return sync tick.
+ */
+export async function tickSettlementOrderSyncScheduler(
+  deps: SettlementOrderSyncTickDeps,
+): Promise<boolean> {
+  return deps.orderSync.tick();
 }
 
 /**
  * Starts cloud background schedulers for auto-selection cron/runner, logistics refresh polling,
- * and OpenAPI publishing execution.
+ * OpenAPI publishing execution, and publishing draft AI pipelines.
  */
 export function startBackgroundSchedulers(options: {
   dbCtx: DatabaseContext;
@@ -145,21 +364,38 @@ export function startBackgroundSchedulers(options: {
   const storeDb = createSchemaDatabase(dbCtx.pool, "store");
   const logisticsDb = createSchemaDatabase(dbCtx.pool, "logistics");
   const publishingDb = createSchemaDatabase(dbCtx.pool, "publishing");
+  const settlementDb = createSchemaDatabase(dbCtx.pool, "settlement");
   const resolvedMediaDir = options.mediaDir ?? resolve(process.env.MEDIA_DATA_DIR ?? "./data/media");
   const resolvedPublishingDataDir =
     options.publishingDataDir ?? resolve(resolvedMediaDir, "../publishing-data");
   const openApiConfig = createSheinOpenApiConfigFromEnv();
   const sheinOpenApi = openApiConfig ? createSheinOpenApiClient(openApiConfig) : undefined;
+  const settlementStoreCommercePort = createInProcessSettlementStoreCommercePort({
+    database: storeDb,
+    ...(sheinOpenApi ? { sheinOpenApi } : {}),
+  });
+  const settlementOrderSync = createOrderSyncController(
+    settlementDb,
+    settlementStoreCommercePort,
+    () => new Date(),
+  );
   const publishingAdapters = createInProcessCloudPublishingAdapters({
     storeDb,
     ...(sheinOpenApi ? { sheinOpenApi } : {}),
     appDb: dbCtx.db,
     now: () => new Date(),
   });
+  const publishingStorePort = createInProcessPublishingStorePort({
+    storeDb,
+    appDb: dbCtx.db,
+    ...(sheinOpenApi ? { sheinOpenApi } : {}),
+    now: () => new Date(),
+  });
 
   const selectionCollectionPort = createInProcessSelectionCollectionPort({
     collectionDb,
     appDb: dbCtx.db,
+    mediaDir: resolvedMediaDir,
     now: () => new Date(),
   });
   const selectionStorePort = createInProcessSelectionStorePort({ storeDb, appDb: dbCtx.db });
@@ -184,6 +420,37 @@ export function startBackgroundSchedulers(options: {
     process.env.PUBLISHING_SCHEDULER_POLL_INTERVAL_MS,
     DEFAULT_PUBLISHING_SCHEDULER_POLL_INTERVAL_MS,
   );
+  const publishingDraftPollMs = parseNonNegativeInt(
+    process.env.PUBLISHING_DRAFT_SCHEDULER_POLL_INTERVAL_MS,
+    DEFAULT_PUBLISHING_DRAFT_SCHEDULER_POLL_INTERVAL_MS,
+  );
+  const settlementOrderSyncPollMs = parseNonNegativeInt(
+    process.env.SETTLEMENT_ORDER_SYNC_POLL_INTERVAL_MS,
+    DEFAULT_SETTLEMENT_ORDER_SYNC_POLL_INTERVAL_MS,
+  );
+
+  const publishingCollectionPort = createInProcessPublishingCollectionPort({
+    collectionDb,
+    mediaDir: resolvedMediaDir,
+  });
+  const categoryAi = createPlatformDraftAi();
+  const draftCopyAi = createDraftCopyAi();
+  const draftCopyVision = createDraftCopyVision();
+  const draftCopyConfig = readDraftCopyAiConfig();
+  const imageGenAi = createImageGenAi();
+  const imageGenConfig = readImageGenAiConfig();
+
+  if (publishingDraftPollMs > 0) {
+    const startupNow = new Date();
+    void (async () => {
+      await enqueueMissingMediaColorJobs(publishingDb, startupNow);
+      await enqueueMissingMediaColorVisionJobs(publishingDb, startupNow);
+      await enqueueMissingCategoryResolutionJobs(publishingDb, startupNow);
+      await enqueueMissingDraftCopyJobs(publishingDb, draftCopyAi, startupNow);
+    })().catch((error) => {
+      console.error("Publishing draft startup backfill failed:", error);
+    });
+  }
 
   const timers = [
     scheduleGuardedInterval(autoSelectionCronMs, "Auto-selection cron scheduler", async () => {
@@ -205,6 +472,15 @@ export function startBackgroundSchedulers(options: {
       },
     ),
     scheduleGuardedInterval(
+      sheinOpenApi ? settlementOrderSyncPollMs : 0,
+      "Settlement order sync scheduler",
+      async () => {
+        await tickSettlementOrderSyncScheduler({
+          orderSync: settlementOrderSync,
+        });
+      },
+    ),
+    scheduleGuardedInterval(
       sheinOpenApi ? publishingPollMs : 0,
       "Publishing OpenAPI scheduler",
       async () => {
@@ -212,14 +488,78 @@ export function startBackgroundSchedulers(options: {
           publishingDb,
           publishingDataDir: resolvedPublishingDataDir,
           adapters: publishingAdapters,
+          storePort: publishingStorePort,
           now: new Date(),
         });
+      },
+    ),
+    scheduleGuardedInterval(
+      publishingDraftPollMs,
+      "Publishing draft copy scheduler",
+      async () => {
+        await drainBounded(() =>
+          tickPublishingDraftCopyScheduler({
+            publishingDb,
+            draftCopyAi,
+            collectionPort: publishingCollectionPort,
+            now: new Date(),
+            ...(draftCopyConfig?.concurrency !== undefined ? { concurrency: draftCopyConfig.concurrency } : {}),
+            ...(draftCopyConfig?.maxAttempts !== undefined ? { maxAttempts: draftCopyConfig.maxAttempts } : {}),
+            draftCopyVision,
+          }),
+        );
+      },
+    ),
+    scheduleGuardedInterval(
+      publishingDraftPollMs,
+      "Publishing category resolution scheduler",
+      async () => {
+        await drainBounded(() =>
+          tickPublishingCategoryScheduler({
+            publishingDb,
+            publishingDataDir: resolvedPublishingDataDir,
+            adapters: publishingAdapters,
+            collectionPort: publishingCollectionPort,
+            now: new Date(),
+            categoryAi,
+          }),
+        );
+      },
+    ),
+    scheduleGuardedInterval(
+      publishingDraftPollMs,
+      "Publishing media backfill scheduler",
+      async () => {
+        await drainBounded(() =>
+          tickPublishingMediaScheduler({
+            publishingDb,
+            collectionPort: publishingCollectionPort,
+            publishingDataDir: resolvedPublishingDataDir,
+            now: new Date(),
+          }),
+        );
+      },
+    ),
+    scheduleGuardedInterval(
+      publishingDraftPollMs,
+      "Publishing image gen scheduler",
+      async () => {
+        await drainBounded(() =>
+          tickPublishingImageGenScheduler({
+            publishingDb,
+            imageGenAi,
+            publishingDataDir: resolvedPublishingDataDir,
+            now: new Date(),
+            ...(imageGenConfig?.concurrency !== undefined ? { concurrency: imageGenConfig.concurrency } : {}),
+            ...(imageGenConfig?.maxAttempts !== undefined ? { maxAttempts: imageGenConfig.maxAttempts } : {}),
+          }),
+        );
       },
     ),
   ].filter((timer): timer is ReturnType<typeof setInterval> => timer !== undefined);
 
   console.log(
-    `Background schedulers started: autoSelectionCron=${autoSelectionCronMs}ms, autoSelectionRunner=${autoSelectionRunnerMs}ms, logisticsRefresh=${logisticsRefreshMs}ms (poll ${logisticsPollMs}ms), publishing=${sheinOpenApi ? publishingPollMs : 0}ms`,
+    `Background schedulers started: autoSelectionCron=${autoSelectionCronMs}ms, autoSelectionRunner=${autoSelectionRunnerMs}ms, logisticsRefresh=${logisticsRefreshMs}ms (poll ${logisticsPollMs}ms), settlementOrderSync=${sheinOpenApi ? settlementOrderSyncPollMs : 0}ms, publishing=${sheinOpenApi ? publishingPollMs : 0}ms, publishingDraft=${publishingDraftPollMs}ms`,
   );
 
   return {

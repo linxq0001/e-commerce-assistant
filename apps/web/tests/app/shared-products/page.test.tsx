@@ -41,7 +41,7 @@ describe("shared products page", () => {
     expect(html).toContain('href="/shared-products?platform=1688"');
     expect(html).toContain('href="/shared-products?platform=1688&amp;page=3"');
     expect(html).toContain('id="shared-pool-page-size"');
-    expect(html).toContain('<option value="20" selected="">20 条</option>');
+    expect(html).toContain('<option value="20" selected="">20 条 / 页</option>');
     expect(html).toContain('<input type="hidden" name="platform" value="1688"/>');
   });
 

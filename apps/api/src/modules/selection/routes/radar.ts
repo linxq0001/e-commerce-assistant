@@ -159,6 +159,40 @@ async function requireStrategyPack(database: SchemaDatabase, packId: string): Pr
   return pack;
 }
 
+async function enrichRadarJobBody(
+  deps: SelectionRadarRouteDeps,
+  subPath: string,
+  body: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  if (subPath !== "signals/refresh" || !deps.storePort?.listStores) {
+    return body;
+  }
+  const hasExternalStoreId =
+    typeof body.externalStoreId === "string" && body.externalStoreId.trim().length > 0;
+  if (hasExternalStoreId) {
+    return body;
+  }
+  const requestedStoreId = typeof body.storeId === "string" ? body.storeId.trim() : "";
+  if (!requestedStoreId && body.mode !== "live_store") {
+    return body;
+  }
+  try {
+    const stores = await deps.storePort.listStores();
+    const matched = requestedStoreId
+      ? stores.find((s) => s.storeId === requestedStoreId)
+      : stores.find((s) => s.connectionStatus === "connected") ?? stores[0];
+    if (!matched) return body;
+    const externalStoreId = matched.externalStoreId ?? matched.platformStoreId;
+    return {
+      ...body,
+      ...(requestedStoreId ? {} : { storeId: matched.storeId }),
+      ...(externalStoreId ? { externalStoreId } : {}),
+    };
+  } catch {
+    return body;
+  }
+}
+
 async function tryEnqueueRadarJob(
   c: Context,
   deps: SelectionRadarRouteDeps,
@@ -170,13 +204,14 @@ async function tryEnqueueRadarJob(
     return null;
   }
   const url = new URL(c.req.url, "http://api.local");
+  const enrichedBody = await enrichRadarJobBody(deps, subPath, body);
   const job = await enqueueJob(deps.appDb, {
     type: "selection.radar.command",
     capability: requiredCapabilities[0]!,
     payload: {
       method: "POST",
       path: `/v2/radar/${subPath}${url.search}`,
-      body,
+      body: enrichedBody,
       requiredCapabilities: [...requiredCapabilities],
     },
   });
@@ -289,9 +324,9 @@ async function handleCandidateReviewAction(
       ? body.weightKg
       : primarySupplier?.weightGrams
         ? Number((primarySupplier.weightGrams / 1000).toFixed(3))
-        : pack.categoryCode === "women_shoes"
+        : pack.defaultWeightKg ?? (pack.categoryCode === "women_shoes"
           ? 0.65
-          : 0.35;
+          : 0.35);
   const supplierPriceCny =
     typeof body.supplierPriceCny === "number" && body.supplierPriceCny > 0
       ? body.supplierPriceCny

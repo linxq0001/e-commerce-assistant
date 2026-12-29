@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { SelectionCenterSubnav } from "@/components/navigation/domain-subnav";
 import { ProductSelectionList } from "@/components/product-selection-workspace";
 import { AlertBanner } from "@/components/ui/alert-banner";
 import { PageShell } from "@/components/ui/page-shell";
@@ -48,10 +49,10 @@ export default async function SelectedProductsPage({
 
   return (
     <PageShell
-      className="garden-page"
-      eyebrow="选品与供货"
+      eyebrow="选品与采集"
       title="已入选商品"
       description="管理你已确认入选的商品，查看最终 SHEIN 报价，并按需要发布商品。"
+      subnav={<SelectionCenterSubnav />}
       actions={
         <Link
           href="/selection"

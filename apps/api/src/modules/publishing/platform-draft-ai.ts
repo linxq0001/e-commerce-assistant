@@ -190,6 +190,14 @@ function scopeRoleLabel(evidence: CategoryResolutionEvidence): {
       ],
     };
   }
+  if (scope === "women-accessories") {
+    return {
+      role: "SHEIN US 女士配饰与胸针类目审核专家",
+      guidance: [
+        "女士配饰重点区分胸针/胸花/领针与耳环、项链、手链、发夹、包挂、鞋扣及服装纽扣：若商品主体为带别针/扣针的服饰装饰品，应归入服饰装饰品 > 女士配饰 > 女士胸针，勿被标题里的穿搭词（如西装、大衣、毛衣）误导归入女装。",
+      ],
+    };
+  }
   return {
     role: "SHEIN US 电商类目审核专家",
     guidance: [
@@ -273,7 +281,14 @@ function fieldPromptText(
   hasImages = false,
 ): string {
   const { role } = scopeRoleLabel(evidence);
+  const scope = detectEvidenceScope(evidence);
   const brief = evidence.visualBrief;
+  const visualRule = scope === "women-accessories"
+    ? "2. 胸针造型母题/形状、电镀色调、装饰工艺（仿珍珠/水钻/滴油/布艺）、风格与搭配场合等视觉属性，可结合商品图片、标题与视觉定位直接判断并给出合理置信度。"
+    : "2. 外观、款式、跟型、鞋头、细节、风格、场合、季节、类型、尺码贴合度等视觉或常规穿着属性，可结合商品图片、标题与视觉定位直接判断并给出合理置信度。";
+  const unverifiedRule = scope === "women-accessories"
+    ? "3. 认证、产地、条码、品牌、敏感类别以及贵金属/天然宝石成分（如纯银、18K金、天然珍珠、真钻），只有在来源证据明确出现时才能选择，否则省略该字段。"
+    : "3. 认证、产地、条码、品牌、敏感类别以及无法从图片或参数确认的具体材质，只有在来源证据中出现相同或等价信息时才能选择，否则省略该字段。";
   const lines = [
     `你是 ${role}。请根据来源商品证据${hasImages ? "与商品实拍图" : ""}，为下面每个 SHEIN 属性从平台枚举中选择最合适的一项。`,
     `商品标题：${evidence.title || "（缺失）"}`,
@@ -294,8 +309,8 @@ function fieldPromptText(
         field.options.map((option) => `${option.optionId}=${option.label}`).join("; ")}`),
     "硬性规则：",
     "1. 只能使用上面列出的枚举 ID，不要编造新的选项或数值。",
-    "2. 外观、款式、跟型、鞋头、细节、风格、场合、季节、类型、尺码贴合度等视觉或常规穿着属性，可结合商品图片、标题与视觉定位直接判断并给出合理置信度。",
-    "3. 认证、产地、条码、品牌、敏感类别以及无法从图片或参数确认的具体材质，只有在来源证据中出现相同或等价信息时才能选择，否则省略该字段。",
+    visualRule,
+    unverifiedRule,
     "4. 无法可靠判断的字段直接省略，不要用默认值凑数。",
     "严格只输出 JSON，不要输出其他文字：",
     '{"items":[{"fieldId":"<字段 ID>","optionId":"<枚举 ID>","confidence":0到1之间的小数,"reason":"依据"},...]}',

@@ -61,6 +61,74 @@ const RETURN_PACKAGE_STATUS_LABELS: Record<string, string> = {
   "8": "运输中",
 };
 
+const DELIVERY_TYPE_LABELS: Record<string, string> = {
+  "1": "平台物流",
+  "2": "商家自发货",
+  "4": "自送自提",
+  "21": "上门查货",
+};
+
+const ORDER_TYPE_FULFILLMENT_LABELS: Record<string, string> = {
+  "4": "认证仓转自发货",
+  "5": "认证仓发货",
+};
+
+function resolveFulfillmentMode(
+  order: Record<string, unknown>,
+  goods: Record<string, unknown>,
+  matchedPackage?: Record<string, unknown>,
+): string {
+  const explicitMode = clean(
+    order.fulfillmentMode
+    ?? order.deliveryMode
+    ?? order.shipMode
+    ?? goods.fulfillmentMode
+    ?? matchedPackage?.deliveryMode,
+  );
+  if (explicitMode) return explicitMode;
+
+  const orderTypeCode = clean(order.orderType);
+  if (orderTypeCode && ORDER_TYPE_FULFILLMENT_LABELS[orderTypeCode]) {
+    return ORDER_TYPE_FULFILLMENT_LABELS[orderTypeCode]!;
+  }
+
+  const deliveryTypeCode = clean(order.deliveryType ?? matchedPackage?.deliveryType);
+  if (deliveryTypeCode) {
+    return DELIVERY_TYPE_LABELS[deliveryTypeCode] ?? deliveryTypeCode;
+  }
+
+  return clean(goods.storageTag);
+}
+
+function resolveSignedAt(
+  order: Record<string, unknown>,
+  goods: Record<string, unknown>,
+  matchedPackage?: Record<string, unknown>,
+): string {
+  return parseSheinUtc8ToIso(
+    goods.signTime
+    || goods.orderSignTime
+    || matchedPackage?.signTime
+    || matchedPackage?.deliveryTime
+    || matchedPackage?.receiveTime
+    || order.signTime
+    || order.orderSignTime
+    || order.receiveTime
+    || order.deliveryTime,
+  );
+}
+
+function resolveProductImageUrl(goods: Record<string, unknown>): string {
+  return clean(
+    goods.spuPicURL
+    ?? goods.spuPicUrl
+    ?? goods.goodsImg
+    ?? goods.skuPicUrl
+    ?? goods.skuPicURL
+    ?? goods.picUrl,
+  );
+}
+
 export function createOpenApiOrdersOps(transport: OpenApiTransport) {
   async function readOrders(
     credentials: SheinOpenApiStoreCredentials,
@@ -316,6 +384,9 @@ export function mapOrderDetailToLines(
         goods.performanceServiceCharge ?? matchedPackage?.performanceServiceCharge,
       ),
       stockMark: clean(goods.storageTag),
+      fulfillmentMode: resolveFulfillmentMode(order, goods, matchedPackage),
+      signedAt: resolveSignedAt(order, goods, matchedPackage),
+      productImageUrl: resolveProductImageUrl(goods),
       state,
       city,
     };

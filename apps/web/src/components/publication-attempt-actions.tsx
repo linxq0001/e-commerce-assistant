@@ -1,6 +1,8 @@
 "use client";
 
 import { useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import type { ListingSchedule } from "@/lib/publication-console-client";
 import { recheckLabel } from "@/lib/first-listing-progress";
 import { formatDate, publicationFailureLabel } from "./publishing-ui-labels";
@@ -12,6 +14,8 @@ import { formatDate, publicationFailureLabel } from "./publishing-ui-labels";
  */
 type AttemptProps = {
   compact?: boolean;
+  storeId?: string | undefined;
+  reason?: string | undefined;
   stage?: string | undefined;
   action?: string | undefined;
   schedule?: ListingSchedule | undefined;
@@ -22,7 +26,7 @@ type AttemptProps = {
   onDone?: () => void | Promise<void>;
 };
 
-export function PublicationAttemptActions({ attemptId, status, openApiReview, openApi = false, stage, action, schedule, onDone, compact }: AttemptProps) {
+export function PublicationAttemptActions({ attemptId, storeId, reason, status, openApiReview, openApi = false, stage, action, schedule, onDone, compact }: AttemptProps) {
   const [pending, setPending] = useState<string | undefined>();
   const [message, setMessage] = useState("");
   const [platformProductId, setPlatformProductId] = useState("");
@@ -31,11 +35,11 @@ export function PublicationAttemptActions({ attemptId, status, openApiReview, op
   const awaitingManual = status === "awaiting_manual_submit";
   if ((!canSync && !awaitingManual && !recheck) || stage === "listed" || stage === "rejected" || (stage && status === "rejected")) return null;
 
-  async function call(key: string, path: string, body?: unknown) {
+  async function callUrl(key: string, url: string, body?: unknown) {
     setPending(key);
     setMessage("");
     try {
-      const response = await fetch(`/api/publishing/publication-attempts/${encodeURIComponent(attemptId)}/${path}`, {
+      const response = await fetch(url, {
         method: "POST",
         ...(body === undefined ? {} : {
           headers: { "content-type": "application/json" },
@@ -58,66 +62,100 @@ export function PublicationAttemptActions({ attemptId, status, openApiReview, op
     }
   }
 
-  const actionClass = compact
-    ? "rounded-md bg-[var(--accent-primary)] px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap text-white disabled:opacity-60"
-    : "mt-3 rounded-full bg-[#c24b61] px-4 py-2 font-semibold text-white disabled:opacity-60";
+  function call(key: string, path: string, body?: unknown) {
+    return callUrl(key, `/api/publishing/publication-attempts/${encodeURIComponent(attemptId)}/${path}`, body);
+  }
+
   return (
-    <div className={compact ? "text-xs" : "mt-4 rounded-2xl border border-[#cbaeb5] bg-[#fff0e7] p-4 text-xs text-[#7b283a]"}>
+    <div className={compact ? "text-xs" : "mt-4 rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] p-4 text-xs text-[var(--text-secondary)]"}>
       {awaitingManual && openApiReview ? <>
-        <h3 className="text-sm font-semibold">等待确认提交至 SHEIN</h3>
+        <h3 className="text-sm font-semibold text-[var(--text-primary)]">等待确认提交至 SHEIN</h3>
         <p className="mt-2 leading-5">已完成接口校验。确认后将通过 SHEIN API 提交本次草稿快照。</p>
-        <button type="button" disabled={Boolean(pending)}
+        <Button type="button" variant="primary" size="sm" loading={Boolean(pending)}
           onClick={() => void call("submit-api", "manual-result", { state: "submit_openapi" })}
-          className="mt-3 rounded-full bg-[#c24b61] px-4 py-2 font-semibold text-white disabled:opacity-60"
-        >{pending ? "正在确认…" : "确认通过 API 提交"}</button>
+          className="mt-3"
+        >{pending ? "正在确认…" : "确认通过 API 提交"}</Button>
       </> : awaitingManual ? <>
-        <h3 className="text-sm font-semibold">请在平台页面完成最终提交</h3>
+        <h3 className="text-sm font-semibold text-[var(--text-primary)]">请在平台页面完成最终提交</h3>
         <p className="mt-2 leading-5">提交后回来记录结果；平台商品 ID 可选。</p>
-        <input
+        <Input
           value={platformProductId}
           onChange={(event) => setPlatformProductId(event.target.value)}
           placeholder="平台商品 ID（可选）"
           aria-label="平台商品 ID"
-          className="mt-2 block w-full rounded-lg border border-[#e2cfd0] bg-white px-2 py-1"
+          className="mt-2"
         />
         <div className="mt-3 flex flex-wrap gap-2">
-          <button
-            type="button" disabled={Boolean(pending)}
+          <Button
+            type="button" variant="primary" size="sm" loading={pending === "submitted"} disabled={Boolean(pending)}
             onClick={() => void call("submitted", "manual-result", { state: "platform_processing", platformProductId })}
-            className="rounded-full bg-[#c24b61] px-4 py-2 font-semibold text-white disabled:opacity-60"
-          >{pending === "submitted" ? "正在记录…" : "我已在平台提交"}</button>
-          <button
-            type="button" disabled={Boolean(pending)}
+          >{pending === "submitted" ? "正在记录…" : "我已在平台提交"}</Button>
+          <Button
+            type="button" variant="outline" size="sm" loading={pending === "unknown"} disabled={Boolean(pending)}
             onClick={() => void call("unknown", "manual-result", { state: "result_unknown", reason: "manual:unsure" })}
-            className="rounded-full border border-[#cbaeb5] px-4 py-2 font-semibold text-[#351b35] disabled:opacity-60"
-          >{pending === "unknown" ? "正在记录…" : "不确定是否提交成功"}</button>
+          >{pending === "unknown" ? "正在记录…" : "不确定是否提交成功"}</Button>
         </div>
       </> : null}
-      {!compact && (recheck || canSync) ? <AttemptInfo {...{ status, openApi, stage, action, schedule }} /> : null}
-      {recheck ? <>
-        {!schedule?.paused ? <button type="button" disabled={Boolean(pending)}
-          onClick={() => void call("recheck", "first-listing/recheck")}
-          className={actionClass}>
-          {pending ? "正在复核…" : schedule?.manualRequired ? "重新复核并继续" :
-            status === "result_unknown" ? "立即复核提交结果" : recheckLabel(stage, action)}
-        </button> : null}
-      </> : canSync ? <>
-        <button
-          type="button" disabled={Boolean(pending)}
+      {!compact && (recheck || canSync) ? <AttemptInfo {...{ status, openApi, stage, action, schedule, reason }} /> : null}
+      {recheck ? (
+        <div className={compact ? "flex flex-wrap gap-1.5" : "mt-3 flex flex-wrap gap-2"}>
+          {!schedule?.paused ? <Button type="button" variant="primary" size={compact ? "xs" : "sm"} loading={pending === "recheck"} disabled={Boolean(pending)}
+            onClick={() => void call("recheck", "first-listing/recheck")}
+            className={compact ? "whitespace-nowrap" : ""}>
+            {pending === "recheck" ? "正在复核…" : schedule?.manualRequired ? "重新复核并继续" :
+              status === "result_unknown" ? "立即复核提交结果" : recheckLabel(stage, action)}
+          </Button> : null}
+          {!compact && stage === "awaiting_listing_quota" && storeId ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              loading={pending === "retry-store-quota"}
+              disabled={Boolean(pending)}
+              onClick={() => void callUrl("retry-store-quota", `/api/publishing/stores/${encodeURIComponent(storeId)}/first-listing/retry-quota-wait`)}
+            >
+              {pending === "retry-store-quota" ? "正在批量重试…" : "重试该店全部待额度商品"}
+            </Button>
+          ) : null}
+          {!compact && stage === "ready_to_list" && (action === "list" || (schedule?.waitingMinutes ?? 0) >= 30) ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              loading={pending === "mark-quota"}
+              disabled={Boolean(pending)}
+              onClick={() => void call("mark-quota", "first-listing/mark-quota-wait", {
+                reason: reason || "人工标记为等待上线额度，每 6 小时自动重试。",
+              })}
+            >
+              {pending === "mark-quota" ? "正在标记…" : "标记为等待上线额度"}
+            </Button>
+          ) : null}
+        </div>
+      ) : canSync ? <>
+        <Button
+          type="button" variant="primary" size={compact ? "xs" : "sm"} loading={Boolean(pending)}
           onClick={() => void call("sync", "sync")}
-          className={actionClass}
-        >{pending === "sync" ? "正在查询…" : openApi ? compact ? "查询审核" : "立即查询 SHEIN 审核结果" : "同步平台状态"}</button>
+          className={compact ? "whitespace-nowrap" : "mt-3"}
+        >{pending === "sync" ? "正在查询…" : openApi ? compact ? "查询审核" : "立即查询 SHEIN 审核结果" : "同步平台状态"}</Button>
       </> : null}
-      {message ? <p role="alert" className="mt-2 leading-5">{message}</p> : null}
+      {message ? <p role="alert" className="mt-2 leading-5 text-[var(--status-danger-text)]">{message}</p> : null}
     </div>
   );
 }
 
-function AttemptInfo({ status, openApi, stage, action, schedule }: Pick<AttemptProps, "status" | "openApi" | "stage" | "action" | "schedule">) {
+function AttemptInfo({ status, openApi, stage, action, schedule, reason }: Pick<AttemptProps, "status" | "openApi" | "stage" | "action" | "schedule" | "reason">) {
   const quoteFirst = stage === "awaiting_quote" && !action && status === "platform_processing";
+  const waitingQuota = stage === "awaiting_listing_quota";
   return stage ? <>
     {schedule ? <div className="space-y-1 tabular-nums">
-      {schedule.timedOut ? <strong role="alert">已等待超过 24 小时，请运营关注</strong> : null}
+      {waitingQuota ? (
+        <p className="font-medium text-[var(--text-primary)]">
+          等待上线额度{reason ? `：${reason}` : "（已切换为每 6 小时自动重试）"}
+        </p>
+      ) : schedule.timedOut ? (
+        <strong role="alert">已等待超过 24 小时，请运营关注</strong>
+      ) : null}
       <p>下一步　{schedule.nextStep}</p>
       <p>上次检查　{schedule.lastCheckedAt ? formatDate(schedule.lastCheckedAt) : "尚未检查"}</p>
       <p>下次检查　{schedule.paused ? "已暂停" : schedule.nextCheckAt ? formatDate(schedule.nextCheckAt) :

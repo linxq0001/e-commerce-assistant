@@ -123,7 +123,7 @@ export async function listSharedProducts(
       SELECT ${productColumns}
       FROM source_products
       ${where}
-      ORDER BY created_at DESC, ctid DESC
+      ORDER BY created_at DESC, source_product_id DESC
       LIMIT $${limitParam} OFFSET $${offsetParam}
     `,
     [...values, limit, offset],
@@ -188,7 +188,7 @@ async function listSharedProductsPoolView(
         ) AS "productCategoryAttr"
       FROM source_products
       ${where}
-      ORDER BY created_at DESC, ctid DESC
+      ORDER BY created_at DESC, source_product_id DESC
       LIMIT $${limitParam} OFFSET $${offsetParam}
     `,
     [...values, limit, offset],

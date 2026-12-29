@@ -146,13 +146,15 @@ export async function listTargetStores(database: SchemaDatabase) {
     SELECT s.store_id AS "storeId", name, platform, platform_store_id AS "platformStoreId",
       connection_status AS "connectionStatus",
       submission_mode AS "submissionMode", defaults_json AS "defaultsJson",
-      s.created_at AS "createdAt", COALESCE(f.enabled, 0) AS "firstListingEnabled"
+      s.created_at AS "createdAt", COALESCE(f.enabled, 0) AS "firstListingEnabled",
+      COALESCE(f.immediate_listing, 1) AS "firstListingImmediate"
     FROM target_stores s LEFT JOIN first_listing_stores f ON f.store_id = s.store_id
     ORDER BY s.created_at DESC, s.${orderColumn} DESC
   `);
-  return rows.map(({ defaultsJson, firstListingEnabled, ...store }) => ({
+  return rows.map(({ defaultsJson, firstListingEnabled, firstListingImmediate, ...store }) => ({
     ...store,
     ...(firstListingEnabled === 1 ? { firstListingEnabled: true } : {}),
+    firstListingImmediate: firstListingImmediate !== 0,
     defaults: JSON.parse(defaultsJson),
   }));
 }

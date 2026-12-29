@@ -214,6 +214,8 @@ describe("auto selection workspace helpers & rendering", () => {
     expect(filterAutoSelectionCandidates(items, "all", "unmatched").map((i) => i.candidateId)).toEqual(["c3"]);
     expect(filterAutoSelectionCandidates(items, "pending", "estimated").map((i) => i.candidateId)).toEqual(["c4"]);
     expect(filterAutoSelectionCandidates(items, "promoted", "green").map((i) => i.candidateId)).toEqual(["c2"]);
+    expect(filterAutoSelectionCandidates(items, "pending", "green", "c4").map((i) => i.candidateId)).toEqual(["c1", "c4"]);
+    expect(filterAutoSelectionCandidates(items, "pending", "green", "c2").map((i) => i.candidateId)).toEqual(["c1"]);
   });
 
   test("auto-expands run progress only when active, paused, failed, or warning", () => {
@@ -270,6 +272,10 @@ describe("auto selection workspace helpers & rendering", () => {
 
     expect(completedHtml).toContain("抓 30 → 过滤入池 18 → 1688 匹配 15 → 绿灯推荐 3");
     expect(completedHtml).toContain("展开执行详情");
+    expect(completedHtml).toContain("删除批次");
+    expect(completedHtml).toContain("收起批次栏");
+    expect(completedHtml).toContain("清理已审完");
+    expect(completedHtml).toContain("清理失败");
     expect(completedHtml).not.toContain("阶段 1 · 竞品数据抓取");
     expect(completedHtml).toContain("归属：12-18 10:30 · 平台新品");
     expect(completedHtml).toContain("入池 2 款");

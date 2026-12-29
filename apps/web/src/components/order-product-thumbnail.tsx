@@ -121,10 +121,11 @@ export function OrderProductThumbnail({ image, selectionId }: {
     return (
       // eslint-disable-next-line @next/next/no-img-element -- 本地鉴权媒体走资源查询串，不能用 next/image。
       <img
-        src={`/api/collection/shared-products/${encodeURIComponent(displayed.sourceProductId)}/assets?ref=${encodeURIComponent(displayed.resourceRef)}${cacheBust}`}
+        src={`/api/collection/shared-products/${encodeURIComponent(displayed.sourceProductId)}/assets?ref=${encodeURIComponent(displayed.resourceRef)}&w=128${cacheBust}`}
         alt={displayed.alt}
         loading="lazy"
         decoding="async"
+        fetchPriority="low"
         onError={() => setFailedImageKey(currentImageKey)}
         className={imageClassName}
       />

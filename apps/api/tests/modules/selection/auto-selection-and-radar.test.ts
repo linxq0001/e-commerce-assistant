@@ -7,6 +7,7 @@ import { createApiApp } from "../../../src/app.js";
 import { createSchemaDatabase } from "../../../src/db/schema-db.js";
 import { platformJobs } from "../../../src/db/schema/platform.js";
 import { createIsolatedTestDatabase } from "../../helpers/test-db.js";
+import { selectBestForwarderForCandidate } from "../../../src/modules/selection/auto-selection-store.js";
 
 describe("auto-selection & radar Hono modules", () => {
   let mediaDir = "";
@@ -52,8 +53,25 @@ describe("auto-selection & radar Hono modules", () => {
     // 2. List & get run
     const listRunsRes = await app.request("/api/selection/auto-selection/runs?limit=10");
     expect(listRunsRes.status).toBe(200);
-    const listRunsBody = (await listRunsRes.json()) as { items: Array<{ runId: string }> };
+    const listRunsBody = (await listRunsRes.json()) as {
+      items: Array<{ runId: string; pendingCount?: number }>;
+      total: number;
+      hasMore: boolean;
+    };
     expect(listRunsBody.items.some((item) => item.runId === runId)).toBe(true);
+    expect(listRunsBody.total).toBeGreaterThanOrEqual(1);
+    expect(typeof listRunsBody.hasMore).toBe("boolean");
+
+    const filteredRunsRes = await app.request(
+      "/api/selection/auto-selection/runs?limit=1&offset=0&status=queued,running",
+    );
+    expect(filteredRunsRes.status).toBe(200);
+    const filteredRunsBody = (await filteredRunsRes.json()) as {
+      items: Array<{ runId: string }>;
+      total: number;
+      hasMore: boolean;
+    };
+    expect(filteredRunsBody.items.length).toBeLessThanOrEqual(1);
 
     const getRunRes = await app.request(`/api/selection/auto-selection/runs/${runId}`);
     expect(getRunRes.status).toBe(200);
@@ -89,7 +107,7 @@ describe("auto-selection & radar Hono modules", () => {
     const firstCand = candsBody.items[0]!;
     const secondCand = candsBody.items[1]!;
 
-    // 5. Patch candidate 1 to bind 1688 URL/price/weight & promote
+    // 5. Patch candidate 1 to bind 1688 URL/price/weight & supplierMatches, then promote
     const patchRes = await app.request(
       `/api/selection/auto-selection/candidates/${firstCand.candidateId}`,
       {
@@ -101,6 +119,26 @@ describe("auto-selection & radar Hono modules", () => {
           shippingCostCny: 0,
           weightKg: 0.45,
           productCode: "AUTO-SHOE-01",
+          supplierMatches: [
+            {
+              productId: "777888999000",
+              canonicalUrl: "https://detail.1688.com/offer/777888999000.html",
+              title: "Primary match",
+              priceCny: 36,
+            },
+            {
+              productId: "777888999001",
+              canonicalUrl: "https://detail.1688.com/offer/777888999001.html",
+              title: "Backup match 1",
+              priceCny: 37,
+            },
+            {
+              productId: "777888999002",
+              canonicalUrl: "https://detail.1688.com/offer/777888999002.html",
+              title: "Backup match 2",
+              priceCny: 38,
+            },
+          ],
         }),
       },
     );
@@ -137,6 +175,7 @@ describe("auto-selection & radar Hono modules", () => {
     expect(await getSelectionRes.json()).toMatchObject({
       selectionId: promoteBody.selection.selectionId,
       decision: "selected",
+      backupSupplierProductUrls: [],
       input: {
         productCode: "AUTO-SHOE-01",
       },
@@ -159,6 +198,90 @@ describe("auto-selection & radar Hono modules", () => {
         rejectionReason: "temporary",
       },
     });
+
+    // 7. Delete run: blocked while running (409), succeeds after cancel (200), 404 thereafter
+    const deleteRunningRes = await app.request(
+      `/api/selection/auto-selection/runs/${encodeURIComponent(runId)}`,
+      { method: "DELETE" },
+    );
+    expect(deleteRunningRes.status).toBe(409);
+
+    const cancelBeforeDeleteRes = await app.request(
+      `/api/selection/auto-selection/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: "POST" },
+    );
+    expect(cancelBeforeDeleteRes.status).toBe(200);
+
+    const deleteRes = await app.request(
+      `/api/selection/auto-selection/runs/${encodeURIComponent(runId)}`,
+      { method: "DELETE" },
+    );
+    expect(deleteRes.status).toBe(200);
+    expect(await deleteRes.json()).toMatchObject({
+      runId,
+      deletedCandidates: 2,
+    });
+
+    const getDeletedRes = await app.request(
+      `/api/selection/auto-selection/runs/${encodeURIComponent(runId)}`,
+    );
+    expect(getDeletedRes.status).toBe(404);
+
+    const deleteMissingRes = await app.request(
+      "/api/selection/auto-selection/runs/non-existent-run-id",
+      { method: "DELETE" },
+    );
+    expect(deleteMissingRes.status).toBe(404);
+
+    // 8. Batch delete: skips running/queued, cleans up cancelled/failed via mode
+    const seedBatchRes = await app.request("/api/selection/auto-selection/runs/import-competitors", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        category: "women_shoes",
+        competitors: [
+          {
+            productId: "batch-del-1",
+            canonicalUrl: "https://us.shein.com/product-p-999001.html",
+            title: "Batch Delete Test Shoe",
+            priceUsd: 29.99,
+            reviewCount: 12,
+            mainImageUrl: "https://img.example.com/999001.jpg",
+            isNewArrival: true,
+          },
+        ],
+      }),
+    });
+    expect(seedBatchRes.status).toBe(201);
+    const batchRunId = ((await seedBatchRes.json()) as { item: { runId: string } }).item.runId;
+
+    const batchSkipRes = await app.request("/api/selection/auto-selection/runs/batch-delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ runIds: [batchRunId] }),
+    });
+    expect(batchSkipRes.status).toBe(200);
+    expect(await batchSkipRes.json()).toMatchObject({
+      deletedRunIds: [],
+      skippedRunIds: [batchRunId],
+      deletedCandidates: 0,
+    });
+
+    await app.request(`/api/selection/auto-selection/runs/${encodeURIComponent(batchRunId)}/cancel`, {
+      method: "POST",
+    });
+    const batchCleanRes = await app.request("/api/selection/auto-selection/runs/batch-delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "failed_or_cancelled" }),
+    });
+    expect(batchCleanRes.status).toBe(200);
+    const batchCleanBody = (await batchCleanRes.json()) as {
+      deletedRunIds: string[];
+      deletedCandidates: number;
+    };
+    expect(batchCleanBody.deletedRunIds).toContain(batchRunId);
+    expect(batchCleanBody.deletedCandidates).toBeGreaterThanOrEqual(1);
   });
 
   test("manages radar strategy packs, CSV signals, risk rules, watchlist, job queue & in-process calibration", async () => {
@@ -375,6 +498,22 @@ describe("auto-selection & radar Hono modules", () => {
       capability: "ziniao",
     });
 
+    const getJobRes = await app.request(`/api/control-plane/jobs/${refreshBody.jobId}`);
+    expect(getJobRes.status).toBe(200);
+    const getJobBody = (await getJobRes.json()) as { job: { id: string; status: string } };
+    expect(getJobBody.job).toMatchObject({
+      id: refreshBody.jobId,
+      status: "queued",
+    });
+
+    const missingJobRes = await app.request(
+      "/api/control-plane/jobs/00000000-0000-0000-0000-000000000000",
+    );
+    expect(missingJobRes.status).toBe(404);
+
+    const invalidJobRes = await app.request("/api/control-plane/jobs/not-a-uuid");
+    expect(invalidJobRes.status).toBe(404);
+
     const pullJobs = await dbHandle.ctx.db
       .select()
       .from(platformJobs)
@@ -401,5 +540,133 @@ describe("auto-selection & radar Hono modules", () => {
       strategyPackId: "shein-us-women-shoes",
       status: "pending",
     });
+  });
+
+  test("selectBestForwarderForCandidate and promoteAutoSelectionCandidate default to primary forwarder", async () => {
+    const app = createApiApp({
+      dbCtx: dbHandle.ctx,
+      mediaDir,
+      now: () => new Date("2026-10-16T10:00:00.000Z"),
+    });
+
+    const createPrimaryRes = await app.request("/api/selection/forwarders", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "主货代测试",
+        internationalFreightCnyPerKg: 80,
+        packingFeeCny: 2,
+        operationFeeCny: 4,
+        lastMileFeeCny: 42,
+      }),
+    });
+    expect(createPrimaryRes.status).toBe(201);
+    const primaryFwd = (await createPrimaryRes.json()) as { forwarderId: string };
+
+    const createCheapRes = await app.request("/api/selection/forwarders", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "低价货代测试",
+        internationalFreightCnyPerKg: 60,
+        packingFeeCny: 1,
+        operationFeeCny: 1,
+        lastMileFeeCny: 35,
+      }),
+    });
+    expect(createCheapRes.status).toBe(201);
+    const cheapFwd = (await createCheapRes.json()) as { forwarderId: string };
+
+    const setPrimaryRes = await app.request("/api/selection/primary-forwarder", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ forwarderId: primaryFwd.forwarderId }),
+    });
+    expect(setPrimaryRes.status).toBe(200);
+
+    const selectionDb = createSchemaDatabase(dbHandle.ctx.pool, "selection");
+    const picked = await selectBestForwarderForCandidate(selectionDb, {
+      category: "women_shoes",
+      competitorPriceUsd: 29.99,
+      supplierPriceCny: 25,
+      shippingCostCny: 5,
+      weightKg: 0.45,
+    });
+    expect(picked?.forwarderId).toBe(primaryFwd.forwarderId);
+
+    const csvText = [
+      "url,title,priceUsd,imageUrl,reviews,sales,keyword",
+      "https://us.shein.com/Women-Primary-Fwd-A-p-11112222.html,Women Primary Forwarder Shoe A,29.99,https://img.shein.com/11112222.jpg,10,100,primary shoe a",
+      "https://us.shein.com/Women-Primary-Fwd-B-p-33334444.html,Women Primary Forwarder Shoe B,29.99,https://img.shein.com/33334444.jpg,10,100,primary shoe b",
+    ].join("\n");
+    const importRes = await app.request("/api/selection/auto-selection/runs/import-competitors", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ csvText }),
+    });
+    expect(importRes.status).toBe(201);
+    const { item: run } = (await importRes.json()) as { item: { runId: string } };
+
+    const candsRes = await app.request(
+      `/api/selection/auto-selection/candidates?runId=${encodeURIComponent(run.runId)}&limit=10`,
+    );
+    expect(candsRes.status).toBe(200);
+    const { items: cands } = (await candsRes.json()) as { items: Array<{ candidateId: string }> };
+    const candA = cands[0]!;
+    const candB = cands[1]!;
+
+    // Seed both candidates with the cheaper non-primary forwarder (simulating legacy runs)
+    for (const [idx, cand] of [candA, candB].entries()) {
+      const offerId = idx === 0 ? "999000111222" : "999000333444";
+      const patchRes = await app.request(
+        `/api/selection/auto-selection/candidates/${cand.candidateId}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            supplierProductUrl: `https://detail.1688.com/offer/${offerId}.html`,
+            supplierPriceCny: 25,
+            shippingCostCny: 5,
+            weightKg: 0.45,
+            forwarderId: cheapFwd.forwarderId,
+          }),
+        },
+      );
+      expect(patchRes.status).toBe(200);
+    }
+
+    // Promoting without explicit forwarderId must use the configured primary forwarder
+    const promoteDefaultRes = await app.request(
+      `/api/selection/auto-selection/candidates/${candA.candidateId}/promote`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      },
+    );
+    expect(promoteDefaultRes.status).toBe(201);
+    const promoteDefaultBody = (await promoteDefaultRes.json()) as {
+      candidate: { forwarderId: string };
+      selection: { selectionId: string; forwarder: { forwarderId: string } };
+    };
+    expect(promoteDefaultBody.candidate.forwarderId).toBe(primaryFwd.forwarderId);
+    expect(promoteDefaultBody.selection.forwarder.forwarderId).toBe(primaryFwd.forwarderId);
+
+    // Promoting with explicit forwarderId must respect the user's choice
+    const promoteExplicitRes = await app.request(
+      `/api/selection/auto-selection/candidates/${candB.candidateId}/promote`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ forwarderId: cheapFwd.forwarderId }),
+      },
+    );
+    expect(promoteExplicitRes.status).toBe(201);
+    const promoteExplicitBody = (await promoteExplicitRes.json()) as {
+      candidate: { forwarderId: string };
+      selection: { selectionId: string; forwarder: { forwarderId: string } };
+    };
+    expect(promoteExplicitBody.candidate.forwarderId).toBe(cheapFwd.forwarderId);
+    expect(promoteExplicitBody.selection.forwarder.forwarderId).toBe(cheapFwd.forwarderId);
   });
 });

@@ -1,3 +1,4 @@
+import { PublishingCenterSubnav } from "@/components/navigation/domain-subnav";
 import { AlertBanner } from "@/components/ui/alert-banner";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -31,9 +32,10 @@ export default async function PublishingDraftsPage({
 
   return (
     <PageShell
-      eyebrow="发布与店铺"
+      eyebrow="发布与履约"
       title="发布草稿"
       description="统一准备目标平台商品资料，完善后按需选择店铺发起发布。"
+      subnav={<PublishingCenterSubnav />}
       actions={
         data.available ? (
           <>

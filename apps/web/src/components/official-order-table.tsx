@@ -1,10 +1,14 @@
 "use client";
 
-import { useMemo, useState, type ReactNode } from "react";
+import { Check, Copy } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { usePathname, useRouter } from "next/navigation";
+import { toast } from "sonner";
 import { money, profitNode, shortProductName, specSummary, usd } from "@/components/order-profit-format";
 import { OrderProductThumbnail, type OrderProfitImage } from "@/components/order-product-thumbnail";
+import { PaginationNav } from "@/components/ui/pagination-nav";
 import { SegmentedControl } from "@/components/ui/segmented-control";
-import type { OfficialOrderRow } from "@/lib/order-profit-types";
+import type { OfficialOrderRow, OrderProfitPagination } from "@/lib/order-profit-types";
 
 const defaultPageSize = 20;
 const pageSizeOptions = [20, 50, 100];
@@ -16,23 +20,73 @@ type SortOrder = "newest" | "oldest";
  */
 export type OrderTableVariant = "official" | "forwarder";
 
-export function OfficialOrderTable({ rows, images = [], variant = "official", pricingUnavailable = false }: {
+export interface OfficialOrderServerPagination extends OrderProfitPagination {
+  query: string;
+  receipt: ReceiptFilter;
+  sort: SortOrder;
+}
+
+export function OfficialOrderTable({
+  rows,
+  images = [],
+  variant = "official",
+  pricingUnavailable = false,
+  serverPagination,
+}: {
   rows: OfficialOrderRow[];
   images?: OrderProfitImage[];
   variant?: OrderTableVariant;
   pricingUnavailable?: boolean;
+  serverPagination?: OfficialOrderServerPagination;
 }) {
   const forwarder = variant === "forwarder";
-  const [query, setQuery] = useState("");
-  const [receipt, setReceipt] = useState<ReceiptFilter>(forwarder ? "received" : "all");
-  const [order, setOrder] = useState<SortOrder>(forwarder ? "oldest" : "newest");
-  const [pageSize, setPageSize] = useState(defaultPageSize);
-  const [page, setPage] = useState(1);
+  const router = useRouter();
+  const pathname = usePathname();
+  const [localQuery, setLocalQuery] = useState(serverPagination?.query ?? "");
+  const [localReceipt, setLocalReceipt] = useState<ReceiptFilter>(forwarder ? "received" : "all");
+  const [localOrder, setLocalOrder] = useState<SortOrder>(forwarder ? "oldest" : "newest");
+  const [localPageSize, setLocalPageSize] = useState(defaultPageSize);
+  const [localPage, setLocalPage] = useState(1);
   const [openKey, setOpenKey] = useState("");
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const query = localQuery;
+  const receipt = serverPagination ? serverPagination.receipt : localReceipt;
+  const order = serverPagination ? serverPagination.sort : localOrder;
+  const pageSize = serverPagination ? serverPagination.pageSize : localPageSize;
+  const page = serverPagination ? serverPagination.page : localPage;
+
+  useEffect(() => () => {
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+  }, []);
+
+  const navigateServer = (updates: {
+    page?: number;
+    pageSize?: number;
+    q?: string;
+    receipt?: ReceiptFilter;
+    sort?: SortOrder;
+  }) => {
+    const next = new URLSearchParams();
+    const nextPage = updates.page ?? (serverPagination?.page ?? 1);
+    const nextPageSize = updates.pageSize ?? (serverPagination?.pageSize ?? defaultPageSize);
+    const nextQ = (updates.q ?? query).trim();
+    const nextReceipt = updates.receipt ?? receipt;
+    const nextSort = updates.sort ?? order;
+    if (nextPage > 1) next.set("page", String(nextPage));
+    if (nextPageSize !== defaultPageSize) next.set("pageSize", String(nextPageSize));
+    if (nextQ) next.set("q", nextQ);
+    if (!forwarder && nextReceipt !== "all") next.set("receipt", nextReceipt);
+    const defaultSort: SortOrder = forwarder ? "oldest" : "newest";
+    if (nextSort !== defaultSort) next.set("sort", nextSort);
+    const qs = next.toString();
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+  };
 
   const imageBySourceId = useMemo(() => new Map(images.map((image) => [image.sourceProductId, image])), [images]);
 
   const filtered = useMemo(() => {
+    if (serverPagination) return rows;
     const keyword = query.trim().toLowerCase();
     const list = rows.filter((row) => {
       if (receipt === "received" && !row.received) return false;
@@ -51,12 +105,13 @@ export function OfficialOrderTable({ rows, images = [], variant = "official", pr
     const oldestFirst = order === "oldest";
     if (forwarder) return oldestFirst ? base : [...base].reverse();
     return oldestFirst ? [...base].reverse() : base;
-  }, [rows, query, receipt, order, forwarder]);
+  }, [rows, query, receipt, order, forwarder, serverPagination]);
 
-  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const currentPage = Math.min(page, pageCount);
-  const visible = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
-  const receivedCount = filtered.filter((row) => row.received).length;
+  const totalCount = serverPagination ? serverPagination.totalCount : filtered.length;
+  const pageCount = serverPagination ? serverPagination.pageCount : Math.max(1, Math.ceil(filtered.length / pageSize));
+  const currentPage = serverPagination ? serverPagination.page : Math.min(page, pageCount);
+  const visible = serverPagination ? rows : filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+  const receivedCount = serverPagination ? serverPagination.receivedCount : filtered.filter((row) => row.received).length;
 
   return (
     <div className="flex flex-col gap-3">
@@ -64,7 +119,17 @@ export function OfficialOrderTable({ rows, images = [], variant = "official", pr
         <input
           type="search"
           value={query}
-          onChange={(event) => { setQuery(event.target.value); setPage(1); }}
+          onChange={(event) => {
+            const value = event.target.value;
+            setLocalQuery(value);
+            setLocalPage(1);
+            if (serverPagination) {
+              if (debounceRef.current) clearTimeout(debounceRef.current);
+              debounceRef.current = setTimeout(() => {
+                navigateServer({ q: value, page: 1 });
+              }, 250);
+            }
+          }}
           placeholder="搜索店铺、货代、订单号、货号、商品或运单号"
           aria-label="搜索官方订单"
           className="min-h-10 w-full max-w-sm rounded-md border border-stone-300 bg-white px-3 text-sm"
@@ -73,44 +138,51 @@ export function OfficialOrderTable({ rows, images = [], variant = "official", pr
           <Segmented
             label="货代签收"
             value={receipt}
-            onChange={(value) => { setReceipt(value); setPage(1); }}
+            onChange={(value) => {
+              setLocalReceipt(value);
+              setLocalPage(1);
+              if (serverPagination) navigateServer({ receipt: value, page: 1 });
+            }}
             options={[["all", "全部"], ["received", "已签收"], ["pending", "未签收"]]}
           />
         )}
         <Segmented
           label={forwarder ? "收货日期" : "下单时间排序"}
           value={order}
-          onChange={(value) => setOrder(value)}
+          onChange={(value) => {
+            setLocalOrder(value);
+            if (serverPagination) navigateServer({ sort: value, page: 1 });
+          }}
           options={[["newest", "新→旧"], ["oldest", "旧→新"]]}
         />
         <p className="ml-auto text-xs text-stone-600">
           {forwarder ? (
-            <>共 <span className="font-medium tabular-nums">{filtered.length}</span> 件</>
+            <>共 <span className="font-medium tabular-nums">{totalCount}</span> 件</>
           ) : (
             <>
-              共 <span className="font-medium tabular-nums">{filtered.length}</span> 行，已签收
+              共 <span className="font-medium tabular-nums">{totalCount}</span> 行，已签收
               <span className="mx-1 font-medium tabular-nums text-emerald-800">{receivedCount}</span>行
             </>
           )}
         </p>
       </div>
 
-      <div className="overflow-x-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)] xl:overflow-x-hidden">
-        <table className="w-full min-w-[1140px] border-collapse text-sm xl:min-w-0 xl:table-fixed">
+      <div className="overflow-x-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+        <table className="w-full min-w-[1520px] table-fixed border-collapse text-sm">
           <colgroup>
-            <col style={{ width: "5%" }} />
-            <col style={{ width: "8.5%" }} />
-            <col style={{ width: "6%" }} />
-            <col style={{ width: "8.5%" }} />
-            <col style={{ width: "17%" }} />
-            <col style={{ width: "8%" }} />
-            <col style={{ width: "10%" }} />
-            <col style={{ width: "10%" }} />
-            <col style={{ width: "5.75%" }} />
-            <col style={{ width: "5.75%" }} />
-            <col style={{ width: "5.75%" }} />
-            <col style={{ width: "5.75%" }} />
-            <col style={{ width: "4%" }} />
+            <col style={{ width: "56px" }} />
+            <col style={{ width: "184px" }} />
+            <col style={{ width: "84px" }} />
+            <col style={{ width: "136px" }} />
+            <col style={{ width: "220px" }} />
+            <col style={{ width: "148px" }} />
+            <col style={{ width: "224px" }} />
+            <col style={{ width: "144px" }} />
+            <col style={{ width: "82px" }} />
+            <col style={{ width: "82px" }} />
+            <col style={{ width: "82px" }} />
+            <col style={{ width: "82px" }} />
+            <col style={{ width: "44px" }} />
           </colgroup>
           <thead className="bg-[var(--bg-table-head)] text-left text-[var(--text-primary)]">
             <tr>
@@ -157,28 +229,25 @@ export function OfficialOrderTable({ rows, images = [], variant = "official", pr
         ) : null}
       </div>
 
-      {filtered.length > 0 ? (
-        <nav aria-label="官方订单分页" className="flex flex-wrap items-center justify-between gap-3 text-xs">
-          <button type="button" disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)} className="min-h-9 rounded-md border border-stone-300 bg-white px-3 disabled:opacity-40">上一页</button>
-          <div className="flex flex-wrap items-center justify-center gap-4">
-            <label className="flex items-center gap-2 text-stone-600">
-              每页显示
-              <select
-                aria-label="每页显示"
-                value={pageSize}
-                onChange={(event) => {
-                  setPageSize(Number(event.currentTarget.value));
-                  setPage(1);
-                }}
-                className="h-9 rounded-md border border-stone-300 bg-white px-2 font-medium text-stone-700"
-              >
-                {pageSizeOptions.map((size) => <option key={size} value={size}>{size} 条 / 页</option>)}
-              </select>
-            </label>
-            <span className="text-stone-600">第 <span className="tabular-nums">{currentPage}</span> / <span className="tabular-nums">{pageCount}</span> 页</span>
-          </div>
-          <button type="button" disabled={currentPage === pageCount} onClick={() => setPage(currentPage + 1)} className="min-h-9 rounded-md border border-stone-300 bg-white px-3 disabled:opacity-40">下一页</button>
-        </nav>
+      {totalCount > 0 ? (
+        <PaginationNav
+          variant="standalone"
+          ariaLabel="官方订单分页"
+          page={currentPage}
+          pageCount={pageCount}
+          pageSize={pageSize}
+          pageSizes={pageSizeOptions}
+          totalCount={totalCount}
+          onPageChange={(target) => {
+            setLocalPage(target);
+            if (serverPagination) navigateServer({ page: target });
+          }}
+          onPageSizeChange={(size) => {
+            setLocalPageSize(size);
+            setLocalPage(1);
+            if (serverPagination) navigateServer({ pageSize: size, page: 1 });
+          }}
+        />
       ) : null}
     </div>
   );
@@ -215,10 +284,12 @@ function RowGroup({ row, image, forwarder, pricingUnavailable, open, onToggle }:
         <td className="overflow-hidden px-1.5 py-2">
           <OrderProductThumbnail image={image} selectionId={row.selectionId} />
         </td>
-        <td className="truncate px-2 py-2 font-medium" title={row.orderNumber}>{row.orderNumber}</td>
+        <td className="px-2 py-2 font-medium">
+          <CopyableText value={row.orderNumber} label="订单号" strong />
+        </td>
         <td className="truncate px-2 py-2 text-stone-600" title={row.storeName}>{row.storeName}</td>
-        <td className="truncate px-2 py-2 tabular-nums text-stone-600" title={forwarder ? row.receivedLabel || row.receivedOn : row.orderCreatedAt || "—"}>
-          {forwarder ? row.receivedLabel || row.receivedOn : row.orderCreatedAt || "—"}
+        <td className="whitespace-nowrap px-2 py-2 font-mono text-xs tabular-nums text-stone-600" title={forwarder ? row.receivedLabel || row.receivedOn : row.orderCreatedAt || "—"}>
+          {forwarder ? row.receivedLabel || row.receivedOn : formatOrderDateTime(row.orderCreatedAt)}
         </td>
         <td className="overflow-hidden px-2 py-2">
           <div className="min-w-0">
@@ -228,8 +299,12 @@ function RowGroup({ row, image, forwarder, pricingUnavailable, open, onToggle }:
             <span className="mt-0.5 block truncate text-xs text-[var(--text-muted)]" title={specSummary(row.spec, row.size)}>{specSummary(row.spec, row.size)}</span>
           </div>
         </td>
-        <td className="truncate px-2 py-2 tabular-nums text-stone-600" title={row.productCode}>{row.productCode}</td>
-        <td className="truncate px-2 py-2 tabular-nums text-stone-600" title={row.trackingNumber || "—"}>{row.trackingNumber || "—"}</td>
+        <td className="px-2 py-2 text-stone-600">
+          <CopyableText value={row.productCode} label="货号" />
+        </td>
+        <td className="px-2 py-2 text-stone-600">
+          <CopyableText value={row.trackingNumber} label="运单号" />
+        </td>
         {forwarder ? (
           <td className="truncate px-2 py-2" title={row.forwarderName || "—"}>{row.forwarderName || "—"}</td>
         ) : (
@@ -265,9 +340,9 @@ function RowGroup({ row, image, forwarder, pricingUnavailable, open, onToggle }:
       </tr>
       {open ? (
         <tr className="border-b border-stone-200 bg-stone-50/80">
-          <td colSpan={13} className="px-3 py-3">
-            <div className="grid gap-4 lg:grid-cols-3">
-              <DetailGroup title="货代支出">
+          <td colSpan={13} className="px-4 py-3.5">
+            <div className="grid gap-3.5 lg:grid-cols-12">
+              <DetailGroup title="货代支出" className="lg:col-span-3">
                 {row.received ? (
                   <>
                     <Detail label="货代" value={row.forwarderName} />
@@ -281,7 +356,7 @@ function RowGroup({ row, image, forwarder, pricingUnavailable, open, onToggle }:
                   <Detail label="状态" value={row.pendingReason === "not_shipped" ? "还没下单，货代未收货" : "平台已出运单，货代台账未见收货"} />
                 )}
               </DetailGroup>
-              <DetailGroup title={row.received ? "其他成本" : "订单"}>
+              <DetailGroup title={row.received ? "其他成本" : "履约状态"} className="lg:col-span-3">
                 {row.received ? (
                   <>
                     <Detail label="采购价" value={row.supplierPriceCny === null ? missingPrice : money(row.supplierPriceCny)} />
@@ -294,33 +369,52 @@ function RowGroup({ row, image, forwarder, pricingUnavailable, open, onToggle }:
                   </>
                 ) : (
                   <>
-                    <Detail label="要求时间" value={row.requiredAt || "—"} />
-                    <Detail label="官方状态" value={row.orderStatus} />
+                    <Detail label="要求时间" value={formatOrderDateTime(row.requiredAt)} />
+                    <Detail label="官方状态" value={row.orderStatus || "—"} />
                   </>
                 )}
               </DetailGroup>
-              <DetailGroup title="订单" columns={2}>
-                <Detail label="目标店铺" value={row.storeName} />
-                <Detail label="官方订单号" value={row.orderNumber} />
-                <Detail label="下单时间" value={row.orderCreatedAt || "—"} />
-                {row.received ? (
-                  <>
-                    <Detail label="结算收入" value={money(row.incomeCny ?? 0)} />
-                    <Detail label="订单收入 USD" value={usd(row.expectedIncomeUsd)} />
-                    <Detail label="货代内部订单号" value={row.internalOrderId} />
-                    <Detail label="卖家包裹" value={row.packageCode || "—"} />
-                    <Detail label="商品 ID" value={row.productId || "—"} />
-                    <Detail label="商品重量" value={row.weightKg > 0 ? `${row.weightKg} kg` : "—"} />
-                    <Detail label="官方状态" value={row.orderStatus} />
-                    <Detail label="要求时间" value={row.requiredAt || "—"} />
-                  </>
-                ) : (
-                  <>
-                    <Detail label="运单号" value={row.trackingNumber || "—"} />
-                    <Detail label="商品 ID" value={row.productId || "—"} />
-                  </>
-                )}
-              </DetailGroup>
+              <div className="rounded-lg border border-stone-200 bg-white px-4 py-3 lg:col-span-6">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 pb-2">
+                  <div className="flex items-center gap-2">
+                    <p className="text-xs font-semibold text-stone-700">订单信息</p>
+                    <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[11px] font-medium text-stone-600">
+                      {row.storeName}
+                    </span>
+                  </div>
+                  {row.orderStatus ? (
+                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 ring-1 ring-emerald-200/70">
+                      {row.orderStatus}
+                    </span>
+                  ) : null}
+                </div>
+                <dl className="grid gap-x-4 gap-y-3 sm:grid-cols-2 xl:grid-cols-3">
+                  <OrderMetaField label="官方订单号" value={row.orderNumber} mono copyable />
+                  {row.received ? (
+                    <>
+                      <OrderMetaField
+                        label="结算收入"
+                        value={money(row.incomeCny ?? 0)}
+                        subValue={usd(row.expectedIncomeUsd)}
+                        mono
+                        emphasis
+                      />
+                      <OrderMetaField label="下单时间" value={formatOrderDateTime(row.orderCreatedAt)} title={row.orderCreatedAt || undefined} mono />
+                      <OrderMetaField label="货代内部订单号" value={row.internalOrderId || "—"} mono copyable />
+                      <OrderMetaField label="卖家包裹" value={row.packageCode || "—"} mono copyable />
+                      <OrderMetaField label="要求时间" value={formatOrderDateTime(row.requiredAt)} title={row.requiredAt || undefined} mono />
+                      <OrderMetaField label="商品 ID" value={row.productId || "—"} mono copyable />
+                      <OrderMetaField label="商品重量" value={row.weightKg > 0 ? `${row.weightKg} kg` : "—"} mono />
+                    </>
+                  ) : (
+                    <>
+                      <OrderMetaField label="下单时间" value={formatOrderDateTime(row.orderCreatedAt)} title={row.orderCreatedAt || undefined} mono />
+                      <OrderMetaField label="运单号" value={row.trackingNumber || "—"} mono copyable />
+                      <OrderMetaField label="商品 ID" value={row.productId || "—"} mono copyable />
+                    </>
+                  )}
+                </dl>
+              </div>
             </div>
             {row.received ? (
               <p className="mt-3 border-t border-stone-200 pt-2 text-[11px] text-stone-500">
@@ -337,11 +431,147 @@ function RowGroup({ row, image, forwarder, pricingUnavailable, open, onToggle }:
   );
 }
 
+const orderDateTimeFormatter = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
+function formatOrderDateTime(raw?: string | null): string {
+  const text = raw?.trim() ?? "";
+  if (!text) return "—";
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(text)) return text;
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) ? orderDateTimeFormatter.format(new Date(parsed)) : text;
+}
+
+function OrderMetaField({
+  label,
+  value,
+  subValue,
+  title,
+  mono = false,
+  copyable = false,
+  emphasis = false,
+}: {
+  label: string;
+  value: string;
+  subValue?: string;
+  title?: string | undefined;
+  mono?: boolean;
+  copyable?: boolean;
+  emphasis?: boolean;
+}) {
+  const canCopy = copyable && Boolean(value.trim()) && value.trim() !== "—";
+  return (
+    <div className="min-w-0">
+      <dt className="text-[11px] text-stone-500">{label}</dt>
+      <dd
+        title={title ?? value}
+        className={[
+          "mt-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-stone-900",
+          mono ? "font-mono tabular-nums" : "",
+          emphasis ? "font-semibold" : "font-medium",
+        ].filter(Boolean).join(" ")}
+      >
+        {canCopy ? (
+          <CopyableText value={value} label={label} strong={emphasis} />
+        ) : (
+          <span className="break-all">{value}</span>
+        )}
+        {subValue ? <span className="text-[11px] font-normal text-stone-500">({subValue})</span> : null}
+      </dd>
+    </div>
+  );
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall back to execCommand below when Clipboard API is blocked.
+    }
+  }
+  if (typeof document === "undefined") return false;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  const ok = document.execCommand("copy");
+  document.body.removeChild(textarea);
+  return ok;
+}
+
+function CopyableText({
+  value,
+  label,
+  strong = false,
+}: {
+  value?: string | null;
+  label: string;
+  strong?: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const text = value?.trim() ?? "";
+
+  useEffect(() => () => {
+    if (timerRef.current) clearTimeout(timerRef.current);
+  }, []);
+
+  if (!text) return <span>—</span>;
+
+  async function onCopy() {
+    const ok = await copyTextToClipboard(text);
+    if (!ok) {
+      toast.error(`复制${label}失败，请手动选中复制`);
+      return;
+    }
+    setCopied(true);
+    toast.success(`已复制${label}：${text}`);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setCopied(false), 1500);
+  }
+
+  return (
+    <span className="group inline-flex max-w-full items-center gap-1">
+      <span
+        className={`select-all break-all font-mono text-xs tabular-nums ${strong ? "font-semibold text-stone-900" : ""}`}
+        title={text}
+      >
+        {text}
+      </span>
+      <button
+        type="button"
+        onClick={() => void onCopy()}
+        aria-label={`复制${label} ${text}`}
+        title={`复制${label}`}
+        className="inline-flex size-5 shrink-0 items-center justify-center rounded text-stone-400 transition-colors hover:bg-stone-100 hover:text-stone-700 focus-visible:text-stone-700"
+      >
+        {copied ? (
+          <Check className="size-3.5 text-emerald-600" aria-hidden="true" />
+        ) : (
+          <Copy className="size-3.5" aria-hidden="true" />
+        )}
+      </button>
+    </span>
+  );
+}
+
 function Detail({ label, value, strong = false }: { label: string; value: string; strong?: boolean }) {
   return (
-    <div className={`flex items-baseline justify-between gap-3 ${strong ? "font-medium" : ""}`}>
-      <dt className="text-[11px] text-stone-500">{label}</dt>
-      <dd className="text-xs tabular-nums">{value}</dd>
+    <div className={`flex items-baseline justify-between gap-3 ${strong ? "border-t border-stone-100 pt-1.5 font-medium text-stone-900" : ""}`}>
+      <dt className="shrink-0 text-[11px] text-stone-500">{label}</dt>
+      <dd className="truncate text-right text-xs tabular-nums" title={value}>{value}</dd>
     </div>
   );
 }
@@ -354,11 +584,11 @@ function lastMileFreightSuffix(source: OfficialOrderRow["lastMileFreightSource"]
   return "";
 }
 
-function DetailGroup({ title, children, columns = 1 }: { title: string; children: ReactNode; columns?: 1 | 2 }) {
+function DetailGroup({ title, children, className = "" }: { title: string; children: ReactNode; className?: string }) {
   return (
-    <div className="rounded border border-stone-200 bg-white px-3 py-2">
-      <p className="mb-1.5 text-[11px] font-medium text-stone-500">{title}</p>
-      <dl className={columns === 2 ? "grid gap-x-6 gap-y-1.5 sm:grid-cols-2" : "flex flex-col gap-1"}>{children}</dl>
+    <div className={`rounded-lg border border-stone-200 bg-white px-4 py-3 ${className}`}>
+      <p className="mb-2 border-b border-stone-100 pb-2 text-xs font-semibold text-stone-700">{title}</p>
+      <dl className="flex flex-col gap-1.5">{children}</dl>
     </div>
   );
 }

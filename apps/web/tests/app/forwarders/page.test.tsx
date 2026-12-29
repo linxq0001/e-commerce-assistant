@@ -1,5 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, test, vi } from "vitest";
+import {
+  estimateShipmentCostCny,
+  fixedFeeTotalCny,
+  sortForwardersForComparison,
+} from "../../../src/components/forwarders/forwarder-pricing-helpers.js";
 
 const loadForwarderDirectory = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/product-selection-service-client", () => ({ loadForwarderDirectory }));
@@ -32,22 +37,41 @@ const directory = {
       enabled: true,
       isPrimary: false,
     },
+    {
+      forwarderId: "forwarder-c",
+      name: "旧渠道",
+      internationalFreightCnyPerKg: 98,
+      packingFeeCny: 4,
+      operationFeeCny: 1,
+      lastMileFeeCny: 38,
+      enabled: false,
+      isPrimary: false,
+    },
   ],
 };
 
 describe("forwarders page", () => {
-  test("renders the create form and per-forwarder edit forms", async () => {
+  test("renders the redesigned KPI summary, comparison table, and actions", async () => {
     loadForwarderDirectory.mockResolvedValue(directory);
 
     const html = renderToStaticMarkup(await ForwardersPage({ searchParams: Promise.resolve({}) }));
 
     expect(html).toContain("货代报价");
     expect(html).toContain("新建货代");
+    expect(html).toContain("当前主货代");
+    expect(html).toContain("0.5kg 最低预估");
     expect(html).toContain("国际物流费（元/公斤）");
     expect(html).toContain("操作费（元/票）");
-    expect(html).toContain("保存报价");
-    expect(html).toContain("设为主货代");
+    expect(html).toContain("固定费小计");
+    expect(html).toContain("预估运费（0.5kg）");
+    expect(html).toContain("默认货代");
+    expect(html).toContain("林小姐");
+    expect(html).toContain("旧渠道");
     expect(html).toContain("主货代");
+    expect(html).toContain("设为主货代");
+    expect(html).toContain("编辑报价");
+    expect(html).toContain("¥102.00");
+    expect(html).toContain("¥111.00");
     expect(html).not.toContain('action="/api/selection/forwarders');
   });
 
@@ -61,5 +85,21 @@ describe("forwarders page", () => {
     expect(html).toContain("选品服务暂时无法完成这项操作。");
     expect(html).toContain("暂时读不到货代目录");
     expect(html).not.toContain('action="/api/selection/forwarders/forwarder-b"');
+  });
+
+  test("computes fixed fees, estimated shipment cost, and comparison sort order", () => {
+    expect(fixedFeeTotalCny(directory.items[0]!)).toBe(47);
+    expect(estimateShipmentCostCny(directory.items[0]!, 0.5)).toBe(102);
+    expect(estimateShipmentCostCny(directory.items[1]!, 0.5)).toBe(111);
+
+    const sorted = sortForwardersForComparison(
+      [directory.items[2]!, directory.items[1]!, directory.items[0]!],
+      0.5,
+    );
+    expect(sorted.map((item) => item.forwarderId)).toEqual([
+      "forwarder-default",
+      "forwarder-b",
+      "forwarder-c",
+    ]);
   });
 });

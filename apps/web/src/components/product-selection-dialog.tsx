@@ -30,8 +30,8 @@ export function ProductSelectionDialog({ product, onClose, onSaved }: ProductSel
   }, [product]);
   const prefilledWeightKg = useMemo(() => {
     const grams = product.package?.weightGrams;
-    return grams && grams > 0 ? String(Math.round(grams / 1000 * 1000) / 1000) : defaultWeightKg;
-  }, [product]);
+    return grams && grams > 0 ? String(Math.round(grams / 1000 * 1000) / 1000) : category === "women_brooches" ? "0.01" : defaultWeightKg;
+  }, [category, product]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -130,6 +130,8 @@ export function ProductSelectionDialog({ product, onClose, onSaved }: ProductSel
               <select name="category" value={category} onChange={(event) => setCategory(event.target.value as ProductSelectionInput["category"])} className={inputClassName}>
                 <option value="women_apparel">女装</option>
                 <option value="women_shoes">女鞋</option>
+                <option value="women_bags">女包</option>
+                <option value="women_brooches">服饰装饰品 &gt; 女士配饰 &gt; 女士胸针</option>
               </select>
             </Field>
             <Field label="1688 供货链接">
@@ -146,7 +148,7 @@ export function ProductSelectionDialog({ product, onClose, onSaved }: ProductSel
                 <input name="shippingCostCny" type="number" min="0" step="0.01" inputMode="decimal" defaultValue="0" required className={inputClassName} />
               </Field>
               <Field label="重量（kg）">
-                <input name="weightKg" type="number" min="0.001" step="0.001" inputMode="decimal" defaultValue={prefilledWeightKg} required className={inputClassName} />
+                <input key={prefilledWeightKg} name="weightKg" type="number" min="0.001" step="0.001" inputMode="decimal" defaultValue={prefilledWeightKg} required className={inputClassName} />
               </Field>
             </div>
           </fieldset>
@@ -213,7 +215,9 @@ function SelectionResult({
 }
 
 export function defaultSelectionCategory(standardCategoryId: string | null | undefined): ProductSelectionInput["category"] {
-  return standardCategoryId?.startsWith("women-shoes") ? "women_shoes" : "women_apparel";
+  if (standardCategoryId?.startsWith("women-shoes")) return "women_shoes";
+  if (standardCategoryId?.startsWith("women-accessories")) return "women_brooches";
+  return "women_apparel";
 }
 
 function supplierProductUrl(product: SharedProduct): string {

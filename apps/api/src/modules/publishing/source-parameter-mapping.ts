@@ -101,20 +101,96 @@ function mapValue(
     const value = Number(sourceValue.trim());
     return Number.isFinite(value) ? value : undefined;
   }
-  const optionId = uniqueOptionId(field, sourceValueTokens(semantic, sourceValue));
+  const rawTokens = sourceValueTokens(semantic, sourceValue);
+  const optionId =
+    exactOptionId(field, rawTokens)
+    ?? (materialSemantics.has(semantic)
+      ? exactOptionId(field, materialAliasTokens(sourceValue, rawTokens))
+      : undefined)
+    ?? prefixedOptionId(field, rawTokens);
   if (!optionId) return undefined;
   if (field.control === "ratio-list") return [{ optionId, ratio: 100 }];
   if (field.control === "multi-select") return [optionId];
   return optionId;
 }
 
-function uniqueOptionId(field: SourceParameterFieldRule, sourceTokens: Set<string>): string | undefined {
+const materialSemantics = new Set<SourceSemantic>([
+  "upperMaterial",
+  "liningMaterial",
+  "insoleMaterial",
+  "outsoleMaterial",
+]);
+
+const materialAliases: Record<string, string[]> = {
+  合成革: ["pu皮革", "pu leather"],
+  人造革: ["pu皮革", "pu leather"],
+  人造皮革: ["pu皮革", "pu leather"],
+  人造pu: ["pu皮革", "pu leather"],
+  仿皮: ["pu皮革", "pu leather"],
+  单层pu: ["pu皮革", "pu leather"],
+  pu: ["pu皮革", "pu leather"],
+  pu皮: ["pu皮革", "pu leather"],
+  软面皮: ["pu皮革", "pu leather"],
+  超纤: ["超纤皮革", "microfiber leather"],
+  超纤皮: ["超纤皮革", "microfiber leather"],
+  超纤皮革: ["超纤皮革", "microfiber leather"],
+  超细纤维: ["超纤皮革", "microfiber leather"],
+  布: ["织物", "fabric"],
+  布面: ["织物", "fabric"],
+  纺织品类: ["织物", "fabric"],
+  纺织品: ["织物", "fabric"],
+  网布: ["网纱", "mesh"],
+  透气网布: ["网纱", "mesh"],
+  网面: ["网纱", "mesh"],
+  飞织: ["网纱", "mesh"],
+  绒面: ["仿麂皮绒", "suedette"],
+  磨砂: ["仿麂皮绒", "suedette"],
+  磨砂皮: ["仿麂皮绒", "suedette"],
+  反绒: ["仿麂皮绒", "suedette"],
+  麂皮绒: ["仿麂皮绒", "suedette"],
+  仿麂皮: ["仿麂皮绒", "suedette"],
+  毛绒: ["仿皮草", "faux fur"],
+  人造毛: ["仿皮草", "faux fur"],
+  人造毛绒: ["仿皮草", "faux fur"],
+  人造短毛绒: ["仿皮草", "faux fur"],
+  人造长毛绒: ["仿皮草", "faux fur"],
+  仿毛: ["仿皮草", "faux fur"],
+  长毛绒: ["仿皮草", "faux fur"],
+  短毛绒: ["仿皮草", "faux fur"],
+  棉质: ["棉", "cotton"],
+  头层牛皮: ["真皮", "genuine leather"],
+  二层牛皮: ["真皮", "genuine leather"],
+  牛皮: ["真皮", "genuine leather"],
+  羊皮: ["真皮", "genuine leather"],
+  猪皮: ["真皮", "genuine leather"],
+  头层猪皮: ["真皮", "genuine leather"],
+  泡沫: ["泡沫塑料", "polyfoam"],
+  牛筋: ["tpr"],
+  tpr牛筋: ["tpr"],
+  塑胶: ["塑料", "plastic"],
+};
+
+function materialAliasTokens(sourceValue: string, rawTokens: Set<string>): Set<string> {
+  const aliases = new Set<string>();
+  const candidates = new Set<string>([...rawTokens, normalize(sourceValue)]);
+  for (const token of candidates) {
+    for (const alias of materialAliases[token] ?? []) {
+      aliases.add(normalize(alias));
+    }
+  }
+  return aliases;
+}
+
+function exactOptionId(field: SourceParameterFieldRule, sourceTokens: Set<string>): string | undefined {
+  if (!sourceTokens.size) return undefined;
   const matches = (field.options ?? []).filter((optionId) => {
     const labels = optionLabelTokens(field.optionLabels?.[optionId] ?? "");
     return [...sourceTokens].some((token) => labels.has(token));
   });
-  if (matches.length === 1) return matches[0];
-  if (matches.length) return undefined;
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function prefixedOptionId(field: SourceParameterFieldRule, sourceTokens: Set<string>): string | undefined {
   // 来源用简称、平台用全称时（1688「超纤」对应 SHEIN「超纤皮革」）按前缀再补一次匹配。
   // 仍然只在唯一命中时采用，避免把“皮革”这类宽泛词猜到某个具体枚举。
   const prefixed = (field.options ?? []).filter((optionId) => {

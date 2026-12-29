@@ -1,5 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/selection",
+  useRouter: () => ({ push: () => undefined, refresh: () => undefined }),
+}));
 import {
   calculateTemporaryPpCodePricing,
   minimumFloorPricing,
@@ -391,8 +396,8 @@ describe("product selection workspace", () => {
     expect(html).toContain(">发布</button>");
     expect(html).toContain("选择当前页全部商品");
     expect(html).toContain("删除所选");
-    expect(html).toContain('<option value="100">100 条</option>');
-    expect(html).toContain('<option value="200">200 条</option>');
+    expect(html).toContain('<option value="100">100 条 / 页</option>');
+    expect(html).toContain('<option value="200">200 条 / 页</option>');
     expect(html).toContain('name="selectionId"');
     expect(html).toContain("已确认入选的商品记录");
     expect(html).not.toContain("自动上架");
@@ -574,5 +579,106 @@ describe("product selection workspace", () => {
     expect(betweenHtml).toContain("¥132.00");
     expect(betweenHtml).toContain("$40.00");
     expect(betweenHtml).toContain("应用 10% 保底报价");
+  });
+
+  test("collapses backup supplier links beyond two by default", () => {
+    const html = renderToStaticMarkup(
+      <ProductSelectionList
+        data={{
+          available: true,
+          page: { limit: 20, offset: 0, total: 1 },
+          items: [{
+            selectionId: "sel-many-backups",
+            input: {
+              category: "women_shoes",
+              productCode: "1002",
+              supplierProductUrl: "https://detail.1688.com/offer/100000000000.html",
+              supplierPriceCny: 32,
+              shippingCostCny: 0,
+              weightKg: 0.45,
+              competitorProductUrl: "",
+              competitorPriceUsd: 25.29,
+            },
+            backupSupplierProductUrls: [
+              "https://detail.1688.com/offer/100000000001.html",
+              "https://detail.1688.com/offer/100000000002.html",
+              "https://detail.1688.com/offer/100000000003.html",
+              "https://detail.1688.com/offer/100000000004.html",
+            ],
+            parameters: {
+              exchangeRateCnyPerUsd: 6.6,
+              shippingSubsidyThresholdUsd: 29,
+              targetShippingSubsidyThresholdCny: 150,
+              shippingSubsidyCny: 21,
+              internationalFreightCnyPerKg: 118,
+              packingFeeCny: 5,
+              operationFeeCny: 2,
+              lastMileFeeCny: 45,
+              womenApparelPurchaseLimitCny: 60,
+              womenShoesPurchaseLimitCny: 50,
+              minimumWeightKg: 0.05,
+              maximumWeightKg: 0.8,
+              minimumCompetitorMargin: 0.2,
+              targetGrossMargin: 0.4,
+              discountRate: 0.8,
+              effectiveDiscountRate: 1,
+              marketingDiscountRate: 0.5,
+              ppCodeInternationalFreightCnyPerKg: 72,
+            },
+            calculations: {
+              purchaseLimitCny: 50,
+              competitorPriceCny: 166.91,
+              competitorShippingSubsidyCny: 0,
+              competitorRevenueCny: 166.91,
+              internationalFreightCny: 53.1,
+              totalCostCny: 122,
+              targetRevenueCny: 203.33,
+              targetShippingSubsidyCny: 0,
+              targetProductRevenueCny: 203.33,
+              suggestedSalePriceUsd: 38.51,
+              unsubsidizedSuggestedSalePriceUsd: 38.51,
+              suggestedListPriceCny: 254.17,
+              suggestedListPriceUsd: 38.51,
+              targetGrossProfitCny: 81.33,
+              targetGrossMargin: 0.4,
+              competitorProfitCny: 44.91,
+              competitorMargin: 0.351,
+              ppCodeTotalCostCny: 122,
+              ppCodeShippingSubsidyCny: 0,
+              ppCodeBreakEvenPriceUsd: 18.48,
+              ppCodeHalfPriceUsd: 19.26,
+              ppCodeHalfPriceRevenueCny: 127.12,
+              ppCodeHalfPriceProfitCny: 5.12,
+              ppCodePriceUsd: 19.26,
+            },
+            recommendation: { recommended: true, failedChecks: [] },
+            forwarder: { forwarderId: "forwarder-default", name: "默认货代", isPrimary: true },
+            decision: "selected",
+            forwarderId: null,
+            pricingPlans: [],
+            collection: {
+              batchId: null,
+              batchStatus: null,
+              itemStatus: null,
+              sourceProductId: null,
+              errorDetail: null,
+            },
+            createdAt: "2026-08-27T12:00:00.000Z",
+            updatedAt: "2026-08-27T12:00:00.000Z",
+          }],
+        }}
+        currentPage={1}
+        pageCount={1}
+        productCode=""
+        forwarders={null}
+        publishingStores={[]}
+      />,
+    );
+
+    expect(html).toContain(">备用 1</a>");
+    expect(html).toContain(">备用 2</a>");
+    expect(html).not.toContain(">备用 3</a>");
+    expect(html).not.toContain(">备用 4</a>");
+    expect(html).toContain("展开其余 2 个");
   });
 });

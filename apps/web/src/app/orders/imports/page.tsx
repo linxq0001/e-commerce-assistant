@@ -1,6 +1,6 @@
 import { OrderProfitImport } from "@/components/order-profit-import";
 import { OrderProfitSection, OrderProfitTableShell, OrderProfitUnavailable } from "@/components/order-profit-states";
-import { loadOrderProfitReport } from "@/lib/settlement-service-client";
+import { loadSettlementImports } from "@/lib/settlement-service-client";
 import { loadManagedStores } from "@/lib/store-service-client";
 
 export const dynamic = "force-dynamic";
@@ -18,10 +18,10 @@ function formatImportedAt(value: string): string {
 
 export default async function SettlementImportsPage() {
   const [result, storeDirectory] = await Promise.all([
-    loadOrderProfitReport({ allowMissingPricing: true }),
+    loadSettlementImports(),
     loadManagedStores(),
   ]);
-  if (!result.available || !result.report) return <OrderProfitUnavailable message={result.error} />;
+  if (!result.available) return <OrderProfitUnavailable message={result.error} />;
   const stores = storeDirectory.stores
     .filter((store) => store.platform === "shein-us-marketplace")
     .map((store) => ({ storeId: store.storeId, name: store.name }));
@@ -36,11 +36,11 @@ export default async function SettlementImportsPage() {
         </p>
       </section>
 
-      <OrderProfitSection title="导入记录" hint={`${result.report.imports.length} 次`}>
+      <OrderProfitSection title="导入记录" hint={`${result.items.length} 次`}>
         <OrderProfitTableShell
           headers={["类型", "店铺 / 货代", "文件", "行数", "收货日", "导入时间"]}
           emptyText="还没有导入任何文件。"
-          rows={result.report.imports.map((row) => [
+          rows={result.items.map((row) => [
             row.kind === "official_orders" ? "官方订单" : "货代台账",
             row.kind === "official_orders" ? row.storeName || "—" : row.forwarderName || "—",
             row.fileName,

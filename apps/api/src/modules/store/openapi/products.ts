@@ -917,7 +917,7 @@ export function createOpenApiProductsOps(
           error instanceof StoreRequestError
           && (error.code === "shein_openapi_network_error" || status === 408 || status === 429 || status >= 500);
         if (!transient || retry >= 2) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 200 * 2 ** retry));
+        await new Promise((resolve) => setTimeout(resolve, retry === 0 ? 500 : 1_500));
       }
     }
     const { catalog, byId } = flattenSheinCategoryTree(info?.data);

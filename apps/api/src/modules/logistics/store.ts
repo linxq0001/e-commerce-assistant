@@ -438,6 +438,16 @@ export async function prepareRetrySyncRun(
     await tx.execute(
       `
         UPDATE logistics_sync_nodes
+        SET status = 'completed',
+          completed_at = COALESCE(completed_at, $1),
+          updated_at = $1
+        WHERE run_id = $2 AND node_order < $3 AND status = 'running'
+      `,
+      [timestamp, runId, targetNode.nodeOrder],
+    );
+    await tx.execute(
+      `
+        UPDATE logistics_sync_nodes
         SET status = 'pending',
           processed_count = 0,
           total_count = 0,
@@ -480,6 +490,15 @@ export async function recordSyncItem(
         run_id, order_no, purchase_order_no, carrier, tracking, quantity,
         shopmell_plan_no, status, detail, updated_at
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      ON CONFLICT (run_id, order_no) DO UPDATE SET
+        purchase_order_no = EXCLUDED.purchase_order_no,
+        carrier = EXCLUDED.carrier,
+        tracking = EXCLUDED.tracking,
+        quantity = EXCLUDED.quantity,
+        shopmell_plan_no = EXCLUDED.shopmell_plan_no,
+        status = EXCLUDED.status,
+        detail = EXCLUDED.detail,
+        updated_at = EXCLUDED.updated_at
     `,
     [
       input.runId,
@@ -642,6 +661,25 @@ export async function finishSyncRun(
       runId,
     ],
   );
+  if (status === "failed" || status === "needs_login") {
+    await database.execute(
+      `
+        UPDATE logistics_sync_nodes
+        SET status = 'failed', error_detail = COALESCE(error_detail, $1), updated_at = $2
+        WHERE run_id = $3 AND status = 'running'
+      `,
+      [errorDetail ?? null, timestamp, runId],
+    );
+  } else if (status === "completed" || status === "completed_with_errors") {
+    await database.execute(
+      `
+        UPDATE logistics_sync_nodes
+        SET status = 'completed', completed_at = COALESCE(completed_at, $1), updated_at = $1
+        WHERE run_id = $2 AND status = 'running'
+      `,
+      [timestamp, runId],
+    );
+  }
 }
 
 export async function findLink(database: SchemaQueryable, orderNo: string) {
@@ -1482,13 +1520,83 @@ export async function recordBindResults(
   skippedCount: number;
 }> {
   const timestamp = now.toISOString();
+  const orderNotFoundDetail = "在 ShopMell 订单列表中未找到该订单或其商品卡片。";
+  const hasNotFoundFailure = items.some(
+    (item) => item.status === "failed" && item.detail === orderNotFoundDetail,
+  );
+  const priorBoundByOrder = new Map<
+    string,
+    {
+      orderSku: string;
+      spu: string | null;
+      matchedSku0: string | null;
+      matchedSpsku: string | null;
+    }
+  >();
+  if (hasNotFoundFailure) {
+    const bindRun = await database.queryOne<{ exportId: string | null }>(
+      `SELECT export_id AS "exportId" FROM logistics_bind_runs WHERE bind_id = $1 LIMIT 1`,
+      [bindId],
+    );
+    if (bindRun?.exportId) {
+      const priorRows = await database.query<{
+        orderNo: string;
+        orderSku: string;
+        spu: string | null;
+        matchedSku0: string | null;
+        matchedSpsku: string | null;
+      }>(
+        `
+          SELECT bi.order_no AS "orderNo",
+            bi.order_sku AS "orderSku",
+            bi.spu AS "spu",
+            bi.matched_sku0 AS "matchedSku0",
+            bi.matched_spsku AS "matchedSpsku"
+          FROM logistics_bind_items bi
+          INNER JOIN logistics_bind_runs br ON br.bind_id = bi.bind_id
+          WHERE br.export_id = $1
+            AND bi.bind_id <> $2
+            AND bi.status IN ('bound', 'already_bound')
+          ORDER BY bi.updated_at DESC
+        `,
+        [bindRun.exportId, bindId],
+      );
+      for (const row of priorRows) {
+        if (!row.orderNo || priorBoundByOrder.has(row.orderNo)) continue;
+        priorBoundByOrder.set(row.orderNo, {
+          orderSku: row.orderSku,
+          spu: row.spu,
+          matchedSku0: row.matchedSku0,
+          matchedSpsku: row.matchedSpsku,
+        });
+      }
+    }
+  }
+
   let boundCount = 0;
   let alreadyBoundCount = 0;
   let failedCount = 0;
   let skippedCount = 0;
 
   for (let index = 0; index < items.length; index += 1) {
-    const item = items[index]!;
+    const rawItem = items[index]!;
+    const prior =
+      rawItem.status === "failed" && rawItem.detail === orderNotFoundDetail
+        ? priorBoundByOrder.get(rawItem.orderNo)
+        : undefined;
+    const item = prior
+      ? {
+          orderNo: rawItem.orderNo,
+          orderSku: prior.orderSku || rawItem.orderSku,
+          ...(prior.spu ? { spu: prior.spu } : rawItem.spu ? { spu: rawItem.spu } : {}),
+          ...(prior.matchedSku0 ? { matchedSku0: prior.matchedSku0 } : {}),
+          ...(prior.matchedSpsku ? { matchedSpsku: prior.matchedSpsku } : {}),
+          status: "already_bound" as const,
+          detail: prior.matchedSku0
+            ? `已绑定 ${prior.matchedSku0}（此前已绑定，订单可能已线上履行）`
+            : "此前已绑定（订单可能已线上履行）。",
+        }
+      : rawItem;
     if (item.status === "bound") boundCount += 1;
     else if (item.status === "already_bound") alreadyBoundCount += 1;
     else if (item.status === "skipped") skippedCount += 1;

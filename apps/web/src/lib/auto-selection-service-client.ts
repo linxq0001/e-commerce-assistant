@@ -28,13 +28,15 @@ export async function loadAutoSelectionInitialData(): Promise<{
   available: boolean;
   keywords: AutoSelectionKeywordsOverview;
   runs: AutoSelectionRunRecord[];
+  runsTotal: number;
+  runsHasMore: boolean;
   candidates: AutoSelectionCandidateRecord[];
   strategyPacks: StrategyPackSummary[];
 }> {
   try {
     const [kwRes, runsRes, packsRes] = await Promise.all([
       selectionServiceFetch("/v1/auto-selection/keywords?category=women_shoes"),
-      selectionServiceFetch("/v1/auto-selection/runs?limit=15"),
+      selectionServiceFetch("/v1/auto-selection/runs?limit=20"),
       selectionServiceFetch("/v2/radar/strategy-packs").catch(() => null),
     ]);
     if (!kwRes.ok || !runsRes.ok) {
@@ -42,12 +44,14 @@ export async function loadAutoSelectionInitialData(): Promise<{
     }
     const [keywords, runsBody, packsBody] = await Promise.all([
       kwRes.json() as Promise<AutoSelectionKeywordsOverview>,
-      runsRes.json() as Promise<{ items?: AutoSelectionRunRecord[] }>,
+      runsRes.json() as Promise<{ items?: AutoSelectionRunRecord[]; total?: number; hasMore?: boolean }>,
       packsRes && packsRes.ok
         ? packsRes.json() as Promise<{ items?: Array<{ id: string; config?: StrategyPackSummary }> }>
         : Promise.resolve({ items: [] }),
     ]);
     const runs = Array.isArray(runsBody.items) ? runsBody.items : [];
+    const runsTotal = typeof runsBody.total === "number" ? runsBody.total : runs.length;
+    const runsHasMore = Boolean(runsBody.hasMore);
     const latestRunId = runs[0]?.runId;
     let candidates: AutoSelectionCandidateRecord[] = [];
     if (latestRunId) {
@@ -69,6 +73,8 @@ export async function loadAutoSelectionInitialData(): Promise<{
       available: true,
       keywords,
       runs,
+      runsTotal,
+      runsHasMore,
       candidates,
       strategyPacks,
     };
@@ -77,6 +83,8 @@ export async function loadAutoSelectionInitialData(): Promise<{
       available: false,
       keywords: { latestSnapshot: null, localCsvSnapshot: null },
       runs: [],
+      runsTotal: 0,
+      runsHasMore: false,
       candidates: [],
       strategyPacks: [],
     };

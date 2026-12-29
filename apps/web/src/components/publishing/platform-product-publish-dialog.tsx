@@ -57,11 +57,18 @@ export function PlatformProductPublishDialog({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const idempotencyKey = useRef<string | null>(null);
   const [checkedStoreIds, setSelectedStoreIds] = useState<string[]>([]);
+  const [immediateByStore, setImmediateByStore] = useState<Record<string, boolean>>(() =>
+    Object.fromEntries(stores.map((store) => [store.storeId, store.firstListingImmediate ?? true])),
+  );
   const [stage, setStage] = useState<"select" | "done">("select");
   const [results, setResults] = useState<StorePublicationResult[]>([]);
   const [publishing, setPublishing] = useState(false);
   const [error, setError] = useState("");
-  const progress = usePublicationProgress(stage === "done");
+  const startedAttemptIds = results.filter((item) => item.ok && item.attemptId).map((item) => item.attemptId!);
+  const progress = usePublicationProgress({
+    enabled: stage === "done" && startedAttemptIds.length > 0,
+    attemptIds: startedAttemptIds,
+  });
   const blocks = usePublicationBlocks([platformDraftId]);
   const connectedStoreIds = useMemo(
     () => stores
@@ -72,7 +79,6 @@ export function PlatformProductPublishDialog({
   const quotas = useStorePublishQuotas(stage === "select" ? connectedStoreIds : []);
   const neededSkcs = Math.max(1, requiredSkcCount);
   const succeeded = results.filter((item) => item.ok).length;
-  const startedAttemptIds = results.filter((item) => item.ok && item.attemptId).map((item) => item.attemptId!);
   const allSubmitted = startedAttemptIds.length > 0 && startedAttemptIds.every((attemptId) => {
     const task = progress.find((entry) => entry.attemptId === attemptId);
     return task && (task.status === "platform_processing" || task.status === "published" || Boolean(task.listingStage));
@@ -105,11 +111,22 @@ export function PlatformProductPublishDialog({
       if (!idempotencyKey.current) idempotencyKey.current = crypto.randomUUID();
       const response = await fetch(`/api/publishing/platform-drafts/${encodeURIComponent(platformDraftId)}/publish`, {
         method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json" },
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          "idempotency-key": idempotencyKey.current,
+        },
         body: JSON.stringify({
           storeIds: selectedStoreIds,
+          immediateListingByStore: Object.fromEntries(
+            selectedStoreIds.map((storeId) => {
+              const store = stores.find((item) => item.storeId === storeId);
+              return [storeId, immediateByStore[storeId] ?? store?.firstListingImmediate ?? true];
+            }),
+          ),
           confirmed: true,
           revisionId,
+          preflightIfNeeded: true,
           idempotencyKey: idempotencyKey.current,
         }),
         signal: AbortSignal.timeout(180_000),
@@ -204,67 +221,98 @@ export function PlatformProductPublishDialog({
               if (stage === "done" && !result) return null;
               const task = result?.attemptId ? progress.find((entry) => entry.attemptId === result.attemptId) : undefined;
               const quota = stage === "select" && !storeDisconnected ? quotas.label(store.storeId, neededSkcs) : null;
-              const Row = stage === "done" ? "div" : "label";
+              const showImmediateToggle = stage === "select"
+                && !storeDisconnected
+                && store.platform === "shein-us-marketplace"
+                && Boolean(store.firstListingEnabled);
+              const immediateChecked = immediateByStore[store.storeId] ?? store.firstListingImmediate ?? true;
+              const storeSelected = selectedStoreIds.includes(store.storeId);
               return (
-                <Row
+                <div
                   key={store.storeId}
-                  className={`flex items-center gap-3 border-t border-[var(--border-cell)] px-4 py-2.5 ${stage === "done" ? "first:border-t-0" : disabled ? "cursor-not-allowed bg-[var(--bg-subtle)] text-[var(--text-muted)]" : "cursor-pointer hover:bg-[var(--bg-subtle)]"}`}
+                  className={`flex items-center gap-3 border-t border-[var(--border-cell)] px-4 py-2.5 ${stage === "done" ? "first:border-t-0" : disabled ? "bg-[var(--bg-subtle)] text-[var(--text-muted)]" : "hover:bg-[var(--bg-subtle)]"}`}
                 >
                   {stage === "select" ? (
-                    <input
-                      type="checkbox"
-                      name="storeId"
-                      disabled={disabled}
-                      value={store.storeId}
-                      checked={selectedStoreIds.includes(store.storeId)}
-                      onChange={(event) => setSelectedStoreIds((ids) => event.target.checked
-                        ? [...ids, store.storeId]
-                        : ids.filter((id) => id !== store.storeId))}
-                      className={`${checkboxControlClass} mt-0.5`}
-                    />
-                  ) : null}
-                  <span className={stage === "select" ? "flex min-w-0 flex-1 items-center justify-between gap-2" : "min-w-0 flex-1"}>
-                    <span className="min-w-0">
-                      <span className="block text-sm font-medium">{store.name}</span>
-                      {quota ? (
-                        <span className={`mt-0.5 block text-xs tabular-nums ${
-                          quota.tone === "danger"
-                            ? "font-medium text-[var(--status-danger-text)]"
-                            : quota.tone === "normal"
-                              ? "text-[var(--text-secondary)]"
-                              : "text-[var(--text-muted)]"
-                        }`}>
-                          {quota.text}
+                    <label className={`flex min-w-0 flex-1 items-center gap-3 ${disabled ? "cursor-not-allowed" : "cursor-pointer"}`}>
+                      <input
+                        type="checkbox"
+                        name="storeId"
+                        disabled={disabled}
+                        value={store.storeId}
+                        checked={storeSelected}
+                        onChange={(event) => setSelectedStoreIds((ids) => event.target.checked
+                          ? [...ids, store.storeId]
+                          : ids.filter((id) => id !== store.storeId))}
+                        className={`${checkboxControlClass} mt-0.5`}
+                      />
+                      <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                        <span className="min-w-0">
+                          <span className="block text-sm font-medium">{store.name}</span>
+                          {quota ? (
+                            <span className={`mt-0.5 block text-xs tabular-nums ${
+                              quota.tone === "danger"
+                                ? "font-medium text-[var(--status-danger-text)]"
+                                : quota.tone === "normal"
+                                  ? "text-[var(--text-secondary)]"
+                                  : "text-[var(--text-muted)]"
+                            }`}>
+                              {quota.text}
+                            </span>
+                          ) : null}
+                        </span>
+                        {reason ? <span className="text-xs">{reason} · 不可重复发布</span> : storeDisconnected ? (
+                          <span className="mt-0.5 block text-xs text-[var(--status-warning-text)]">
+                            店铺未连接，请先完成 API 授权或登录。<Link href="/stores" className="font-medium underline underline-offset-2 hover:text-[var(--accent-brand)]">前往店铺管理</Link>
+                          </span>
+                        ) : quotaInsufficient ? (
+                          <span className="mt-0.5 block text-xs font-medium text-[var(--status-danger-text)]">
+                            额度不满足发布 SKC 额度（需 {neededSkcs}），不可发布
+                          </span>
+                        ) : (
+                          <span className="mt-0.5 block text-xs text-[var(--text-muted)]">{storeSelectionReady ? "可选择" : blocks.failed ? "状态未知" : "正在查询…"}</span>
+                        )}
+                      </span>
+                    </label>
+                  ) : (
+                    <span className="min-w-0 flex-1">
+                      <span className="min-w-0">
+                        <span className="block text-sm font-medium">{store.name}</span>
+                      </span>
+                      {task ? (
+                        <Link href={`/publishing?attemptId=${encodeURIComponent(task.attemptId)}`} className="block">
+                          <PublicationProgress task={task} detail />
+                          <span className="text-xs underline">查看步骤与处理任务 →</span>
+                        </Link>
+                      ) : result ? (
+                        <span className="mt-0.5 block text-xs text-[var(--text-muted)]">
+                          {result.ok ? "已加入发布队列，请在发布任务中查看进度" : publicationFailureDetail(result)}
                         </span>
                       ) : null}
                     </span>
-                    {task ? (
-                      <Link href={`/publishing?attemptId=${encodeURIComponent(task.attemptId)}`} className="block">
-                        <PublicationProgress task={task} detail />
-                        <span className="text-xs underline">查看步骤与处理任务 →</span>
-                      </Link>
-                    ) : result ? (
-                      <span className="mt-0.5 block text-xs text-[var(--text-muted)]">
-                        {result.ok ? "已加入发布队列，请在发布任务中查看进度" : publicationFailureDetail(result)}
-                      </span>
-                    ) : reason ? <span className="text-xs">{reason} · 不可重复发布</span> : storeDisconnected ? (
-                      <span className="mt-0.5 block text-xs text-[var(--status-warning-text)]">
-                        店铺未连接，请先完成 API 授权或登录。<Link href="/stores" className="font-medium underline underline-offset-2 hover:text-[var(--accent-brand)]">前往店铺管理</Link>
-                      </span>
-                    ) : quotaInsufficient ? (
-                      <span className="mt-0.5 block text-xs font-medium text-[var(--status-danger-text)]">
-                        额度不满足发布 SKC 额度（需 {neededSkcs}），不可发布
-                      </span>
-                    ) : (
-                      <span className="mt-0.5 block text-xs text-[var(--text-muted)]">{storeSelectionReady ? "可选择" : blocks.failed ? "状态未知" : "正在查询…"}</span>
-                    )}
-                  </span>
+                  )}
+                  {showImmediateToggle ? (
+                    <label
+                      className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-xs ${storeSelected ? "text-[var(--text-primary)]" : "text-[var(--text-muted)] opacity-75"}`}
+                      title="取消勾选后，自动完成核价、复色与改价后停在待上架（不写库存），待手动上架"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={immediateChecked}
+                        onChange={(event) => setImmediateByStore((current) => ({
+                          ...current,
+                          [store.storeId]: event.target.checked,
+                        }))}
+                        className={checkboxControlClass}
+                      />
+                      <span>马上上架</span>
+                    </label>
+                  ) : null}
                   {result ? (
                     <StatusBadge tone={result.ok && task?.group !== "failed" ? "success" : "warning"} className="shrink-0 text-xs">
                       {!result.ok ? "未启动" : task?.group === "failed" ? "失败" : task?.group === "completed" ? "已完成" : "已启动"}
                     </StatusBadge>
                   ) : null}
-                </Row>
+                </div>
               );
             })}
             {!stores.length ? (

@@ -1,21 +1,22 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { startTransition, useMemo, useState } from "react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
 import {
   checkboxControlClass,
   compactInputControlClass,
-  compactSelectControlClass,
 } from "@/components/ui/form-field";
+import { PaginationNav } from "@/components/ui/pagination-nav";
 import { segmentedGroupClass, segmentedOptionClass } from "@/components/ui/segmented-control";
 import { usePublicationProgress } from "./publication-progress";
 import { PlatformDraftBatchDialog } from "./platform-draft-batch-dialog";
 import {
   draftColumns,
   type ClaimProduct,
+  type DraftFilter,
   type PlatformProduct,
   type PoolStore,
 } from "./publishing/platform-product-pool-types";
@@ -45,16 +46,28 @@ export function PlatformProductPool({
   stores,
   selectedPlatform,
   claimableProducts = [],
+  initialFilter = "ready",
 }: {
   products: PlatformProduct[];
   stores: PoolStore[];
   selectedPlatform: string;
   claimableProducts?: ClaimProduct[];
+  initialFilter?: DraftFilter;
 }) {
-  const progress = usePublicationProgress();
+  const platformDraftIds = useMemo(
+    () => products
+      .filter((product) => product.platform === selectedPlatform)
+      .map((product) => product.platformProductId),
+    [products, selectedPlatform],
+  );
+  const progress = usePublicationProgress({
+    enabled: platformDraftIds.length > 0,
+    draftIds: platformDraftIds,
+    latestPerStore: true,
+  });
   const [showBatch, setShowBatch] = useState(false);
   const [showClaimDrawer, setShowClaimDrawer] = useState(false);
-  const pool = usePlatformProductPool(products, selectedPlatform);
+  const pool = usePlatformProductPool(products, selectedPlatform, progress, initialFilter);
 
   if (!pool.currentProducts.length) {
     return (
@@ -98,8 +111,10 @@ export function PlatformProductPool({
                 type="button"
                 aria-pressed={active}
                 onClick={() => {
-                  pool.setDraftFilter(filter.value);
-                  pool.setPage(1);
+                  startTransition(() => {
+                    pool.setDraftFilter(filter.value);
+                    pool.setPage(1);
+                  });
                 }}
                 className={segmentedOptionClass(active, "min-h-8 gap-1.5 px-3 text-xs")}
               >
@@ -242,48 +257,21 @@ export function PlatformProductPool({
             </table>
           </div>
 
-          <footer className="flex flex-col gap-3 border-t border-[var(--border-default)] px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between sm:px-5">
-            <span className="tabular-nums text-[var(--text-muted)]">
-              {pool.selectedIds.length ? `已选 ${pool.selectedIds.length} 件 · ` : ""}第 {pool.currentPage} / {pool.pageCount} 页，共 {pool.visibleProducts.length} 件
-            </span>
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="flex items-center gap-2 text-[var(--text-secondary)]">
-                <span className="shrink-0">每页显示</span>
-                <select
-                  value={pool.pageSize}
-                  onChange={(event) => {
-                    pool.setPageSize(Number(event.currentTarget.value));
-                    pool.setPage(1);
-                  }}
-                  className={`${compactSelectControlClass} h-8 w-auto min-w-28 py-0 text-xs`}
-                >
-                  {[20, 50, 100].map((size) => <option key={size} value={size}>{size} 条 / 页</option>)}
-                </select>
-              </label>
-              <div className="flex items-center gap-1.5">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  type="button"
-                  disabled={pool.currentPage <= 1}
-                  onClick={() => pool.setPage((value) => Math.max(1, value - 1))}
-                  className="h-8 min-h-8 px-3 text-xs"
-                >
-                  上一页
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  type="button"
-                  disabled={pool.currentPage >= pool.pageCount}
-                  onClick={() => pool.setPage((value) => Math.min(pool.pageCount, value + 1))}
-                  className="h-8 min-h-8 px-3 text-xs"
-                >
-                  下一页
-                </Button>
-              </div>
-            </div>
-          </footer>
+          <PaginationNav
+            ariaLabel="发布草稿分页"
+            page={pool.currentPage}
+            pageCount={pool.pageCount}
+            pageSize={pool.pageSize}
+            pageSizes={[20, 50, 100]}
+            totalCount={pool.visibleProducts.length}
+            selectedCount={pool.selectedIds.length}
+            itemUnit="件"
+            onPageChange={(target) => pool.setPage(target)}
+            onPageSizeChange={(size) => {
+              pool.setPageSize(size);
+              pool.setPage(1);
+            }}
+          />
         </>
       ) : (
         <div className="p-6">

@@ -222,6 +222,9 @@ export function createHttpStoreCommercePort(connection: {
             consumptionTaxCny: toNum(item.consumptionTaxCny),
             fulfillmentServiceFeeCny: toNum(item.fulfillmentServiceFeeCny),
             stockMark: toStr(item.stockMark),
+            fulfillmentMode: toStr(item.fulfillmentMode),
+            signedAt: toStr(item.signedAt),
+            productImageUrl: toStr(item.productImageUrl),
             state: toStr(item.state),
             city: toStr(item.city),
           };

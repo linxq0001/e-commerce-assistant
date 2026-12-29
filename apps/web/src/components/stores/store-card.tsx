@@ -1,6 +1,9 @@
 "use client";
 
+import { useState, type FormEvent } from "react";
 import { StatusBadge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import type { ManagedStore, ZiniaoStoreOption } from "@/lib/store-service-client";
 import {
   platformLabel,
@@ -35,11 +38,129 @@ export function StoreCard({
   publishingAvailable: boolean;
   onRefresh: () => Promise<void>;
 }) {
+  const confirm = useConfirm();
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<{
+    tone: "error" | "success";
+    text: string;
+  } | null>(null);
   const binding = store.browserBindings?.ziniao;
   const submissionMode = store.submissionMode === "automatic" ? "automatic" : "manual";
   const defaults = store.defaults ?? {};
   const activeRecovery = hasActiveStoreRecovery(store) ? store.connectionRecovery : undefined;
   const recoveryLabel = storeRecoveryBannerLabel(store.connectionRecovery);
+  const encodedStoreId = encodeURIComponent(store.storeId);
+
+  async function runStoreRequest(
+    actionKey: string,
+    url: string,
+    init: RequestInit,
+    successText: string,
+    failureText: string,
+  ) {
+    if (busyAction) return;
+    setBusyAction(actionKey);
+    setActionFeedback(null);
+    try {
+      const response = await fetch(url, init);
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as {
+          detail?: unknown;
+          title?: unknown;
+        } | null;
+        setActionFeedback({
+          tone: "error",
+          text:
+            typeof body?.detail === "string" && body.detail.trim()
+              ? body.detail
+              : typeof body?.title === "string" && body.title.trim()
+                ? body.title
+                : failureText,
+        });
+        return;
+      }
+      setActionFeedback({ tone: "success", text: successText });
+      await onRefresh();
+    } catch {
+      setActionFeedback({ tone: "error", text: `${failureText}，请检查网络连接后重试。` });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  function handleSaveProxy(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    void runStoreRequest(
+      "proxy",
+      `/api/stores/${encodedStoreId}/proxy`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ proxyUrl: String(form.get("proxyUrl") ?? "") }),
+      },
+      "代理已保存。",
+      "保存代理失败",
+    );
+  }
+
+  function handleSaveBrowserBinding(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    void runStoreRequest(
+      "binding",
+      `/api/stores/${encodedStoreId}/browser-bindings/ziniao`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ externalStoreId: String(form.get("externalStoreId") ?? "") }),
+      },
+      "紫鸟店铺绑定已保存。",
+      "保存紫鸟绑定失败",
+    );
+  }
+
+  function handleSaveDefaults(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    void runStoreRequest(
+      "defaults",
+      `/api/publishing/target-stores/${encodedStoreId}/defaults`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          warehouse: String(form.get("warehouse") ?? ""),
+          currency: String(form.get("currency") ?? ""),
+          shipFrom: String(form.get("shipFrom") ?? ""),
+          logisticsTemplate: String(form.get("logisticsTemplate") ?? ""),
+          serviceTemplate: String(form.get("serviceTemplate") ?? ""),
+        }),
+      },
+      "发布默认值已保存。",
+      "保存发布默认值失败",
+    );
+  }
+
+  function handleSubmissionMode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const nextMode = submissionMode === "automatic" ? "manual" : "automatic";
+    void runStoreRequest(
+      "submission-mode",
+      `/api/publishing/target-stores/${encodedStoreId}/submission-mode`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: nextMode,
+          ...(nextMode === "automatic" ? { confirmed: Boolean(form.get("confirmed")) } : {}),
+        }),
+      },
+      nextMode === "automatic" ? "已切换为自动提交。" : "已切回人工提交。",
+      "切换提交模式失败",
+    );
+  }
   const badgeTone = storeConnectionStatusTone(store.connectionStatus, store.connectionRecovery);
   const badgeText = activeRecovery
     ? statusLabel(activeRecovery.status)
@@ -93,7 +214,20 @@ export function StoreCard({
         <StoreOpenApiSection store={store} onUpdated={onRefresh} />
       ) : null}
 
-      <form action={`/api/publishing/stores/${encodeURIComponent(store.storeId)}/proxy?returnTo=/stores`} method="post" className="mt-4 flex gap-2">
+      {actionFeedback ? (
+        <p
+          role={actionFeedback.tone === "error" ? "alert" : "status"}
+          className={`mt-3 rounded-lg border px-3 py-2 text-xs leading-5 ${
+            actionFeedback.tone === "error"
+              ? "border-[var(--status-danger-border,#fecaca)] bg-[var(--status-danger-bg,#fef2f2)] text-[var(--status-danger-text,#b91c1c)]"
+              : "border-[var(--status-success-border,#bbf7d0)] bg-[var(--status-success-bg,#f0fdf4)] text-[var(--status-success-text,#15803d)]"
+          }`}
+        >
+          {actionFeedback.text}
+        </p>
+      ) : null}
+
+      <form onSubmit={handleSaveProxy} className="mt-4 flex gap-2">
         <input
           name="proxyUrl"
           type="url"
@@ -103,12 +237,16 @@ export function StoreCard({
           placeholder={activeProvider === "cloak" ? "代理地址（必填）" : "Cloak 代理地址（可选）"}
           className="min-w-0 h-9 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--text-primary)]"
         />
-        <button className="inline-flex min-h-9 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]">
+        <button
+          type="submit"
+          disabled={busyAction === "proxy"}
+          className="inline-flex min-h-9 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45"
+        >
           保存代理
         </button>
       </form>
 
-      <form action={`/api/publishing/stores/${encodeURIComponent(store.storeId)}/browser-binding?returnTo=/stores`} method="post" className="mt-3 space-y-1.5">
+      <form onSubmit={handleSaveBrowserBinding} className="mt-3 space-y-1.5">
         <div className="flex gap-2">
           <select
             name="externalStoreId"
@@ -139,7 +277,8 @@ export function StoreCard({
             })}
           </select>
           <button
-            disabled={!ziniaoAvailable}
+            type="submit"
+            disabled={!ziniaoAvailable || busyAction === "binding"}
             className="inline-flex min-h-9 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-[13px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             {binding ? "换绑" : "绑定"}
@@ -154,7 +293,7 @@ export function StoreCard({
 
       <details className="mt-3 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2">
         <summary className="cursor-pointer text-xs font-medium text-[var(--text-primary)]">发布默认值（仓库 / 币种）</summary>
-        <form action={`/api/publishing/stores/${encodeURIComponent(store.storeId)}/defaults?returnTo=/stores`} method="post" className="mt-2 grid gap-2 sm:grid-cols-2">
+        <form onSubmit={handleSaveDefaults} className="mt-2 grid gap-2 sm:grid-cols-2">
           {[
             ["warehouse", "仓库（必填）"],
             ["currency", "币种（必填，如 USD）"],
@@ -172,7 +311,8 @@ export function StoreCard({
             />
           ))}
           <button
-            disabled={!publishingAvailable}
+            type="submit"
+            disabled={!publishingAvailable || busyAction === "defaults"}
             className="inline-flex min-h-8 w-fit items-center justify-center rounded-md bg-[var(--accent-brand)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-brand-hover)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             保存默认值
@@ -182,7 +322,7 @@ export function StoreCard({
 
       <details className="mt-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2">
         <summary className="cursor-pointer text-xs font-medium text-[var(--text-primary)]">浏览器提交模式：{submissionMode === "automatic" ? "自动提交" : "人工提交"}</summary>
-        <form action={`/api/publishing/stores/${encodeURIComponent(store.storeId)}/submission-mode`} method="post" className="mt-2 space-y-2 text-xs text-[var(--text-secondary)]">
+        <form onSubmit={handleSubmissionMode} className="mt-2 space-y-2 text-xs text-[var(--text-secondary)]">
           <p className="leading-5">切到自动提交前，须先在本店完成一次「人工提交 → 审核列表 → 状态同步为已发布」的完整闭环。</p>
           <input type="hidden" name="mode" value={submissionMode === "automatic" ? "manual" : "automatic"} />
           {submissionMode === "manual" ? (
@@ -192,7 +332,8 @@ export function StoreCard({
             </label>
           ) : null}
           <button
-            disabled={!publishingAvailable}
+            type="submit"
+            disabled={!publishingAvailable || busyAction === "submission-mode"}
             className="inline-flex min-h-8 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             {submissionMode === "automatic" ? "切回人工提交" : "切换为自动提交"}
@@ -204,55 +345,134 @@ export function StoreCard({
         <details className="mt-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3 py-2">
           <summary className="cursor-pointer text-xs font-medium text-[var(--text-primary)]">
             女鞋首次上架流程 · {store.firstListingEnabled ? "已启用" : "已关闭"}
+            {store.firstListingEnabled ? ` · ${store.firstListingImmediate === false ? "默认改价后暂缓上架" : "默认马上上架"}` : ""}
           </summary>
-          <p className="mt-2 text-xs text-[var(--text-secondary)]">启用后立即处理新投放，等待平台结果时每15分钟复查，按锁定报价自动接受或拒绝新品议价，复色后自动改价并写入库存。已授权 API 的店铺自动上架，浏览器流程由运营点击上架。</p>
-          <form method="post" action={`/api/publishing/stores/${encodeURIComponent(store.storeId)}/first-listing`} className="mt-2 flex gap-2 text-xs">
-            <button type="submit" name="action" value={store.firstListingEnabled ? "disable" : "enable"}
-              className="rounded-md border border-[var(--border-strong)] px-3 py-1.5" disabled={!publishingAvailable}>
+          <p className="mt-2 text-xs text-[var(--text-secondary)]">启用后立即处理新投放，等待平台结果时每15分钟复查，按锁定报价自动接受或拒绝新品议价，复色后自动改价。默认马上上架的店铺会继续写库存并自动上架；暂缓上架的店铺会在改价后停住，不写库存，待运营手动上架。修改默认设置仅影响之后新发布的商品。</p>
+          <div className="mt-2 flex flex-wrap gap-2 text-xs">
+            <button
+              type="button"
+              disabled={!publishingAvailable || busyAction === "first-listing"}
+              onClick={() =>
+                void runStoreRequest(
+                  "first-listing",
+                  `/api/publishing/stores/${encodedStoreId}/first-listing`,
+                  {
+                    method: "PUT",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ enabled: !store.firstListingEnabled }),
+                  },
+                  store.firstListingEnabled ? "已暂停首次上架流程。" : "已启用首次上架流程。",
+                  "更新首次上架流程失败",
+                )
+              }
+              className="rounded-md border border-[var(--border-strong)] px-3 py-1.5 disabled:opacity-45"
+            >
               {store.firstListingEnabled ? "暂停流程" : "启用流程"}
             </button>
-            {store.firstListingEnabled ? <button type="submit" name="action" value="scan"
-              className="rounded-md border border-[var(--border-strong)] px-3 py-1.5" disabled={!publishingAvailable}>立即扫描</button> : null}
-          </form>
+            {store.firstListingEnabled ? (
+              <>
+                <button
+                  type="button"
+                  disabled={!publishingAvailable || busyAction === "first-listing-immediate"}
+                  onClick={() =>
+                    void runStoreRequest(
+                      "first-listing-immediate",
+                      `/api/publishing/stores/${encodedStoreId}/first-listing`,
+                      {
+                        method: "PUT",
+                        headers: { "content-type": "application/json" },
+                        body: JSON.stringify({ immediateListing: store.firstListingImmediate === false }),
+                      },
+                      store.firstListingImmediate === false
+                        ? "已设为默认马上上架（仅影响新发布商品）。"
+                        : "已设为默认改价后暂缓上架（仅影响新发布商品）。",
+                      "更新默认上架策略失败",
+                    )
+                  }
+                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 disabled:opacity-45"
+                >
+                  {store.firstListingImmediate === false ? "改为默认马上上架" : "改为默认暂缓上架"}
+                </button>
+                <button
+                  type="button"
+                  disabled={!publishingAvailable || busyAction === "first-listing-scan"}
+                  onClick={() =>
+                    void runStoreRequest(
+                      "first-listing-scan",
+                      `/api/publishing/stores/${encodedStoreId}/first-listing/scan`,
+                      { method: "POST" },
+                      "已触发立即扫描。",
+                      "扫描失败",
+                    )
+                  }
+                  className="rounded-md border border-[var(--border-strong)] px-3 py-1.5 disabled:opacity-45"
+                >
+                  立即扫描
+                </button>
+              </>
+            ) : null}
+          </div>
         </details>
       ) : null}
       <div className="mt-4 flex flex-wrap gap-2">
-        <form action={`/api/publishing/stores/${encodeURIComponent(store.storeId)}/connect?returnTo=/stores`} method="post">
-          <button
-            disabled={connectDisabled}
-            className="inline-flex min-h-8 items-center justify-center rounded-md border border-[var(--accent-brand)] bg-[var(--bg-surface)] px-3 text-[13px] font-medium text-[var(--accent-brand)] hover:bg-[var(--accent-brand-soft)] disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            {connectButtonLabel}
-          </button>
-        </form>
+        <button
+          type="button"
+          disabled={connectDisabled || busyAction === "connect"}
+          onClick={() =>
+            void runStoreRequest(
+              "connect",
+              `/api/publishing/target-stores/${encodedStoreId}/connect`,
+              { method: "POST" },
+              "已发起店铺连接。",
+              "连接店铺失败",
+            )
+          }
+          className="inline-flex min-h-8 items-center justify-center rounded-md border border-[var(--accent-brand)] bg-[var(--bg-surface)] px-3 text-[13px] font-medium text-[var(--accent-brand)] hover:bg-[var(--accent-brand-soft)] disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          {connectButtonLabel}
+        </button>
         {activeRecovery ? (
-          <form action={`/api/publishing/stores/${encodeURIComponent(store.storeId)}/cancel-recovery?returnTo=/stores`} method="post">
-            <button
-              className="inline-flex min-h-8 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-[13px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-            >
-              取消等待
-            </button>
-          </form>
-        ) : null}
-        <form
-          action={`/api/publishing/stores/${encodeURIComponent(store.storeId)}/delete?returnTo=/stores`}
-          method="post"
-          onSubmit={(event) => {
-            if (typeof window !== "undefined") {
-              const confirmed = window.confirm(
-                `确认删除店铺「${store.name}（${store.platformStoreId}）」？该店铺关联的未提交投放草稿、规则缓存和本地浏览器 Profile 将一并清理。`,
-              );
-              if (!confirmed) event.preventDefault();
+          <button
+            type="button"
+            disabled={busyAction === "cancel-recovery"}
+            onClick={() =>
+              void runStoreRequest(
+                "cancel-recovery",
+                `/api/stores/${encodedStoreId}/connection-recovery`,
+                { method: "DELETE" },
+                "已取消等待登录。",
+                "取消等待失败",
+              )
             }
+            className="inline-flex min-h-8 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-[13px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45"
+          >
+            取消等待
+          </button>
+        ) : null}
+        <Button
+          type="button"
+          variant="danger"
+          size="xs"
+          disabled={!publishingAvailable || busyAction === "delete"}
+          onClick={async () => {
+            const confirmed = await confirm({
+              title: `确认删除店铺「${store.name}（${store.platformStoreId}）」？`,
+              description: "该店铺关联的未提交投放草稿、规则缓存和本地浏览器 Profile 将一并清理。",
+              confirmLabel: "确认删除",
+              variant: "destructive",
+            });
+            if (!confirmed) return;
+            await runStoreRequest(
+              "delete",
+              `/api/publishing/target-stores/${encodedStoreId}`,
+              { method: "DELETE" },
+              "店铺已删除。",
+              "删除店铺失败",
+            );
           }}
         >
-          <button
-            disabled={!publishingAvailable}
-            className="inline-flex min-h-8 items-center justify-center rounded-md border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 text-[13px] font-medium text-[var(--status-danger-text)] disabled:cursor-not-allowed disabled:opacity-45"
-          >
             删除店铺
-          </button>
-        </form>
+          </Button>
       </div>
     </article>
   );

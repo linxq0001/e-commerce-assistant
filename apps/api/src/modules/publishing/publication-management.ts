@@ -18,7 +18,8 @@ function category(row: Entry) {
 
 export function managementPage(rows: Entry[], query: URLSearchParams, now: Date) {
   const products = query.get("view") === "products";
-  const pageSize = 20;
+  const rawLimit = Number(query.get("limit") ?? query.get("pageSize"));
+  const pageSize = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(200, Math.floor(rawLimit)) : 20;
   const page = Math.max(1, Math.min(100000, Math.floor(Number(query.get("page"))) || 1));
   const range = query.get("range") || (products ? "daily" : "all");
   const tab = query.get("tab");
@@ -26,8 +27,8 @@ export function managementPage(rows: Entry[], query: URLSearchParams, now: Date)
   const result = query.get("result");
   const latest = new Set<string>();
   const succeeded = new Set<string>();
-  const counts = { all: 0, attention: 0, active: 0, done: 0, ended: 0 };
-  type Item = { id: string; attention: boolean; bucket: ReturnType<typeof category> };
+  const counts = { all: 0, ready_to_list: 0, attention: 0, active: 0, done: 0, ended: 0 };
+  type Item = { id: string; attention: boolean; ready: boolean; bucket: ReturnType<typeof category> };
   const groups = new Map<string, Item[]>();
   // 按创建时间倒序，先确定最新尝试和后续成功，再筛选，避免旧失败重新变成待处理。
   for (const row of rows) {
@@ -38,6 +39,7 @@ export function managementPage(rows: Entry[], query: URLSearchParams, now: Date)
     if (bucket === "done") succeeded.add(key);
     const attention = !row.archived && (bucket === "attention" ||
       (bucket === "ended" && row.stage !== "rejected" && row.status !== "cancelled" && !succeeded.has(key)));
+    const ready = !row.archived && row.ready === 1;
     const recent = Date.parse(row.created) >= now.getTime() - 86400000;
     if (range === "daily" && (row.archived || (!recent && !attention && bucket !== "active"))) continue;
     if (range === "day" && !recent || range === "archived" && !row.archived) continue;
@@ -45,7 +47,7 @@ export function managementPage(rows: Entry[], query: URLSearchParams, now: Date)
     if (stage && ![row.stage, row.step, row.control, row.status].includes(stage)) continue;
     const unit = products ? row.product : row.id;
     const group = groups.get(unit) ?? [];
-    group.push({ id: row.id, bucket, attention });
+    group.push({ id: row.id, bucket, attention, ready });
     groups.set(unit, group);
   }
   const visible: Item[][] = [];
@@ -55,8 +57,9 @@ export function managementPage(rows: Entry[], query: URLSearchParams, now: Date)
       if (group.some(item => item.bucket === bucket)) counts[bucket]++;
     }
     if (group.some(item => item.attention)) counts.attention++;
+    if (group.some(item => item.ready)) counts.ready_to_list++;
     const matches = group.filter(item => !tab || tab === "all" ||
-      (tab === "attention" ? item.attention : item.bucket === tab));
+      (tab === "ready_to_list" ? item.ready : tab === "attention" ? item.attention : item.bucket === tab));
     if (matches.length) visible.push(matches.sort((a, b) => Number(b.attention) - Number(a.attention)));
   }
   visible.sort((a, b) => Number(b[0]!.attention) - Number(a[0]!.attention));
@@ -77,7 +80,7 @@ export async function publicationManagement(database: SchemaDatabase, query: URL
       CASE WHEN a.product_code IS NULL OR a.product_code = '' THEN 'draft:' || a.draft_id
         ELSE 'code:' || a.product_code END AS product,
       f.manual_required AS manual, settings.enabled,
-      CASE WHEN f.stage = 'ready_to_list' AND f.can_list = 1 AND f.pending_action IS NULL THEN 1 ELSE 0 END AS ready
+      CASE WHEN f.stage IN ('ready_to_list', 'stock') AND f.can_list = 1 AND f.pending_action IS NULL THEN 1 ELSE 0 END AS ready
     FROM publication_attempts a JOIN target_stores s ON s.store_id = a.store_id
     LEFT JOIN first_listing_runs f ON f.attempt_id = a.attempt_id
     LEFT JOIN first_listing_stores settings ON settings.store_id = a.store_id
@@ -94,7 +97,7 @@ export async function publicationManagement(database: SchemaDatabase, query: URL
     WHERE a.history_removed_at IS NULL AND target.history_removed_at IS NULL
     ORDER BY a.created_at DESC, a.attempt_id DESC`, [focus]) : [];
   if (focus && timeline.length && !ids.includes(focus)) ids.push(focus);
-  const tasks = await tasksForAttempts(database, ids);
+  const tasks = await tasksForAttempts(database, ids, { eventAttemptIds: focus ? [focus] : [] });
   const history = await historyForAttempts(database, ids);
   const byId = new Map(history.map(item => [item.historyId, item]));
   const byTask = new Map(tasks.map(task => [task.attemptId, { ...task, history: byId.get(task.attemptId) }]));

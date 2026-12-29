@@ -79,11 +79,13 @@ const standardCategoryHints: Record<string, string[]> = {
   "women-apparel.jumpsuits": ["连体裤", "连体衣", "背带裤", "jumpsuit", "romper"],
   "women-apparel.loungewear": ["家居服", "睡衣", "睡袍", "浴袍", "loungewear", "pajama"],
   "women-apparel.swimwear": ["泳衣", "泳装", "比基尼", "swimsuit", "bikini"],
+  "women-accessories.brooches": ["女士胸针", "胸针", "brooch", "brooches", "lapel pin", "enamel pin", "collar pin", "scarf pin", "badge pin"],
 };
 
 const genericFamilyHints: Record<string, string[]> = {
   "women-shoes": ["鞋", "shoe", "footwear"],
   "women-apparel": ["女装", "服装", "apparel", "clothing"],
+  "women-accessories": ["服饰装饰品", "女士配饰", "配饰", "accessories", "brooch"],
 };
 
 // 同一个标准类目下的细分写法：来源类目或标题出现 from 时，按顺序优先匹配 to 里的末级类目。
@@ -144,6 +146,7 @@ const evidenceKeywordRules: Array<{
   { evidence: /(?:运动|户外|跑步|登山|徒步|溯溪|涉水)/, category: /(?:运动凉鞋|户外运动|运动户外)/, bonus: 6, label: "运动户外" },
   { evidence: /(?:雪地靴|棉靴|毛毛靴)/, category: /(?:雪地靴|雪地)/, exclusiveGroup: "shoe-type", bonus: 5, label: "雪地靴" },
   { evidence: /(?:马丁靴|短靴|踝靴|切尔西靴|长靴|过膝靴|中筒靴|及膝靴|靴)/, category: /(?:靴)/, exclusiveGroup: "shoe-type", bonus: 5, label: "靴子" },
+  { evidence: /(?:女士胸针|胸针|胸花|领针|丝巾扣|防走光扣|brooch|lapel[\s-]?pin|enamel[\s-]?pin|collar[\s-]?pin|scarf[\s-]?pin|badge[\s-]?pin|breastpin|corsage)/, category: /(?:女士胸针|胸针|brooch)/, bonus: 6, label: "女士胸针" },
 ];
 const aiCandidateLimit = 120;
 
@@ -153,7 +156,7 @@ function isPrimaryWomenShoesBranch(pathLabels: string[], pathText: string): bool
 }
 
 /** 当前发布范围支持自动识别并预取字段方案的类目家族。 */
-export const supportedPublicationScopes = ["women-shoes", "women-apparel"] as const;
+export const supportedPublicationScopes = ["women-shoes", "women-apparel", "women-accessories"] as const;
 
 export type SupportedPublicationScope = (typeof supportedPublicationScopes)[number];
 
@@ -234,6 +237,10 @@ const scopeTokens: Record<string, { explicit: RegExp; keyword: RegExp }> = {
     explicit: /(?:女装|女士服装|women['s]*apparel|women['s]*clothing|ladieswear)/,
     keyword: /(?:裙|衬衫|衬衣|卫衣|毛衣|针织|西服|西装|外套|夹克|皮衣|大衣|羽绒|棉服|风衣|裤|t恤|体恤|上衣|背心|吊带|睡衣|家居服|浴袍|泳衣|泳装|比基尼|连体衣|dress|skirt|blouse|shirt|hoodie|sweater|sweatshirt|jacket|coat|pants|trousers|jeans|shorts|jumpsuit|romper|pajama|swimsuit|bikini)/,
   },
+  "women-accessories": {
+    explicit: /(?:服饰装饰品|女士配饰|女士胸针|女配饰|women['s]*accessories|women['s]*brooches?|apparelaccessories)/,
+    keyword: /(?:胸针|胸花|领针|别针|丝巾扣|配饰|brooch|lapelpin|enamelpin|collarpin|scarfpin|badgepin|breastpin|corsage|accessor)/,
+  },
 };
 
 // 类目路径和证据文本共用一份家族词表，避免“什么算女鞋/女装”出现第二套写法。
@@ -264,7 +271,9 @@ function evidenceScope(
     evidence.sourceCategoryName ?? "",
     ...(evidence.sourceCategoryPath ?? []),
   ].join(" "));
-  return supportedPublicationScopes.find((scope) => matchesScopeText(text, scope));
+  // 胸针标题常带“大衣/西装/毛衣”等穿搭场景词，优先判定女士配饰家族，避免被女装抢占。
+  const priorityOrder: readonly SupportedPublicationScope[] = ["women-accessories", "women-shoes", "women-apparel"];
+  return priorityOrder.find((scope) => matchesScopeText(text, scope));
 }
 
 export function resolvePlatformCategory(

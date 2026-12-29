@@ -1,11 +1,13 @@
 "use client";
 
+import { useRef, useState, type FormEvent } from "react";
 import { StatusBadge } from "@/components/ui/badge";
 import { draftSections } from "@/lib/draft-sections";
 import { PlatformDraftCopyActions } from "./platform-draft-copy-actions";
 import { PlatformDraftReferenceDrawer } from "./platform-draft-reference-panel";
 import { PlatformProductPublishDialog } from "./platform-product-pool";
 import { countDraftSkcs } from "./store-publish-quotas";
+import { buildDraftRevisionPayload } from "./publishing/spec-selector/build-draft-revision-payload";
 import {
   type PlatformProductSpecSelectorProps,
   primaryButtonClass,
@@ -41,6 +43,7 @@ export function PlatformProductSpecSelector({
   sourceEvidence,
   sourcePackage,
   imageGroups = [],
+  unassignedImages = [],
   stores = [],
   returnPath,
 }: PlatformProductSpecSelectorProps) {
@@ -74,6 +77,61 @@ export function PlatformProductSpecSelector({
     canOpenPublish,
     sourceAttributeCount,
   } = state;
+
+  const formRef = useRef<HTMLFormElement>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | undefined>();
+
+  async function submitDraft(formElement: HTMLFormElement) {
+    if (saving) return;
+    setSaving(true);
+    setSaveError(undefined);
+    const form = new FormData(formElement);
+    const payload = buildDraftRevisionPayload(form);
+    const encodedId = encodeURIComponent(platformProduct.platformProductId);
+    try {
+      const response = await fetch(`/api/publishing/platform-products/${encodedId}/revisions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as {
+          detail?: unknown;
+          title?: unknown;
+        } | null;
+        const message =
+          typeof body?.detail === "string" && body.detail.trim()
+            ? body.detail
+            : typeof body?.title === "string" && body.title.trim()
+              ? body.title
+              : "发布草稿保存失败";
+        setSaveError(message);
+        return;
+      }
+      setIsDirty(false);
+      const draftReturnPath = `/publishing/drafts/${encodedId}`;
+      const rawReturnPath = String(form.get("returnPath") ?? "");
+      const safeReturnPath =
+        rawReturnPath === draftReturnPath || rawReturnPath.startsWith("/collection/products/")
+          ? rawReturnPath
+          : "/publishing/drafts";
+      const destination = new URL(safeReturnPath, window.location.origin);
+      const returnPlatform = String(form.get("returnPlatform") ?? "");
+      if (returnPlatform) destination.searchParams.set("platform", returnPlatform);
+      destination.searchParams.set("success", "发布草稿已保存");
+      window.location.assign(`${destination.pathname}${destination.search}`);
+    } catch {
+      setSaveError("发布草稿保存失败，请检查网络连接后重试。");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void submitDraft(event.currentTarget);
+  }
 
   return (
     <>
@@ -158,10 +216,11 @@ export function PlatformProductSpecSelector({
 
         {/* 右侧聚焦编辑区 */}
         <form
+          ref={formRef}
           id="platform-draft-form"
-          inert={classifying}
-          action={`/api/publishing/platform-products/${encodeURIComponent(platformProduct.platformProductId)}/revisions`}
           method="post"
+          inert={classifying}
+          onSubmit={handleSubmit}
           noValidate
           onInput={() => setIsDirty(true)}
           onChange={() => setIsDirty(true)}
@@ -175,7 +234,10 @@ export function PlatformProductSpecSelector({
             variants, variantMapping, platformAxes, platformProduct.content.variantAxes,
           ))} />
           {selectedImageGroups.some((group) => group.images.length > 0) ? <input type="hidden" name="mediaSelectionJson" value={JSON.stringify(
-            selectedImageGroups.flatMap((group) => group.images.map(({ sourceResourceId }) => ({ sourceResourceId }))),
+            selectedImageGroups.flatMap((group) => group.images.map(({ sourceResourceId }) => ({
+              sourceResourceId,
+              colorValueId: group.skcId,
+            }))),
           )} /> : null}
           {allowPads ? <input type="hidden" name="hasFirstListingPads" value="1" /> : null}
           {allowPads ? padResourceIds.map((id) => <input key={id} type="hidden" name="firstListingPadResourceId" value={id} />) : null}
@@ -191,7 +253,12 @@ export function PlatformProductSpecSelector({
             sourceEvidence={sourceEvidence}
             state={state}
           />
-          <DraftSpecsAndMediaSections platformProduct={platformProduct} variants={variants} state={state} />
+          <DraftSpecsAndMediaSections
+            platformProduct={platformProduct}
+            variants={variants}
+            unassignedImages={unassignedImages}
+            state={state}
+          />
           <DraftPricingAndPackageSections
             platformProduct={platformProduct}
             sourceEvidence={sourceEvidence}
@@ -225,9 +292,21 @@ export function PlatformProductSpecSelector({
                 >
                   发布到店铺
                 </button>
-                <button type="submit" className={primaryButtonClass}>保存发布草稿</button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => { if (formRef.current) void submitDraft(formRef.current); }}
+                  className={primaryButtonClass}
+                >
+                  {saving ? "保存中..." : "保存发布草稿"}
+                </button>
               </div>
             </div>
+            {saveError ? (
+              <p role="alert" className="mt-2 text-xs text-[var(--status-danger-text,#b91c1c)]">
+                {saveError}
+              </p>
+            ) : null}
           </div>
         </form>
       </div>

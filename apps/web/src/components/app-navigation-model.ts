@@ -1,17 +1,22 @@
 export type NavigationIconName =
   | "overview"
-  | "evaluate"
-  | "selected"
-  | "forwarder"
+  | "selection"
   | "collect"
   | "pool"
-  | "draft"
-  | "dispatch"
-  | "store"
+  | "publishing"
   | "orders"
+  | "reports"
   | "logistics"
-  | "maintenance"
+  | "store"
+  | "forwarder"
+  | "controlPlane"
   | "settings";
+
+export interface NavigationSubItem {
+  href: string;
+  label: string;
+  matches?: (pathname: string, search: string) => boolean;
+}
 
 export interface NavigationItem {
   href: string;
@@ -19,6 +24,7 @@ export interface NavigationItem {
   shortLabel: string;
   icon: NavigationIconName;
   matches?: (pathname: string, search: string) => boolean;
+  subItems?: readonly NavigationSubItem[];
 }
 
 export interface NavigationGroup {
@@ -26,24 +32,70 @@ export interface NavigationGroup {
   items: NavigationItem[];
 }
 
+export interface NavigationBreadcrumb {
+  groupLabel: string;
+  itemLabel: string;
+  itemHref: string;
+  subLabel?: string;
+}
+
+export interface QuickJumpTarget {
+  href: string;
+  label: string;
+  groupLabel: string;
+  parentLabel?: string;
+  icon: NavigationIconName;
+  keywords?: string;
+}
+
+export const selectionCenterTabs: readonly NavigationSubItem[] = [
+  { href: "/selection", label: "选品评估" },
+  { href: "/selections", label: "已入选商品" },
+  { href: "/selection-radar", label: "商机雷达" },
+  { href: "/selection/auto", label: "自动选品" },
+];
+
+export const publishingCenterTabs: readonly NavigationSubItem[] = [
+  {
+    href: "/publishing/drafts",
+    label: "发布草稿",
+    matches: (pathname, search) =>
+      pathname === "/publishing/drafts" ||
+      pathname.startsWith("/publishing/drafts/") ||
+      pathname === "/publishing/platform-products" ||
+      isPlatformProductEditPage(pathname, search),
+  },
+  {
+    href: "/publishing",
+    label: "发布管理",
+    matches: (pathname) => pathname === "/publishing" || pathname === "/publishing/history",
+  },
+];
+
+export const operationReportsTabs: readonly NavigationSubItem[] = [
+  { href: "/reports/order-summary", label: "订单汇总" },
+];
+
 export const navigationGroups: NavigationGroup[] = [
   {
-    label: "总览",
+    label: "工作台",
     items: [{ href: "/", label: "运营概览", shortLabel: "总", icon: "overview" }],
   },
   {
-    label: "选品与供货",
+    label: "选品与采集",
     items: [
-      { href: "/selection-radar", label: "商机选品雷达", shortLabel: "雷", icon: "evaluate" },
-      { href: "/selection", label: "选品评估", shortLabel: "选", icon: "evaluate" },
-      { href: "/selection/auto", label: "自动选品", shortLabel: "智", icon: "evaluate" },
-      { href: "/selections", label: "已入选商品", shortLabel: "入", icon: "selected" },
-      { href: "/forwarders", label: "货代报价", shortLabel: "货", icon: "forwarder" },
-    ],
-  },
-  {
-    label: "采集与商品池",
-    items: [
+      {
+        href: "/selection",
+        label: "选品中心",
+        shortLabel: "选",
+        icon: "selection",
+        subItems: selectionCenterTabs,
+        matches: (pathname) =>
+          pathname === "/selection" ||
+          pathname === "/selections" ||
+          pathname === "/selection-radar" ||
+          pathname === "/selection/auto",
+      },
       {
         href: "/collection",
         label: "采集工作台",
@@ -57,27 +109,19 @@ export const navigationGroups: NavigationGroup[] = [
     ],
   },
   {
-    label: "发布与店铺",
+    label: "发布与履约",
     items: [
       {
         href: "/publishing/drafts",
-        label: "发布草稿",
-        shortLabel: "稿",
-        icon: "draft",
+        label: "商品发布",
+        shortLabel: "发",
+        icon: "publishing",
+        subItems: publishingCenterTabs,
         matches: (pathname, search) =>
-          pathname === "/publishing/drafts" ||
-          pathname.startsWith("/publishing/drafts/") ||
-          pathname === "/publishing/platform-products" ||
+          pathname === "/publishing" ||
+          pathname.startsWith("/publishing/") ||
           isPlatformProductEditPage(pathname, search),
       },
-      { href: "/publishing", label: "发布管理", shortLabel: "发", icon: "dispatch",
-        matches: (path) => path === "/publishing" || path === "/publishing/history" },
-      { href: "/stores", label: "店铺管理", shortLabel: "店", icon: "store" },
-    ],
-  },
-  {
-    label: "售后与履约",
-    items: [
       {
         href: "/orders",
         label: "订单收益",
@@ -89,13 +133,57 @@ export const navigationGroups: NavigationGroup[] = [
     ],
   },
   {
-    label: "系统",
+    label: "运营报表",
     items: [
-      { href: "/control-plane", label: "任务控制面", shortLabel: "控", icon: "maintenance" },
+      {
+        href: "/reports/order-summary",
+        label: "运营报表",
+        shortLabel: "报",
+        icon: "reports",
+        subItems: operationReportsTabs,
+        matches: (pathname) => pathname === "/reports" || pathname.startsWith("/reports/"),
+      },
+    ],
+  },
+  {
+    label: "基础与系统",
+    items: [
+      { href: "/stores", label: "店铺管理", shortLabel: "店", icon: "store" },
+      { href: "/forwarders", label: "货代报价", shortLabel: "货", icon: "forwarder" },
+      { href: "/control-plane", label: "任务控制面", shortLabel: "控", icon: "controlPlane" },
       { href: "/settings", label: "应用设置", shortLabel: "设", icon: "settings" },
     ],
   },
 ];
+
+export const quickJumpTargets: QuickJumpTarget[] = navigationGroups.flatMap((group) =>
+  group.items.flatMap((item) => {
+    if (item.subItems && item.subItems.length > 0) {
+      return item.subItems.map((sub) => ({
+        href: sub.href,
+        label: sub.label,
+        groupLabel: `${group.label} · ${item.label}`,
+        parentLabel: item.label,
+        icon: item.icon,
+        keywords: `${item.label} ${sub.label}`,
+      }));
+    }
+    return [{
+      href: item.href,
+      label: item.label,
+      groupLabel: group.label,
+      icon: item.icon,
+    }];
+  }),
+);
+
+export function isNavigationSubItemActive(
+  sub: NavigationSubItem,
+  pathname: string,
+  search = "",
+): boolean {
+  return sub.matches ? sub.matches(pathname, search) : pathname === sub.href;
+}
 
 export function isNavigationItemActive(
   item: NavigationItem,
@@ -103,6 +191,29 @@ export function isNavigationItemActive(
   search = "",
 ): boolean {
   return item.matches ? item.matches(pathname, search) : pathname === item.href;
+}
+
+export function resolveNavigationBreadcrumb(
+  pathname: string,
+  search = "",
+): NavigationBreadcrumb {
+  for (const group of navigationGroups) {
+    for (const item of group.items) {
+      if (!isNavigationItemActive(item, pathname, search)) continue;
+      const activeSub = item.subItems?.find((sub) => isNavigationSubItemActive(sub, pathname, search));
+      return {
+        groupLabel: group.label,
+        itemLabel: item.label,
+        itemHref: item.href,
+        ...(activeSub ? { subLabel: activeSub.label } : {}),
+      };
+    }
+  }
+  return {
+    groupLabel: "工作台",
+    itemLabel: "运营概览",
+    itemHref: "/",
+  };
 }
 
 function isPlatformProductEditPage(pathname: string, search: string): boolean {

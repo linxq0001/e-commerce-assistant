@@ -28,6 +28,10 @@ vi.mock("next/link", async () => {
 vi.mock("next/navigation", () => ({ usePathname: () => "/" }));
 
 import { AppNavigation } from "../../src/components/app-navigation.js";
+import {
+  PublishingCenterSubnav,
+  SelectionCenterSubnav,
+} from "../../src/components/navigation/domain-subnav.js";
 import { OrderProfitNav } from "../../src/components/order-profit-nav.js";
 
 describe("navigation prefetch", () => {
@@ -42,6 +46,25 @@ describe("navigation prefetch", () => {
     const moduleLinks = renderedLinks.filter(({ href }) => href !== "/");
     expect(moduleLinks.length).toBeGreaterThan(0);
     expect(moduleLinks.every(({ prefetch }) => prefetch === false)).toBe(true);
+  });
+
+  test("does not prefetch selection center or publishing center domain subnav tabs", () => {
+    renderToStaticMarkup(
+      <>
+        <SelectionCenterSubnav />
+        <PublishingCenterSubnav />
+      </>,
+    );
+
+    expect(renderedLinks.map(({ href }) => href)).toEqual([
+      "/selection",
+      "/selections",
+      "/selection-radar",
+      "/selection/auto",
+      "/publishing/drafts",
+      "/publishing",
+    ]);
+    expect(renderedLinks.every(({ prefetch }) => prefetch === false)).toBe(true);
   });
 
   test("does not prefetch all order report tabs", () => {

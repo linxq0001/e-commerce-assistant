@@ -269,10 +269,10 @@ export function parseMarketAnalysisQuery(rawBody: unknown): StoreMarketAnalysisQ
     limit?: unknown;
   };
   const category = body.category === undefined ? "women_shoes" : body.category;
-  if (category !== "women_shoes" && category !== "women_apparel" && category !== "women_bags") {
+  if (category !== "women_shoes" && category !== "women_apparel" && category !== "women_bags" && category !== "women_brooches") {
     throw new StoreRequestError(
       "invalid_request",
-      "Category must be women_shoes, women_apparel, or women_bags.",
+      "Category must be women_shoes, women_apparel, women_bags, or women_brooches.",
       400,
     );
   }

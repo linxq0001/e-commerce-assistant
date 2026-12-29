@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
@@ -14,6 +14,7 @@ import {
 } from "../../../src/modules/publishing/ports.js";
 import { createInProcessSelectionCollectionPort } from "../../../src/modules/selection/ports.js";
 import { processProductSelectionPublishing } from "../../../src/modules/selection/product-selection.js";
+import { saveTargetStoreRuleVersion } from "../../../src/modules/publishing/target-store.js";
 import { createIsolatedTestDatabase } from "../../helpers/test-db.js";
 
 function makePngBytes(): Uint8Array {
@@ -134,7 +135,7 @@ describe("publishing Hono module & in-process cross-module ports", () => {
       `/api/publishing/stores/${createdStore.storeId}/first-listing`,
     );
     expect(getFirstRes.status).toBe(200);
-    expect(await getFirstRes.json()).toEqual({ enabled: true });
+    expect(await getFirstRes.json()).toEqual({ enabled: true, immediateListing: true });
 
     // 2. Persist shared collected products in collection schema + mediaDir -> claim & revise draft via /api/publishing
     const collectionDb = createSchemaDatabase(dbHandle.ctx.pool, "collection");
@@ -385,5 +386,145 @@ describe("publishing Hono module & in-process cross-module ports", () => {
     expect(backupRes.headers.get("content-type")).toBe("application/zip");
     const zipBytes = new Uint8Array(await backupRes.arrayBuffer());
     expect(zipBytes.byteLength).toBeGreaterThan(20);
+
+    // 6. Pad library draft endpoints work via both /pad-library?draft= and /platform-drafts/:draftId/pad
+    const padDir = join(rootDir, "pad-library-files");
+    await mkdir(join(padDir, "短靴"), { recursive: true });
+    await writeFile(join(padDir, "短靴", "pad1.png"), png);
+    await writeFile(join(padDir, "短靴", "pad2.png"), makePngBytes());
+
+    const setPadPathRes = await app.request("/api/publishing/pad-library", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: padDir }),
+    });
+    expect(setPadPathRes.status).toBe(200);
+    expect(await setPadPathRes.json()).toEqual({ path: padDir });
+
+    const getDraftPadCompatRes = await app.request(
+      `/api/publishing/pad-library?draft=${encodeURIComponent(claimedId)}`,
+    );
+    expect(getDraftPadCompatRes.status).toBe(200);
+    const getDraftPadCompatBody = (await getDraftPadCompatRes.json()) as {
+      category: string;
+      name?: string;
+      options: string[];
+    };
+    expect(getDraftPadCompatBody.category).toBe("短靴");
+    expect(getDraftPadCompatBody.options).toEqual(expect.arrayContaining(["pad1.png", "pad2.png"]));
+    expect(getDraftPadCompatBody.name).toBeTruthy();
+
+    const postDraftPadCompatRes = await app.request(
+      `/api/publishing/pad-library?draft=${encodeURIComponent(claimedId)}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ choice: "random" }),
+      },
+    );
+    expect(postDraftPadCompatRes.status).toBe(200);
+    const postDraftPadCompatBody = (await postDraftPadCompatRes.json()) as {
+      name?: string;
+    };
+    expect(["pad1.png", "pad2.png"]).toContain(postDraftPadCompatBody.name);
+
+    const previewPadRes = await app.request(
+      `/api/publishing/platform-drafts/${encodeURIComponent(claimedId)}/pad?preview=${encodeURIComponent(postDraftPadCompatBody.name!)}`,
+    );
+    expect(previewPadRes.status).toBe(200);
+    expect(previewPadRes.headers.get("content-type")).toBe("image/png");
+
+    // 7. createApiApp wires categoryAi from env VISION_API_KEY so fillWithAi does not fail with unconfigured error
+    await saveTargetStoreRuleVersion(
+      publishingDb,
+      createdStore.storeId,
+      "2001",
+      {
+        parserVersion: "shein-test-v1",
+        categories: [{ id: "2001", label: "短靴" }],
+        fields: [],
+      },
+      now,
+    );
+
+    const prevVisionKey = process.env.VISION_API_KEY;
+    process.env.VISION_API_KEY = prevVisionKey?.trim() || "test-vision-key";
+    try {
+      const aiWiredApp = createApiApp({
+        dbCtx: dbHandle.ctx,
+        mediaDir,
+        publishingDataDir,
+        now: () => now,
+      });
+      const fillSchemaRes = await aiWiredApp.request(
+        `/api/publishing/platform-drafts/${encodeURIComponent(claimedId)}/field-schema`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ categoryId: "2001", fillWithAi: true, localOnly: true }),
+        },
+      );
+      expect(fillSchemaRes.status).toBe(200);
+      const fillSchemaBody = (await fillSchemaRes.json()) as {
+        aiFill?: { error?: string };
+      };
+      expect(fillSchemaBody.aiFill?.error).toBeUndefined();
+    } finally {
+      if (prevVisionKey === undefined) {
+        delete process.env.VISION_API_KEY;
+      } else {
+        process.env.VISION_API_KEY = prevVisionKey;
+      }
+    }
+
+    // Also verify publishingCategoryAi override fills required enum fields
+    await saveTargetStoreRuleVersion(
+      publishingDb,
+      createdStore.storeId,
+      "2002",
+      {
+        parserVersion: "shein-test-v1",
+        categories: [{ id: "2002", label: "短靴" }],
+        fields: [
+          {
+            id: "heel_height",
+            label: "跟高",
+            required: true,
+            control: "select",
+            options: ["opt-mid"],
+            optionLabels: { "opt-mid": "中跟(3-5cm)" },
+          },
+        ],
+      },
+      now,
+    );
+    const mockAiApp = createApiApp({
+      dbCtx: dbHandle.ctx,
+      mediaDir,
+      publishingDataDir,
+      now: () => now,
+      publishingCategoryAi: {
+        async rankCategories() {
+          return [];
+        },
+        async chooseFieldValues() {
+          return [{ fieldId: "heel_height", optionId: "opt-mid", confidence: 0.95, reason: "厚底短靴" }];
+        },
+      },
+    });
+    const mockFillRes = await mockAiApp.request(
+      `/api/publishing/platform-drafts/${encodeURIComponent(claimedId)}/field-schema`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ categoryId: "2002", fillWithAi: true, localOnly: true }),
+      },
+    );
+    expect(mockFillRes.status).toBe(200);
+    const mockFillBody = (await mockFillRes.json()) as {
+      aiFill?: { filledFieldIds?: string[]; error?: string };
+    };
+    expect(mockFillBody.aiFill?.error).toBeUndefined();
+    expect(mockFillBody.aiFill?.filledFieldIds).toEqual(["heel_height"]);
   });
 });

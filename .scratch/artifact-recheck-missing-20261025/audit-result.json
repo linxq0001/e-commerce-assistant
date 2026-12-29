@@ -1,0 +1,873 @@
+{
+  "workbookRows": 530,
+  "workbookPackages": 517,
+  "appRows": 508,
+  "appPackages": 480,
+  "commonPackages": 479,
+  "countMismatches": [
+    {
+      "trackingNumber": "9334620842400008679539",
+      "workbookCount": 1,
+      "appCount": 2,
+      "workbookRows": [
+        511
+      ],
+      "appOrders": [
+        "GSU19534W0009A9"
+      ],
+      "appSample": {
+        "sourceIndex": 22,
+        "orderNumber": "GSU19534W0009A9",
+        "receivedOn": "2026-10-20",
+        "weightKg": 1.52,
+        "forwarderCostCny": 119.7
+      },
+      "workbookItems": [
+        {
+          "excelRow": 511,
+          "orderNumber": "GSU19534W0009A9",
+          "transactionNumber": "GSU19534W0009A9",
+          "receivedOn": 46315,
+          "weightKg": 1.516,
+          "totalCny": 119.7
+        }
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01078552430080",
+      "workbookCount": 1,
+      "appCount": 2,
+      "workbookRows": [
+        531
+      ],
+      "appOrders": [
+        "GSU19T438001D27"
+      ],
+      "appSample": {
+        "sourceIndex": 54,
+        "orderNumber": "GSU19T438001D27",
+        "receivedOn": "2026-10-21",
+        "weightKg": 1.62,
+        "forwarderCostCny": 125.5
+      },
+      "workbookItems": [
+        {
+          "excelRow": 531,
+          "orderNumber": "GSU19T438001D27",
+          "transactionNumber": "GSU19T438001D27",
+          "receivedOn": 46316,
+          "weightKg": 1.62,
+          "totalCny": 125.5
+        }
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01078008327808",
+      "workbookCount": 1,
+      "appCount": 2,
+      "workbookRows": [
+        327
+      ],
+      "appOrders": [
+        "GSU19W51T00MU41"
+      ],
+      "appSample": {
+        "sourceIndex": 175,
+        "orderNumber": "GSU19W51T00MU41",
+        "receivedOn": "2026-10-14",
+        "weightKg": 1.67,
+        "forwarderCostCny": 124.38
+      },
+      "workbookItems": [
+        {
+          "excelRow": 327,
+          "orderNumber": "GSU19W51T00MU41",
+          "transactionNumber": "GSU19W51T00MU41",
+          "receivedOn": 46309,
+          "weightKg": 1.672,
+          "totalCny": 124.38
+        }
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01078008329604",
+      "workbookCount": 1,
+      "appCount": 2,
+      "workbookRows": [
+        325
+      ],
+      "appOrders": [
+        "GSU19W444002N93"
+      ],
+      "appSample": {
+        "sourceIndex": 179,
+        "orderNumber": "GSU19W444002N93",
+        "receivedOn": "2026-10-14",
+        "weightKg": 1.7,
+        "forwarderCostCny": 126.11
+      },
+      "workbookItems": [
+        {
+          "excelRow": 325,
+          "orderNumber": "GSU19W444002N93",
+          "transactionNumber": "GSU19W444002N93",
+          "receivedOn": 46309,
+          "weightKg": 1.696,
+          "totalCny": 126.11
+        }
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01078154694148",
+      "workbookCount": 1,
+      "appCount": 3,
+      "workbookRows": [
+        363
+      ],
+      "appOrders": [
+        "GSU19W21C00N8YS"
+      ],
+      "appSample": {
+        "sourceIndex": 191,
+        "orderNumber": "GSU19W21C00N8YS",
+        "receivedOn": "2026-10-16",
+        "weightKg": 2.18,
+        "forwarderCostCny": 167.8
+      },
+      "workbookItems": [
+        {
+          "excelRow": 363,
+          "orderNumber": "GSU19W21C00N8YS",
+          "transactionNumber": "GSU19W21C00N8YS",
+          "receivedOn": 46311,
+          "weightKg": 2.184,
+          "totalCny": 167.8
+        }
+      ]
+    },
+    {
+      "trackingNumber": "9334620842400008411146",
+      "workbookCount": 1,
+      "appCount": 2,
+      "workbookRows": [
+        324
+      ],
+      "appOrders": [
+        "GSU19W25U001FDU"
+      ],
+      "appSample": {
+        "sourceIndex": 194,
+        "orderNumber": "GSU19W25U001FDU",
+        "receivedOn": "2026-10-14",
+        "weightKg": 1.71,
+        "forwarderCostCny": 129.41
+      },
+      "workbookItems": [
+        {
+          "excelRow": 324,
+          "orderNumber": "GSU19W25U001FDU",
+          "transactionNumber": "GSU19W25U001FDU",
+          "receivedOn": 46309,
+          "weightKg": 1.714,
+          "totalCny": 129.41
+        }
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01077789013640",
+      "workbookCount": 1,
+      "appCount": 3,
+      "workbookRows": [
+        312
+      ],
+      "appOrders": [
+        "GSU19C12B000QMQ"
+      ],
+      "appSample": {
+        "sourceIndex": 208,
+        "orderNumber": "GSU19C12B000QMQ",
+        "receivedOn": "2026-10-14",
+        "weightKg": 3.09,
+        "forwarderCostCny": 226.48
+      },
+      "workbookItems": [
+        {
+          "excelRow": 312,
+          "orderNumber": "GSU19C12B000QMQ",
+          "transactionNumber": "GSU19C12B000QMQ",
+          "receivedOn": 46309,
+          "weightKg": 3.09,
+          "totalCny": 226.48
+        }
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01077789000970",
+      "workbookCount": 1,
+      "appCount": 2,
+      "workbookRows": [
+        289
+      ],
+      "appOrders": [
+        "GSU19C24C000BSA"
+      ],
+      "appSample": {
+        "sourceIndex": 226,
+        "orderNumber": "GSU19C24C000BSA",
+        "receivedOn": "2026-10-13",
+        "weightKg": 1.82,
+        "forwarderCostCny": 134.9
+      },
+      "workbookItems": [
+        {
+          "excelRow": 289,
+          "orderNumber": "GSU19C24C000BSA",
+          "transactionNumber": "GSU19C24C000BSA",
+          "receivedOn": 46308,
+          "weightKg": 1.818,
+          "totalCny": 134.9
+        }
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01077296932614",
+      "workbookCount": 1,
+      "appCount": 2,
+      "workbookRows": [
+        208
+      ],
+      "appOrders": [
+        "GSU19117100M6M6"
+      ],
+      "appSample": {
+        "sourceIndex": 320,
+        "orderNumber": "GSU19117100M6M6",
+        "receivedOn": "2026-10-10",
+        "weightKg": 1.64,
+        "forwarderCostCny": 122.08
+      },
+      "workbookItems": [
+        {
+          "excelRow": 208,
+          "orderNumber": "GSU19117100M6M6",
+          "transactionNumber": "GSU19117100M6M6",
+          "receivedOn": 46305,
+          "weightKg": 1.64,
+          "totalCny": 122.08
+        }
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01076885624577",
+      "workbookCount": 1,
+      "appCount": 2,
+      "workbookRows": [
+        148
+      ],
+      "appOrders": [
+        "GSU19M18300MU68"
+      ],
+      "appSample": {
+        "sourceIndex": 342,
+        "orderNumber": "GSU19M18300MU68",
+        "receivedOn": "2026-10-08",
+        "weightKg": 0.57,
+        "forwarderCostCny": 0
+      },
+      "workbookItems": [
+        {
+          "excelRow": 148,
+          "orderNumber": "",
+          "transactionNumber": "",
+          "receivedOn": 46303,
+          "weightKg": 0.575,
+          "totalCny": 0
+        }
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01076921673474",
+      "workbookCount": 1,
+      "appCount": 2,
+      "workbookRows": [
+        140
+      ],
+      "appOrders": [
+        "GSU19M45100NVQW"
+      ],
+      "appSample": {
+        "sourceIndex": 345,
+        "orderNumber": "GSU19M45100NVQW",
+        "receivedOn": "2026-10-07",
+        "weightKg": 0.74,
+        "forwarderCostCny": 83.4
+      },
+      "workbookItems": [
+        {
+          "excelRow": 140,
+          "orderNumber": "GSU19M45100NVQW",
+          "transactionNumber": "GSU19M45100NVQW",
+          "receivedOn": 46302,
+          "weightKg": 0.74,
+          "totalCny": 83.4
+        }
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01076703538690",
+      "workbookCount": 1,
+      "appCount": 2,
+      "workbookRows": [
+        134
+      ],
+      "appOrders": [
+        "GSU1SP44400163J"
+      ],
+      "appSample": {
+        "sourceIndex": 363,
+        "orderNumber": "GSU1SP44400163J",
+        "receivedOn": "2026-10-07",
+        "weightKg": 1.48,
+        "forwarderCostCny": 162.25
+      },
+      "workbookItems": [
+        {
+          "excelRow": 134,
+          "orderNumber": "",
+          "transactionNumber": "",
+          "receivedOn": 46302,
+          "weightKg": 1.475,
+          "totalCny": 162.25
+        }
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01076596467204",
+      "workbookCount": 1,
+      "appCount": 2,
+      "workbookRows": [
+        141
+      ],
+      "appOrders": [
+        "GSU1SD254000MY0"
+      ],
+      "appSample": {
+        "sourceIndex": 389,
+        "orderNumber": "GSU1SD254000MY0",
+        "receivedOn": "2026-10-07",
+        "weightKg": 1.19,
+        "forwarderCostCny": 84.35
+      },
+      "workbookItems": [
+        {
+          "excelRow": 141,
+          "orderNumber": "GSU1SD254000MY0",
+          "transactionNumber": "GSU1SD254000MY0",
+          "receivedOn": 46302,
+          "weightKg": 1.19,
+          "totalCny": 84.35
+        }
+      ]
+    }
+  ],
+  "orderMismatches": [
+    {
+      "trackingNumber": "GFUS01076885624577",
+      "workbookOrders": [],
+      "appOrders": [
+        "GSU19M18300MU68"
+      ],
+      "workbookRows": [
+        148
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01076703538690",
+      "workbookOrders": [],
+      "appOrders": [
+        "GSU1SP44400163J"
+      ],
+      "workbookRows": [
+        134
+      ]
+    }
+  ],
+  "missingTrackingInWorkbook": [
+    {
+      "trackingNumber": "GFUS01078145699594",
+      "appCount": 1,
+      "appOrders": [
+        "GSU19353A00M2E8"
+      ],
+      "receivedOn": [
+        "2026-10-20"
+      ],
+      "appSample": {
+        "sourceIndex": 140,
+        "orderNumber": "GSU19353A00M2E8",
+        "receivedOn": "2026-10-20",
+        "weightKg": 0.81,
+        "forwarderCostCny": 64.9
+      }
+    }
+  ],
+  "workbookOnlyTracking": [
+    {
+      "trackingNumber": "GFUS01071267219907",
+      "workbookCount": 1,
+      "workbookRows": [
+        2
+      ],
+      "workbookOrders": [
+        "GSU1SN44T0006S0"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01073509586560",
+      "workbookCount": 1,
+      "workbookRows": [
+        13
+      ],
+      "workbookOrders": [
+        "GSU1SY61W00NG02"
+      ]
+    },
+    {
+      "trackingNumber": "9200190352018932353384",
+      "workbookCount": 1,
+      "workbookRows": [
+        17
+      ],
+      "workbookOrders": [
+        "GSU1S505Y0019DX"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01073014920256",
+      "workbookCount": 1,
+      "workbookRows": [
+        18
+      ],
+      "workbookOrders": [
+        "GSU1S551S00MFCM"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01073509580544",
+      "workbookCount": 1,
+      "workbookRows": [
+        25
+      ],
+      "workbookOrders": [
+        "GSU1SY36U00MEEQ"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01074217406081",
+      "workbookCount": 1,
+      "workbookRows": [
+        37
+      ],
+      "workbookOrders": [
+        "GSU1SR10T0005T4"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01074431467398",
+      "workbookCount": 1,
+      "workbookRows": [
+        39
+      ],
+      "workbookOrders": [
+        "GSU1S922400NQQ9"
+      ]
+    },
+    {
+      "trackingNumber": "9200190413418102945379",
+      "workbookCount": 1,
+      "workbookRows": [
+        51
+      ],
+      "workbookOrders": [
+        "GSU1SS109001NEY"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01075148135940",
+      "workbookCount": 1,
+      "workbookRows": [
+        53
+      ],
+      "workbookOrders": [
+        "GSU1SF64U000NGY"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01075322390403",
+      "workbookCount": 1,
+      "workbookRows": [
+        59
+      ],
+      "workbookOrders": [
+        "GSU1SL33100NLE6"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01075668051842",
+      "workbookCount": 1,
+      "workbookRows": [
+        83
+      ],
+      "workbookOrders": [
+        "GSU1SG60A00N8W7"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01076703534469",
+      "workbookCount": 1,
+      "workbookRows": [
+        124
+      ],
+      "workbookOrders": [
+        "GSU1SP40T00NH6Y"
+      ]
+    },
+    {
+      "trackingNumber": "9200190352018937760392",
+      "workbookCount": 1,
+      "workbookRows": [
+        136
+      ],
+      "workbookOrders": [
+        "GSU19005T00NERY"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01076885624065",
+      "workbookCount": 1,
+      "workbookRows": [
+        152
+      ],
+      "workbookOrders": [
+        "GSU19M50S001T6Y"
+      ]
+    },
+    {
+      "trackingNumber": "9200190413418004830063",
+      "workbookCount": 1,
+      "workbookRows": [
+        167
+      ],
+      "workbookOrders": [
+        "GSU1SH27500057Y"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01075634837250",
+      "workbookCount": 1,
+      "workbookRows": [
+        171
+      ],
+      "workbookOrders": [
+        "GSU1SG5310006JK"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01075524474112",
+      "workbookCount": 1,
+      "workbookRows": [
+        179
+      ],
+      "workbookOrders": [
+        "GSU1SL46B001P2N"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01074448736132",
+      "workbookCount": 1,
+      "workbookRows": [
+        180
+      ],
+      "workbookOrders": [
+        "GSU1SS399000JUM"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01077969583877",
+      "workbookCount": 1,
+      "workbookRows": [
+        301
+      ],
+      "workbookOrders": [
+        "GSU19W075001E03"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01077969575811",
+      "workbookCount": 1,
+      "workbookRows": [
+        335
+      ],
+      "workbookOrders": [
+        "GSU19W21M00N40B"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01077265829255",
+      "workbookCount": 1,
+      "workbookRows": [
+        412
+      ],
+      "workbookOrders": [
+        "GSU19109W001UB1"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01079041441411",
+      "workbookCount": 1,
+      "workbookRows": [
+        503
+      ],
+      "workbookOrders": [
+        "GSU19X342000MPH"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01079199195012",
+      "workbookCount": 1,
+      "workbookRows": [
+        504
+      ],
+      "workbookOrders": [
+        "GSU19353A00M2E8"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01078915397377",
+      "workbookCount": 1,
+      "workbookRows": [
+        516
+      ],
+      "workbookOrders": [
+        "GSU1960960000M5"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01078915397381",
+      "workbookCount": 1,
+      "workbookRows": [
+        517
+      ],
+      "workbookOrders": [
+        "GSU19625500N7P1"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01078915399040",
+      "workbookCount": 1,
+      "workbookRows": [
+        518
+      ],
+      "workbookOrders": [
+        "GSU19611S00NWK2"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01078915396992",
+      "workbookCount": 1,
+      "workbookRows": [
+        519
+      ],
+      "workbookOrders": [
+        "GSU19639A000SKC"
+      ]
+    },
+    {
+      "trackingNumber": "SWX326440000213994231",
+      "workbookCount": 1,
+      "workbookRows": [
+        520
+      ],
+      "workbookOrders": [
+        "GSU19640A00004L"
+      ]
+    },
+    {
+      "trackingNumber": "9334620842400008808687",
+      "workbookCount": 1,
+      "workbookRows": [
+        521
+      ],
+      "workbookOrders": [
+        "GSU19613F0011F6"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01079043155201",
+      "workbookCount": 1,
+      "workbookRows": [
+        522
+      ],
+      "workbookOrders": [
+        "GSU19X095002CP8"
+      ]
+    },
+    {
+      "trackingNumber": "9334620842400008808724",
+      "workbookCount": 1,
+      "workbookRows": [
+        523
+      ],
+      "workbookOrders": [
+        "GSU19X03T002C2R"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01079041443211",
+      "workbookCount": 1,
+      "workbookRows": [
+        524
+      ],
+      "workbookOrders": [
+        "GSU19X08200168C"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01079042717443",
+      "workbookCount": 1,
+      "workbookRows": [
+        525
+      ],
+      "workbookOrders": [
+        "GSU19X13300MHYB"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01079041293700",
+      "workbookCount": 1,
+      "workbookRows": [
+        526
+      ],
+      "workbookOrders": [
+        "GSU19X151002CCE"
+      ]
+    },
+    {
+      "trackingNumber": "9334620842400008808700",
+      "workbookCount": 1,
+      "workbookRows": [
+        527
+      ],
+      "workbookOrders": [
+        "GSU19X213001WGC"
+      ]
+    },
+    {
+      "trackingNumber": "GFUS01079041294085",
+      "workbookCount": 1,
+      "workbookRows": [
+        528
+      ],
+      "workbookOrders": [
+        "GSU19X2500015GQ"
+      ]
+    },
+    {
+      "trackingNumber": "9334620842400008808731",
+      "workbookCount": 1,
+      "workbookRows": [
+        529
+      ],
+      "workbookOrders": [
+        "GSU19X29M001UJH"
+      ]
+    },
+    {
+      "trackingNumber": "9334620842400008808748",
+      "workbookCount": 1,
+      "workbookRows": [
+        530
+      ],
+      "workbookOrders": [
+        "GSU19X29N001P6A"
+      ]
+    }
+  ],
+  "blankOrderRows": [
+    {
+      "excelRow": 8,
+      "trackingNumber": "GFUS01072979588226",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 79,
+      "trackingNumber": "GFUS01076176721795",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 94,
+      "trackingNumber": "9200190352018936485876",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 106,
+      "trackingNumber": "9200190352018936566834",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 107,
+      "trackingNumber": "9200190352018936566834",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 108,
+      "trackingNumber": "9200190352018936566834",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 109,
+      "trackingNumber": "9200190352018936566834",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 117,
+      "trackingNumber": "9234690352018904319273",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 134,
+      "trackingNumber": "GFUS01076703538690",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 139,
+      "trackingNumber": "GFUS01076703538946",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 148,
+      "trackingNumber": "GFUS01076885624577",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 189,
+      "trackingNumber": "GFUS01077255153152",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 215,
+      "trackingNumber": "GFUS01077255157383",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 216,
+      "trackingNumber": "GFUS01077255157383",
+      "orderNumber": ""
+    },
+    {
+      "excelRow": 250,
+      "trackingNumber": "GFUS01077750119686",
+      "orderNumber": ""
+    }
+  ]
+}

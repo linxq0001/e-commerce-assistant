@@ -68,6 +68,35 @@ function files(folder: string) {
     return readdirSync(folder, { withFileTypes: true }).filter(f => f.isFile() && /\.(png|jpe?g|webp)$/i.test(f.name)).map(f => f.name);
   } catch { return []; }
 }
+function mainImageFallbackPad(draft: Draft, category: string): Pad | undefined {
+  const media = (draft.content.media ?? []).filter(
+    (item) => item.assetRef && !item.sourceResourceId?.includes(":pad-") && existsSync(item.assetRef),
+  );
+  const rank = (item: (typeof media)[number]): number => {
+    if (item.colorValueId && item.sourceRole === "main") return 0;
+    if (item.colorValueId && item.sourceRole === "sku") return 1;
+    if (item.colorValueId) return 2;
+    if (item.sourceRole === "main") return 3;
+    return 4;
+  };
+  const candidates = [...media].sort((left, right) => rank(left) - rank(right));
+  for (const item of candidates) {
+    try {
+      const bytes = readFileSync(item.assetRef);
+      const info = inspectImage(bytes);
+      return {
+        category,
+        name: "商品主图（自动回退）",
+        assetRef: item.assetRef,
+        ...info,
+      };
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
 export function libraryPad(dir: string, draft: Draft, choice?: string, selectedCategory?: string) {
   if (draft.platform !== "shein-us-marketplace" || draft.content.firstListingPadResourceIds?.length) return {};
   const base = root(dir);
@@ -87,7 +116,10 @@ export function libraryPad(dir: string, draft: Draft, choice?: string, selectedC
     if (fallback.length) { category = "通用"; options = fallback; }
   }
   if (current && !choice && existsSync(current.assetRef)) return { pad: current, options, category, categories };
-  if (selectedCategory && !choice) return { category, categories, options };
+  if (selectedCategory && !choice) {
+    const fallbackPad = !options.length ? mainImageFallbackPad(draft, category) : undefined;
+    return fallbackPad ? { pad: fallbackPad, category, categories, options } : { category, categories, options };
+  }
   mkdirSync(base, { recursive: true });
   const round = join(base, category + ".json");
   let used: string[] = existsSync(round) ? JSON.parse(readFileSync(round, "utf8")) : [];
@@ -114,5 +146,7 @@ export function libraryPad(dir: string, draft: Draft, choice?: string, selectedC
     return { pad, options, category, categories };
   }
   if (choice) throw new PublishingRequestError("pad_unavailable", "没有其他可用垫图。", 409);
+  const fallbackPad = mainImageFallbackPad(draft, category);
+  if (fallbackPad) return { pad: fallbackPad, options, category, categories };
   return { category, categories, options, error: `垫图库「${category}」没有可用图片，请检查文件夹或补充图片。` };
 }

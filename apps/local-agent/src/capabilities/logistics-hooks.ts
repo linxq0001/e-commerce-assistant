@@ -42,17 +42,29 @@ function defaultCreateAutomation(input: {
   const fetchProductCreationData = ctx.workerApi.getLogisticsProductCreation
     ? (spu: string) => ctx.workerApi.getLogisticsProductCreation!(spu)
     : undefined;
-  return createBrowserLogisticsAutomation(createBrowserContextBoundary(dataDir), {
-    isShopmellVisible: () => resolveShopmellVisible(!shopmellHeadless),
-    ...(fetchProductCreationData
-      ? {
-          productWriter: createShopmellProductWriter({
-            dataDir,
-            fetchProductCreationData,
-          }),
+  return createBrowserLogisticsAutomation(
+    createBrowserContextBoundary(dataDir, {
+      beforeOpen: async () => {
+        if (ctx.browsers.closeProvider) {
+          await ctx.browsers.closeProvider("cloak");
+        } else {
+          await ctx.browsers.closeAll();
         }
-      : {}),
-  });
+      },
+    }),
+    {
+      isShopmellVisible: () => resolveShopmellVisible(!shopmellHeadless),
+      runExclusive: (fn) => ctx.locks.runExclusive("browser:cloak", fn),
+      ...(fetchProductCreationData
+        ? {
+            productWriter: createShopmellProductWriter({
+              dataDir,
+              fetchProductCreationData,
+            }),
+          }
+        : {}),
+    },
+  );
 }
 
 async function materializeExportFile(
@@ -209,6 +221,7 @@ export function createRealLogisticsHooks(
             });
           },
         });
+        const counts = summarizeBindItems(items);
         let fulfillSummary: string | undefined;
         const fulfillableOrders = [
           ...new Set(
@@ -218,11 +231,14 @@ export function createRealLogisticsHooks(
               .filter(Boolean),
           ),
         ];
-        if (opts.fulfill && fulfillableOrders.length > 0) {
-          const fulfilled = await opts.fulfill({ orderNos: fulfillableOrders });
-          fulfillSummary = fulfilled.detail;
+        if (opts.fulfill) {
+          if (counts.failedCount > 0 || counts.skippedCount > 0) {
+            fulfillSummary = "存在未绑定成功的订单，已跳过线上履行。";
+          } else if (fulfillableOrders.length > 0) {
+            const fulfilled = await opts.fulfill({ orderNos: fulfillableOrders });
+            fulfillSummary = fulfilled.detail;
+          }
         }
-        const counts = summarizeBindItems(items);
         return {
           bindId: payload.bindId,
           status: counts.failedCount > 0 ? "completed_with_errors" : "completed",
@@ -284,9 +300,11 @@ export function createRealLogisticsHooks(
         errorCount: 0,
       };
       let activeExport: LogisticsSyncExportPayload | undefined = prepared.existingExport;
+      let activeNodeKey: LogisticsNodeKey | undefined;
 
       try {
-        if (startFromNodeKey === "collect_miaoshou") {
+        if (startFromNodeKey === "collect_miaoshou" && !prepared.existingExport) {
+          activeNodeKey = "collect_miaoshou";
           await ctx.workerApi.updateLogisticsSyncNode(payload.runId, {
             nodeKey: "collect_miaoshou",
             status: "running",
@@ -319,6 +337,7 @@ export function createRealLogisticsHooks(
               ? `已采集 ${counts.sourceCount} 条，新增待导入 ${activeExport.rowCount} 条。`
               : `已采集 ${counts.sourceCount} 条，无需新增入库单。`,
           });
+          activeNodeKey = undefined;
         }
 
         if (!activeExport) {
@@ -347,6 +366,7 @@ export function createRealLogisticsHooks(
         const startIdx = Math.max(0, SHOPMELL_PIPELINE_NODES.indexOf(startFromNodeKey));
         const nodesToRun = new Set(SHOPMELL_PIPELINE_NODES.slice(startIdx));
         let fulfillableOrders = orderNos;
+        let bindGateBlocked = false;
 
         const runPipeline = async (ops: {
           syncOrders?: NonNullable<LogisticsAutomation["syncShopmellOrders"]>;
@@ -355,6 +375,7 @@ export function createRealLogisticsHooks(
           importInbound?: NonNullable<LogisticsAutomation["importShopmellInboundExcel"]>;
         }) => {
           if (nodesToRun.has("sync_shopmell_orders")) {
+            activeNodeKey = "sync_shopmell_orders";
             await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
               nodeKey: "sync_shopmell_orders",
               status: "running",
@@ -374,9 +395,11 @@ export function createRealLogisticsHooks(
                 summary: "当前环境未配置订单同步能力，已跳过。",
               });
             }
+            activeNodeKey = undefined;
           }
 
           if (nodesToRun.has("bind_shopmell_products")) {
+            activeNodeKey = "bind_shopmell_products";
             await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
               nodeKey: "bind_shopmell_products",
               status: "running",
@@ -388,16 +411,21 @@ export function createRealLogisticsHooks(
                 historicalColorSlugs,
               });
               const bCounts = summarizeBindItems(items);
-              if (bCounts.failedCount > 0) counts.errorCount += bCounts.failedCount;
+              const failedOrderNos = new Set(
+                items
+                  .filter((item) => item.status !== "bound" && item.status !== "already_bound")
+                  .map((item) => item.orderNo)
+                  .filter(Boolean),
+              );
               fulfillableOrders = [
                 ...new Set(
                   items
                     .filter((item) => item.status === "bound" || item.status === "already_bound")
                     .map((item) => item.orderNo)
-                    .filter(Boolean),
+                    .filter((orderNo) => Boolean(orderNo) && !failedOrderNos.has(orderNo)),
                 ),
               ];
-              await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
+              const nodeResp = await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
                 nodeKey: "bind_shopmell_products",
                 status: bCounts.failedCount > 0 ? "failed" : "completed",
                 processedCount: bCounts.totalItemCount,
@@ -408,6 +436,12 @@ export function createRealLogisticsHooks(
                   items,
                 },
               });
+              const effectiveCounts = nodeResp?.bindCounts ?? bCounts;
+              if (effectiveCounts.failedCount > 0) counts.errorCount += effectiveCounts.failedCount;
+              if (effectiveCounts.failedCount > 0 || effectiveCounts.skippedCount > 0) {
+                bindGateBlocked = true;
+                fulfillableOrders = [];
+              }
             } else {
               await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
                 nodeKey: "bind_shopmell_products",
@@ -415,61 +449,88 @@ export function createRealLogisticsHooks(
                 summary: "当前环境未配置商品绑定能力，已跳过。",
               });
             }
+            activeNodeKey = undefined;
           }
 
           if (nodesToRun.has("online_fulfill_shopmell")) {
-            await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
-              nodeKey: "online_fulfill_shopmell",
-              status: "running",
-              summary: "正在执行 ShopMell 线上履行…",
-            });
-            if (ops.fulfill && fulfillableOrders.length > 0) {
-              const res = await ops.fulfill({ orderNos: fulfillableOrders });
-              if (res.failedItems.length > 0) counts.errorCount += res.failedItems.length;
+            activeNodeKey = "online_fulfill_shopmell";
+            if (bindGateBlocked) {
               await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
                 nodeKey: "online_fulfill_shopmell",
-                status: res.failedItems.length > 0 ? "failed" : "completed",
-                summary: res.detail,
+                status: "skipped",
+                summary: "存在未绑定成功的订单，已跳过线上履行。",
               });
             } else {
               await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
                 nodeKey: "online_fulfill_shopmell",
-                status: "skipped",
-                summary: "无待履行订单，已跳过。",
+                status: "running",
+                summary: "正在执行 ShopMell 线上履行…",
               });
+              if (ops.fulfill && fulfillableOrders.length > 0) {
+                const res = await ops.fulfill({ orderNos: fulfillableOrders });
+                if (res.failedItems.length > 0) counts.errorCount += res.failedItems.length;
+                await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
+                  nodeKey: "online_fulfill_shopmell",
+                  status: res.failedItems.length > 0 ? "failed" : "completed",
+                  summary: res.detail,
+                  data: {
+                    verifiedByShopmell: res.failedItems.length === 0,
+                    fulfilledOrderNos: res.fulfilledOrderNos,
+                    alreadyFulfilledOrderNos: res.alreadyFulfilledOrderNos,
+                    failedItems: res.failedItems,
+                  },
+                });
+              } else {
+                await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
+                  nodeKey: "online_fulfill_shopmell",
+                  status: "skipped",
+                  summary: "无待履行订单，已跳过。",
+                });
+              }
             }
+            activeNodeKey = undefined;
           }
 
           if (nodesToRun.has("import_shopmell_inbound")) {
-            await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
-              nodeKey: "import_shopmell_inbound",
-              status: "running",
-              summary: "正在导入 ShopMell 建立入库单…",
-              exportImportStatus: {
-                exportId: activeExport!.exportId,
-                status: "importing",
-                detail: "正在导入 ShopMell…",
-              },
-            });
-            if (ops.importInbound) {
-              const res = await ops.importInbound(localFilePath);
+            activeNodeKey = "import_shopmell_inbound";
+            if (bindGateBlocked) {
               await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
                 nodeKey: "import_shopmell_inbound",
-                status: "completed",
-                summary: res.detail,
-                exportImportStatus: {
-                  exportId: activeExport!.exportId,
-                  status: "imported",
-                  detail: res.detail,
-                },
+                status: "skipped",
+                summary: "存在未绑定成功的订单，已跳过导入入库单。",
               });
             } else {
               await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
                 nodeKey: "import_shopmell_inbound",
-                status: "skipped",
-                summary: "当前环境未配置入库单导入能力，已跳过。",
+                status: "running",
+                summary: "正在导入 ShopMell 建立入库单…",
+                exportImportStatus: {
+                  exportId: activeExport!.exportId,
+                  status: "importing",
+                  detail: "正在导入 ShopMell…",
+                },
               });
+              if (ops.importInbound) {
+                const res = await ops.importInbound(localFilePath);
+                await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
+                  nodeKey: "import_shopmell_inbound",
+                  status: "completed",
+                  summary: res.detail,
+                  exportImportStatus: {
+                    exportId: activeExport!.exportId,
+                    status: "imported",
+                    detail: res.detail,
+                  },
+                });
+              } else {
+                await ctx.workerApi.updateLogisticsSyncNode!(payload.runId, {
+                  nodeKey: "import_shopmell_inbound",
+                  status: "skipped",
+                  summary: "当前环境未配置入库单导入能力，已跳过。",
+                });
+              }
             }
+            activeNodeKey = undefined;
           }
         };
 
@@ -507,6 +568,15 @@ export function createRealLogisticsHooks(
           ...counts,
         };
       } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (activeNodeKey) {
+          await ctx.workerApi.updateLogisticsSyncNode(payload.runId, {
+            nodeKey: activeNodeKey,
+            status: "failed",
+            summary: message,
+            errorDetail: message,
+          }).catch(() => undefined);
+        }
         const paused = asPausedAuthIfApplicable(error, { runId: payload.runId });
         if (paused) throw paused;
         throw error;

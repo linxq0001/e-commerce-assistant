@@ -53,7 +53,7 @@ describe("decoupled publication progress and quota refresh UI", () => {
     );
     expect(html).toContain('aria-valuenow="100"');
     expect(html).not.toContain("55%");
-    expect(html).toContain("已提交 · 后台等待平台返回议价单 (1/9)");
+    expect(html).toContain("已提交 · 后台等待平台返回议价单 (1/10)");
   });
 
   test("shows decoupled completion banner when all selected stores enter platform pricing/review", () => {

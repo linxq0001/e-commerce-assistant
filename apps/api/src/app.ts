@@ -12,6 +12,7 @@ import { AppError } from "./middleware/errors.js";
 import { createWorkerRoutes } from "./worker-api/routes.js";
 import { createControlPlaneRoutes } from "./control-plane/routes.js";
 import { createCollectionRoutes } from "./modules/collection/routes.js";
+import type { Miaoshou1688RuntimeOptions } from "./modules/collection/miaoshou-1688-runner.js";
 import { createLogisticsRoutes } from "./modules/logistics/routes.js";
 import type { MiaoshouOpenApiConfig } from "./modules/logistics/miaoshou-openapi.js";
 import { createMaintenanceRoutes } from "./modules/maintenance/routes.js";
@@ -65,6 +66,7 @@ export interface ApiAppOptions {
   publishingBatchPublishExecuteInline?: boolean;
   logisticsExportDir?: string;
   miaoshouOpenApiConfig?: MiaoshouOpenApiConfig;
+  miaoshou1688?: Miaoshou1688RuntimeOptions;
   controlPlaneToken?: string;
   internalApiToken?: string;
   now?: () => Date;
@@ -102,11 +104,23 @@ export function createApiApp(options: ApiAppOptions) {
       ...(sheinOpenApi ? { sheinOpenApi } : {}),
     });
 
+  const miaoshou1688Runtime: Miaoshou1688RuntimeOptions | undefined =
+    options.miaoshou1688 || options.miaoshouOpenApiConfig
+      ? {
+          ...(options.miaoshouOpenApiConfig
+            ? { miaoshouOpenApiConfig: options.miaoshouOpenApiConfig }
+            : {}),
+          ...options.miaoshou1688,
+        }
+      : undefined;
+
   const selectionCollectionPort =
     options.selectionCollectionPort
     ?? createInProcessSelectionCollectionPort({
       collectionDb,
       appDb: options.dbCtx.db,
+      mediaDir: options.mediaDir,
+      ...(miaoshou1688Runtime ? { miaoshou1688: miaoshou1688Runtime } : {}),
       now,
     });
 
@@ -147,7 +161,7 @@ export function createApiApp(options: ApiAppOptions) {
 
   const settlementSelectionPricingPort =
     options.settlementSelectionPricingPort
-    ?? createInProcessSelectionPricingPort({ selectionDb });
+    ?? createInProcessSelectionPricingPort({ selectionDb, collectionDb });
 
   const selectionStorePort =
     options.selectionStorePort
@@ -171,6 +185,7 @@ export function createApiApp(options: ApiAppOptions) {
     database: collectionDb,
     appDb: options.dbCtx.db,
     mediaDir: options.mediaDir,
+    ...(miaoshou1688Runtime ? { miaoshou1688: miaoshou1688Runtime } : {}),
     now,
   });
 

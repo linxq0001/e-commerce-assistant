@@ -168,6 +168,9 @@ export interface AutoSelectionRunRecord {
   updatedAt: string;
   startedAt: string | null;
   finishedAt: string | null;
+  pendingCount?: number;
+  promotedCount?: number;
+  rejectedCount?: number;
 }
 
 export interface AlibabaSupplierMatch {

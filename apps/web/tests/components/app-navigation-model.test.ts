@@ -1,90 +1,125 @@
 import { describe, expect, test } from "vitest";
 import {
   isNavigationItemActive,
+  isNavigationSubItemActive,
   navigationGroups,
+  publishingCenterTabs,
+  quickJumpTargets,
+  resolveNavigationBreadcrumb,
+  selectionCenterTabs,
 } from "../../src/components/app-navigation-model.js";
 
 describe("app navigation model", () => {
-  test("发布管理同时匹配原调度台和历史地址", () => {
-    const item = navigationGroups.flatMap(group => group.items).find(entry => entry.href === "/publishing")!;
-    expect(item.label).toBe("发布管理");
-    expect(isNavigationItemActive(item, "/publishing")).toBe(true);
-    expect(isNavigationItemActive(item, "/publishing/history")).toBe(true);
-    expect(isNavigationItemActive(item, "/publishing/drafts")).toBe(false);
-  });
+  test("organizes workspaces into 4 business groups with 10 top-level items", () => {
+    expect(navigationGroups.map((group) => group.label)).toEqual([
+      "工作台",
+      "选品与采集",
+      "发布与履约",
+      "基础与系统",
+    ]);
 
-  test("exposes every top-level workspace in one navigation", () => {
     const hrefs = navigationGroups.flatMap((group) =>
       group.items.map((item) => item.href),
     );
-
     expect(hrefs).toEqual([
       "/",
-      "/selection-radar",
       "/selection",
-      "/selection/auto",
-      "/selections",
-      "/forwarders",
       "/collection",
       "/shared-products",
       "/publishing/drafts",
-      "/publishing",
-      "/stores",
       "/orders",
       "/logistics",
+      "/stores",
+      "/forwarders",
       "/control-plane",
       "/settings",
     ]);
     expect(hrefs).not.toContain("/maintenance/cn46");
   });
 
-  test("marks plain collection product details as part of the collection workspace", () => {
-    const collection = navigationGroups
+  test("选品中心 matches all 4 selection sub-routes and keeps default entry at /selection", () => {
+    const selectionCenter = navigationGroups
       .flatMap((group) => group.items)
-      .find((item) => item.href === "/collection");
+      .find((entry) => entry.label === "选品中心")!;
 
-    expect(collection).toBeDefined();
-    expect(isNavigationItemActive(collection!, "/collection/products/1688-123")).toBe(true);
-    expect(isNavigationItemActive(collection!, "/shared-products")).toBe(false);
+    expect(selectionCenter.href).toBe("/selection");
+    expect(selectionCenterTabs.map((tab) => tab.href)).toEqual([
+      "/selection",
+      "/selections",
+      "/selection-radar",
+      "/selection/auto",
+    ]);
+
+    for (const path of ["/selection-radar", "/selection", "/selection/auto", "/selections"]) {
+      expect(isNavigationItemActive(selectionCenter, path)).toBe(true);
+    }
+    expect(isNavigationItemActive(selectionCenter, "/collection")).toBe(false);
   });
 
-  test("treats a claimed platform product edit as publishing drafts", () => {
+  test("商品发布 matches drafts, platform-products, publishing tasks, history, and claimed edits", () => {
+    const publishingItem = navigationGroups
+      .flatMap((group) => group.items)
+      .find((entry) => entry.label === "商品发布")!;
+    const [draftsTab, managementTab] = publishingCenterTabs;
+
+    expect(publishingItem.href).toBe("/publishing/drafts");
+    expect(isNavigationItemActive(publishingItem, "/publishing/drafts")).toBe(true);
+    expect(isNavigationItemActive(publishingItem, "/publishing/drafts/draft-123")).toBe(true);
+    expect(isNavigationItemActive(publishingItem, "/publishing/platform-products")).toBe(true);
+    expect(isNavigationItemActive(publishingItem, "/publishing")).toBe(true);
+    expect(isNavigationItemActive(publishingItem, "/publishing/history")).toBe(true);
+
+    expect(isNavigationSubItemActive(draftsTab!, "/publishing/drafts/draft-123")).toBe(true);
+    expect(isNavigationSubItemActive(draftsTab!, "/publishing/platform-products")).toBe(true);
+    expect(isNavigationSubItemActive(draftsTab!, "/publishing")).toBe(false);
+
+    expect(isNavigationSubItemActive(managementTab!, "/publishing")).toBe(true);
+    expect(isNavigationSubItemActive(managementTab!, "/publishing/history")).toBe(true);
+    expect(isNavigationSubItemActive(managementTab!, "/publishing/drafts")).toBe(false);
+  });
+
+  test("marks plain collection product details as collection and claimed product edits as publishing", () => {
     const items = navigationGroups.flatMap((group) => group.items);
-    const collection = items.find((item) => item.href === "/collection");
-    const platformPool = items.find((item) => item.href === "/publishing/drafts");
+    const collection = items.find((item) => item.href === "/collection")!;
+    const publishing = items.find((item) => item.label === "商品发布")!;
     const pathname = "/collection/products/1688-123";
-    const search = "platformProductId=pp-shein-1&platform=shein-us-marketplace";
+    const claimedSearch = "platformProductId=pp-shein-1&platform=shein-us-marketplace";
 
-    expect(platformPool).toBeDefined();
-    expect(isNavigationItemActive(platformPool!, pathname, search)).toBe(true);
-    expect(isNavigationItemActive(collection!, pathname, search)).toBe(false);
+    expect(isNavigationItemActive(collection, pathname)).toBe(true);
+    expect(isNavigationItemActive(publishing, pathname)).toBe(false);
+    expect(isNavigationItemActive(publishing, pathname, "platformProductId=")).toBe(false);
+
+    expect(isNavigationItemActive(publishing, pathname, claimedSearch)).toBe(true);
+    expect(isNavigationItemActive(collection, pathname, claimedSearch)).toBe(false);
   });
 
-  test("keeps a plain product detail out of publishing drafts", () => {
-    const platformPool = navigationGroups
-      .flatMap((group) => group.items)
-      .find((item) => item.href === "/publishing/drafts");
-
-    expect(platformPool).toBeDefined();
-    expect(isNavigationItemActive(platformPool!, "/collection/products/1688-123")).toBe(false);
-    expect(isNavigationItemActive(platformPool!, "/collection/products/1688-123", "platformProductId=")).toBe(false);
+  test("resolves breadcrumb accurately for primary and sub-tab routes", () => {
+    expect(resolveNavigationBreadcrumb("/")).toEqual({
+      groupLabel: "工作台",
+      itemLabel: "运营概览",
+      itemHref: "/",
+    });
+    expect(resolveNavigationBreadcrumb("/selection/auto")).toEqual({
+      groupLabel: "选品与采集",
+      itemLabel: "选品中心",
+      itemHref: "/selection",
+      subLabel: "自动选品",
+    });
+    expect(resolveNavigationBreadcrumb("/publishing/history")).toEqual({
+      groupLabel: "发布与履约",
+      itemLabel: "商品发布",
+      itemHref: "/publishing/drafts",
+      subLabel: "发布管理",
+    });
   });
 
-  test("marks draft detail edit routes under publishing drafts", () => {
-    const draftItem = navigationGroups
-      .flatMap((group) => group.items)
-      .find((item) => item.href === "/publishing/drafts");
-
-    expect(draftItem).toBeDefined();
-    expect(isNavigationItemActive(draftItem!, "/publishing/drafts/draft-123")).toBe(true);
-  });
-
-  test("does not confuse similarly named routes", () => {
-    const items = navigationGroups.flatMap((group) => group.items);
-    const selection = items.find((item) => item.href === "/selection");
-    const publishing = items.find((item) => item.href === "/publishing");
-
-    expect(isNavigationItemActive(selection!, "/selections")).toBe(false);
-    expect(isNavigationItemActive(publishing!, "/publishing/platform-products")).toBe(false);
+  test("exposes all sub-views inside quickJumpTargets for Cmd+K search", () => {
+    const targetHrefs = quickJumpTargets.map((item) => item.href);
+    expect(targetHrefs).toContain("/selection-radar");
+    expect(targetHrefs).toContain("/selection");
+    expect(targetHrefs).toContain("/selection/auto");
+    expect(targetHrefs).toContain("/selections");
+    expect(targetHrefs).toContain("/publishing/drafts");
+    expect(targetHrefs).toContain("/publishing");
   });
 });

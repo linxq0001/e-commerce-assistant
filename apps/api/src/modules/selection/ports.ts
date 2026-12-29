@@ -6,6 +6,11 @@ import {
   getCollectionBatch,
   getCollectionBatches,
 } from "../collection/store.js";
+import {
+  dispatchCollectionBatchWork,
+  enrich1688SuppliersViaMiaoshou,
+  type Miaoshou1688RuntimeOptions,
+} from "../collection/miaoshou-1688-runner.js";
 import type {
   SelectionPricing,
   SettlementSelectionPricingPort,
@@ -160,6 +165,7 @@ export interface SelectionStoreSummary {
   name: string;
   platform: string;
   platformStoreId: string;
+  externalStoreId?: string;
   connectionStatus: string;
 }
 
@@ -309,6 +315,8 @@ async function enqueueAndWaitForJob(
 export function createInProcessSelectionCollectionPort(deps: {
   collectionDb: SchemaDatabase;
   appDb: AppDatabase;
+  mediaDir?: string;
+  miaoshou1688?: Miaoshou1688RuntimeOptions;
   now: () => Date;
 }): SelectionCollectionPort {
   return {
@@ -319,15 +327,31 @@ export function createInProcessSelectionCollectionPort(deps: {
         idempotencyKey,
         deps.now(),
       );
-      await Promise.all(
-        result.queuedPlatforms.map((platform) =>
-          enqueueJob(deps.appDb, {
-            type: "collection.batch.run",
-            capability: platform,
-            payload: { batchId: result.batchId, platform },
-          }),
-        ),
-      );
+      if (deps.mediaDir) {
+        await dispatchCollectionBatchWork(
+          {
+            collectionDb: deps.collectionDb,
+            appDb: deps.appDb,
+            mediaDir: deps.mediaDir,
+            now: deps.now,
+            ...deps.miaoshou1688,
+          },
+          {
+            batchId: result.batchId,
+            platforms: result.queuedPlatforms,
+          },
+        );
+      } else {
+        await Promise.all(
+          result.queuedPlatforms.map((platform) =>
+            enqueueJob(deps.appDb, {
+              type: "collection.batch.run",
+              capability: platform,
+              payload: { batchId: result.batchId, platform },
+            }),
+          ),
+        );
+      }
       return { batchId: result.batchId };
     },
     async getBatch(batchId) {
@@ -364,21 +388,31 @@ export function createInProcessSelectionCollectionPort(deps: {
       return Array.isArray(result.items) ? (result.items as AlibabaSupplierMatch[]) : [];
     },
     async enrich1688Suppliers(input) {
-      const result = await enqueueAndWaitForJob(
-        deps.appDb,
-        {
-          type: "collection.discovery.1688_enrich_details",
-          capability: "1688",
-          payload: input as unknown as Record<string, unknown>,
+      return await enrich1688SuppliersViaMiaoshou({
+        candidates: input.candidates,
+        ...(input.sizeConfig ? { sizeConfig: input.sizeConfig } : {}),
+        ...(deps.miaoshou1688 ? { runtime: deps.miaoshou1688 } : {}),
+        fallbackToBrowser: async (failedCandidates) => {
+          const result = await enqueueAndWaitForJob(
+            deps.appDb,
+            {
+              type: "collection.discovery.1688_enrich_details",
+              capability: "1688",
+              payload: {
+                ...input,
+                candidates: failedCandidates,
+              } as unknown as Record<string, unknown>,
+            },
+            { platform: "1688" },
+          );
+          return {
+            items: Array.isArray(result.items) ? (result.items as AlibabaSupplierMatch[]) : [],
+            warnings: Array.isArray(result.warnings)
+              ? result.warnings.filter((w): w is string => typeof w === "string")
+              : [],
+          };
         },
-        { platform: "1688" },
-      );
-      return {
-        items: Array.isArray(result.items) ? (result.items as AlibabaSupplierMatch[]) : [],
-        warnings: Array.isArray(result.warnings)
-          ? result.warnings.filter((w): w is string => typeof w === "string")
-          : [],
-      };
+      });
     },
   };
 }
@@ -426,6 +460,9 @@ export function createInProcessSelectionStorePort(deps: {
         name: store.name,
         platform: store.platform,
         platformStoreId: store.platformStoreId,
+        ...(store.browserBindings?.ziniao?.externalStoreId
+          ? { externalStoreId: store.browserBindings.ziniao.externalStoreId }
+          : {}),
         connectionStatus: store.connectionStatus,
       }));
     },
@@ -551,6 +588,7 @@ export function createHttpSelectionPublishingPort(connection: {
 
 export function createInProcessSelectionPricingPort(deps: {
   selectionDb: SchemaDatabase;
+  collectionDb?: SchemaDatabase;
 }): SettlementSelectionPricingPort {
   return {
     async listSelectionPricing(): Promise<SelectionPricing[]> {
@@ -577,10 +615,46 @@ export function createInProcessSelectionPricingPort(deps: {
         WHERE product_code <> ''
         ORDER BY created_at DESC, selection_id DESC
       `);
+
+      const fallbackSourceByProductCode = new Map<string, string>();
+      if (deps.collectionDb) {
+        const missingCodes = [
+          ...new Set(
+            rows
+              .filter((row) => !row.sourceProductId?.trim() && row.productCode.trim())
+              .map((row) => row.productCode.trim()),
+          ),
+        ];
+        if (missingCodes.length > 0) {
+          const matched = await deps.collectionDb.query<{
+            platformProductId: string;
+            sourceProductId: string;
+          }>(
+            `
+              SELECT
+                platform_product_id AS "platformProductId",
+                source_product_id AS "sourceProductId"
+              FROM source_products
+              WHERE platform_product_id = ANY($1::text[])
+              ORDER BY archived ASC, collected_at DESC, source_product_id DESC
+            `,
+            [missingCodes],
+          );
+          for (const item of matched) {
+            if (!fallbackSourceByProductCode.has(item.platformProductId)) {
+              fallbackSourceByProductCode.set(item.platformProductId, item.sourceProductId);
+            }
+          }
+        }
+      }
+
       return rows.map((row) => ({
         selectionId: row.selectionId,
         productCode: row.productCode,
-        sourceProductId: row.sourceProductId ?? "",
+        sourceProductId:
+          row.sourceProductId?.trim()
+          || fallbackSourceByProductCode.get(row.productCode.trim())
+          || "",
         category: row.category,
         decision: row.decision,
         supplierPriceCny: finite(row.supplierPriceCny),

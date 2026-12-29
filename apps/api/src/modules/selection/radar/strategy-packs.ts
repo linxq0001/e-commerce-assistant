@@ -571,10 +571,63 @@ export const SHEIN_US_WOMEN_BAGS_PACK: CategoryStrategyPack = {
   },
 };
 
+export const SHEIN_US_WOMEN_BROOCHES_PACK: CategoryStrategyPack = {
+  ...buildCustomStrategyPack({
+    id: "shein-us-women-brooches",
+    displayName: "SHEIN US 女士胸针",
+    categoryCode: "women_brooches",
+    returnBufferRate: 0.08,
+  }),
+  defaultWeightKg: 0.03,
+  defaultIpBlocklist: [
+    "chanel",
+    "dior",
+    "gucci",
+    "hermes",
+    "prada",
+    "louis vuitton",
+    "ysl",
+    "saint laurent",
+    "van cleef",
+    "cartier",
+    "tiffany",
+    "bulgari",
+    "bvlgari",
+    "swarovski",
+    "pandora",
+    "vivienne westwood",
+    "disney",
+    "sanrio",
+    "hello kitty",
+  ],
+  weightRules: [
+    { type: "brooch_set", weightKg: 0.06, pattern: "\\b(\\d+\\s*pcs?|set|pack|bundle)\\b|套装|多件套|组合" },
+    { type: "crystal_pearl_brooch", weightKg: 0.04, pattern: "\\b(rhinestone|crystal|pearl|heavy|metal|alloy)\\b|水钻|满钻|珍珠|合金|重工" },
+    { type: "enamel_fabric_brooch", weightKg: 0.025, pattern: "\\b(enamel|acrylic|fabric|ribbon|flower|bow|lapel\\s*pin)\\b|滴油|珐琅|亚克力|布艺|丝带|蝴蝶结|花朵|领针" },
+  ],
+  categoryScope: {
+    searchAnchorTerm: "women brooches",
+    includeTerms: [
+      "brooch", "brooches", "lapel pin", "lapel pins", "breastpin", "corsage", "dress pin",
+      "scarf pin", "collar pin", "enamel pin", "safety pin brooch", "pearl brooch",
+      "rhinestone brooch", "flower brooch", "bow brooch",
+      "胸针", "女士胸针", "胸花", "领针", "丝巾扣", "防走光胸针", "别针", "服饰装饰品", "女士配饰",
+    ],
+    excludeTerms: [
+      "earring", "earrings", "necklace", "bracelet", "ring", "anklet",
+      "hair clip", "hairpin", "headband", "keychain", "bag charm", "phone charm",
+      "shoe charm", "shoe clip", "button", "patch", "sticker",
+      "耳环", "耳钉", "项链", "手链", "戒指", "发夹", "发箍",
+      "钥匙扣", "包挂", "鞋花", "鞋扣", "男士胸针", "男款", "儿童",
+    ],
+  },
+};
+
 export const BUILTIN_STRATEGY_PACKS: readonly CategoryStrategyPack[] = [
   SHEIN_US_WOMEN_SHOES_PACK,
   SHEIN_US_WOMEN_APPAREL_PACK,
   SHEIN_US_WOMEN_BAGS_PACK,
+  SHEIN_US_WOMEN_BROOCHES_PACK,
 ];
 
 export function getBuiltinStrategyPack(id: string): CategoryStrategyPack | undefined {

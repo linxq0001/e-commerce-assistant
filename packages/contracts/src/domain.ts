@@ -8,7 +8,7 @@ export const targetPlatforms = ["shein"] as const;
 export const targetPlatformSchema = z.enum(targetPlatforms);
 export type TargetPlatform = z.infer<typeof targetPlatformSchema>;
 
-export const standardCategoryRoots = ["women_shoes", "women_apparel"] as const;
+export const standardCategoryRoots = ["women_shoes", "women_apparel", "women_bags", "women_brooches"] as const;
 export const standardCategoryRootSchema = z.enum(standardCategoryRoots);
 export type StandardCategoryRoot = z.infer<typeof standardCategoryRootSchema>;
 

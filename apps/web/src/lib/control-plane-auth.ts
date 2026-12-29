@@ -1,6 +1,8 @@
 export const CONTROL_PLANE_TOKEN_COOKIE = "eca_control_token";
 
 const PUBLIC_PATHS = [
+  "/login",
+  "/api/control-plane/session",
   "/stores/shein-callback",
   "/stores/openapi/callback",
   "/api/control-plane/health",
@@ -22,6 +24,14 @@ export function isPublicControlPlanePath(pathname: string): boolean {
     return true;
   }
   return PUBLIC_PATH_PATTERNS.some((pattern) => pattern.test(pathname));
+}
+
+export function sanitizeReturnTo(raw?: string | null): string {
+  const value = raw?.trim();
+  if (!value || !value.startsWith("/") || value.startsWith("//") || value.startsWith("/login")) {
+    return "/";
+  }
+  return value;
 }
 
 export function extractPresentedControlPlaneToken(options: {

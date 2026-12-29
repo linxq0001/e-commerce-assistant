@@ -9,6 +9,11 @@ import {
   inspectWomenShoesSeoIssues,
   womenShoesVisualEvidence,
 } from "./shein-women-shoes-seo.js";
+import {
+  detectWomenBroochesSubcategory,
+  getWomenBroochesSeoProfile,
+  inspectWomenBroochesSeoIssues,
+} from "./shein-women-brooches-seo.js";
 
 /** 标题上限按 Unicode code point 计数；提示词、解析、保存和发布就绪四层共用这一份。 */
 export const maxDraftCopyTitleLength = 150;
@@ -29,7 +34,7 @@ export interface DraftCopyEvidence {
   sourceCategoryName?: string;
   sourceCategoryPath?: string[];
   standardCategoryId?: string | null;
-  productCategoryScope?: "women_shoes" | "women_apparel" | "general";
+  productCategoryScope?: "women_shoes" | "women_apparel" | "women_brooches" | "general";
   visualTags?: string[];
   visualBrief?: {
     productPositioning?: string;
@@ -129,16 +134,23 @@ export function createDraftCopyAi(
   };
 }
 
-export function detectCopyCategoryScope(evidence: DraftCopyEvidence): "women_shoes" | "women_apparel" | "general" {
+export function detectCopyCategoryScope(evidence: DraftCopyEvidence): "women_shoes" | "women_apparel" | "women_brooches" | "general" {
   if (evidence.productCategoryScope) return evidence.productCategoryScope;
   const visualPositioning = evidence.visualBrief?.productPositioning ?? "";
+  if (/胸针|胸花|领针|\b(?:brooch(?:es)?|lapel[- ]pins?|enamel[- ]pins?|collar[- ]pins?|scarf[- ]pins?|badge[- ]pins?|breastpins?|corsages?)\b/i.test(visualPositioning)) {
+    return "women_brooches";
+  }
   if (/鞋|靴|\b(?:shoes?|boots?|booties|sandals?|slides?|loafers?|slippers?|sneakers?|pumps?|flats|clogs?|mules?|mary[- ]janes?)\b/i.test(visualPositioning)) {
     return "women_shoes";
   }
   const standard = (evidence.standardCategoryId ?? "").toLowerCase();
+  if (standard.includes("brooch") || standard.includes("women-accessories")) return "women_brooches";
   if (standard.includes("shoes")) return "women_shoes";
   if (standard.includes("apparel") || standard.includes("clothing") || standard.includes("dress")) return "women_apparel";
   const text = `${evidence.sourceCategoryPath?.join(" ") ?? ""} ${evidence.sourceCategoryName ?? ""} ${evidence.sourceTitle}`;
+  if (/胸针|胸花|领针|丝巾扣|防走光扣|brooch|lapel[\s-]?pin|enamel[\s-]?pin|collar[\s-]?pin|scarf[\s-]?pin|badge[\s-]?pin|breastpin|corsage/i.test(text)) {
+    return "women_brooches";
+  }
   if (/鞋|靴|拖|凉鞋|乐福|高跟|shoe|heel|boot|sandal|loafer|slipper|sneaker|pump|flat/i.test(text)) {
     return "women_shoes";
   }
@@ -153,18 +165,25 @@ export function draftCopyPrompt(evidence: DraftCopyEvidence, correctiveFeedback?
   const shoesProfile = scope === "women_shoes"
     ? getWomenShoesSeoProfile(detectWomenShoesSubcategory(evidence))
     : undefined;
+  const broochesProfile = scope === "women_brooches"
+    ? getWomenBroochesSeoProfile(detectWomenBroochesSubcategory(evidence))
+    : undefined;
   const confirmedHotColors = scope === "women_shoes"
     ? extractConfirmedHotColors(evidence)
     : [];
   const titleFormula = shoesProfile
     ? shoesProfile.titleFormula
-    : scope === "women_apparel"
-      ? "Women's + [核心风格/廓形] + [领型/袖型/工艺亮点] + [美式高频服饰主词], [穿搭场景短语]"
-      : "Women's + [核心风格/设计亮点] + [结构细节] + [美式高频品类主词], [使用场景短语]";
+    : broochesProfile
+      ? broochesProfile.titleFormula
+      : scope === "women_apparel"
+        ? "Women's + [核心风格/廓形] + [领型/袖型/工艺亮点] + [美式高频服饰主词], [穿搭场景短语]"
+        : "Women's + [核心风格/设计亮点] + [结构细节] + [美式高频品类主词], [使用场景短语]";
   const brief = evidence.visualBrief;
   const fewShotExample = shoesProfile
     ? shoesProfile.fewShotExample
-    : scope === "women_apparel"
+    : broochesProfile
+      ? broochesProfile.fewShotExample
+      : scope === "women_apparel"
       ? [
           "【SHEIN US 爆款对照示例】",
           "❌ 切勿写成机翻堆词：\"Women's 2026 New French Style Square Neck Chiffon Long Sleeve Shirt Loose Commuter Top Cross-Border\"",
@@ -204,6 +223,14 @@ export function draftCopyPrompt(evidence: DraftCopyEvidence, correctiveFeedback?
         ? [`供选词的颜色（仅用于匹配已核验颜色及当前文案范围）：${confirmedHotColors.join(", ")}`]
         : []),
     ] : []),
+    ...(broochesProfile ? [
+      "",
+      "【女士胸针事实核对】主造型母题、电镀色调、装饰工艺（仿珍珠/水钻/滴油珐琅/布艺/金属）及扣针结构以清晰实拍为准；与 1688 标题冲突时以实拍为准。",
+      "未核验贵金属或天然宝石成分时，严禁写 Real Pearl / Freshwater Pearl / 18K Gold / Solid Gold / 925 Sterling Silver / Real Diamond，统一用 Faux Pearl / Gold-Tone / Silver-Tone / Rhinestone / Enamel / Alloy。",
+      `【SHEIN US 女士胸针选词参考（子类目：${broochesProfile.label}）】`,
+      `热门搜索词（Popular Searches，主要选词来源）：${broochesProfile.popularSearchTerms.join(", ")}`,
+      `飙升搜索词（Fast-Growing Searches，仅供趋势参考）：${broochesProfile.fastGrowingTerms.join(", ")}`,
+    ] : []),
     "",
     "【次级背景：1688 来源原标题（用于了解供应商的商品定位，规格和性能以核验后的对应参数为准）】",
     `1688 原标题：${cleanedSourceTitle || "（缺失）"}`,
@@ -216,14 +243,20 @@ export function draftCopyPrompt(evidence: DraftCopyEvidence, correctiveFeedback?
     ...(shoesProfile ? [
       `2. 去掉首尾空白后目标长度 ${targetDraftCopyTitleMinLength}-${targetDraftCopyTitleMaxLength} 个字符（硬上限 ${maxDraftCopyTitleLength}，对照 SHEIN US TOP 200 中位数 137 字符）。前两段已完整覆盖核心卖点与同义大词时允许直接 2 段收尾，严禁为了凑满 ${targetDraftCopyTitleMinLength} 字符硬加 Fall & Winter 等季节尾标。全标题优先覆盖 2–3 个醒目的已核验结构或装饰卖点；前 60 字符内放最准确的细分鞋型和最强卖点。Women's 后严禁放 Stylish、Fashionable、Trendy、Cute 等零搜索空词，直接放颜色、标准外观材质词（如 Faux Suede、Faux Leather、Patent、Faux Fur、Mesh、Braided，严禁写 Sueded Texture / Glossy Surface）和核心版型卖点。证据支持时优先用 Riding Boots、Chelsea Boots、Mary Janes 或 Slingback Pumps。`,
       "3. 标题采用 2–3 段自然逗号结构（最多 2 个逗号）：第一段（前 55–65 字符）锁人群 + 核心视觉卖点 + 细分主品类词；第二段必须包含贴合实物的同义品类大词（如 Riding Boots / Mid-Calf Boots 配 Tall Boots / Flat Boots、Slides 配 House Slippers、Mary Janes 配 Ballet Flats、Pumps 配 Kitten Heels）以及鞋头/跟型/闭合等剩余具体构造（闭合用 Pull-On、Back Lace-Up、Back Tie、Side Zip、Slip-On 等地道词，不用 Tie Closure）；第三段（仅在有额外依据时可选）优先按鞋款气质匹配风格或具体穿着场景（如 Goth Punk Streetwear、Date Night & Office Wear、Country Concert、Balletcore、Y2K、Vacationcore）或已核验版型词（如 Wide Calf），仅当实拍或已核验参数明确体现加绒、毛绒、雪地靴等保暖特征时才可使用 Fall & Winter / Winter。前两段已完整或缺少补充依据时直接 2 段收尾。标题和关键词禁用 Casual Outings、Everyday Styling、Fashionable Wear、Daily Outfits 等泛化填充词，避免连续 12 个以上孤立词堆砌。",
+      "4. 标题、描述和关键词的材质场景按整鞋判断：毛绒/仿毛鞋款避开 Summer / Beach / Pool / Shower / Waterproof / Quick-Dry；雪地靴/加绒靴避开 Summer / Beach / Breathable Mesh / Sandals；细高跟/晚宴鞋避开 Walking / Running / Hiking / Beach / Home Slippers；EVA/PVC/Rubber 凉拖及浴室拖避开 Warm / Winter / Plush / Fleece / Cozy / Faux Fur；露趾或细带凉鞋避开 Winter / Snow。橡胶外底本身不代表塑胶凉拖。",
+      "5. 核心品类词禁止重复：标题中已出现具体鞋类主词（Slippers / Slides / Sandals / Loafers / Boots / Heels / Sneakers / Flats / Mules / Clogs）时，严禁再在末尾拼接泛词 Shoes。",
+      "6. 承诺型卖点要有对应规格：Plus Size 需要已核验的扩展尺码，Wide Calf 需要加宽筒围证据，Non-Slip / Waterproof / Genuine Leather 需要已核验的来源参数。实拍明确的厚底坡跟（platform wedge）按外观写，无法确认的跟型和材质省略。",
+      "7. 绝对禁用中式直译词、营销水词与侵权词：严禁出现 Home Shoes、Outdoor Wear Slippers、Waterproof Platform、Big Size、All-Match、Fairy Style、British Style、Height Increasing、Martin Boots、2026 New、Cross-Border、For Women Girls、Hot Sale、Clearance，以及 UGG、Crocs、Hello Kitty、Harry Potter、CUCCOO、MOTF、Red Bottom Heels 等品牌/IP/商标风险词。",
+    ] : broochesProfile ? [
+      `2. 去掉首尾空白后目标长度为 ${targetDraftCopyTitleMinLength}-${targetDraftCopyTitleMaxLength} 个字符（硬上限 ${maxDraftCopyTitleLength}），前 60 个字符内放核心造型母题、外观材质词（Faux Pearl / Rhinestone / Enamel）和 Brooch Pin / Lapel Pin 主词。`,
+      "3. 标题最多使用 2 个自然逗号，避免 12 个以上孤立词平铺；同一标题中 Brooch 不得重复 3 次及以上，可搭配 Lapel Pin / Corsage Pin / Scarf Clip 等同义词。",
+      "4. 材质合规红线：未核验贵金属或天然宝石成分时，严禁写 Real Pearl / Freshwater Pearl / 18K Gold / Solid Gold / 925 Sterling Silver / Real Diamond，统一用 Faux Pearl / Gold-Tone / Silver-Tone / Rhinestone / Alloy。",
+      "5. 严禁中式直译词与饰品 IP 风险词：禁止 Anti-Exposure、Niche Luxury、Light Luxury、High-End、Temperament、All-Match、Korean Version、Ins Style、2026 New、Cross-Border，以及 Chanel、Dior、Gucci、Van Cleef、Cartier、Tiffany、Swarovski、Vivienne Westwood、Hello Kitty 等品牌/IP 词。",
     ] : [
       `2. 去掉首尾空白后目标长度为 ${targetDraftCopyTitleMinLength}-${targetDraftCopyTitleMaxLength} 个字符（硬上限 ${maxDraftCopyTitleLength}），前 60 个字符内放核心视觉特征和品类主词。`,
       "3. 用自然短语组织标题，避免 12 个以上孤立词平铺或多个逗号碎片堆砌。",
+      "4. 绝对禁用中式直译词、营销水词与侵权词：严禁出现 All-Match、Temperament、2026 New、Cross-Border、For Women Girls、Hot Sale、Clearance 及任何品牌/IP/商标风险词。",
     ]),
-    "4. 标题、描述和关键词的材质场景按整鞋判断：毛绒/仿毛鞋款避开 Summer / Beach / Pool / Shower / Waterproof / Quick-Dry；雪地靴/加绒靴避开 Summer / Beach / Breathable Mesh / Sandals；细高跟/晚宴鞋避开 Walking / Running / Hiking / Beach / Home Slippers；EVA/PVC/Rubber 凉拖及浴室拖避开 Warm / Winter / Plush / Fleece / Cozy / Faux Fur；露趾或细带凉鞋避开 Winter / Snow。橡胶外底本身不代表塑胶凉拖。",
-    "5. 核心品类词禁止重复：标题中已出现具体鞋类主词（Slippers / Slides / Sandals / Loafers / Boots / Heels / Sneakers / Flats / Mules / Clogs）时，严禁再在末尾拼接泛词 Shoes。",
-    "6. 承诺型卖点要有对应规格：Plus Size 需要已核验的扩展尺码，Wide Calf 需要加宽筒围证据，Non-Slip / Waterproof / Genuine Leather 需要已核验的来源参数。实拍明确的厚底坡跟（platform wedge）按外观写，无法确认的跟型和材质省略。",
-    "7. 绝对禁用中式直译词、营销水词与侵权词：严禁出现 Home Shoes、Outdoor Wear Slippers、Waterproof Platform、Big Size、All-Match、Fairy Style、British Style、Height Increasing、Martin Boots、2026 New、Cross-Border、For Women Girls、Hot Sale、Clearance，以及 UGG、Crocs、Hello Kitty、Harry Potter、CUCCOO、MOTF、Red Bottom Heels 等品牌/IP/商标风险词。",
     "",
     "爆款英文描述规范（欧美消费种草型短段落 + 要点列表）：",
     "1. 开头用 1-2 句自然的美式英文 Hook，内容以已核实的款式、材质和用途为准。",
@@ -241,7 +274,9 @@ export function draftCopyPrompt(evidence: DraftCopyEvidence, correctiveFeedback?
     ] : []),
     "",
     `搜索关键词规范（searchKeywords，8-${maxSearchKeywordsCount} 条，按 2:3:4 结构配比）：`,
-    "输出 8-10 条去重、纯小写、贴合美区买家真实搜索习惯的英文短语：2 条核心品类大词组合 + 3 条精准属性修饰词组合（鞋头/跟型/闭合/颜色）+ 3-5 条场景或风格长尾词；不含品牌词，严禁促销词（clearance）、中式机翻词、年份水词、发货时间或产地。",
+    broochesProfile
+      ? "输出 8-10 条去重、纯小写、贴合美区买家真实搜索习惯的英文短语：2 条核心胸针大词组合 + 3 条造型母题/材质/电镀色修饰词组合（faux pearl / rhinestone / enamel / gold tone）+ 3-5 条穿搭或送礼场景长尾词（for blazer / coat / scarf / wedding gift）；不含品牌词与未核验贵金属词。"
+      : "输出 8-10 条去重、纯小写、贴合美区买家真实搜索习惯的英文短语：2 条核心品类大词组合 + 3 条精准属性修饰词组合（鞋头/跟型/闭合/颜色）+ 3-5 条场景或风格长尾词；不含品牌词，严禁促销词（clearance）、中式机翻词、年份水词、发货时间或产地。",
     "",
     fewShotExample,
     ...(correctiveFeedback ? ["", `请务必修正上一版存在的问题：${correctiveFeedback}`] : []),
@@ -287,6 +322,7 @@ export function inspectDraftCopyNaturalness(
   evidence?: DraftCopyEvidence,
 ): string[] {
   const issues: string[] = [];
+  const scope = evidence ? detectCopyCategoryScope(evidence) : undefined;
   const combined = `${copy.title}\n${copy.description}\n${copy.searchKeywords.join(", ")}`;
   for (const checker of calqueCheckers) {
     if (checker.pattern.test(combined)) {
@@ -296,6 +332,21 @@ export function inspectDraftCopyNaturalness(
   const maxTitleCommas = 2;
   if (copy.title.split(",").length - 1 > maxTitleCommas) {
     issues.push(`标题最多使用 ${maxTitleCommas} 个自然逗号，请合并或删除多余片段`);
+  }
+  if (scope === "women_brooches") {
+    const titleWords = copy.title.trim().split(/\s+/).filter(Boolean);
+    if (titleWords.length >= 12 && !copy.title.includes(",") && !/\b(?:for|with|and|&|in)\b/i.test(copy.title)) {
+      issues.push("标题无标点平铺堆砌了过多孤立词，请用自然短语组织造型和已核验的材质工艺");
+    }
+    issues.push(...inspectWomenBroochesSeoIssues(copy, evidence));
+    return issues;
+  }
+  if (evidence && scope !== "women_shoes") {
+    const titleWords = copy.title.trim().split(/\s+/).filter(Boolean);
+    if (titleWords.length >= 12 && !copy.title.includes(",") && !/\b(?:for|with|and|&|in)\b/i.test(copy.title)) {
+      issues.push("标题无标点平铺堆砌了过多孤立词，请用自然短语组织核心特征与规格");
+    }
+    return issues;
   }
   const evidenceContext = womenShoesVisualEvidence(evidence) || evidence?.sourceParameters
     .map(({ name, value }) => `${name} ${value}`).join(" ") || "";

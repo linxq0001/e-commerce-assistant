@@ -111,12 +111,21 @@ export function useAutoSelectionWorkspace({
   const [refreshingKeywords, setRefreshingKeywords] = useState(false);
   const [startingRun, setStartingRun] = useState(false);
   const [verifyingAuth, setVerifyingAuth] = useState(false);
+  const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
   const [actingCandidateId, setActingCandidateId] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
 
   // 页面折叠与审核区状态
-  const [showLauncher, setShowLauncher] = useState(() => initialData.runs.length === 0);
+  const [showLauncher, setShowLauncher] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [runCategoryFilter, setRunCategoryFilter] = useState<string>("all");
+  const [runStatusFilter, setRunStatusFilter] = useState<string>("all");
+  const [runsTotal, setRunsTotal] = useState<number>(() => initialData.runsTotal ?? initialData.runs.length);
+  const [runsHasMore, setRunsHasMore] = useState<boolean>(() => initialData.runsHasMore ?? false);
+  const [loadingMoreRuns, setLoadingMoreRuns] = useState(false);
+  const [selectedRunIds, setSelectedRunIds] = useState<string[]>([]);
+  const [batchDeletingRuns, setBatchDeletingRuns] = useState(false);
   const [poolScope, setPoolScope] = useState<PoolScopeMode>("run");
   const [progressExpandedOverride, setProgressExpandedOverride] = useState<boolean | null>(null);
   const [sourceDetailsOpen, setSourceDetailsOpen] = useState<boolean | null>(null);
@@ -130,7 +139,8 @@ export function useAutoSelectionWorkspace({
   });
   const [gradeFilter, setGradeFilter] = useState<CandidateGradeFilter>("all");
   const [viewMode, setViewMode] = useState<ReviewViewMode>("rapid");
-  const [rapidIndex, setRapidIndex] = useState(0);
+  const [rapidIndex, setRapidIndexRaw] = useState(0);
+  const [pinnedRapidCandidateId, setPinnedRapidCandidateId] = useState<string | null>(null);
   const [selectedCandidateIds, setSelectedCandidateIds] = useState<string[]>([]);
   const [batchActing, setBatchActing] = useState(false);
   const [draftEdits, setDraftEdits] = useState<Record<string, {
@@ -192,12 +202,59 @@ export function useAutoSelectionWorkspace({
     }
   }, []);
 
+  const loadRunsPage = useCallback(async (options?: {
+    offset?: number;
+    append?: boolean;
+    category?: string;
+    status?: string;
+  }): Promise<AutoSelectionRunRecord[]> => {
+    const offset = options?.offset ?? 0;
+    const append = options?.append ?? false;
+    const category = options?.category ?? runCategoryFilter;
+    const status = options?.status ?? runStatusFilter;
+    if (append) setLoadingMoreRuns(true);
+    try {
+      const query = new URLSearchParams({ limit: "20", offset: String(offset) });
+      if (category && category !== "all") query.set("category", category);
+      if (status && status !== "all") query.set("status", status);
+      const runsRes = await fetch(`/api/selection/auto/runs?${query.toString()}`, { cache: "no-store" });
+      if (!runsRes.ok) return runs;
+      const runsBody = await runsRes.json() as {
+        items?: AutoSelectionRunRecord[];
+        total?: number;
+        hasMore?: boolean;
+      };
+      const fetched = Array.isArray(runsBody.items) ? runsBody.items : [];
+      const nextList = append
+        ? Array.from(new Map([...runs, ...fetched].map((item) => [item.runId, item])).values())
+        : fetched;
+      setRuns(nextList);
+      setRunsTotal(typeof runsBody.total === "number" ? runsBody.total : nextList.length);
+      setRunsHasMore(Boolean(runsBody.hasMore));
+      if (!append) {
+        setSelectedRunIds((prev) => prev.filter((id) => nextList.some((r) => r.runId === id)));
+      }
+      return nextList;
+    } finally {
+      if (append) setLoadingMoreRuns(false);
+    }
+  }, [runCategoryFilter, runStatusFilter, runs]);
+
   const refreshRunsAndCandidates = useCallback(async (focusRunId?: string, silent = false) => {
-    const runsRes = await fetch("/api/selection/auto/runs?limit=15", { cache: "no-store" });
+    const query = new URLSearchParams({ limit: "20", offset: "0" });
+    if (runCategoryFilter && runCategoryFilter !== "all") query.set("category", runCategoryFilter);
+    if (runStatusFilter && runStatusFilter !== "all") query.set("status", runStatusFilter);
+    const runsRes = await fetch(`/api/selection/auto/runs?${query.toString()}`, { cache: "no-store" });
     if (runsRes.ok) {
-      const runsBody = await runsRes.json() as { items?: AutoSelectionRunRecord[] };
+      const runsBody = await runsRes.json() as {
+        items?: AutoSelectionRunRecord[];
+        total?: number;
+        hasMore?: boolean;
+      };
       const list = Array.isArray(runsBody.items) ? runsBody.items : [];
       setRuns(list);
+      setRunsTotal(typeof runsBody.total === "number" ? runsBody.total : list.length);
+      setRunsHasMore(Boolean(runsBody.hasMore));
       const targetId = focusRunId ?? selectedRunId ?? list[0]?.runId ?? "";
       if (!selectedRunId && list[0]?.runId) setSelectedRunId(list[0].runId);
       if (poolScope === "all_pending") {
@@ -206,7 +263,7 @@ export function useAutoSelectionWorkspace({
         await loadCandidatesForScope("run", targetId, silent);
       }
     }
-  }, [loadCandidatesForScope, poolScope, selectedRunId]);
+  }, [loadCandidatesForScope, poolScope, runCategoryFilter, runStatusFilter, selectedRunId]);
 
   useEffect(() => {
     if (poolScope !== "run") return;
@@ -243,8 +300,8 @@ export function useAutoSelectionWorkspace({
   );
 
   const filteredCandidates = useMemo(
-    () => filterAutoSelectionCandidates(runCandidates, reviewStatusFilter, gradeFilter),
-    [gradeFilter, reviewStatusFilter, runCandidates],
+    () => filterAutoSelectionCandidates(runCandidates, reviewStatusFilter, gradeFilter, pinnedRapidCandidateId),
+    [gradeFilter, pinnedRapidCandidateId, reviewStatusFilter, runCandidates],
   );
 
   const pendingFilteredCandidates = useMemo(
@@ -298,8 +355,40 @@ export function useAutoSelectionWorkspace({
       ? sourceDetailsOpen
       : hasSourceIssues || activeRun?.status === "running" || activeRun?.status === "queued";
 
-  const safeRapidIndex = Math.min(rapidIndex, Math.max(0, filteredCandidates.length - 1));
+  const pinnedIndex = pinnedRapidCandidateId
+    ? filteredCandidates.findIndex((item) => item.candidateId === pinnedRapidCandidateId)
+    : -1;
+  const safeRapidIndex = pinnedIndex >= 0
+    ? pinnedIndex
+    : Math.min(rapidIndex, Math.max(0, filteredCandidates.length - 1));
   const currentRapidCandidate = filteredCandidates[safeRapidIndex] ?? null;
+
+  const setRapidIndex = useCallback((next: number | ((prev: number) => number)) => {
+    setPinnedRapidCandidateId(null);
+    setRapidIndexRaw((prev) => {
+      const base = pinnedIndex >= 0 ? pinnedIndex : prev;
+      return typeof next === "function" ? next(base) : next;
+    });
+  }, [pinnedIndex]);
+
+  const setPoolScopeWrapped = useCallback((next: PoolScopeMode | ((prev: PoolScopeMode) => PoolScopeMode)) => {
+    setPinnedRapidCandidateId(null);
+    setPoolScope(next);
+  }, []);
+
+  const setReviewStatusFilterWrapped = useCallback((
+    next: ReviewStatusFilter | ((prev: ReviewStatusFilter) => ReviewStatusFilter),
+  ) => {
+    setPinnedRapidCandidateId(null);
+    setReviewStatusFilter(next);
+  }, []);
+
+  const setGradeFilterWrapped = useCallback((
+    next: CandidateGradeFilter | ((prev: CandidateGradeFilter) => CandidateGradeFilter),
+  ) => {
+    setPinnedRapidCandidateId(null);
+    setGradeFilter(next);
+  }, []);
 
   const getDraftForCandidate = useCallback((candidate: AutoSelectionCandidateRecord) => {
     const existing = draftEdits[candidate.candidateId];
@@ -352,6 +441,7 @@ export function useAutoSelectionWorkspace({
         setError(body.detail ?? "重新以图寻源失败。");
         return;
       }
+      setPinnedRapidCandidateId(candidate.candidateId);
       setCandidates((prev) => prev.map((c) => (c.candidateId === body.item!.candidateId ? body.item! : c)));
       setDraftEdits((prev) => {
         const next = { ...prev };
@@ -387,6 +477,7 @@ export function useAutoSelectionWorkspace({
         setError(body.detail ?? "重新抓取美区售价失败。");
         return;
       }
+      setPinnedRapidCandidateId(candidate.candidateId);
       setCandidates((prev) => prev.map((c) => (c.candidateId === body.item!.candidateId ? body.item! : c)));
       setDraftEdits((prev) => {
         const next = { ...prev };
@@ -454,6 +545,7 @@ export function useAutoSelectionWorkspace({
         setError(body.detail ?? "更新候选参数失败。");
         return;
       }
+      setPinnedRapidCandidateId(candidate.candidateId);
       setCandidates((prev) => prev.map((c) => (c.candidateId === body.item!.candidateId ? body.item! : c)));
       setDraftEdits((prev) => {
         const next = { ...prev };
@@ -491,6 +583,7 @@ export function useAutoSelectionWorkspace({
         setError(body.detail ?? "入选失败，请检查供货价、重量和链接是否完整。");
         return;
       }
+      setPinnedRapidCandidateId(null);
       setCandidates((prev) => prev.map((c) => (c.candidateId === body.candidate!.candidateId ? body.candidate! : c)));
       setNotice(`已确认入选「${candidate.competitorTitle.slice(0, 28)}」并触发采集。`);
     } finally {
@@ -519,6 +612,7 @@ export function useAutoSelectionWorkspace({
         setError(body.detail ?? "淘汰操作失败。");
         return;
       }
+      setPinnedRapidCandidateId(null);
       setCandidates((prev) => prev.map((c) => {
         if (c.candidateId === body.item!.candidateId) return body.item!;
         if (
@@ -674,7 +768,7 @@ export function useAutoSelectionWorkspace({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [actingCandidateId, currentRapidCandidate, filteredCandidates.length, promoteCandidate, rejectCandidate, viewMode]);
+  }, [actingCandidateId, currentRapidCandidate, filteredCandidates.length, promoteCandidate, rejectCandidate, setRapidIndex, viewMode]);
 
   async function refreshStoreKeywords() {
     if (!selectedStoreId) {
@@ -896,6 +990,94 @@ export function useAutoSelectionWorkspace({
     setRuns((prev) => prev.map((r) => (r.runId === body.item!.runId ? body.item! : r)));
   }
 
+  async function deleteRun(runId: string) {
+    setDeletingRunId(runId);
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch(`/api/selection/auto/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
+      const body = await res.json().catch(() => ({})) as { detail?: string };
+      if (!res.ok) {
+        setError(body.detail ?? "删除批次失败。");
+        return;
+      }
+      const remaining = runs.filter((r) => r.runId !== runId);
+      const nextRunId = remaining[0]?.runId ?? "";
+      setRuns(remaining);
+      setRunsTotal((prev) => Math.max(remaining.length, prev - 1));
+      setSelectedRunIds((prev) => prev.filter((id) => id !== runId));
+      setSelectedRunId(nextRunId);
+      setRapidIndex(0);
+      setSelectedCandidateIds([]);
+      setProgressExpandedOverride(null);
+      setSourceDetailsOpen(null);
+      await loadCandidatesForScope(poolScope, nextRunId || undefined);
+      setNotice("已删除该历史选品批次。");
+    } finally {
+      setDeletingRunId(null);
+    }
+  }
+
+  function toggleRunSelected(runId: string) {
+    setSelectedRunIds((prev) =>
+      prev.includes(runId) ? prev.filter((id) => id !== runId) : [...prev, runId],
+    );
+  }
+
+  function clearSelectedRuns() {
+    setSelectedRunIds([]);
+  }
+
+  async function batchDeleteRuns(input: {
+    runIds?: string[];
+    mode?: "completed_reviewed" | "failed_or_cancelled";
+  }) {
+    setBatchDeletingRuns(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch("/api/selection/auto/runs/batch-delete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(input),
+      });
+      const body = await res.json().catch(() => ({})) as {
+        deletedRunIds?: string[];
+        skippedRunIds?: string[];
+        deletedCandidates?: number;
+        detail?: string;
+      };
+      if (!res.ok) {
+        setError(body.detail ?? "批量删除批次失败。");
+        return;
+      }
+      const deletedIds = Array.isArray(body.deletedRunIds) ? body.deletedRunIds : [];
+      const skippedCount = Array.isArray(body.skippedRunIds) ? body.skippedRunIds.length : 0;
+      const deletedCandidates = typeof body.deletedCandidates === "number" ? body.deletedCandidates : 0;
+      setSelectedRunIds([]);
+      const nextList = await loadRunsPage({ offset: 0, append: false });
+      const activeDeleted = Boolean(selectedRunId && deletedIds.includes(selectedRunId));
+      const nextRunId = activeDeleted ? (nextList[0]?.runId ?? "") : (selectedRunId || nextList[0]?.runId || "");
+      if (activeDeleted || !selectedRunId) {
+        setSelectedRunId(nextRunId);
+        setRapidIndex(0);
+        setSelectedCandidateIds([]);
+        setProgressExpandedOverride(null);
+        setSourceDetailsOpen(null);
+      }
+      await loadCandidatesForScope(poolScope, nextRunId || undefined);
+      if (deletedIds.length === 0) {
+        setNotice(skippedCount > 0 ? `已跳过 ${skippedCount} 个运行中/排队中批次。` : "没有符合清理条件的历史批次。");
+      } else {
+        setNotice(
+          `已删除 ${deletedIds.length} 个历史批次（清理 ${deletedCandidates} 条候选记录）${skippedCount > 0 ? `，已跳过 ${skippedCount} 个运行中批次` : ""}。`,
+        );
+      }
+    } finally {
+      setBatchDeletingRuns(false);
+    }
+  }
+
 
   return {
     strategyPacks,
@@ -986,15 +1168,15 @@ export function useAutoSelectionWorkspace({
     showLauncher,
     setShowLauncher,
     poolScope,
-    setPoolScope,
+    setPoolScope: setPoolScopeWrapped,
     progressExpandedOverride,
     setProgressExpandedOverride,
     sourceDetailsOpen,
     setSourceDetailsOpen,
     reviewStatusFilter,
-    setReviewStatusFilter,
+    setReviewStatusFilter: setReviewStatusFilterWrapped,
     gradeFilter,
-    setGradeFilter,
+    setGradeFilter: setGradeFilterWrapped,
     viewMode,
     setViewMode,
     rapidIndex,
@@ -1042,6 +1224,23 @@ export function useAutoSelectionWorkspace({
     openAuthVerification,
     resumeRun,
     cancelRun,
+    deletingRunId,
+    deleteRun,
+    sidebarOpen,
+    setSidebarOpen,
+    runCategoryFilter,
+    setRunCategoryFilter,
+    runStatusFilter,
+    setRunStatusFilter,
+    runsTotal,
+    runsHasMore,
+    loadingMoreRuns,
+    loadRunsPage,
+    selectedRunIds,
+    toggleRunSelected,
+    clearSelectedRuns,
+    batchDeletingRuns,
+    batchDeleteRuns,
   };
 }
 

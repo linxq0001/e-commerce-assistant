@@ -15,6 +15,7 @@ import {
   draftInventory,
   draftMissingLabels,
   draftPrice,
+  isDraftPublished,
   type PlatformProduct,
   type PoolStore,
 } from "./platform-product-pool-types";
@@ -51,6 +52,7 @@ export function PlatformDraftRow({
   const sourcePrice = source?.purchasePrice?.money;
   const sourceUrl = source?.source.canonicalUrl;
   const missing = draftMissingLabels(product);
+  const published = isDraftPublished(product, tasks);
   const copyStatus = (product.copyGeneration ?? product.content.copyGeneration)?.status;
   const editHref = `/publishing/drafts/${encodeURIComponent(product.platformProductId)}`;
 
@@ -117,8 +119,8 @@ export function PlatformDraftRow({
       </td>
       <td className={rowCellClass}>
         <div className="flex flex-wrap items-center gap-1">
-          <StatusBadge tone={missing.length ? "warning" : "success"} className="px-1.5 text-xs">
-            {missing.length ? "待完善" : "待发布"}
+          <StatusBadge tone={missing.length ? "warning" : published ? "info" : "success"} className="px-1.5 text-xs">
+            {missing.length ? "待完善" : published ? "已发布" : "待发布"}
           </StatusBadge>
           {copyStatus === "queued" || copyStatus === "running" ? (
             <StatusBadge tone="info" className="px-1.5 text-xs">文案生成中</StatusBadge>
@@ -164,7 +166,7 @@ export function PlatformDraftRow({
       </td>
       <td className={rowCellClass}>
         <div className="flex items-center gap-1 whitespace-nowrap">
-          <Link href={editHref} className={buttonVariants({ variant: "outline", size: "sm", className: "h-8 min-h-8 px-2 text-xs" })}>
+          <Link href={editHref} prefetch={false} className={buttonVariants({ variant: "outline", size: "sm", className: "h-8 min-h-8 px-2 text-xs" })}>
             完善草稿
           </Link>
           <Button
@@ -198,7 +200,7 @@ export function PlatformDraftRow({
             platformDraftId={product.platformProductId}
             revisionId={product.revisionId ?? ""}
             title={title}
-            requiredSkcCount={countDraftSkcs(product.content, product.sourceProduct?.variants.axes)}
+            requiredSkcCount={product.skcCount ?? countDraftSkcs(product.content, product.sourceProduct?.variants.axes)}
             stores={stores}
             onClose={() => setShowPublish(false)}
           />

@@ -1,3 +1,4 @@
+import type { FirstListingAction, FirstListingTarget } from "@commerce/contracts";
 import type { AppDatabase } from "../../db/pool.js";
 import type { SchemaDatabase } from "../../db/schema-db.js";
 import { enqueueJob } from "../../jobs/queue.js";
@@ -34,6 +35,7 @@ import {
   createStore,
   deleteStore,
   getStore,
+  getStoreBrowserBinding,
   getStoreOpenApiCredentials,
   listStores,
   setStoreConnectionStatus,
@@ -267,7 +269,65 @@ export function createInProcessPublishingStorePort(deps: {
     }
   };
 
+  const requireFirstListingApi = async (storeId: string, target: FirstListingTarget) => {
+    try {
+      const store = await getStore(deps.storeDb, storeId);
+      if (store.platform !== "shein-us-marketplace") {
+        throw new StoreRequestError("first_listing_store_invalid", "The store is not a SHEIN US store.", 409);
+      }
+      const credentials = await getStoreOpenApiCredentials(deps.storeDb, store.storeId);
+      if (!deps.sheinOpenApi || !credentials) {
+        throw new StoreRequestError(
+          "shein_openapi_authorization_required",
+          "请先在店铺管理中完成 SHEIN API 授权。",
+          409,
+        );
+      }
+      if (deps.sheinOpenApi.env !== credentials.environment) {
+        throw new StoreRequestError("store_identity_mismatch", "SHEIN API 授权环境不一致。", 409);
+      }
+      if (
+        target.openApiTarget !== undefined
+        && target.openApiTarget !== `openapi:${credentials.openKeyId}`
+      ) {
+        throw new StoreRequestError(
+          "store_identity_mismatch",
+          "首次上架的店铺授权已变更，请核对后再继续。",
+          409,
+        );
+      }
+      return { client: deps.sheinOpenApi, credentials };
+    } catch (error) {
+      return toPublishingStoreError(error, "first_listing_browser_unavailable");
+    }
+  };
+
   return {
+    ...(deps.sheinOpenApi
+      ? {
+          async observeFirstListing(storeId: string, target: FirstListingTarget) {
+            const { client, credentials } = await requireFirstListingApi(storeId, target);
+            try {
+              return await client.observeFirstListing(credentials, target);
+            } catch (error) {
+              return toPublishingStoreError(error, "first_listing_browser_unavailable");
+            }
+          },
+          async applyFirstListing(
+            storeId: string,
+            target: FirstListingTarget,
+            action: FirstListingAction,
+            quoteCents?: number,
+          ) {
+            const { client, credentials } = await requireFirstListingApi(storeId, target);
+            try {
+              return await client.applyFirstListing(credentials, target, action, quoteCents);
+            } catch (error) {
+              return toPublishingStoreError(error, "first_listing_browser_unavailable");
+            }
+          },
+        }
+      : {}),
     async readPublishQuotas(storeIds, options = {}) {
       if (!storeIds.length) return [];
       const stores = await listStores(deps.storeDb);
@@ -340,11 +400,23 @@ export function createInProcessPublishingStorePort(deps: {
 
     async startConnectionRecovery(storeId) {
       try {
+        const ziniaoBinding = await getStoreBrowserBinding(deps.storeDb, storeId, "ziniao");
         const result = await startStoreConnectionRecovery(deps.storeDb, storeId, deps.now());
         await enqueueJob(deps.appDb, {
           type: "store.connection.recovery",
           capability: "ziniao",
-          payload: { storeId, recoveryId: result.recovery.recoveryId },
+          payload: {
+            storeId,
+            recoveryId: result.recovery.recoveryId,
+            ...(ziniaoBinding
+              ? {
+                  externalStoreId: ziniaoBinding.externalStoreId,
+                  ...(ziniaoBinding.externalStoreName
+                    ? { externalStoreName: ziniaoBinding.externalStoreName }
+                    : {}),
+                }
+              : {}),
+          },
         });
         return {
           ...result.recovery,

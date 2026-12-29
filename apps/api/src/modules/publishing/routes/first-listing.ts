@@ -1,9 +1,12 @@
 import { Hono } from "hono";
 import type { SchemaDatabase } from "../../../db/schema-db.js";
 import {
-  isFirstListingEnabled,
+  batchListFirstListingAttempts,
+  getFirstListingStoreSettings,
+  markAttemptAwaitingListingQuota,
+  retryStoreQuotaExhaustedListings,
   scanFirstListingStore,
-  setFirstListingEnabled,
+  updateFirstListingStoreSettings,
 } from "../first-listing-workflow.js";
 import { listingReviewer } from "../publication-lifecycle.js";
 import type { PublishingAdapters } from "../publishing-browser.js";
@@ -40,20 +43,50 @@ export function createPublishingFirstListingRoutes(deps: PublishingFirstListingR
   return new Hono()
     .get("/stores/:storeId/first-listing", async (c) => {
       const storeId = decodeURIComponent(c.req.param("storeId"));
-      return c.json({ enabled: await isFirstListingEnabled(deps.database, storeId) }, 200);
+      return c.json(await getFirstListingStoreSettings(deps.database, storeId), 200);
     })
     .put("/stores/:storeId/first-listing", async (c) => {
       const storeId = decodeURIComponent(c.req.param("storeId"));
       const body = asObject(await readJsonBody(c));
-      if (typeof body.enabled !== "boolean") {
-        throw new PublishingRequestError("invalid_request", "请选择是否启用首次上架流程。", 400);
+      const hasEnabled = "enabled" in body && body.enabled !== undefined;
+      const hasImmediate = "immediateListing" in body && body.immediateListing !== undefined;
+      if ((!hasEnabled && !hasImmediate) || (hasEnabled && typeof body.enabled !== "boolean") || (hasImmediate && typeof body.immediateListing !== "boolean")) {
+        throw new PublishingRequestError("invalid_request", "请提供 enabled 或 immediateListing 布尔设置。", 400);
       }
-      return c.json(await setFirstListingEnabled(deps.database, storeId, body.enabled, deps.now()), 200);
+      return c.json(
+        await updateFirstListingStoreSettings(
+          deps.database,
+          storeId,
+          {
+            ...(hasEnabled ? { enabled: body.enabled as boolean } : {}),
+            ...(hasImmediate ? { immediateListing: body.immediateListing as boolean } : {}),
+          },
+          deps.now(),
+        ),
+        200,
+      );
     })
     .post("/stores/:storeId/first-listing/scan", async (c) => {
       const storeId = decodeURIComponent(c.req.param("storeId"));
       const boundary = requireBrowser();
       return c.json(await scanFirstListingStore(deps.database, boundary, storeId, deps.now()), 200);
+    })
+    .post("/publication-attempts/first-listing/batch-list", async (c) => {
+      const boundary = requireBrowser();
+      const body = asObject(await readJsonBody(c));
+      const rawIds = body.attemptIds;
+      if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > 100 || rawIds.some((id) => typeof id !== "string" || !id.trim())) {
+        throw new PublishingRequestError("invalid_request", "请选择 1 到 100 条要上架的发布记录。", 400);
+      }
+      return c.json(
+        await batchListFirstListingAttempts(
+          deps.database,
+          boundary,
+          rawIds.map((id) => (id as string).trim()),
+          deps.now(),
+        ),
+        200,
+      );
     })
     .post("/publication-attempts/:attemptId/first-listing/list", async (c) => {
       const attemptId = decodeURIComponent(c.req.param("attemptId"));
@@ -69,6 +102,23 @@ export function createPublishingFirstListingRoutes(deps: PublishingFirstListingR
         await scanFirstListingStore(deps.database, boundary, run.storeId, deps.now(), {
           listAttemptId: attemptId,
         }),
+        202,
+      );
+    })
+    .post("/publication-attempts/:attemptId/first-listing/mark-quota-wait", async (c) => {
+      const attemptId = decodeURIComponent(c.req.param("attemptId"));
+      const body = asObject(await readJsonBody(c).catch(() => ({})));
+      const reason = typeof body.reason === "string" ? body.reason : undefined;
+      return c.json(
+        await markAttemptAwaitingListingQuota(deps.database, attemptId, reason, deps.now()),
+        200,
+      );
+    })
+    .post("/stores/:storeId/first-listing/retry-quota-wait", async (c) => {
+      const storeId = decodeURIComponent(c.req.param("storeId"));
+      const boundary = requireBrowser();
+      return c.json(
+        await retryStoreQuotaExhaustedListings(deps.database, boundary, storeId, deps.now()),
         202,
       );
     })

@@ -7,8 +7,8 @@ vi.mock("next/navigation", () => ({
   usePathname: () => "/orders/imports",
 }));
 
-const loadOrderProfitReport = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/settlement-service-client", () => ({ loadOrderProfitReport }));
+const loadSettlementImports = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/settlement-service-client", () => ({ loadSettlementImports }));
 const loadManagedStores = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/store-service-client", () => ({ loadManagedStores }));
 
@@ -16,7 +16,7 @@ import SettlementImportsPage from "../../../../src/app/orders/imports/page.js";
 
 describe("settlement imports page", () => {
   test("requires a SHEIN store for official imports and shows import ownership", async () => {
-    loadOrderProfitReport.mockResolvedValue({ available: true, report: report() });
+    loadSettlementImports.mockResolvedValue({ available: true, items: report().imports });
     loadManagedStores.mockResolvedValue({
       available: true,
       stores: [
@@ -27,7 +27,7 @@ describe("settlement imports page", () => {
 
     const html = renderToStaticMarkup(await SettlementImportsPage());
 
-    expect(loadOrderProfitReport).toHaveBeenCalledWith({ allowMissingPricing: true });
+    expect(loadSettlementImports).toHaveBeenCalledWith();
     expect(html).toContain('aria-label="官方订单所属店铺"');
     expect(html).toContain('accept=".xlsx,.xls"');
     expect(html).toContain("零界限");
