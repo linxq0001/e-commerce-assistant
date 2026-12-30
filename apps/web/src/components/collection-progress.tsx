@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { useActiveTaskQuery } from "@/hooks/use-active-task-query";
 import type { CollectionBatch } from "@/lib/collection-service-client";
 
 interface CollectionProgressProps {
@@ -82,23 +83,24 @@ export function CollectionProgress({
   const displayed = (onlyActive ? progress.filter(({ summary }) => summary.active) : progress)
     .slice(0, maxItems);
 
-  useEffect(() => {
-    if (!active) return;
-    const refresh = async () => {
-      try {
-        const response = await fetch("/api/collection/batches?limit=12", { cache: "no-store" });
-        if (!response.ok) return;
-        const body = await response.json() as { items?: CollectionBatch[] };
-        if (Array.isArray(body.items)) {
-          setPolledState({ base: initialBatches, items: body.items });
-        }
-      } catch {
-        // 网络抖动时保留上次进度，等待下次轮询重试。
+  useActiveTaskQuery<{ items?: CollectionBatch[] }>({
+    queryKey: ["collection", "batches", "progress"],
+    queryFn: async () => {
+      const response = await fetch("/api/collection/batches?limit=12", { cache: "no-store" });
+      if (!response.ok) throw new Error("Failed to fetch collection progress");
+      const body = (await response.json()) as { items?: CollectionBatch[] };
+      if (Array.isArray(body.items)) {
+        setPolledState({ base: initialBatches, items: body.items });
       }
-    };
-    const timer = window.setInterval(() => void refresh(), 2_000);
-    return () => window.clearInterval(timer);
-  }, [active, initialBatches]);
+      return body;
+    },
+    enabled: active,
+    intervalMs: 2_500,
+    isActive: (data) =>
+      data === undefined
+        ? active
+        : (data.items ?? []).some((batch) => describeCollectionProgress(batch).active),
+  });
 
   if (!displayed.length) return null;
   return (

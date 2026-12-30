@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { resolveNavigationBreadcrumb } from "@/components/app-navigation-model";
 import { CollapseIcon, SearchIcon } from "@/components/navigation/nav-icons";
+import { GlobalAgentStatusPill } from "@/components/control-plane/global-agent-status-pill";
 import { BrandLink, NavigationGroups } from "@/components/navigation/navigation-groups";
 import { QuickJumpPalette } from "@/components/navigation/quick-jump-palette";
 import { RouteTransitionBar } from "@/components/route-transition-bar";
@@ -257,6 +258,8 @@ export function AppNavigation() {
           >
             <SearchIcon className="size-3.5" />
           </button>
+
+          <GlobalAgentStatusPill />
 
           <span className="hidden items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] sm:inline-flex">
             <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden="true" />

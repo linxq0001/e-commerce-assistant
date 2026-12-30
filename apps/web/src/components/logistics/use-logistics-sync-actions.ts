@@ -189,8 +189,48 @@ export function useLogisticsSyncState({
 
   useEffect(() => {
     if (!shouldPoll) return;
-    const timer = window.setInterval(() => router.refresh(), 2_000);
-    return () => window.clearInterval(timer);
+    let cancelled = false;
+    let timer: number | undefined;
+    const isRunActive = (status?: string) =>
+      status === "queued" || status === "running" || status === "stop_requested";
+    const poll = async () => {
+      if (cancelled) return;
+      if (document.visibilityState !== "visible") {
+        timer = window.setTimeout(poll, 3_000);
+        return;
+      }
+      try {
+        const [syncRes, refreshRes, bindRes] = await Promise.all([
+          fetch("/api/logistics/sync-runs", { cache: "no-store" }),
+          fetch("/api/logistics/refresh-runs", { cache: "no-store" }),
+          fetch("/api/logistics/bind-runs", { cache: "no-store" }),
+        ]);
+        if (cancelled) return;
+        const [syncJson, refreshJson, bindJson] = await Promise.all([
+          syncRes.ok ? (syncRes.json() as Promise<{ items?: Array<{ status?: string }> }>) : Promise.resolve({ items: [] }),
+          refreshRes.ok ? (refreshRes.json() as Promise<{ items?: Array<{ status?: string }> }>) : Promise.resolve({ items: [] }),
+          bindRes.ok ? (bindRes.json() as Promise<{ items?: Array<{ status?: string }> }>) : Promise.resolve({ items: [] }),
+        ]);
+        const stillActive =
+          (syncJson.items ?? []).some((r) => isRunActive(r.status))
+          || (refreshJson.items ?? []).some((r) => isRunActive(r.status))
+          || (bindJson.items ?? []).some((r) => isRunActive(r.status));
+        if (!stillActive) {
+          router.refresh();
+          return;
+        }
+      } catch {
+        // Keep last state on transient failure.
+      }
+      if (!cancelled) {
+        timer = window.setTimeout(poll, 3_000);
+      }
+    };
+    timer = window.setTimeout(poll, 3_000);
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+    };
   }, [shouldPoll, router]);
 
   useEffect(() => {

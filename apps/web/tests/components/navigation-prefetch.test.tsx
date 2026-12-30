@@ -27,6 +27,7 @@ vi.mock("next/link", async () => {
 
 vi.mock("next/navigation", () => ({ usePathname: () => "/" }));
 
+import { QueryProvider } from "../../src/components/providers/query-provider.js";
 import { AppNavigation } from "../../src/components/app-navigation.js";
 import {
   PublishingCenterSubnav,
@@ -41,7 +42,11 @@ describe("navigation prefetch", () => {
   });
 
   test("does not prefetch every module from the global navigation", () => {
-    renderToStaticMarkup(<AppNavigation />);
+    renderToStaticMarkup(
+      <QueryProvider>
+        <AppNavigation />
+      </QueryProvider>,
+    );
 
     const moduleLinks = renderedLinks.filter(({ href }) => href !== "/");
     expect(moduleLinks.length).toBeGreaterThan(0);
@@ -83,6 +88,12 @@ describe("navigation prefetch", () => {
 
   test("shows navigation feedback while the destination is loading", () => {
     linkStatus.pending = true;
-    expect(renderToStaticMarkup(<AppNavigation />)).toContain("正在打开工作区");
+    expect(
+      renderToStaticMarkup(
+        <QueryProvider>
+          <AppNavigation />
+        </QueryProvider>,
+      ),
+    ).toContain("正在打开工作区");
   });
 });

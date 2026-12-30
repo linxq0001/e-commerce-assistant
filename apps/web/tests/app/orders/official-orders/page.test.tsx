@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { report } from "../report-fixture.js";
@@ -10,7 +11,11 @@ vi.mock("@/lib/settlement-service-client", () => ({ loadOrderProfitReport, loadO
 const loadSelectionProductImages = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/collection-service-client", () => ({ loadSelectionProductImages }));
 
+import { QueryProvider } from "../../../../src/components/providers/query-provider.js";
 import OfficialOrdersPage from "../../../../src/app/orders/official-orders/page.js";
+
+const renderWithQuery = (node: ReactNode) =>
+  renderToStaticMarkup(<QueryProvider>{node}</QueryProvider>);
 
 describe("official orders page", () => {
   beforeEach(() => {
@@ -25,7 +30,7 @@ describe("official orders page", () => {
         nextSyncAt: "2026-11-27T19:00:00.000Z", lastError: "同步失败" }],
       runs: [],
     });
-    const html = renderToStaticMarkup(await OfficialOrdersPage({}));
+    const html = renderWithQuery(await OfficialOrdersPage({}));
     expect(html).toMatch(/<details(?![^>]*\bopen\b)[^>]*><summary/);
     expect(html).toContain("每天 03:00（北京时间）");
     expect(html).toContain("1 家待处理");
@@ -38,7 +43,7 @@ describe("official orders page", () => {
     loadSelectionProductImages.mockResolvedValue([]);
     loadOrderSyncData.mockResolvedValue({ available: true, statuses: [], runs: [] });
 
-    const html = renderToStaticMarkup(await OfficialOrdersPage({
+    const html = renderWithQuery(await OfficialOrdersPage({
       searchParams: Promise.resolve({ notice: "订单与售后退货同步已开始。" }),
     }));
 
@@ -51,7 +56,7 @@ describe("official orders page", () => {
       report: { ...report({ supplierPriceCny: null, profitCny: null, missingPriceLineCount: 1 }), pricingUnavailable: true },
     });
 
-    const html = renderToStaticMarkup(await OfficialOrdersPage({}));
+    const html = renderWithQuery(await OfficialOrdersPage({}));
 
     expect(loadOrderProfitReport).toHaveBeenCalledWith({
       allowMissingPricing: true,
@@ -67,7 +72,7 @@ describe("official orders page", () => {
 
   test("keeps the sync panel visible when the order report fails", async () => {
     loadOrderProfitReport.mockResolvedValue({ available: false, error: "订单暂时无法读取。" });
-    const html = renderToStaticMarkup(await OfficialOrdersPage({}));
+    const html = renderWithQuery(await OfficialOrdersPage({}));
     expect(html).toContain("店铺自动同步");
     expect(html).toContain("订单暂时无法读取。");
   });
@@ -75,7 +80,7 @@ describe("official orders page", () => {
     loadOrderProfitReport.mockResolvedValue({ available: true, report: report() });
     loadSelectionProductImages.mockResolvedValue([]);
 
-    const html = renderToStaticMarkup(await OfficialOrdersPage({}));
+    const html = renderWithQuery(await OfficialOrdersPage({}));
 
     expect(html).toContain("官方订单");
     expect(html).toContain("货代已签收 20 单");
@@ -96,7 +101,7 @@ describe("official orders page", () => {
     loadOrderProfitReport.mockResolvedValue({ available: true, report: report() });
     loadSelectionProductImages.mockResolvedValue([]);
 
-    const html = renderToStaticMarkup(await OfficialOrdersPage({}));
+    const html = renderWithQuery(await OfficialOrdersPage({}));
 
     const headers = [...html.matchAll(/<th[^>]*>([\s\S]*?)<\/th>/g)]
       .map((match) => match[1]!.replace(/<[^>]+>/g, "").trim());
@@ -115,7 +120,7 @@ describe("official orders page", () => {
     loadOrderProfitReport.mockResolvedValue({ available: true, report: report() });
     loadSelectionProductImages.mockResolvedValue([]);
 
-    const html = renderToStaticMarkup(await OfficialOrdersPage({}));
+    const html = renderWithQuery(await OfficialOrdersPage({}));
 
     expect(html).toContain("overflow-x-auto");
     expect(html).toContain("<colgroup>");
@@ -128,7 +133,7 @@ describe("official orders page", () => {
     loadOrderProfitReport.mockResolvedValue({ available: true, report: report() });
     loadSelectionProductImages.mockResolvedValue([]);
 
-    const html = renderToStaticMarkup(await OfficialOrdersPage({}));
+    const html = renderWithQuery(await OfficialOrdersPage({}));
 
     expect(html).toContain('aria-label="每页显示"');
     expect(html).toContain('<option value="20" selected="">20 条 / 页</option>');
@@ -140,7 +145,7 @@ describe("official orders page", () => {
     loadOrderProfitReport.mockResolvedValue({ available: true, report: report() });
     loadSelectionProductImages.mockResolvedValue([]);
 
-    const html = renderToStaticMarkup(await OfficialOrdersPage({}));
+    const html = renderWithQuery(await OfficialOrdersPage({}));
 
     // 服务按下单时间倒序返回；页面不再按收货日期重排。
     expect(html.indexOf("GSU1SN44T0006S0")).toBeGreaterThan(-1);
@@ -156,7 +161,7 @@ describe("official orders page", () => {
       alt: "Women's Platform Ankle Boots",
     }]);
 
-    const html = renderToStaticMarkup(await OfficialOrdersPage({}));
+    const html = renderWithQuery(await OfficialOrdersPage({}));
 
     expect(loadSelectionProductImages).toHaveBeenCalledWith(["collected-976133698596", "", ""]);
     expect(html).toContain("/api/collection/shared-products/collected-976133698596/assets?ref=");
@@ -166,7 +171,7 @@ describe("official orders page", () => {
     loadOrderProfitReport.mockResolvedValue({ available: true, report: report() });
     loadSelectionProductImages.mockResolvedValue([]);
 
-    const html = renderToStaticMarkup(await OfficialOrdersPage({}));
+    const html = renderWithQuery(await OfficialOrdersPage({}));
 
     expect(html).toContain("点击采集");
     expect(html).toContain('aria-label="采集商品图"');
@@ -181,7 +186,7 @@ describe("official orders page", () => {
     });
     loadSelectionProductImages.mockResolvedValue([]);
 
-    const html = renderToStaticMarkup(await OfficialOrdersPage({}));
+    const html = renderWithQuery(await OfficialOrdersPage({}));
 
     expect(html).toContain("缺选品记录");
   });

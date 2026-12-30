@@ -1,9 +1,9 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { useActiveTaskQuery } from "@/hooks/use-active-task-query";
 import type { OrderSyncRun, OrderSyncStatus } from "@/lib/settlement-service-client";
 
 export function OrderSyncPanel({ statuses, runs, notice, error }: {
@@ -11,11 +11,23 @@ export function OrderSyncPanel({ statuses, runs, notice, error }: {
 }) {
   const router = useRouter();
   const watching = statuses.some(({ status }) => status === "queued" || status === "running");
-  useEffect(() => {
-    if (!watching) return;
-    const timer = window.setInterval(() => router.refresh(), 5_000);
-    return () => window.clearInterval(timer);
-  }, [router, watching]);
+  useActiveTaskQuery<{ items?: OrderSyncStatus[] }>({
+    queryKey: ["settlement", "order-sync-statuses"],
+    queryFn: async () => {
+      const res = await fetch("/api/settlement/order-sync-statuses", { cache: "no-store" });
+      if (!res.ok) return { items: [] };
+      return (await res.json()) as { items?: OrderSyncStatus[] };
+    },
+    enabled: watching,
+    intervalMs: 4_000,
+    isActive: (data) =>
+      data === undefined
+        ? watching
+        : (data.items ?? []).some(({ status }) => status === "queued" || status === "running"),
+    onTerminalTransition: () => {
+      router.refresh();
+    },
+  });
 
   const latestRuns = new Map<string, OrderSyncRun>();
   for (const run of runs) if (!latestRuns.has(run.storeId)) latestRuns.set(run.storeId, run);
