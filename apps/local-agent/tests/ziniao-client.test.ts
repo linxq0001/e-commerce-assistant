@@ -1,5 +1,10 @@
 import { describe, expect, test } from "vitest";
-import { CliZiniaoBridge, isAuthChallengePage, resolveZiniaoCliArgs } from "../src/browser/ziniao-client.js";
+import {
+  buildSheinAutoLoginScript,
+  CliZiniaoBridge,
+  isAuthChallengePage,
+  resolveZiniaoCliArgs,
+} from "../src/browser/ziniao-client.js";
 
 describe("CliZiniaoBridge", () => {
   test("resolveZiniaoCliArgs injects --request-timeout for long page timeouts", () => {
@@ -466,5 +471,162 @@ describe("CliZiniaoBridge", () => {
     await activeBridge.close();
     await activeBridge.close();
     expect(calls).toEqual([["session", "end", "zas_to_end"]]);
+  });
+
+  test("buildSheinAutoLoginScript produces syntactically valid JavaScript", () => {
+    const script = buildSheinAutoLoginScript();
+    expect(() => new Function(`return (${script});`)).not.toThrow();
+    expect(script).toContain("/#\\/login\\b|\\/login\\b|passport/i");
+    expect(script).toContain(".replace(/\\s+/g, \"\")");
+  });
+
+  test("openStore auto-submits SHEIN SSO login when autofilled credentials succeed", async () => {
+    const ssoOrigin = ["https:", "", "sso.geiwohuo.com"].join("/");
+    const loginUrl = `${ssoOrigin}/#/login/GMPSSO/abc`;
+    const detailsUrl = `${ssoOrigin}/#/sbn/merchandise/details`;
+    const calls: string[][] = [];
+    const bridge = new CliZiniaoBridge({
+      bin: "ziniao-cli",
+      execCommand: async (_bin, args) => {
+        calls.push(args);
+        if (args[0] === "store" && args[1] === "open") {
+          return {
+            stdout: JSON.stringify({ ok: true, url: loginUrl }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "page" && args[1] === "list") {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              data: { data: { pages: [{ targetId: "TAB-SSO", selected: true, url: loginUrl }] } },
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              result: JSON.stringify({
+                attempted: true,
+                loggedIn: true,
+                reason: "auto_login_succeeded",
+                href: detailsUrl,
+                title: "SHEIN全球商家中心",
+              }),
+            },
+          }),
+          stderr: "",
+        };
+      },
+    });
+
+    const result = await bridge.openStore({
+      externalStoreId: "ext-sso",
+      storeId: "store-sso",
+    });
+    expect(result.connected).toBe(true);
+    expect(calls.some((c) => c[0] === "page" && c[1] === "exec" && c.includes("--base64"))).toBe(true);
+  });
+
+  test("runProductAnalytics auto-clicks SHEIN login on needs_login and retries analytics extraction", async () => {
+    const ssoOrigin = ["https:", "", "sso.geiwohuo.com"].join("/");
+    const loginUrl = `${ssoOrigin}/#/login/GMPSSO/xyz`;
+    const detailsUrl = `${ssoOrigin}/#/sbn/merchandise/details`;
+    let execCount = 0;
+    const bridge = new CliZiniaoBridge({
+      bin: "ziniao-cli",
+      execCommand: async (_bin, args) => {
+        if (args[0] === "page" && args[1] === "list") {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                data: {
+                  pages: [{ targetId: "TAB-ANALYTICS", selected: true, url: detailsUrl }],
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "page" && args[1] === "exec") {
+          execCount += 1;
+          if (execCount === 1) {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                data: { result: JSON.stringify({ ok: false, code: "needs_login", href: loginUrl }) },
+              }),
+              stderr: "",
+            };
+          }
+          if (execCount === 2) {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                data: {
+                  result: JSON.stringify({
+                    attempted: true,
+                    loggedIn: true,
+                    reason: "auto_login_succeeded",
+                    href: detailsUrl,
+                  }),
+                },
+              }),
+              stderr: "",
+            };
+          }
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                result: JSON.stringify({
+                  ok: true,
+                  siteUsed: "shein-us",
+                  dateUs: "2026-12-29",
+                  period7dStart: "2026-12-23",
+                  period7dEnd: "2026-12-29",
+                  totalSkcs: 1,
+                  items: [
+                    {
+                      spu: "spu-1",
+                      skc: "skc-1",
+                      productCode: "P001",
+                      title: "Test Shoe",
+                      imageUrl: "",
+                      onsaleFlag: "1",
+                      saleFlag: "1",
+                      impressions1d: 100,
+                      clicks1d: 10,
+                      ctr1dPct: 10,
+                      addToCart1d: 2,
+                      visitors1d: 10,
+                      impressions7d: 700,
+                      clicks7d: 70,
+                      ctr7dPct: 10,
+                      addToCart7d: 14,
+                      visitors7d: 70,
+                    },
+                  ],
+                }),
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return { stdout: JSON.stringify({ ok: true }), stderr: "" };
+      },
+    });
+
+    const analytics = await bridge.runProductAnalytics({
+      externalStoreId: "ext-analytics",
+      storeId: "store-analytics",
+    });
+    expect(analytics.needsLogin).toBeUndefined();
+    expect(analytics.totalSkcs).toBe(1);
+    expect(analytics.items[0]?.skc).toBe("skc-1");
+    expect(execCount).toBe(3);
   });
 });

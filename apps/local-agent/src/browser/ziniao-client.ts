@@ -82,6 +82,139 @@ export function isAuthChallengePage(url: string | undefined, title: string | und
   return false;
 }
 
+export interface SheinAutoLoginResult {
+  attempted: boolean;
+  loggedIn: boolean;
+  reason: string;
+  href?: string;
+  title?: string;
+}
+
+/**
+ * Builds a browser script for the SHEIN SSO login page that waits briefly for
+ * Ziniao's autofill to populate account + password, clicks the primary login
+ * button automatically, and waits for post-login redirect. Bails out safely
+ * if credentials are empty or a captcha/2FA challenge appears.
+ */
+export function buildSheinAutoLoginScript(): string {
+  return `(async () => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const isStillLoginPage = () => {
+      const href = String(location.href || "");
+      if (/#\\/login\\b|\\/login\\b|passport/i.test(href)) return true;
+      if (href.toLowerCase().includes("geiwohuo.com")) {
+        return !/#\\/(?:sbn|home|product|order|marketing|finance|data)\\b/i.test(href);
+      }
+      return false;
+    };
+    const isVisible = (el) => {
+      if (!el || typeof el.getBoundingClientRect !== "function") return false;
+      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (style && (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0)) {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+    const isFilled = (el) => {
+      if (!el) return false;
+      if (typeof el.value === "string" && el.value.trim().length > 0) return true;
+      try {
+        if (el.matches(":-webkit-autofill")) return true;
+      } catch {}
+      try {
+        if (el.matches(":autofill")) return true;
+      } catch {}
+      return false;
+    };
+    const hasBlockingChallenge = () => {
+      const text = String((document.body && document.body.innerText) || "");
+      if (/请完成安全验证|拖动滑块|滑动验证|图形验证码|短信验证码|手机验证|二次验证|密码错误|账号或密码错误|账号不存在/i.test(text)) {
+        return true;
+      }
+      const captchaEl = document.querySelector("[class*='captcha' i], [id*='captcha' i], [class*='nc_wrapper' i], iframe[src*='captcha' i]");
+      return Boolean(captchaEl && isVisible(captchaEl));
+    };
+    const findCredentialInputs = () => {
+      const passwordInputs = Array.from(document.querySelectorAll("input[type='password']")).filter(isVisible);
+      const passwordInput = passwordInputs[0] || null;
+      const accountInputs = Array.from(
+        document.querySelectorAll("input[type='text'], input:not([type]), input[type='tel'], input[type='email']"),
+      ).filter((el) => isVisible(el) && el !== passwordInput);
+      const accountInput = accountInputs[0] || null;
+      return { accountInput, passwordInput };
+    };
+    const findLoginButton = (passwordInput) => {
+      const matchBtn = (el) => {
+        if (!isVisible(el)) return false;
+        if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
+        const raw = el.tagName === "INPUT" ? el.value : el.textContent;
+        const label = String(raw || "").replace(/\\s+/g, "").trim();
+        return /^(登录|signin|login)$/i.test(label);
+      };
+      const scope = (passwordInput && (passwordInput.closest("form") || passwordInput.closest("[class*='login' i]"))) || document;
+      const scoped = Array.from(scope.querySelectorAll("button, [role='button'], input[type='submit']")).find(matchBtn);
+      if (scoped) return scoped;
+      return Array.from(document.querySelectorAll("button, [role='button'], input[type='submit']")).find(matchBtn) || null;
+    };
+
+    if (!isStillLoginPage()) {
+      return { attempted: false, loggedIn: true, reason: "already_logged_in", href: location.href, title: document.title };
+    }
+
+    // Wait up to 4.5s for Ziniao's password manager to autofill account & password.
+    const fillDeadline = Date.now() + 4500;
+    let accountInput = null;
+    let passwordInput = null;
+    while (Date.now() < fillDeadline) {
+      if (!isStillLoginPage()) {
+        return { attempted: false, loggedIn: true, reason: "already_logged_in", href: location.href, title: document.title };
+      }
+      if (hasBlockingChallenge()) {
+        return { attempted: false, loggedIn: false, reason: "captcha_or_challenge", href: location.href, title: document.title };
+      }
+      ({ accountInput, passwordInput } = findCredentialInputs());
+      if (isFilled(accountInput) && isFilled(passwordInput)) {
+        break;
+      }
+      await sleep(250);
+    }
+
+    if (!isStillLoginPage()) {
+      return { attempted: false, loggedIn: true, reason: "already_logged_in", href: location.href, title: document.title };
+    }
+    if (hasBlockingChallenge()) {
+      return { attempted: false, loggedIn: false, reason: "captcha_or_challenge", href: location.href, title: document.title };
+    }
+    if (!isFilled(accountInput) || !isFilled(passwordInput)) {
+      return { attempted: false, loggedIn: false, reason: "credentials_empty", href: location.href, title: document.title };
+    }
+
+    const loginBtn = findLoginButton(passwordInput);
+    if (!loginBtn) {
+      return { attempted: false, loggedIn: false, reason: "login_button_not_found", href: location.href, title: document.title };
+    }
+
+    try { loginBtn.focus(); } catch {}
+    loginBtn.click();
+
+    // Wait up to 12s for SSO redirect to complete.
+    const navDeadline = Date.now() + 12000;
+    while (Date.now() < navDeadline) {
+      await sleep(300);
+      if (!isStillLoginPage()) {
+        await sleep(600);
+        return { attempted: true, loggedIn: true, reason: "auto_login_succeeded", href: location.href, title: document.title };
+      }
+      if (hasBlockingChallenge()) {
+        return { attempted: true, loggedIn: false, reason: "challenge_after_click", href: location.href, title: document.title };
+      }
+    }
+
+    return { attempted: true, loggedIn: false, reason: "login_timeout", href: location.href, title: document.title };
+  })()`;
+}
+
 function hasExplicitSessionFlag(args: string[]): boolean {
   return args.includes("--session") || args.some((arg) => arg.startsWith("--session="));
 }
@@ -342,6 +475,49 @@ export class CliZiniaoBridge implements ZiniaoBridge {
     return extractPagesFromListOutput(stdout);
   }
 
+  private async tryAutoSubmitLogin(
+    externalStoreId: string,
+    targetId?: string,
+  ): Promise<SheinAutoLoginResult> {
+    try {
+      let resolvedTargetId = targetId;
+      if (!resolvedTargetId) {
+        const pages = await this.listPages(externalStoreId).catch(() => []);
+        resolvedTargetId = pickPreferredPage(pages)?.targetId;
+      }
+      const scriptBase64 = Buffer.from(buildSheinAutoLoginScript(), "utf8").toString("base64");
+      const { stdout } = await this.runCli(
+        [
+          "page",
+          "exec",
+          "--store-id",
+          externalStoreId,
+          ...(resolvedTargetId ? ["--target-id", resolvedTargetId] : []),
+          "--base64",
+          scriptBase64,
+          "--timeout",
+          "25000",
+        ],
+        Math.min(this.timeoutMs, 40_000),
+      );
+      const parsed = parsePageExecResult(stdout);
+      const loggedIn = parsed?.loggedIn === true;
+      const attempted = parsed?.attempted === true;
+      const reason = typeof parsed?.reason === "string" ? parsed.reason : loggedIn ? "auto_login_succeeded" : "not_logged_in";
+      const href = findStringProperty(parsed, "href");
+      const title = findStringProperty(parsed, "title");
+      return {
+        attempted,
+        loggedIn,
+        reason,
+        ...(href ? { href } : {}),
+        ...(title ? { title } : {}),
+      };
+    } catch {
+      return { attempted: false, loggedIn: false, reason: "auto_login_exec_error" };
+    }
+  }
+
   async openStore(options: {
     externalStoreId: string;
     storeId: string;
@@ -362,7 +538,13 @@ export class CliZiniaoBridge implements ZiniaoBridge {
       const currentTitle = findStringProperty(parsed, "title");
       const detailCode = findStringProperty(parsed, "detailCode");
       const explicitDisconnected = parsed?.connected === false || parsed?.ok === false;
-      const loginRequired = isAuthChallengePage(currentUrl, currentTitle);
+      let loginRequired = isAuthChallengePage(currentUrl, currentTitle);
+      if (!explicitDisconnected && loginRequired) {
+        const autoLogin = await this.tryAutoSubmitLogin(options.externalStoreId);
+        if (autoLogin.loggedIn) {
+          loginRequired = false;
+        }
+      }
       const connected = !explicitDisconnected && !loginRequired;
       return {
         externalStoreId: options.externalStoreId,
@@ -466,13 +648,16 @@ export class CliZiniaoBridge implements ZiniaoBridge {
         });
       }
       if (isAuthChallengePage(href, title)) {
-        return {
-          externalStoreId: options.externalStoreId,
-          connected: false,
-          ...(cdpUrl ? { cdpUrl } : {}),
-          detailCode: "ziniao_login_required",
-          rawOutput: stdout.trim(),
-        };
+        const autoLogin = await this.tryAutoSubmitLogin(options.externalStoreId, targetId);
+        if (!autoLogin.loggedIn) {
+          return {
+            externalStoreId: options.externalStoreId,
+            connected: false,
+            ...(cdpUrl ? { cdpUrl } : {}),
+            detailCode: "ziniao_login_required",
+            rawOutput: stdout.trim(),
+          };
+        }
       }
       return {
         externalStoreId: options.externalStoreId,
@@ -569,7 +754,13 @@ export class CliZiniaoBridge implements ZiniaoBridge {
     const parsed = parsePageExecResult(stdout);
     const href = findStringProperty(parsed, "href") ?? findStringProperty(parsed, "url");
     const title = findStringProperty(parsed, "title");
-    const authPending = isAuthChallengePage(href, title);
+    let authPending = isAuthChallengePage(href, title);
+    if (authPending) {
+      const autoLogin = await this.tryAutoSubmitLogin(options.externalStoreId, targetId);
+      if (autoLogin.loggedIn) {
+        authPending = false;
+      }
+    }
     return {
       confirmed: !authPending,
       ...(authPending ? { detailCode: "ziniao_auth_pending" } : {}),
@@ -641,24 +832,49 @@ export class CliZiniaoBridge implements ZiniaoBridge {
 
     const scriptBase64 = Buffer.from(script, "utf8").toString("base64");
     const execTimeoutMs = Math.max(this.timeoutMs, 210_000);
-    const { stdout } = await this.runCli(
-      [
-        "page",
-        "exec",
-        "--store-id",
-        options.externalStoreId,
-        ...(targetPage?.targetId ? ["--target-id", targetPage.targetId] : []),
-        "--base64",
-        scriptBase64,
-        "--timeout",
-        "180000",
-        "--request-timeout",
-        "195s",
-      ],
-      execTimeoutMs,
-    );
+    const runAnalysisScript = async () => {
+      const { stdout } = await this.runCli(
+        [
+          "page",
+          "exec",
+          "--store-id",
+          options.externalStoreId,
+          ...(targetPage?.targetId ? ["--target-id", targetPage.targetId] : []),
+          "--base64",
+          scriptBase64,
+          "--timeout",
+          "180000",
+          "--request-timeout",
+          "195s",
+        ],
+        execTimeoutMs,
+      );
+      return parsePageExecResult(stdout);
+    };
 
-    const parsed = parsePageExecResult(stdout);
+    let parsed = await runAnalysisScript();
+    if (parsed?.ok === false && parsed?.code === "needs_login") {
+      const autoLogin = await this.tryAutoSubmitLogin(options.externalStoreId, targetPage?.targetId);
+      if (autoLogin.loggedIn) {
+        if (!autoLogin.href || !autoLogin.href.includes(url)) {
+          await this.runCli([
+            "page",
+            "visit",
+            "--store-id",
+            options.externalStoreId,
+            ...(targetPage?.targetId ? ["--target-id", targetPage.targetId] : []),
+            "--url",
+            url,
+            "--wait-until",
+            "domcontentloaded",
+            "--timeout",
+            "30000",
+          ]);
+        }
+        parsed = await runAnalysisScript();
+      }
+    }
+
     const limit = typeof options.query.limit === "number" ? options.query.limit : undefined;
     if (options.mode === "trending_products") {
       return parseSheinTrendingProductsPayload(parsed, {
@@ -725,24 +941,48 @@ export class CliZiniaoBridge implements ZiniaoBridge {
 
     const scriptBase64 = Buffer.from(script, "utf8").toString("base64");
     const execTimeoutMs = Math.max(this.timeoutMs, 210_000);
-    const { stdout } = await this.runCli(
-      [
-        "page",
-        "exec",
-        "--store-id",
-        options.externalStoreId,
-        ...(targetPage?.targetId ? ["--target-id", targetPage.targetId] : []),
-        "--base64",
-        scriptBase64,
-        "--timeout",
-        "180000",
-        "--request-timeout",
-        "195s",
-      ],
-      execTimeoutMs,
-    );
+    const runAnalyticsScript = async () => {
+      const { stdout } = await this.runCli(
+        [
+          "page",
+          "exec",
+          "--store-id",
+          options.externalStoreId,
+          ...(targetPage?.targetId ? ["--target-id", targetPage.targetId] : []),
+          "--base64",
+          scriptBase64,
+          "--timeout",
+          "180000",
+          "--request-timeout",
+          "195s",
+        ],
+        execTimeoutMs,
+      );
+      return parsePageExecResult(stdout);
+    };
 
-    const parsed = parsePageExecResult(stdout);
+    let parsed = await runAnalyticsScript();
+    if (parsed?.ok === false && parsed?.code === "needs_login") {
+      const autoLogin = await this.tryAutoSubmitLogin(options.externalStoreId, targetPage?.targetId);
+      if (autoLogin.loggedIn) {
+        if (!autoLogin.href || !autoLogin.href.includes("#/sbn/merchandise/details")) {
+          await this.runCli([
+            "page",
+            "visit",
+            "--store-id",
+            options.externalStoreId,
+            ...(targetPage?.targetId ? ["--target-id", targetPage.targetId] : []),
+            "--url",
+            url,
+            "--wait-until",
+            "domcontentloaded",
+            "--timeout",
+            "30000",
+          ]);
+        }
+        parsed = await runAnalyticsScript();
+      }
+    }
     return parseSheinProductAnalyticsPayload(parsed);
   }
 
