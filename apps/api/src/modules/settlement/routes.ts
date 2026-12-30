@@ -1,5 +1,9 @@
+import { desc, eq } from "drizzle-orm";
 import { Hono } from "hono";
+import type { AppDatabase } from "../../db/pool.js";
 import type { SchemaDatabase } from "../../db/schema-db.js";
+import { platformJobs } from "../../db/schema/platform.js";
+import { enqueueJob } from "../../jobs/queue.js";
 import { SettlementRequestError } from "./errors.js";
 import { parseForwarderLedgerRows, requireForwarderLedger } from "./forwarder-ledger.js";
 import { parseOfficialOrderRows } from "./official-orders.js";
@@ -11,12 +15,28 @@ import {
   type ReturnCaseWithItems,
 } from "./order-summary-report.js";
 import { createOrderSyncController } from "./order-sync.js";
-import { nextOrderSyncAt } from "./order-sync-schedule.js";
+import {
+  nextOrderSyncAt,
+  nextProductCatalogSyncAt,
+} from "./order-sync-schedule.js";
 import type {
   SelectionPricing,
   SettlementSelectionPricingPort,
   SettlementStoreCommercePort,
 } from "./ports.js";
+import {
+  buildProductDailyReport,
+  serializeProductDailyCsv,
+} from "./product-daily-report.js";
+import {
+  listAvailableMetricDates,
+  listDailyProductMetrics,
+  listLatestTrafficMetricsByStoreSkc,
+  listProductCatalogSyncStatuses,
+  listStoreOnlineProducts,
+} from "./product-daily-store.js";
+import { createProductCatalogSyncController } from "./product-daily-sync.js";
+import { shiftUsDateKey } from "./order-sync-schedule.js";
 import {
   contentDigest,
   importForwarderReceipts,
@@ -34,16 +54,77 @@ const MAXIMUM_UPLOAD_BYTES = 20 * 1024 * 1024;
 
 export interface SettlementRoutesOptions {
   database: SchemaDatabase;
+  appDb?: AppDatabase;
   selectionPricingPort: SettlementSelectionPricingPort;
   storeCommercePort?: SettlementStoreCommercePort;
   now?: () => Date;
 }
 
+export interface ProductTrafficJobStatus {
+  storeId: string;
+  storeName: string;
+  externalStoreId: string;
+  jobId: string;
+  status: string;
+  errorCode: string | null;
+  errorDetail: string | null;
+  checkpointReason: string | null;
+  collectedSkcCount: number | null;
+  dateUs: string | null;
+  updatedAt: string;
+}
+
+async function listLatestProductTrafficStatuses(
+  appDb: AppDatabase | undefined,
+): Promise<ProductTrafficJobStatus[]> {
+  if (!appDb) return [];
+  const rows = await appDb
+    .select()
+    .from(platformJobs)
+    .where(eq(platformJobs.type, "store.product_analytics"))
+    .orderBy(desc(platformJobs.updatedAt))
+    .limit(100);
+  const byStore = new Map<string, ProductTrafficJobStatus>();
+  for (const row of rows) {
+    const payload = row.payload ?? {};
+    const storeId = typeof payload.storeId === "string" ? payload.storeId.trim() : "";
+    if (!storeId || byStore.has(storeId)) continue;
+    const result = row.result ?? {};
+    const checkpoint = row.checkpoint;
+    const checkpointMeta =
+      checkpoint && typeof checkpoint === "object"
+        ? (checkpoint as Record<string, unknown>)
+        : {};
+    byStore.set(storeId, {
+      storeId,
+      storeName: typeof payload.storeName === "string" ? payload.storeName : storeId,
+      externalStoreId: typeof payload.externalStoreId === "string" ? payload.externalStoreId : "",
+      jobId: row.id,
+      status: row.status,
+      errorCode: row.errorCode,
+      errorDetail: row.errorDetail,
+      checkpointReason: typeof checkpointMeta.reason === "string" ? checkpointMeta.reason : null,
+      collectedSkcCount:
+        typeof result.totalSkcs === "number" && Number.isFinite(result.totalSkcs)
+          ? result.totalSkcs
+          : Array.isArray(result.items)
+            ? result.items.length
+            : null,
+      dateUs: typeof result.dateUs === "string" ? result.dateUs : null,
+      updatedAt: row.updatedAt.toISOString(),
+    });
+  }
+  return [...byStore.values()].sort((a, b) => a.storeName.localeCompare(b.storeName));
+}
+
 export function createSettlementModule(options: SettlementRoutesOptions) {
-  const { database, selectionPricingPort, storeCommercePort } = options;
+  const { database, appDb, selectionPricingPort, storeCommercePort } = options;
   const now = options.now ?? (() => new Date());
   const orderSync = storeCommercePort
     ? createOrderSyncController(database, storeCommercePort, now)
+    : undefined;
+  const productCatalogSync = storeCommercePort
+    ? createProductCatalogSyncController(database, storeCommercePort, selectionPricingPort, now)
     : undefined;
 
   const router = new Hono()
@@ -297,6 +378,326 @@ export function createSettlementModule(options: SettlementRoutesOptions) {
 
       return c.json(analytics, 200);
     })
+    .get("/reports/product-daily", async (c) => {
+      const current = now();
+      const dateUsQuery = c.req.query("dateUs")?.trim();
+      const storeIdQuery = c.req.query("storeId")?.trim();
+      const viewQuery = c.req.query("view")?.trim();
+      const qQuery = c.req.query("q")?.trim();
+      const pageParam = c.req.query("page");
+      const pageSizeParam = c.req.query("pageSize");
+
+      const [
+        availableDates,
+        onlineProducts,
+        officialLines,
+        returnCases,
+        receipts,
+        selections,
+        catalogSyncStatuses,
+        knownStores,
+        trafficStatuses,
+      ] = await Promise.all([
+        listAvailableMetricDates(database, 30),
+        listStoreOnlineProducts(database, storeIdQuery ? { storeId: storeIdQuery } : {}),
+        listOfficialOrderLines(database),
+        listReturnCases(database) as Promise<ReturnCaseWithItems[]>,
+        listForwarderReceipts(database),
+        selectionPricingPort.listSelectionPricing().catch(() => [] as SelectionPricing[]),
+        listProductCatalogSyncStatuses(database),
+        storeCommercePort
+          ? storeCommercePort
+              .listStores()
+              .then((list) =>
+                list.map((s) => ({
+                  storeId: s.storeId,
+                  storeName: s.storeName,
+                  openApiReady: s.openApiReady ?? s.connectionStatus === "connected",
+                  hasZiniaoBinding: Boolean(s.ziniaoExternalStoreId),
+                })),
+              )
+              .catch(() => [])
+          : Promise.resolve([]),
+        listLatestProductTrafficStatuses(appDb),
+      ]);
+
+      const anchorDateUs =
+        dateUsQuery && /^\d{4}-\d{2}-\d{2}$/.test(dateUsQuery)
+          ? dateUsQuery
+          : availableDates[0];
+
+      const [exactDateMetrics, latestTrafficMetrics] = await Promise.all([
+        anchorDateUs
+          ? listDailyProductMetrics(database, {
+              dateUs: anchorDateUs,
+              ...(storeIdQuery ? { storeId: storeIdQuery } : {}),
+            })
+          : Promise.resolve([]),
+        anchorDateUs
+          ? listLatestTrafficMetricsByStoreSkc(database, {
+              minDateUs: shiftUsDateKey(anchorDateUs, -2),
+              maxDateUs: anchorDateUs,
+              ...(storeIdQuery ? { storeId: storeIdQuery } : {}),
+            })
+          : Promise.resolve([]),
+      ]);
+
+      const report = buildProductDailyReport({
+        ...(dateUsQuery ? { dateUs: dateUsQuery } : {}),
+        availableDates,
+        stores: knownStores,
+        onlineProducts,
+        exactDateMetrics,
+        latestTrafficMetrics,
+        officialLines,
+        returnCases,
+        receipts,
+        selections,
+        filter: {
+          ...(storeIdQuery ? { storeId: storeIdQuery } : {}),
+          ...(viewQuery ? { view: viewQuery } : {}),
+          ...(qQuery ? { q: qQuery } : {}),
+          ...(pageParam ? { page: Number(pageParam) } : {}),
+          ...(pageSizeParam ? { pageSize: Number(pageSizeParam) } : {}),
+        },
+        now: current,
+      });
+
+      const lastSuccessAt =
+        catalogSyncStatuses
+          .map((item) => item.lastSuccessAt)
+          .filter((value): value is string => Boolean(value))
+          .sort((a, b) => b.localeCompare(a))[0] ?? null;
+      const syncingCount = catalogSyncStatuses.filter(
+        (item) => item.status === "queued" || item.status === "running",
+      ).length;
+      const activeTrafficJobCount = trafficStatuses.filter(
+        (item) => item.status === "queued" || item.status === "running",
+      ).length;
+
+      return c.json(
+        {
+          ...report,
+          catalogSyncMeta: {
+            lastSuccessAt,
+            nextSyncAt: nextProductCatalogSyncAt(current),
+            syncingCount,
+            statuses: catalogSyncStatuses,
+          },
+          trafficSyncMeta: {
+            activeCount: activeTrafficJobCount,
+            statuses: trafficStatuses,
+          },
+        },
+        200,
+      );
+    })
+    .get("/reports/product-daily/export", async (c) => {
+      const current = now();
+      const dateUsQuery = c.req.query("dateUs")?.trim();
+      const storeIdQuery = c.req.query("storeId")?.trim();
+      const viewQuery = c.req.query("view")?.trim();
+      const qQuery = c.req.query("q")?.trim();
+
+      const [availableDates, onlineProducts, officialLines, returnCases, receipts, selections] =
+        await Promise.all([
+          listAvailableMetricDates(database, 30),
+          listStoreOnlineProducts(database, storeIdQuery ? { storeId: storeIdQuery } : {}),
+          listOfficialOrderLines(database),
+          listReturnCases(database) as Promise<ReturnCaseWithItems[]>,
+          listForwarderReceipts(database),
+          selectionPricingPort.listSelectionPricing().catch(() => [] as SelectionPricing[]),
+        ]);
+
+      const anchorDateUs =
+        dateUsQuery && /^\d{4}-\d{2}-\d{2}$/.test(dateUsQuery)
+          ? dateUsQuery
+          : availableDates[0];
+      const [exactDateMetrics, latestTrafficMetrics] = await Promise.all([
+        anchorDateUs
+          ? listDailyProductMetrics(database, {
+              dateUs: anchorDateUs,
+              ...(storeIdQuery ? { storeId: storeIdQuery } : {}),
+            })
+          : Promise.resolve([]),
+        anchorDateUs
+          ? listLatestTrafficMetricsByStoreSkc(database, {
+              minDateUs: shiftUsDateKey(anchorDateUs, -2),
+              maxDateUs: anchorDateUs,
+              ...(storeIdQuery ? { storeId: storeIdQuery } : {}),
+            })
+          : Promise.resolve([]),
+      ]);
+
+      const firstPage = buildProductDailyReport({
+        ...(dateUsQuery ? { dateUs: dateUsQuery } : {}),
+        availableDates,
+        stores: [],
+        onlineProducts,
+        exactDateMetrics,
+        latestTrafficMetrics,
+        officialLines,
+        returnCases,
+        receipts,
+        selections,
+        filter: {
+          ...(storeIdQuery ? { storeId: storeIdQuery } : {}),
+          ...(viewQuery ? { view: viewQuery } : {}),
+          ...(qQuery ? { q: qQuery } : {}),
+          page: 1,
+          pageSize: 500,
+        },
+        now: current,
+      });
+
+      const allRows = [...firstPage.items];
+      if (firstPage.total > allRows.length) {
+        const totalPages = Math.ceil(firstPage.total / 500);
+        for (let p = 2; p <= totalPages; p += 1) {
+          const next = buildProductDailyReport({
+            ...(dateUsQuery ? { dateUs: dateUsQuery } : {}),
+            availableDates,
+            stores: [],
+            onlineProducts,
+            exactDateMetrics,
+            latestTrafficMetrics,
+            officialLines,
+            returnCases,
+            receipts,
+            selections,
+            filter: {
+              ...(storeIdQuery ? { storeId: storeIdQuery } : {}),
+              ...(viewQuery ? { view: viewQuery } : {}),
+              ...(qQuery ? { q: qQuery } : {}),
+              page: p,
+              pageSize: 500,
+            },
+            now: current,
+          });
+          allRows.push(...next.items);
+        }
+      }
+
+      const csv = serializeProductDailyCsv(allRows);
+      const fileName = `product-daily-${firstPage.dateUs}.csv`;
+      return new Response(csv, {
+        status: 200,
+        headers: {
+          "content-type": "text/csv; charset=utf-8",
+          "content-disposition": `attachment; filename="${fileName}"`,
+          "cache-control": "no-store",
+        },
+      });
+    })
+    .post("/reports/product-daily/sync", async (c) => {
+      if (!productCatalogSync) {
+        throw new SettlementRequestError("sync_unavailable", "店铺在架商品同步未配置。", 409);
+      }
+      const rawBody = await c.req.json().catch(() => ({}));
+      const body =
+        rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+          ? (rawBody as Record<string, unknown>)
+          : {};
+      const storeId = typeof body.storeId === "string" ? body.storeId.trim() : "";
+      try {
+        if (storeId) {
+          const created = await productCatalogSync.trigger(storeId);
+          return c.json({ runs: [{ storeId, ...created }] }, created.reused ? 200 : 202);
+        }
+        const runs = await productCatalogSync.triggerAll();
+        return c.json({ runs }, 202);
+      } catch (error) {
+        throw new SettlementRequestError(
+          "sync_unavailable",
+          error instanceof Error ? error.message : "无法触发在架商品同步。",
+          409,
+        );
+      }
+    })
+    .post("/reports/product-daily/traffic-sync", async (c) => {
+      if (!appDb || !storeCommercePort) {
+        throw new SettlementRequestError("sync_unavailable", "紫鸟流量采集队列未配置。", 409);
+      }
+      const rawBody = await c.req.json().catch(() => ({}));
+      const body =
+        rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+          ? (rawBody as Record<string, unknown>)
+          : {};
+      const storeId = typeof body.storeId === "string" ? body.storeId.trim() : "";
+      const allStores = await storeCommercePort.listStores();
+      const targetStores = storeId
+        ? allStores.filter((s) => s.storeId === storeId)
+        : allStores.filter((s) => Boolean(s.ziniaoExternalStoreId));
+
+      if (storeId && targetStores.length === 0) {
+        throw new SettlementRequestError("not_found", "找不到指定店铺。", 404);
+      }
+
+      const activeJobs = await appDb
+        .select()
+        .from(platformJobs)
+        .where(eq(platformJobs.type, "store.product_analytics"))
+        .orderBy(desc(platformJobs.createdAt))
+        .limit(100);
+      const activeByStore = new Map<string, string>();
+      for (const job of activeJobs) {
+        if (job.status !== "queued" && job.status !== "running") continue;
+        const jobStoreId = typeof job.payload?.storeId === "string" ? job.payload.storeId : "";
+        if (jobStoreId && !activeByStore.has(jobStoreId)) {
+          activeByStore.set(jobStoreId, job.id);
+        }
+      }
+
+      const jobs: Array<{ storeId: string; storeName: string; jobId: string; status: string; reused: boolean }> = [];
+      const skippedStores: Array<{ storeId: string; storeName: string; reason: string }> = [];
+
+      for (const store of targetStores) {
+        if (!store.ziniaoExternalStoreId) {
+          skippedStores.push({
+            storeId: store.storeId,
+            storeName: store.storeName,
+            reason: "未绑定紫鸟店铺",
+          });
+          continue;
+        }
+        const existingJobId = activeByStore.get(store.storeId);
+        if (existingJobId) {
+          jobs.push({
+            storeId: store.storeId,
+            storeName: store.storeName,
+            jobId: existingJobId,
+            status: "queued",
+            reused: true,
+          });
+          continue;
+        }
+        const job = await enqueueJob(appDb, {
+          type: "store.product_analytics",
+          capability: "ziniao",
+          payload: {
+            storeId: store.storeId,
+            storeName: store.storeName,
+            externalStoreId: store.ziniaoExternalStoreId,
+            ...(store.ziniaoExternalStoreName
+              ? { externalStoreName: store.ziniaoExternalStoreName }
+              : {}),
+          },
+        });
+        jobs.push({
+          storeId: store.storeId,
+          storeName: store.storeName,
+          jobId: job.id,
+          status: job.status,
+          reused: false,
+        });
+      }
+
+      return c.json({ jobs, skippedStores }, 202);
+    })
+    .get("/reports/product-daily/traffic-statuses", async (c) => {
+      const statuses = await listLatestProductTrafficStatuses(appDb);
+      return c.json({ statuses }, 200);
+    })
     .get("/returns", async (c) => {
       const storeId = c.req.query("storeId")?.trim() || undefined;
       const items = await listReturnCases(database, storeId);
@@ -461,6 +862,7 @@ export function createSettlementModule(options: SettlementRoutesOptions) {
   return {
     router,
     tickOrderSync: () => orderSync?.tick() ?? Promise.resolve(false),
+    tickProductCatalogSync: () => productCatalogSync?.tick() ?? Promise.resolve(false),
   };
 }
 

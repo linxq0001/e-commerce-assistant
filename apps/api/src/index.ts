@@ -35,6 +35,12 @@ async function main(): Promise<void> {
       completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
     WHERE status IN ('queued', 'running')
   `);
+  await dbCtx.pool.query(`
+    UPDATE "settlement"."product_catalog_sync_runs"
+    SET status = 'failed', error_detail = '服务重启前同步未完成。',
+      completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+    WHERE status IN ('queued', 'running')
+  `);
 
   const openApiConfig = createSheinOpenApiConfigFromEnv();
   const sheinOpenApi = openApiConfig ? createSheinOpenApiClient(openApiConfig) : undefined;

@@ -74,6 +74,7 @@ export const publishingCenterTabs: readonly NavigationSubItem[] = [
 
 export const operationReportsTabs: readonly NavigationSubItem[] = [
   { href: "/reports/order-summary", label: "订单汇总" },
+  { href: "/reports/product-daily", label: "商品每日监控" },
 ];
 
 export const navigationGroups: NavigationGroup[] = [
@@ -165,7 +166,10 @@ export const quickJumpTargets: QuickJumpTarget[] = navigationGroups.flatMap((gro
         groupLabel: `${group.label} · ${item.label}`,
         parentLabel: item.label,
         icon: item.icon,
-        keywords: `${item.label} ${sub.label}`,
+        keywords:
+          sub.href === "/reports/product-daily"
+            ? `${item.label} ${sub.label} 14天动销 T+7 T+14 汰换 断码 流量`
+            : `${item.label} ${sub.label}`,
       }));
     }
     return [{

@@ -53,6 +53,13 @@ function createMockSheinOpenApi(): SheinOpenApiClient {
       sizes: ["CN32", "CN37"],
       colors: [],
     })),
+    readOnlineProductCatalog: vi.fn(async () => ({
+      scannedAt: "2026-10-06T00:00:00.000Z",
+      expectedSpuCount: 1,
+      scannedSpuCount: 1,
+      failedSpuCount: 0,
+      items: [],
+    })),
     submitCn46Backfill: vi.fn(async () => ({ state: "reviewing" as const, reason: "ok" })),
     readOrders: vi.fn(async () => ({
       items: [

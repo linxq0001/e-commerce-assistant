@@ -15,7 +15,7 @@ export default function ReportsLayout({ children }: Readonly<{ children: React.R
                 运营报表
               </h1>
               <p className="max-w-3xl text-sm leading-5 text-[var(--text-secondary)]">
-                按美西时间自然月汇总全店铺订单、跨月签收时间及近 3 个月隔月售后单关联，每日北京时间 07:00 自动更新。
+                订单汇总每日北京时间 07:00 自动更新，商品每日监控于 07:10 自动同步全量在架商品并支持紫鸟 7 店流量一键采集。
               </p>
             </div>
           </div>

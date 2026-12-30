@@ -65,6 +65,8 @@ import {
   createInProcessSelectionStorePort,
 } from "./modules/selection/ports.js";
 import { createOrderSyncController } from "./modules/settlement/order-sync.js";
+import { createProductCatalogSyncController } from "./modules/settlement/product-daily-sync.js";
+import { createInProcessSelectionPricingPort } from "./modules/selection/ports.js";
 import {
   createSheinOpenApiClient,
   createSheinOpenApiConfigFromEnv,
@@ -76,6 +78,7 @@ const DEFAULT_AUTO_SELECTION_RUNNER_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_LOGISTICS_SCHEDULER_POLL_INTERVAL_MS = 30_000;
 const DEFAULT_LOGISTICS_REFRESH_INTERVAL_MS = 60 * 60_000;
 const DEFAULT_SETTLEMENT_ORDER_SYNC_POLL_INTERVAL_MS = 30_000;
+const DEFAULT_SETTLEMENT_PRODUCT_CATALOG_SYNC_POLL_INTERVAL_MS = 30_000;
 const DEFAULT_PUBLISHING_SCHEDULER_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_PUBLISHING_DRAFT_SCHEDULER_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_PUBLISHING_DRAFT_MAX_DRAIN_BATCHES = 20;
@@ -466,6 +469,19 @@ export async function tickSettlementOrderSyncScheduler(
   return deps.orderSync.tick();
 }
 
+export interface SettlementProductCatalogSyncTickDeps {
+  productCatalogSync: Pick<ReturnType<typeof createProductCatalogSyncController>, "tick">;
+}
+
+/**
+ * Triggers one settlement full online-product catalog & daily metrics sync tick.
+ */
+export async function tickSettlementProductCatalogSyncScheduler(
+  deps: SettlementProductCatalogSyncTickDeps,
+): Promise<boolean> {
+  return deps.productCatalogSync.tick();
+}
+
 /**
  * Starts cloud background schedulers for auto-selection cron/runner, logistics refresh polling,
  * OpenAPI publishing execution, and publishing draft AI pipelines.
@@ -496,6 +512,16 @@ export function startBackgroundSchedulers(options: {
   const settlementOrderSync = createOrderSyncController(
     settlementDb,
     settlementStoreCommercePort,
+    () => new Date(),
+  );
+  const settlementSelectionPricingPort = createInProcessSelectionPricingPort({
+    selectionDb,
+    collectionDb,
+  });
+  const settlementProductCatalogSync = createProductCatalogSyncController(
+    settlementDb,
+    settlementStoreCommercePort,
+    settlementSelectionPricingPort,
     () => new Date(),
   );
   const publishingAdapters = createInProcessCloudPublishingAdapters({
@@ -546,6 +572,10 @@ export function startBackgroundSchedulers(options: {
   const settlementOrderSyncPollMs = parseNonNegativeInt(
     process.env.SETTLEMENT_ORDER_SYNC_POLL_INTERVAL_MS,
     DEFAULT_SETTLEMENT_ORDER_SYNC_POLL_INTERVAL_MS,
+  );
+  const settlementProductCatalogSyncPollMs = parseNonNegativeInt(
+    process.env.SETTLEMENT_PRODUCT_CATALOG_SYNC_POLL_INTERVAL_MS,
+    DEFAULT_SETTLEMENT_PRODUCT_CATALOG_SYNC_POLL_INTERVAL_MS,
   );
 
   const publishingCollectionPort = createInProcessPublishingCollectionPort({
@@ -600,6 +630,15 @@ export function startBackgroundSchedulers(options: {
       async () => {
         await tickSettlementOrderSyncScheduler({
           orderSync: settlementOrderSync,
+        });
+      },
+    ),
+    scheduleGuardedInterval(
+      sheinOpenApi ? settlementProductCatalogSyncPollMs : 0,
+      "Settlement product catalog sync scheduler",
+      async () => {
+        await tickSettlementProductCatalogSyncScheduler({
+          productCatalogSync: settlementProductCatalogSync,
         });
       },
     ),
@@ -689,7 +728,7 @@ export function startBackgroundSchedulers(options: {
   ].filter((handle): handle is { stop: () => void } => handle !== undefined);
 
   console.log(
-    `Background schedulers started: autoSelectionCron=${autoSelectionCronMs}ms, autoSelectionRunner=${autoSelectionRunnerMs}ms (adaptive), logisticsRefresh=${logisticsRefreshMs}ms (poll ${logisticsPollMs}ms), settlementOrderSync=${sheinOpenApi ? settlementOrderSyncPollMs : 0}ms, publishing=${sheinOpenApi ? publishingPollMs : 0}ms (adaptive), publishingDraft=${publishingDraftPollMs}ms (adaptive)`,
+    `Background schedulers started: autoSelectionCron=${autoSelectionCronMs}ms, autoSelectionRunner=${autoSelectionRunnerMs}ms (adaptive), logisticsRefresh=${logisticsRefreshMs}ms (poll ${logisticsPollMs}ms), settlementOrderSync=${sheinOpenApi ? settlementOrderSyncPollMs : 0}ms, settlementProductCatalogSync=${sheinOpenApi ? settlementProductCatalogSyncPollMs : 0}ms, publishing=${sheinOpenApi ? publishingPollMs : 0}ms (adaptive), publishingDraft=${publishingDraftPollMs}ms (adaptive)`,
   );
 
   return {

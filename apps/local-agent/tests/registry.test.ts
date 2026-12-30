@@ -84,12 +84,12 @@ function makeJob(overrides: Partial<JobRecord>): JobRecord {
 }
 
 describe("JobHandlerRegistry & capabilities", () => {
-  test("registers all 17 cloud-enqueued job types", () => {
+  test("registers all 18 cloud-enqueued job types", () => {
     const registry = createDefaultJobRegistry();
     const registered = registry.listTypes().sort();
     const expected = [...ALL_SUPPORTED_JOB_TYPES].sort();
     expect(registered).toEqual(expected);
-    expect(registered).toHaveLength(17);
+    expect(registered).toHaveLength(18);
   });
 
   test("publishing.batch.publish resumes from checkpoint completedSteps and captures paused step", async () => {

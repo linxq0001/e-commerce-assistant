@@ -3,6 +3,7 @@ import {
   isNavigationItemActive,
   isNavigationSubItemActive,
   navigationGroups,
+  operationReportsTabs,
   publishingCenterTabs,
   quickJumpTargets,
   resolveNavigationBreadcrumb,
@@ -10,11 +11,12 @@ import {
 } from "../../src/components/app-navigation-model.js";
 
 describe("app navigation model", () => {
-  test("organizes workspaces into 4 business groups with 10 top-level items", () => {
+  test("organizes workspaces into 5 business groups including 运营报表", () => {
     expect(navigationGroups.map((group) => group.label)).toEqual([
       "工作台",
       "选品与采集",
       "发布与履约",
+      "运营报表",
       "基础与系统",
     ]);
 
@@ -29,12 +31,17 @@ describe("app navigation model", () => {
       "/publishing/drafts",
       "/orders",
       "/logistics",
+      "/reports/order-summary",
       "/stores",
       "/forwarders",
       "/control-plane",
       "/settings",
     ]);
     expect(hrefs).not.toContain("/maintenance/cn46");
+    expect(operationReportsTabs.map((tab) => tab.href)).toEqual([
+      "/reports/order-summary",
+      "/reports/product-daily",
+    ]);
   });
 
   test("选品中心 matches all 4 selection sub-routes and keeps default entry at /selection", () => {
@@ -111,6 +118,12 @@ describe("app navigation model", () => {
       itemHref: "/publishing/drafts",
       subLabel: "发布管理",
     });
+    expect(resolveNavigationBreadcrumb("/reports/product-daily")).toEqual({
+      groupLabel: "运营报表",
+      itemLabel: "运营报表",
+      itemHref: "/reports/order-summary",
+      subLabel: "商品每日监控",
+    });
   });
 
   test("exposes all sub-views inside quickJumpTargets for Cmd+K search", () => {
@@ -121,5 +134,7 @@ describe("app navigation model", () => {
     expect(targetHrefs).toContain("/selections");
     expect(targetHrefs).toContain("/publishing/drafts");
     expect(targetHrefs).toContain("/publishing");
+    expect(targetHrefs).toContain("/reports/order-summary");
+    expect(targetHrefs).toContain("/reports/product-daily");
   });
 });

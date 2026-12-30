@@ -21,6 +21,7 @@ import {
   tickPublishingMediaScheduler,
   tickPublishingScheduler,
   tickSettlementOrderSyncScheduler,
+  tickSettlementProductCatalogSyncScheduler,
 } from "../src/schedulers.js";
 
 const fakeLogisticsDb = {} as SchemaDatabase;
@@ -379,6 +380,19 @@ describe("tickSettlementOrderSyncScheduler", () => {
 
     const result = await tickSettlementOrderSyncScheduler({
       orderSync: { tick },
+    });
+
+    expect(result).toBe(true);
+    expect(tick).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("tickSettlementProductCatalogSyncScheduler", () => {
+  it("delegates to productCatalogSync.tick", async () => {
+    const tick = vi.fn<() => Promise<boolean>>().mockResolvedValue(true);
+
+    const result = await tickSettlementProductCatalogSyncScheduler({
+      productCatalogSync: { tick },
     });
 
     expect(result).toBe(true);

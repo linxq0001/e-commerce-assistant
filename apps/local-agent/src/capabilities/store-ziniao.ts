@@ -40,6 +40,14 @@ const storeMarketAnalysisPayloadSchema = z.object({
   externalStoreName: z.string().optional(),
 });
 
+const storeProductAnalyticsPayloadSchema = z.object({
+  storeId: z.string().min(1),
+  storeName: z.string().optional(),
+  externalStoreId: z.string().optional(),
+  externalStoreName: z.string().optional(),
+  maxPages: z.number().int().min(1).max(40).optional(),
+});
+
 function resolveStoreLockKey(storeId: string, externalStoreId?: string): string {
   return externalStoreId ? `store:ziniao:${externalStoreId}` : `store:${storeId}`;
 }
@@ -232,11 +240,61 @@ export function createStoreHandlers(): JobHandlerDefinition[] {
     },
   };
 
+  const productAnalyticsHandler: JobHandlerDefinition = {
+    type: "store.product_analytics",
+    capabilities: ["ziniao"],
+    async execute(ctx) {
+      const payload = storeProductAnalyticsPayloadSchema.parse(ctx.job.payload);
+      const lockKey = resolveStoreLockKey(payload.storeId, payload.externalStoreId);
+      return await ctx.locks.runExclusive(lockKey, async () => {
+        await ctx.reportProgress({
+          phase: "product_analytics",
+          storeId: payload.storeId,
+        });
+        if (!ctx.ziniao.runProductAnalytics) {
+          throw new FatalJobError(
+            "product_analytics_unsupported",
+            "Current Ziniao bridge does not support product analytics collection.",
+          );
+        }
+        const externalStoreId = payload.externalStoreId ?? payload.storeId;
+        const analytics = await ctx.ziniao.runProductAnalytics({
+          externalStoreId,
+          storeId: payload.storeId,
+          ...(payload.maxPages !== undefined ? { maxPages: payload.maxPages } : {}),
+        });
+        if (analytics.needsLogin) {
+          throw new PausedAuthError({
+            reason: `Ziniao store ${payload.externalStoreName ?? payload.storeName ?? externalStoreId} requires manual login`,
+            code: "ziniao_login_required",
+            metadata: {
+              storeId: payload.storeId,
+              externalStoreId,
+            },
+          });
+        }
+        return {
+          storeId: payload.storeId,
+          ...(payload.storeName ? { storeName: payload.storeName } : {}),
+          externalStoreId,
+          dateUs: analytics.dateUs,
+          period7dStart: analytics.period7dStart,
+          period7dEnd: analytics.period7dEnd,
+          siteUsed: analytics.siteUsed,
+          totalSkcs: analytics.totalSkcs,
+          collectedAt: new Date().toISOString(),
+          items: analytics.items,
+        };
+      });
+    },
+  };
+
   return [
     storeConnectHandler,
     storeRecoveryHandler,
     openPublishingPageHandler,
     confirmAuthHandler,
     marketAnalysisHandler,
+    productAnalyticsHandler,
   ];
 }
