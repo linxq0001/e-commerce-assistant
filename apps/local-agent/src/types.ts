@@ -335,7 +335,12 @@ export interface WorkerApiPort {
     status: "idle" | "busy" | "draining";
     metadata?: Record<string, unknown>;
   }): Promise<void>;
-  claimNextJob(): Promise<JobRecord | null>;
+  claimNextJob(options?: {
+    capabilities?: WorkerCapability[];
+    preferredCapability?: WorkerCapability;
+    waitMs?: number;
+  }): Promise<JobRecord | null>;
+  precheckMedia?(hashes: string[]): Promise<Record<string, MediaUploadResponse>>;
   reportProgress(
     jobId: string,
     input: {

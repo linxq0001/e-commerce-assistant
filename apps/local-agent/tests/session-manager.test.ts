@@ -281,4 +281,28 @@ describe("LocalBrowserSessionManager", () => {
     expect(thirdLaunch).toBe(2);
     expect(b.context).not.toBe(a.context);
   });
+
+  test("evictIdleSessions closes sessions unused beyond idleTtlMs", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "eca-session-mgr-ttl-"));
+    const manager = new TestableSessionManager({
+      baseProfileDir: tempDir,
+      defaultHeadless: true,
+      idleTtlMs: 1_000,
+    });
+    try {
+      await manager.acquireSession({
+        profileKey: "collection-1688",
+        provider: "cloak",
+        headless: true,
+      });
+      expect(manager.launches).toHaveLength(1);
+      expect(await manager.evictIdleSessions(Date.now() + 500)).toBe(0);
+      expect(manager.launches[0]?.close).not.toHaveBeenCalled();
+
+      expect(await manager.evictIdleSessions(Date.now() + 2_000)).toBe(1);
+      expect(manager.launches[0]?.close).toHaveBeenCalledTimes(1);
+    } finally {
+      await manager.dispose();
+    }
+  });
 });

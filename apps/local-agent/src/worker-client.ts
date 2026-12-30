@@ -1,10 +1,12 @@
 import {
   jobClaimResponseSchema,
   jobRecordSchema,
+  mediaPrecheckResponseSchema,
   mediaUploadResponseSchema,
   type CheckpointPayload,
   type JobRecord,
   type MediaUploadResponse,
+  type WorkerCapability,
 } from "@commerce/contracts";
 import type { LocalAgentConfig } from "./config.js";
 import type {
@@ -93,7 +95,7 @@ export class HttpWorkerClient implements WorkerApiPort {
 
   private async requestJson<T>(
     path: string,
-    init: { method: "GET" | "POST"; body?: unknown },
+    init: { method: "GET" | "POST"; body?: unknown; timeoutMs?: number },
   ): Promise<T> {
     const headers: Record<string, string> = {
       "x-internal-token": this.token,
@@ -104,10 +106,16 @@ export class HttpWorkerClient implements WorkerApiPort {
       serializedBody = JSON.stringify(init.body);
     }
 
+    const signal =
+      init.timeoutMs && init.timeoutMs > 0 && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(init.timeoutMs)
+        : undefined;
+
     const response = await this.fetchImpl(this.buildUrl(path), {
       method: init.method,
       headers,
       ...(serializedBody !== undefined ? { body: serializedBody } : {}),
+      ...(signal ? { signal } : {}),
     });
 
     const text = await response.text();
@@ -149,14 +157,26 @@ export class HttpWorkerClient implements WorkerApiPort {
     this.captureRuntimeConfig(data);
   }
 
-  async claimNextJob(): Promise<JobRecord | null> {
+  async claimNextJob(options?: {
+    capabilities?: WorkerCapability[];
+    preferredCapability?: WorkerCapability;
+    waitMs?: number;
+  }): Promise<JobRecord | null> {
+    const capabilities =
+      options?.capabilities && options.capabilities.length > 0
+        ? options.capabilities
+        : this.capabilities;
+    const waitMs = options?.waitMs;
     const data = await this.requestJson<unknown>("/jobs/claim", {
       method: "POST",
       body: {
         workerId: this.workerId,
-        capabilities: this.capabilities,
+        capabilities,
         leaseSeconds: this.leaseSeconds,
+        ...(options?.preferredCapability ? { preferredCapability: options.preferredCapability } : {}),
+        ...(waitMs !== undefined ? { waitMs } : {}),
       },
+      ...(waitMs !== undefined && waitMs > 0 ? { timeoutMs: waitMs + 10_000 } : {}),
     });
     this.captureRuntimeConfig(data);
     const parsed = jobClaimResponseSchema.parse(data);
@@ -164,6 +184,24 @@ export class HttpWorkerClient implements WorkerApiPort {
       this.latestRuntimeConfig = { headless: parsed.runtimeConfig.headless };
     }
     return parsed.job;
+  }
+
+  async precheckMedia(hashes: string[]): Promise<Record<string, MediaUploadResponse>> {
+    const unique = [...new Set(hashes.map((h) => h.trim()).filter((h) => h.length === 64))];
+    if (unique.length === 0) {
+      return {};
+    }
+    const existing: Record<string, MediaUploadResponse> = {};
+    for (let offset = 0; offset < unique.length; offset += 100) {
+      const chunk = unique.slice(offset, offset + 100);
+      const data = await this.requestJson<unknown>("/media/check", {
+        method: "POST",
+        body: { hashes: chunk },
+      });
+      const parsed = mediaPrecheckResponseSchema.parse(data);
+      Object.assign(existing, parsed.existing);
+    }
+    return existing;
   }
 
   async reportProgress(

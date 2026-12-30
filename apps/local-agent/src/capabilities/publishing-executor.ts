@@ -57,6 +57,10 @@ function buildStepDomScript(input: {
 
 /**
  * Creates the real Ziniao-backed publishing step executor used by local-agent.
+ *
+ * Option A architecture: SHEIN OpenAPI is the primary automated publishing channel.
+ * Ziniao browser handles store connection, auth recovery, and opening the manual
+ * draft editor page for verification — steps 2–10 do not fake publication success.
  */
 export function createRealPublishingStepExecutor(): PublishingStepExecutor {
   return {
@@ -70,7 +74,6 @@ export function createRealPublishingStepExecutor(): PublishingStepExecutor {
       const platformStoreId = attempt?.platformStoreId ?? storeId;
       const revisionId = attempt?.revisionId ?? (typeof body.revisionId === "string" ? body.revisionId : "");
       const productCode = attempt?.productCode ?? (typeof body.productCode === "string" ? body.productCode : "");
-      const categoryId = attempt?.categoryId ?? (typeof body.categoryId === "string" ? body.categoryId : "");
       const titleText = attempt ? stringProp(attempt.content, "title") : stringProp(body, "title");
 
       if (step === "editor_binding") {
@@ -121,12 +124,13 @@ export function createRealPublishingStepExecutor(): PublishingStepExecutor {
         };
       }
 
+      // Check auth/session liveness honestly before returning manual-handoff failure.
       if (ctx.ziniao.execPageScript) {
         const observed = await ctx.ziniao.execPageScript({
           externalStoreId,
           script: buildStepDomScript({
             step,
-            categoryId,
+            categoryId: attempt?.categoryId ?? (typeof body.categoryId === "string" ? body.categoryId : ""),
             title: titleText,
             productCode,
             revisionId,
@@ -144,38 +148,25 @@ export function createRealPublishingStepExecutor(): PublishingStepExecutor {
             metadata: { storeId, externalStoreId, failedStep: step },
           });
         }
-        return {
-          status: step === "status_sync"
-            ? "published"
-            : step === "automatic_submission"
-              ? "platform_processing"
-              : "succeeded",
-          step,
-          verified: true,
-          observed: observed ?? {},
-        };
-      }
-
-      const fallbackConn = await ctx.ziniao.verifyStoreConnection({
-        externalStoreId,
-        storeId,
-      });
-      if (!fallbackConn.connected) {
-        throw new PausedAuthError({
-          reason: `Store ${storeId} requires manual login during step ${step}`,
-          code: fallbackConn.detailCode ?? "publishing_store_login_required",
-          metadata: { storeId, externalStoreId, failedStep: step },
+      } else {
+        const fallbackConn = await ctx.ziniao.verifyStoreConnection({
+          externalStoreId,
+          storeId,
         });
+        if (!fallbackConn.connected) {
+          throw new PausedAuthError({
+            reason: `Store ${storeId} requires manual login during step ${step}`,
+            code: fallbackConn.detailCode ?? "publishing_store_login_required",
+            metadata: { storeId, externalStoreId, failedStep: step },
+          });
+        }
       }
 
       return {
-        status: step === "status_sync"
-          ? "published"
-          : step === "automatic_submission"
-            ? "platform_processing"
-            : "succeeded",
+        status: "failed",
+        reason: `manual_handoff_required_openapi_primary: browser step '${step}' requires manual completion or SHEIN OpenAPI publishing`,
         step,
-        verified: true,
+        verified: false,
       };
     },
   };

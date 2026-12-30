@@ -4,10 +4,11 @@ import { SourceLoginRequiredError } from "./errors.js";
 import { inspectImage, inspectVideo } from "./media-inspect.js";
 import {
   extractPackageParameters,
+  inferStandardCategory,
   packageDimensionsFrom,
   type PackageParameters,
-} from "./package-parameters.js";
-import { inferStandardCategory, type StandardCategoryId } from "./standard-categories.js";
+  type StandardCategoryId,
+} from "@commerce/contracts";
 
 export type { SourcePlatform };
 

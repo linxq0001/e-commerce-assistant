@@ -9,6 +9,9 @@ function sanitizeProfileKey(key: string): string {
   return cleaned.length > 0 ? cleaned : "default";
 }
 
+const DEFAULT_IDLE_TTL_MS = 15 * 60_000;
+const IDLE_EVICTION_INTERVAL_MS = 60_000;
+
 interface ManagedSession {
   context: BrowserContext;
   page: Page;
@@ -16,6 +19,7 @@ interface ManagedSession {
   provider: "playwright" | "cloak";
   headless: boolean;
   closed: boolean;
+  lastUsedAt: number;
 }
 
 function isSessionAlive(managed: ManagedSession): boolean {
@@ -32,11 +36,37 @@ function isSessionAlive(managed: ManagedSession): boolean {
 export class LocalBrowserSessionManager implements BrowserSessionProvider {
   private readonly baseProfileDir: string;
   private readonly defaultHeadless: boolean;
+  private readonly idleTtlMs: number;
   private readonly sessions = new Map<string, ManagedSession>();
+  private evictionTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(options: { baseProfileDir: string; defaultHeadless?: boolean }) {
+  constructor(options: {
+    baseProfileDir: string;
+    defaultHeadless?: boolean;
+    idleTtlMs?: number;
+  }) {
     this.baseProfileDir = options.baseProfileDir;
     this.defaultHeadless = options.defaultHeadless ?? false;
+    this.idleTtlMs = options.idleTtlMs ?? DEFAULT_IDLE_TTL_MS;
+    if (this.idleTtlMs > 0) {
+      this.evictionTimer = setInterval(() => {
+        void this.evictIdleSessions();
+      }, IDLE_EVICTION_INTERVAL_MS);
+      this.evictionTimer.unref?.();
+    }
+  }
+
+  async evictIdleSessions(now = Date.now()): Promise<number> {
+    let evicted = 0;
+    for (const [key, entry] of Array.from(this.sessions.entries())) {
+      if (now - entry.lastUsedAt >= this.idleTtlMs) {
+        this.sessions.delete(key);
+        entry.closed = true;
+        await entry.context.close().catch(() => undefined);
+        evicted += 1;
+      }
+    }
+    return evicted;
   }
 
   async acquireSession(options: {
@@ -56,6 +86,12 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
             existing.page =
               existing.context.pages().find((p) => !p.isClosed?.())
               ?? (await existing.context.newPage());
+          }
+          // Prune extra popup/secondary tabs left over from prior jobs.
+          for (const extra of existing.context.pages?.() ?? []) {
+            if (extra !== existing.page && !extra.isClosed?.()) {
+              await extra.close().catch(() => undefined);
+            }
           }
           return this.wrapSession(cacheKey, safeKey, existing);
         } catch {
@@ -94,6 +130,7 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
       provider: options.provider,
       headless,
       closed: false,
+      lastUsedAt: Date.now(),
     };
     const markClosed = () => {
       managed.closed = true;
@@ -155,6 +192,7 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
     profileKey: string,
     managed: ManagedSession,
   ): BrowserSessionHandle {
+    managed.lastUsedAt = Date.now();
     const ensurePage = async (): Promise<Page> => {
       if (managed.page.isClosed?.()) {
         managed.page =
@@ -169,6 +207,7 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
       provider: managed.provider,
       context: managed.context,
       openUrl: async (url: string) => {
+        managed.lastUsedAt = Date.now();
         const page = await ensurePage();
         await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
         return {
@@ -177,6 +216,7 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
         };
       },
       screenshot: async () => {
+        managed.lastUsedAt = Date.now();
         const page = await ensurePage();
         const buffer = await page.screenshot({ type: "png", fullPage: false });
         return new Uint8Array(buffer);
@@ -200,8 +240,16 @@ export class LocalBrowserSessionManager implements BrowserSessionProvider {
   }
 
   async closeAll(): Promise<void> {
+    if (this.evictionTimer) {
+      clearInterval(this.evictionTimer);
+      this.evictionTimer = null;
+    }
     const active = Array.from(this.sessions.values());
     this.sessions.clear();
     await Promise.all(active.map((entry) => entry.context.close().catch(() => undefined)));
+  }
+
+  async dispose(): Promise<void> {
+    await this.closeAll();
   }
 }

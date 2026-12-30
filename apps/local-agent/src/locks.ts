@@ -28,6 +28,11 @@ export class KeyedMutex {
     }
   }
 
+  isLocked(key: string): boolean {
+    const normalizedKey = key.trim() || "default";
+    return this.tails.has(normalizedKey);
+  }
+
   activeKeys(): string[] {
     return Array.from(this.tails.keys());
   }

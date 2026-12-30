@@ -1,5 +1,5 @@
 import { ZodError } from "zod";
-import type { JobRecord } from "@commerce/contracts";
+import type { JobRecord, WorkerCapability } from "@commerce/contracts";
 import type { LocalAgentConfig } from "./config.js";
 import { FatalJobError, PausedAuthError, RetryableJobError } from "./errors.js";
 import { KeyedMutex } from "./locks.js";
@@ -43,6 +43,15 @@ export type SingleJobOutcome =
   | { claimed: false }
   | { claimed: true; jobId: string; status: "succeeded" | "paused_auth" | "failed" };
 
+const CLOAK_DEPENDENT_CAPABILITIES = new Set<WorkerCapability>([
+  "1688",
+  "aliexpress",
+  "shein",
+  "cloak",
+]);
+
+const DEFAULT_LONG_POLL_WAIT_MS = 15_000;
+
 export class LocalAgentRunner {
   private readonly config: LocalAgentConfig;
   private readonly workerApi: WorkerApiPort;
@@ -55,6 +64,7 @@ export class LocalAgentRunner {
   private readonly activeJobs = new Map<string, Promise<void>>();
   private abortController: AbortController | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private lastCloakCapability: WorkerCapability | undefined;
   private running = false;
 
   constructor(options: LocalAgentRunnerOptions) {
@@ -97,11 +107,27 @@ export class LocalAgentRunner {
     this.syncRuntimeConfig();
   }
 
+  private resolveClaimableCapabilities(): WorkerCapability[] {
+    if (!this.locks.isLocked?.("browser:cloak")) {
+      return [...this.config.capabilities];
+    }
+    return this.config.capabilities.filter((cap) => !CLOAK_DEPENDENT_CAPABILITIES.has(cap));
+  }
+
   /**
    * Claims and executes at most one job. Useful for deterministic tests and cron-style execution.
    */
   async runOnce(): Promise<SingleJobOutcome> {
-    const job = await this.workerApi.claimNextJob();
+    const capabilities = this.resolveClaimableCapabilities();
+    if (capabilities.length === 0) {
+      return { claimed: false };
+    }
+    const job = await this.workerApi.claimNextJob({
+      capabilities,
+      ...(this.lastCloakCapability && capabilities.includes(this.lastCloakCapability)
+        ? { preferredCapability: this.lastCloakCapability }
+        : {}),
+    });
     this.syncRuntimeConfig();
     if (!job) {
       return { claimed: false };
@@ -142,9 +168,21 @@ export class LocalAgentRunner {
         continue;
       }
 
+      const capabilities = this.resolveClaimableCapabilities();
+      if (capabilities.length === 0) {
+        await this.sleep(Math.min(this.config.pollIntervalMs, 500));
+        continue;
+      }
+
       let job: JobRecord | null = null;
       try {
-        job = await this.workerApi.claimNextJob();
+        job = await this.workerApi.claimNextJob({
+          capabilities,
+          waitMs: DEFAULT_LONG_POLL_WAIT_MS,
+          ...(this.lastCloakCapability && capabilities.includes(this.lastCloakCapability)
+            ? { preferredCapability: this.lastCloakCapability }
+            : {}),
+        });
         this.syncRuntimeConfig();
       } catch (error) {
         this.logger.warn("claimNextJob failed", {
@@ -155,8 +193,13 @@ export class LocalAgentRunner {
       }
 
       if (!job) {
-        await this.sleep(this.config.pollIntervalMs);
+        // Long-poll already waited; short pause prevents tight spin if server does not hold.
+        await this.sleep(Math.min(this.config.pollIntervalMs, 1_000));
         continue;
+      }
+
+      if (CLOAK_DEPENDENT_CAPABILITIES.has(job.capability)) {
+        this.lastCloakCapability = job.capability;
       }
 
       const signal = this.abortController.signal;

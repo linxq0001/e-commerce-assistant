@@ -111,10 +111,10 @@ export function createCollectionHandlers(
     capabilities: ["1688", "aliexpress", "shein"],
     async execute(ctx) {
       const payload = collectionConnectPayloadSchema.parse(ctx.job.payload);
+      if (hooks.onConnect) {
+        return await hooks.onConnect(ctx, payload);
+      }
       return await ctx.locks.runExclusive(`profile:collection:${payload.platform}`, async () => {
-        if (hooks.onConnect) {
-          return await hooks.onConnect(ctx, payload);
-        }
         await ctx.reportProgress({ phase: "opening_profile", platform: payload.platform });
         const session = await ctx.browsers.acquireSession({
           profileKey: `collection-${payload.platform}`,
@@ -277,10 +277,10 @@ export function createCollectionHandlers(
     capabilities: ["shein"],
     async execute(ctx) {
       const payload = sheinSearchPayloadSchema.parse(ctx.job.payload);
+      if (hooks.onSheinSearch) {
+        return await hooks.onSheinSearch(ctx, payload);
+      }
       return await ctx.locks.runExclusive("profile:collection:shein", async () => {
-        if (hooks.onSheinSearch) {
-          return await hooks.onSheinSearch(ctx, payload);
-        }
         await ctx.reportProgress({
           phase: "shein_discovery",
           channel: payload.channel,
@@ -319,10 +319,10 @@ export function createCollectionHandlers(
     capabilities: ["1688"],
     async execute(ctx) {
       const payload = alibabaImageSearchPayloadSchema.parse(ctx.job.payload);
+      if (hooks.on1688ImageSearch) {
+        return await hooks.on1688ImageSearch(ctx, payload);
+      }
       return await ctx.locks.runExclusive("profile:collection:1688", async () => {
-        if (hooks.on1688ImageSearch) {
-          return await hooks.on1688ImageSearch(ctx, payload);
-        }
         await ctx.reportProgress({ phase: "1688_image_search", imageUrl: payload.imageUrl });
         const session = await ctx.browsers.acquireSession({
           profileKey: "collection-1688",
@@ -354,10 +354,10 @@ export function createCollectionHandlers(
     capabilities: ["1688"],
     async execute(ctx) {
       const payload = alibabaEnrichDetailsPayloadSchema.parse(ctx.job.payload);
+      if (hooks.on1688EnrichDetails) {
+        return await hooks.on1688EnrichDetails(ctx, payload);
+      }
       return await ctx.locks.runExclusive("profile:collection:1688", async () => {
-        if (hooks.on1688EnrichDetails) {
-          return await hooks.on1688EnrichDetails(ctx, payload);
-        }
         await ctx.reportProgress({
           phase: "1688_enrich_details",
           candidateCount: payload.candidates.length,

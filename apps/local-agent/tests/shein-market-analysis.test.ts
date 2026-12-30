@@ -48,4 +48,16 @@ describe("sheinMarketAnalysisScript", () => {
     expect(buildSheinDiscoveryUrl({ category: "women_brooches", channel: "new_arrivals" }))
       .toContain("women-brooches");
   });
+
+  it("navigates 2-level 箱包 > 女士包包 path and fails fast on category switch error for women_bags", () => {
+    for (const script of [
+      sheinMarketAnalysisScript({ category: "women_bags" }),
+      sheinTrendingProductsScript({ category: "women_bags" }),
+    ]) {
+      expect(script).toContain("箱包");
+      expect(script).toContain("女士包包");
+      expect(script).toContain("categoryPath");
+      expect(script).toContain("category_switch_failed");
+    }
+  });
 });

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserContext, Page } from "playwright-core";
 import { SourceLoginRequiredError } from "./errors.js";
-import { extractPackageParameters, type PackageParameters } from "./package-parameters.js";
+import { extractPackageParameters, type PackageParameters } from "@commerce/contracts";
 import { sheinImageUrls } from "./shein-image-urls.js";
 
 export interface CapturedProduct {

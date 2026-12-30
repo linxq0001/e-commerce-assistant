@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { CollectionCapabilityHooks } from "./collection.js";
 import { FatalJobError, PausedAuthError } from "../errors.js";
 import { WorkerApiError } from "../worker-client.js";
@@ -135,10 +136,36 @@ export function createRealCollectionHooks(): CollectionCapabilityHooks {
             captured = await adapter.captureProduct(session.context, item.submittedUrl);
           }
 
+          const sha256Of = (bytes: Uint8Array): string =>
+            createHash("sha256").update(bytes).digest("hex");
+
+          const imageHashes = captured.mediaCandidates.map((m) => sha256Of(m.body));
+          const videoHashes = (captured.videoCandidates ?? []).map((v) => sha256Of(v.body));
+          const evidenceHash = sha256Of(captured.rawEvidence);
+          const existingMedia = ctx.workerApi.precheckMedia
+            ? await ctx.workerApi
+                .precheckMedia([...imageHashes, ...videoHashes, evidenceHash])
+                .catch(() => ({} as Record<string, { mediaId: string }>))
+            : ({} as Record<string, { mediaId: string }>);
+
           const uploadedImages = await mapWithConcurrency(
             captured.mediaCandidates,
             4,
             async (media, index) => {
+              const hash = imageHashes[index]!;
+              const hit = existingMedia[hash];
+              if (hit) {
+                return {
+                  url: media.url,
+                  role: media.role,
+                  width: media.width,
+                  height: media.height,
+                  mimeType: media.mimeType,
+                  mediaId: hit.mediaId,
+                  ...(media.logicalId !== undefined ? { logicalId: media.logicalId } : {}),
+                  ...(media.skcId !== undefined ? { skcId: media.skcId } : {}),
+                };
+              }
               const ext =
                 media.mimeType === "image/png"
                   ? "png"
@@ -168,6 +195,16 @@ export function createRealCollectionHooks(): CollectionCapabilityHooks {
             captured.videoCandidates ?? [],
             2,
             async (video, index) => {
+              const hash = videoHashes[index]!;
+              const hit = existingMedia[hash];
+              if (hit) {
+                return {
+                  url: video.url,
+                  mimeType: video.mimeType,
+                  mediaId: hit.mediaId,
+                  ...(video.skcId !== undefined ? { skcId: video.skcId } : {}),
+                };
+              }
               const ext = video.mimeType === "video/webm" ? "webm" : "mp4";
               const uploaded = await ctx.workerApi.uploadMedia({
                 bytes: video.body,
@@ -184,12 +221,13 @@ export function createRealCollectionHooks(): CollectionCapabilityHooks {
             },
           );
 
-          const evidenceUpload = await ctx.workerApi.uploadMedia({
-            bytes: captured.rawEvidence,
-            mimeType: captured.rawEvidenceMimeType ?? "text/html; charset=utf-8",
-            filename: `evidence.${captured.rawEvidenceExtension ?? "html"}`,
-            scope: "collection-evidence",
-          });
+          const evidenceUpload = existingMedia[evidenceHash]
+            ?? (await ctx.workerApi.uploadMedia({
+              bytes: captured.rawEvidence,
+              mimeType: captured.rawEvidenceMimeType ?? "text/html; charset=utf-8",
+              filename: `evidence.${captured.rawEvidenceExtension ?? "html"}`,
+              scope: "collection-evidence",
+            }));
 
           const submitted = await ctx.workerApi.submitCollectedProduct({
             itemId: item.itemId,

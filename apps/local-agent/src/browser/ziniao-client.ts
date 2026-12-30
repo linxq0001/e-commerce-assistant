@@ -221,12 +221,21 @@ function parsePageExecResult(stdout: string): Record<string, unknown> | undefine
   return outer;
 }
 
+const TARGET_CACHE_TTL_MS = 60_000;
+
+interface CachedStoreTarget {
+  targetId?: string;
+  cdpUrl?: string;
+  cachedAt: number;
+}
+
 export class CliZiniaoBridge implements ZiniaoBridge {
   private readonly bin: string;
   private readonly execCommand: CommandExecutor;
   private readonly timeoutMs: number;
   private cliSessionId: string | undefined;
   private sessionStartPromise: Promise<string> | null = null;
+  private readonly targetCache = new Map<string, CachedStoreTarget>();
 
   constructor(options: {
     bin: string;
@@ -373,20 +382,31 @@ export class CliZiniaoBridge implements ZiniaoBridge {
     }
   }
 
+  private getCachedTarget(externalStoreId: string): CachedStoreTarget | undefined {
+    const cached = this.targetCache.get(externalStoreId);
+    if (!cached) return undefined;
+    if (Date.now() - cached.cachedAt > TARGET_CACHE_TTL_MS) {
+      this.targetCache.delete(externalStoreId);
+      return undefined;
+    }
+    return cached;
+  }
+
+  private setCachedTarget(externalStoreId: string, entry: { targetId?: string; cdpUrl?: string }): void {
+    this.targetCache.set(externalStoreId, {
+      ...(entry.targetId ? { targetId: entry.targetId } : {}),
+      ...(entry.cdpUrl ? { cdpUrl: entry.cdpUrl } : {}),
+      cachedAt: Date.now(),
+    });
+  }
+
   async verifyStoreConnection(options: {
     externalStoreId: string;
     storeId: string;
   }): Promise<ZiniaoSessionResult> {
     const probeScript = "JSON.stringify({ href: location.href, title: document.title })";
-    try {
-      let targetId: string | undefined;
-      try {
-        const pages = await this.listPages(options.externalStoreId);
-        targetId = pickPreferredPage(pages)?.targetId;
-      } catch {
-        targetId = undefined;
-      }
-      const { stdout } = await this.runCli([
+    const runProbe = async (targetId: string | undefined) => {
+      return await this.runCli([
         "page",
         "exec",
         "--store-id",
@@ -397,11 +417,48 @@ export class CliZiniaoBridge implements ZiniaoBridge {
         "--timeout",
         "15000",
       ]);
+    };
+
+    try {
+      const cached = this.getCachedTarget(options.externalStoreId);
+      let targetId = cached?.targetId;
+      let stdout: string;
+
+      if (targetId) {
+        try {
+          ({ stdout } = await runProbe(targetId));
+        } catch {
+          this.targetCache.delete(options.externalStoreId);
+          targetId = undefined;
+          try {
+            const pages = await this.listPages(options.externalStoreId);
+            targetId = pickPreferredPage(pages)?.targetId;
+          } catch {
+            targetId = undefined;
+          }
+          ({ stdout } = await runProbe(targetId));
+        }
+      } else {
+        try {
+          const pages = await this.listPages(options.externalStoreId);
+          targetId = pickPreferredPage(pages)?.targetId;
+        } catch {
+          targetId = undefined;
+        }
+        ({ stdout } = await runProbe(targetId));
+      }
+
       const parsed = parsePageExecResult(stdout);
       const href = findStringProperty(parsed, "href") ?? findStringProperty(parsed, "url");
       const title = findStringProperty(parsed, "title");
       const cdpUrl =
         findStringProperty(parsed, "cdpUrl") ?? findStringProperty(parsed, "wsEndpoint");
+      if (targetId || cdpUrl) {
+        this.setCachedTarget(options.externalStoreId, {
+          ...(targetId ? { targetId } : {}),
+          ...(cdpUrl ? { cdpUrl } : {}),
+        });
+      }
       if (isAuthChallengePage(href, title)) {
         return {
           externalStoreId: options.externalStoreId,
@@ -418,6 +475,7 @@ export class CliZiniaoBridge implements ZiniaoBridge {
         rawOutput: stdout.trim(),
       };
     } catch (error) {
+      this.targetCache.delete(options.externalStoreId);
       if (isAuthErrorMessage(error)) {
         return {
           externalStoreId: options.externalStoreId,

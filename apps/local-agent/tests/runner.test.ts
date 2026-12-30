@@ -650,4 +650,80 @@ describe("LocalAgentRunner E2E against real apps/api", () => {
     expect(ops.some((op) => op.action === "publishing_batch_job_completed")).toBe(true);
     expect(ops.some((op) => op.action === "publication_worker_step_reported")).toBe(true);
   });
+
+  test("filters out Cloak-dependent capabilities when browser:cloak lock is held so ziniao jobs proceed", async () => {
+    const claimedWithCapabilities: string[][] = [];
+    const { KeyedMutex } = await import("../src/locks.js");
+    const locks = new KeyedMutex();
+    const runner = new LocalAgentRunner({
+      config: {
+        apiBaseUrl: "https://api.local.test",
+        internalApiToken: "token",
+        workerId: "lock-aware-worker",
+        capabilities: ["1688", "shein", "ziniao"],
+        profileDir: join(mediaDir, "profiles-lock-test"),
+        ziniaoBin: "ziniao",
+        pollIntervalMs: 100,
+        heartbeatIntervalMs: 10_000,
+        leaseSeconds: 60,
+        leaseRenewIntervalMs: 20_000,
+        maxConcurrency: 2,
+        headless: true,
+      },
+      locks,
+      workerApi: {
+        heartbeat: async () => undefined,
+        claimNextJob: async (options) => {
+          claimedWithCapabilities.push([...(options?.capabilities ?? [])]);
+          return null;
+        },
+        reportProgress: async () => {
+          throw new Error("unused");
+        },
+        completeJob: async () => {
+          throw new Error("unused");
+        },
+        failJob: async () => {
+          throw new Error("unused");
+        },
+        uploadMedia: async () => {
+          throw new Error("unused");
+        },
+        downloadMedia: async () => {
+          throw new Error("unused");
+        },
+        getCollectionBatch: async () => {
+          throw new Error("unused");
+        },
+        submitCollectedProduct: async () => {
+          throw new Error("unused");
+        },
+        getLogisticsInboundExport: async () => {
+          throw new Error("unused");
+        },
+      },
+      registry: createDefaultJobRegistry(),
+      browsers: {
+        acquireSession: async () => {
+          throw new Error("unused");
+        },
+        closeAll: async () => undefined,
+      },
+      ziniao: {
+        openStore: async () => ({ externalStoreId: "s", connected: true }),
+        verifyStoreConnection: async () => ({ externalStoreId: "s", connected: true }),
+        openPublishingPage: async () => ({ opened: true }),
+        confirmAuthorization: async () => ({ confirmed: true }),
+        runMarketAnalysis: async () => ({}),
+      },
+    });
+
+    await runner.runOnce();
+    expect(claimedWithCapabilities[0]).toEqual(["1688", "shein", "ziniao"]);
+
+    await locks.runExclusive("browser:cloak", async () => {
+      await runner.runOnce();
+    });
+    expect(claimedWithCapabilities[1]).toEqual(["ziniao"]);
+  });
 });

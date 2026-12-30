@@ -158,7 +158,7 @@ export function parseSheinMarketKeywordsPayload(
 const marketCategoryTargets: Record<string, string[]> = {
   women_shoes: ["Women Shoes", "女士鞋子"],
   women_apparel: ["Women Apparel", "Women Clothing", "女装", "女士服装"],
-  women_bags: ["Women Bags", "Women's Bags", "Women Handbags", "女包", "女士包袋", "女士箱包"],
+  women_bags: ["女士包包", "Women Bags", "Women's Bags", "Women Handbags", "女包", "女士包袋", "女士箱包"],
   women_brooches: ["女士胸针", "Women Brooches", "Women's Brooches", "Brooches", "Brooches & Pins"],
 };
 
@@ -166,6 +166,10 @@ const marketCategoryPaths: Record<string, string[][]> = {
   women_shoes: [
     ["鞋子", "Shoes"],
     ["女士鞋子", "Women Shoes"],
+  ],
+  women_bags: [
+    ["箱包", "Bags & Luggage", "Bags"],
+    ["女士包包", "Women Bags", "Women's Bags", "Women Handbags", "女包", "女士包袋", "女士箱包"],
   ],
   women_brooches: [
     ["服饰装饰品", "Apparel Accessories", "Accessories", "Jewelry & Accessories"],
@@ -328,6 +332,8 @@ export function sheinMarketAnalysisScript(options: SheinMarketKeywordsOptions): 
       };
       const categoryControl = getCategoryControl();
       if (categoryControl && !hasTargetCategory(categoryControl)) {
+        const prevRows = readVisibleTableRows(1, 10);
+        const prevSig = prevRows[0] ? clean(prevRows[0].searchWord || prevRows[0].keyword || '') : '';
         const openCascader = async () => {
           const targets = [
             categoryControl.querySelector('input'),
@@ -388,10 +394,25 @@ export function sheinMarketAnalysisScript(options: SheinMarketKeywordsOptions): 
           document.body?.click?.();
           await sleep(400);
         }
-        await waitUntil(() => hasTargetCategory(getCategoryControl()), 5000);
+        const switched = await waitUntil(() => hasTargetCategory(getCategoryControl()), 5000);
+        if (!switched) {
+          const currentCtrl = getCategoryControl();
+          const currentTags = getSelectedTags(currentCtrl);
+          return {
+            ok: false,
+            code: 'category_switch_failed',
+            reason: 'Failed to switch SHEIN market analysis category to ' + categoryTargets[0] + ' (current: ' + (currentTags.join('/') || clean(currentCtrl?.textContent || '') || 'unknown') + ').',
+          };
+        }
         await sleep(800);
-        await waitUntil(() => readVisibleTableRows(1, 10).length > 0, 10000);
+        await waitUntil(() => {
+          const rows = readVisibleTableRows(1, 10);
+          if (rows.length === 0) return false;
+          if (!prevSig) return true;
+          return clean(rows[0].searchWord || rows[0].keyword || '') !== prevSig;
+        }, 10000);
       }
+      return { ok: true };
     };
 
     const readFiberRowData = (tr) => {
@@ -565,7 +586,10 @@ export function sheinMarketAnalysisScript(options: SheinMarketKeywordsOptions): 
 
     try {
       await waitUntil(() => document.querySelector('table') || findTab([/搜索人气榜/, /搜索增速榜/, /缺货热搜词/, /popular search/i, /热门搜索/, /飙升/]), 15000);
-      await ensureSearchRankingFilters();
+      const filterResult = await ensureSearchRankingFilters();
+      if (filterResult && filterResult.ok === false) {
+        return JSON.stringify(filterResult);
+      }
       captured.popular = null;
       captured.fastGrowing = null;
       const siteText = clean(document.body?.innerText || '').slice(0, 1500);
@@ -968,6 +992,8 @@ export function sheinTrendingProductsScript(options: SheinMarketKeywordsOptions)
       };
       const categoryControl = getCategoryControl();
       if (categoryControl && !hasTargetCategory(categoryControl)) {
+        const prevRows = readVisibleGoodsRows(1, 10);
+        const prevSig = prevRows[0] ? clean(prevRows[0].skc || prevRows[0].goodsId || prevRows[0].productId || prevRows[0].title || prevRows[0].goodsName || '') : '';
         const openCascader = async () => {
           const targets = [
             categoryControl.querySelector('input'),
@@ -1024,12 +1050,32 @@ export function sheinTrendingProductsScript(options: SheinMarketKeywordsOptions)
           document.body?.click?.();
           await sleep(400);
         }
-        await waitUntil(() => hasTargetCategory(getCategoryControl()), 5000);
+        const switched = await waitUntil(() => hasTargetCategory(getCategoryControl()), 5000);
+        if (!switched) {
+          const currentCtrl = getCategoryControl();
+          const currentTags = getSelectedTags(currentCtrl);
+          return {
+            ok: false,
+            code: 'category_switch_failed',
+            reason: 'Failed to switch SHEIN trending products category to ' + categoryTargets[0] + ' (current: ' + (currentTags.join('/') || clean(currentCtrl?.textContent || '') || 'unknown') + ').',
+          };
+        }
+        await sleep(800);
+        await waitUntil(() => {
+          const rows = readVisibleGoodsRows(1, 10);
+          if (rows.length === 0) return false;
+          if (!prevSig) return true;
+          return clean(rows[0].skc || rows[0].goodsId || rows[0].productId || rows[0].title || rows[0].goodsName || '') !== prevSig;
+        }, 10000);
       }
+      return { ok: true };
     };
 
     try {
-      await ensureMarketRankingFilters();
+      const filterResult = await ensureMarketRankingFilters();
+      if (filterResult && filterResult.ok === false) {
+        return JSON.stringify(filterResult);
+      }
       await waitUntil(() => readVisibleGoodsRows(1, 10).length > 0, 15000);
       const collected = new Map();
       const findPagerButton = (pageNum) => {
