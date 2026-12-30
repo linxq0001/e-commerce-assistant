@@ -186,6 +186,8 @@ export async function migrateSettlement(database: SchemaDatabase): Promise<void>
   await addColumnIfMissing(database, "official_order_lines", "fulfillment_mode", "TEXT NOT NULL DEFAULT ''");
   await addColumnIfMissing(database, "official_order_lines", "signed_at", "TEXT NOT NULL DEFAULT ''");
   await addColumnIfMissing(database, "official_order_lines", "product_image_url", "TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing(database, "official_order_lines", "fulfillment_fee_usd", "REAL");
+  await addColumnIfMissing(database, "official_order_lines", "shipping_subsidy_usd", "REAL");
   await addColumnIfMissing(database, "settlement_imports", "store_id", "TEXT NOT NULL DEFAULT ''");
   await addColumnIfMissing(database, "return_cases", "return_package_status", "TEXT NOT NULL DEFAULT ''");
   await addColumnIfMissing(database, "settlement_imports", "store_name", "TEXT NOT NULL DEFAULT ''");
@@ -236,6 +238,38 @@ export async function migrateSettlement(database: SchemaDatabase): Promise<void>
       WHERE last_mile_freight_cny = 0 AND shipping_subsidy_cny <> 0
     `);
   }
+
+  await database.exec(`
+    DELETE FROM official_order_lines
+    WHERE line_id IN (
+      SELECT line_id FROM (
+        SELECT
+          line_id,
+          ROW_NUMBER() OVER (
+            PARTITION BY store_id, order_number, split_part(line_id, '|', 3)
+            ORDER BY
+              (fulfillment_fee_usd IS NOT NULL) DESC,
+              imported_at DESC,
+              platform_updated_at DESC,
+              line_id DESC
+          ) AS rn
+        FROM official_order_lines
+        WHERE split_part(line_id, '|', 3) <> ''
+          AND line_id NOT LIKE '%#%'
+      ) ranked
+      WHERE rn > 1
+    );
+    UPDATE official_order_lines a
+    SET line_id = a.store_id || '|' || a.order_number || '|' || split_part(a.line_id, '|', 3)
+    WHERE a.source_kind = 'sync'
+      AND split_part(a.line_id, '|', 3) <> ''
+      AND a.line_id LIKE '%|%|%|%'
+      AND a.line_id NOT LIKE '%#%'
+      AND NOT EXISTS (
+        SELECT 1 FROM official_order_lines b
+        WHERE b.line_id = a.store_id || '|' || a.order_number || '|' || split_part(a.line_id, '|', 3)
+      );
+  `);
 }
 
 export function contentDigest(bytes: Uint8Array, parseScope = ""): string {
@@ -343,14 +377,8 @@ export async function importOfficialOrderLines(
         [store.storeId, store.storeName],
       );
     }
-    const upsertSql = `
-      INSERT INTO official_order_lines
-        (line_id, source_row, order_number, order_status, order_created_at, required_at, product_name, product_code,
-         spec, size, shein_sku, skc, product_id, tracking_number, package_code, currency,
-         expected_income_usd, consumption_tax_cny, fulfillment_service_fee_cny, stock_mark,
-         fulfillment_mode, signed_at, product_image_url, state, city,
-         store_id, store_name, import_id, imported_at, platform_updated_at, source_kind)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)
+    const BATCH_SIZE = 500;
+    const conflictClause = `
       ON CONFLICT(line_id) DO UPDATE SET
         source_row = excluded.source_row, order_status = excluded.order_status,
         order_created_at = excluded.order_created_at, required_at = excluded.required_at,
@@ -361,6 +389,8 @@ export async function importOfficialOrderLines(
         currency = excluded.currency, expected_income_usd = excluded.expected_income_usd,
         consumption_tax_cny = excluded.consumption_tax_cny,
         fulfillment_service_fee_cny = excluded.fulfillment_service_fee_cny,
+        fulfillment_fee_usd = COALESCE(excluded.fulfillment_fee_usd, official_order_lines.fulfillment_fee_usd),
+        shipping_subsidy_usd = COALESCE(excluded.shipping_subsidy_usd, official_order_lines.shipping_subsidy_usd),
         stock_mark = excluded.stock_mark,
         fulfillment_mode = CASE WHEN excluded.fulfillment_mode <> ''
           THEN excluded.fulfillment_mode ELSE official_order_lines.fulfillment_mode END,
@@ -375,40 +405,65 @@ export async function importOfficialOrderLines(
           THEN excluded.platform_updated_at ELSE official_order_lines.platform_updated_at END,
         source_kind = excluded.source_kind
     `;
-    for (const line of lines) {
-      await tx.execute(upsertSql, [
-        `${store.storeId}|${line.lineId}`,
-        line.sourceRow,
-        line.orderNumber,
-        line.orderStatus,
-        line.orderCreatedAt,
-        line.requiredAt,
-        line.productName,
-        line.productCode,
-        line.spec,
-        line.size,
-        line.sheinSku,
-        line.skc,
-        line.productId,
-        line.trackingNumber,
-        line.packageCode,
-        line.currency,
-        line.expectedIncomeUsd,
-        line.consumptionTaxCny,
-        line.fulfillmentServiceFeeCny,
-        line.stockMark,
-        line.fulfillmentMode ?? "",
-        line.signedAt ?? "",
-        line.productImageUrl ?? "",
-        line.state,
-        line.city,
-        store.storeId,
-        store.storeName,
-        item.importId,
-        item.importedAt,
-        "",
-        "import",
-      ]);
+    const COLS = 33;
+    for (let offset = 0; offset < lines.length; offset += BATCH_SIZE) {
+      const chunk = lines.slice(offset, offset + BATCH_SIZE);
+      const values: unknown[] = [];
+      const tuples: string[] = [];
+      for (let i = 0; i < chunk.length; i += 1) {
+        const line = chunk[i]!;
+        const base = i * COLS;
+        tuples.push(`(${Array.from({ length: COLS }, (_, c) => `$${base + c + 1}`).join(", ")})`);
+        values.push(
+          `${store.storeId}|${line.lineId}`,
+          line.sourceRow,
+          line.orderNumber,
+          line.orderStatus,
+          line.orderCreatedAt,
+          line.requiredAt,
+          line.productName,
+          line.productCode,
+          line.spec,
+          line.size,
+          line.sheinSku,
+          line.skc,
+          line.productId,
+          line.trackingNumber,
+          line.packageCode,
+          line.currency,
+          line.expectedIncomeUsd,
+          line.consumptionTaxCny,
+          line.fulfillmentServiceFeeCny,
+          line.fulfillmentFeeUsd ?? null,
+          line.shippingSubsidyUsd ?? null,
+          line.stockMark,
+          line.fulfillmentMode ?? "",
+          line.signedAt ?? "",
+          line.productImageUrl ?? "",
+          line.state,
+          line.city,
+          store.storeId,
+          store.storeName,
+          item.importId,
+          item.importedAt,
+          "",
+          "import",
+        );
+      }
+      await tx.execute(
+        `
+          INSERT INTO official_order_lines
+            (line_id, source_row, order_number, order_status, order_created_at, required_at, product_name, product_code,
+             spec, size, shein_sku, skc, product_id, tracking_number, package_code, currency,
+             expected_income_usd, consumption_tax_cny, fulfillment_service_fee_cny,
+             fulfillment_fee_usd, shipping_subsidy_usd, stock_mark,
+             fulfillment_mode, signed_at, product_image_url, state, city,
+             store_id, store_name, import_id, imported_at, platform_updated_at, source_kind)
+          VALUES ${tuples.join(", ")}
+          ${conflictClause}
+        `,
+        values,
+      );
     }
     return { item, idempotent: false };
   });
@@ -438,13 +493,9 @@ export async function importForwarderReceipts(
       },
       now,
     );
-    const upsertSql = `
-      INSERT INTO forwarder_receipts
-        (receipt_id, import_id, file_name, received_on, received_label, internal_order_id, online_order_number,
-         source_row, forwarder_product_code, tracking_number, shop_name, declared_price_usd,
-         forwarder_code, forwarder_name, intl_freight_cny, last_mile_cny, operation_fee_cny,
-         packing_cny, last_mile_freight_cny, weight_kg, imported_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+    const BATCH_SIZE = 500;
+    const COLS = 21;
+    const conflictClause = `
       ON CONFLICT(receipt_id) DO UPDATE SET
         import_id = excluded.import_id,
         file_name = excluded.file_name,
@@ -466,30 +517,50 @@ export async function importForwarderReceipts(
         weight_kg = excluded.weight_kg,
         imported_at = excluded.imported_at
     `;
-    for (const receipt of receipts) {
-      await tx.execute(upsertSql, [
-        receipt.receiptId,
-        item.importId,
-        fileName,
-        receipt.receivedOn,
-        receipt.receivedLabel,
-        receipt.internalOrderId,
-        receipt.onlineOrderNumber,
-        receipt.sourceRow,
-        receipt.forwarderProductCode,
-        receipt.trackingNumber,
-        receipt.shopName,
-        receipt.declaredPriceUsd,
-        receipt.forwarderCode,
-        receipt.forwarderName,
-        receipt.intlFreightCny,
-        receipt.lastMileCny,
-        receipt.operationFeeCny,
-        receipt.packingCny,
-        receipt.lastMileFreightCny,
-        receipt.weightKg,
-        item.importedAt,
-      ]);
+    for (let offset = 0; offset < receipts.length; offset += BATCH_SIZE) {
+      const chunk = receipts.slice(offset, offset + BATCH_SIZE);
+      const values: unknown[] = [];
+      const tuples: string[] = [];
+      for (let i = 0; i < chunk.length; i += 1) {
+        const receipt = chunk[i]!;
+        const base = i * COLS;
+        tuples.push(`(${Array.from({ length: COLS }, (_, c) => `$${base + c + 1}`).join(", ")})`);
+        values.push(
+          receipt.receiptId,
+          item.importId,
+          fileName,
+          receipt.receivedOn,
+          receipt.receivedLabel,
+          receipt.internalOrderId,
+          receipt.onlineOrderNumber,
+          receipt.sourceRow,
+          receipt.forwarderProductCode,
+          receipt.trackingNumber,
+          receipt.shopName,
+          receipt.declaredPriceUsd,
+          receipt.forwarderCode,
+          receipt.forwarderName,
+          receipt.intlFreightCny,
+          receipt.lastMileCny,
+          receipt.operationFeeCny,
+          receipt.packingCny,
+          receipt.lastMileFreightCny,
+          receipt.weightKg,
+          item.importedAt,
+        );
+      }
+      await tx.execute(
+        `
+          INSERT INTO forwarder_receipts
+            (receipt_id, import_id, file_name, received_on, received_label, internal_order_id, online_order_number,
+             source_row, forwarder_product_code, tracking_number, shop_name, declared_price_usd,
+             forwarder_code, forwarder_name, intl_freight_cny, last_mile_cny, operation_fee_cny,
+             packing_cny, last_mile_freight_cny, weight_kg, imported_at)
+          VALUES ${tuples.join(", ")}
+          ${conflictClause}
+        `,
+        values,
+      );
     }
     return { item, idempotent: false };
   });
@@ -513,6 +584,8 @@ export async function listOfficialOrderLines(
       tracking_number AS "trackingNumber", package_code AS "packageCode", currency,
       expected_income_usd AS "expectedIncomeUsd", consumption_tax_cny AS "consumptionTaxCny",
       fulfillment_service_fee_cny AS "fulfillmentServiceFeeCny",
+      fulfillment_fee_usd AS "fulfillmentFeeUsd",
+      shipping_subsidy_usd AS "shippingSubsidyUsd",
       stock_mark AS "stockMark", fulfillment_mode AS "fulfillmentMode",
       signed_at AS "signedAt", product_image_url AS "productImageUrl",
       state, city, store_id AS "storeId", store_name AS "storeName",
@@ -600,14 +673,10 @@ export async function upsertSyncedOrders(
   now: Date,
 ): Promise<number> {
   if (lines.length === 0) return 0;
-  const upsertSql = `
-    INSERT INTO official_order_lines
-      (line_id, source_row, order_number, order_status, order_created_at, required_at, product_name, product_code,
-       spec, size, shein_sku, skc, product_id, tracking_number, package_code, currency,
-       expected_income_usd, consumption_tax_cny, fulfillment_service_fee_cny, stock_mark,
-       fulfillment_mode, signed_at, product_image_url, state, city,
-       store_id, store_name, import_id, imported_at, platform_updated_at, source_kind)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, 'sync')
+  const importedAt = now.toISOString();
+  const BATCH_SIZE = 500;
+  const COLS = 32;
+  const conflictClause = `
     ON CONFLICT(line_id) DO UPDATE SET
       order_status = excluded.order_status, order_created_at = excluded.order_created_at,
       required_at = excluded.required_at, product_name = excluded.product_name,
@@ -617,6 +686,8 @@ export async function upsertSyncedOrders(
       currency = excluded.currency, expected_income_usd = excluded.expected_income_usd,
       consumption_tax_cny = excluded.consumption_tax_cny,
       fulfillment_service_fee_cny = excluded.fulfillment_service_fee_cny,
+      fulfillment_fee_usd = COALESCE(excluded.fulfillment_fee_usd, official_order_lines.fulfillment_fee_usd),
+      shipping_subsidy_usd = COALESCE(excluded.shipping_subsidy_usd, official_order_lines.shipping_subsidy_usd),
       stock_mark = excluded.stock_mark,
       fulfillment_mode = CASE WHEN excluded.fulfillment_mode <> ''
         THEN excluded.fulfillment_mode ELSE official_order_lines.fulfillment_mode END,
@@ -629,41 +700,94 @@ export async function upsertSyncedOrders(
       imported_at = excluded.imported_at, platform_updated_at = excluded.platform_updated_at,
       source_kind = 'sync'
   `;
-  const importedAt = now.toISOString();
   await database.transaction(async (tx) => {
-    for (const [index, line] of lines.entries()) {
-      await tx.execute(upsertSql, [
-        `${store.storeId}|${line.lineId}`,
-        index,
-        line.orderNumber,
-        line.orderStatus,
-        line.orderCreatedAt,
-        line.requiredAt,
-        line.productName,
-        line.productCode,
-        line.spec,
-        line.size,
-        line.sheinSku,
-        line.skc,
-        line.productId,
-        line.trackingNumber,
-        line.packageCode,
-        line.currency,
-        line.expectedIncomeUsd,
-        line.consumptionTaxCny,
-        line.fulfillmentServiceFeeCny,
-        line.stockMark,
-        line.fulfillmentMode ?? "",
-        line.signedAt ?? "",
-        line.productImageUrl ?? "",
-        line.state,
-        line.city,
-        store.storeId,
-        store.storeName,
-        runId,
-        importedAt,
-        line.updatedAt,
-      ]);
+    for (let offset = 0; offset < lines.length; offset += BATCH_SIZE) {
+      const chunk = lines.slice(offset, offset + BATCH_SIZE);
+      const legacyTargets = chunk
+        .filter((line) => line.productId && !line.lineId.includes("#"))
+        .map((line) => ({
+          orderNumber: line.orderNumber,
+          productId: line.productId,
+          targetLineId: `${store.storeId}|${line.lineId}`,
+        }));
+      if (legacyTargets.length > 0) {
+        const delValues: unknown[] = [store.storeId];
+        const delTuples = legacyTargets.map((t, i) => {
+          const base = i * 3 + 2;
+          delValues.push(t.orderNumber, t.productId, t.targetLineId);
+          return `($${base}::text, $${base + 1}::text, $${base + 2}::text)`;
+        });
+        await tx.execute(
+          `
+            DELETE FROM official_order_lines o
+            USING (VALUES ${delTuples.join(", ")}) AS v(order_number, product_id, target_line_id)
+            WHERE o.store_id = $1
+              AND o.order_number = v.order_number
+              AND split_part(o.line_id, '|', 3) = v.product_id
+              AND o.line_id <> v.target_line_id
+              AND o.line_id NOT LIKE '%#%'
+          `,
+          delValues,
+        );
+      }
+      const values: unknown[] = [];
+      const tuples: string[] = [];
+      for (let i = 0; i < chunk.length; i += 1) {
+        const line = chunk[i]!;
+        const index = offset + i;
+        const base = i * COLS;
+        tuples.push(
+          `(${Array.from({ length: COLS }, (_, c) => `$${base + c + 1}`).join(", ")}, 'sync')`,
+        );
+        values.push(
+          `${store.storeId}|${line.lineId}`,
+          index,
+          line.orderNumber,
+          line.orderStatus,
+          line.orderCreatedAt,
+          line.requiredAt,
+          line.productName,
+          line.productCode,
+          line.spec,
+          line.size,
+          line.sheinSku,
+          line.skc,
+          line.productId,
+          line.trackingNumber,
+          line.packageCode,
+          line.currency,
+          line.expectedIncomeUsd,
+          line.consumptionTaxCny,
+          line.fulfillmentServiceFeeCny,
+          line.fulfillmentFeeUsd ?? null,
+          line.shippingSubsidyUsd ?? null,
+          line.stockMark,
+          line.fulfillmentMode ?? "",
+          line.signedAt ?? "",
+          line.productImageUrl ?? "",
+          line.state,
+          line.city,
+          store.storeId,
+          store.storeName,
+          runId,
+          importedAt,
+          line.updatedAt,
+        );
+      }
+      await tx.execute(
+        `
+          INSERT INTO official_order_lines
+            (line_id, source_row, order_number, order_status, order_created_at, required_at, product_name, product_code,
+             spec, size, shein_sku, skc, product_id, tracking_number, package_code, currency,
+             expected_income_usd, consumption_tax_cny, fulfillment_service_fee_cny,
+             fulfillment_fee_usd, shipping_subsidy_usd, stock_mark,
+             fulfillment_mode, signed_at, product_image_url, state, city,
+             store_id, store_name, import_id, imported_at, platform_updated_at, source_kind)
+          VALUES ${tuples.join(", ")}
+          ${conflictClause}
+        `,
+        values,
+      );
     }
   });
   return lines.length;
@@ -1029,6 +1153,8 @@ async function earliestNonterminalTime(
             (order_status LIKE '%签收%' OR lower(order_status) LIKE '%delivered%')
             AND signed_at = ''
           )
+          OR fulfillment_fee_usd IS NULL
+          OR fulfillment_mode = ''
         )
     `,
     [storeId],

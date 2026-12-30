@@ -195,6 +195,8 @@ export function createInProcessSettlementStoreCommercePort(
           expectedIncomeUsd: item.expectedIncome,
           consumptionTaxCny: item.consumptionTaxCny,
           fulfillmentServiceFeeCny: item.fulfillmentServiceFeeCny,
+          fulfillmentFeeUsd: item.fulfillmentFeeUsd ?? null,
+          shippingSubsidyUsd: item.shippingSubsidyUsd ?? null,
           stockMark: item.stockMark,
           fulfillmentMode: item.fulfillmentMode ?? "",
           signedAt: item.signedAt ?? "",

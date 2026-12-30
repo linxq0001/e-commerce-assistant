@@ -221,6 +221,14 @@ export function createHttpStoreCommercePort(connection: {
             expectedIncomeUsd: toNum(item.expectedIncome),
             consumptionTaxCny: toNum(item.consumptionTaxCny),
             fulfillmentServiceFeeCny: toNum(item.fulfillmentServiceFeeCny),
+            fulfillmentFeeUsd:
+              item.fulfillmentFeeUsd === null || item.fulfillmentFeeUsd === undefined
+                ? null
+                : toNum(item.fulfillmentFeeUsd),
+            shippingSubsidyUsd:
+              item.shippingSubsidyUsd === null || item.shippingSubsidyUsd === undefined
+                ? null
+                : toNum(item.shippingSubsidyUsd),
             stockMark: toStr(item.stockMark),
             fulfillmentMode: toStr(item.fulfillmentMode),
             signedAt: toStr(item.signedAt),

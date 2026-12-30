@@ -106,7 +106,9 @@ function resolveSignedAt(
   matchedPackage?: Record<string, unknown>,
 ): string {
   return parseSheinUtc8ToIso(
-    goods.signTime
+    order.orderReceiptTime
+    || goods.orderReceiptTime
+    || goods.signTime
     || goods.orderSignTime
     || matchedPackage?.signTime
     || matchedPackage?.deliveryTime
@@ -171,6 +173,12 @@ export function createOpenApiOrdersOps(transport: OpenApiTransport) {
           : undefined;
 
       const orderNos = orderList.map((item) => clean(item?.orderNo)).filter(Boolean);
+      const createTimeByOrderNo = new Map<string, string>();
+      for (const item of orderList) {
+        const no = clean(item?.orderNo);
+        const ct = clean(item?.orderCreateTime);
+        if (no && ct) createTimeByOrderNo.set(no, ct);
+      }
 
       if (!orderNos.length) {
         if (
@@ -195,7 +203,10 @@ export function createOpenApiOrdersOps(transport: OpenApiTransport) {
         { orderNoList: orderNos },
       );
       const detailList = Array.isArray(details) ? details : [];
-      const items = detailList.flatMap((detail) => mapOrderDetailToLines(detail, query.from, query.to));
+      const items = detailList.flatMap((detail) => {
+        const no = clean(asRecord(detail).orderNo);
+        return mapOrderDetailToLines(detail, query.from, query.to, createTimeByOrderNo.get(no));
+      });
       return {
         items,
         ...(nextCursor ? { nextCursor } : {}),
@@ -310,6 +321,7 @@ export function mapOrderDetailToLines(
   rawDetail: unknown,
   fromIso?: string,
   toIso?: string,
+  listOrderCreateTime?: string,
 ): StoreOrderLine[] {
   const order = asRecord(rawDetail);
   const orderNumber = clean(order.orderNo);
@@ -317,7 +329,9 @@ export function mapOrderDetailToLines(
 
   const orderStatusCode = clean(order.orderStatus);
   const orderStatusLabel = ORDER_STATUS_LABELS[orderStatusCode] ?? orderStatusCode;
-  const orderCreatedAt = parseSheinUtc8ToIso(order.orderTime || order.orderAllocateTime);
+  const orderCreatedAt = parseSheinUtc8ToIso(
+    order.orderAllocateTime || listOrderCreateTime || order.orderTime,
+  );
   const updatedAt =
     parseSheinUtc8ToIso(order.orderMsgUpdateTime || order.orderAllocateTime || order.orderTime)
     || orderCreatedAt;
@@ -354,16 +368,51 @@ export function mapOrderDetailToLines(
     ? order.orderGoodsInfoList.map(asRecord)
     : [];
 
-  return goodsList.map((goods) => {
+  const orderShippingSubsidyUsd = amount(order.sellerShippingFee);
+  const orderTotalFulfillmentFeeUsd = amount(order.totalPerformanceServiceCharge);
+  const chargedPackageKeys = new Set<string>();
+  const usedLineIds = new Set<string>();
+
+  return goodsList.map((goods, index) => {
     const goodsId = clean(goods.goodsId);
     const sheinSku = clean(goods.skuCode);
     const spec = extractSpec(goods.skuAttribute);
+    const baseLineId = goodsId
+      ? `${orderNumber}|${goodsId}`
+      : [orderNumber, "", sheinSku, spec].join("|");
+    let lineId = baseLineId;
+    if (usedLineIds.has(lineId)) {
+      let suffix = 2;
+      while (usedLineIds.has(`${baseLineId}#${suffix}`)) suffix += 1;
+      lineId = `${baseLineId}#${suffix}`;
+    }
+    usedLineIds.add(lineId);
     const matchedPackage = packageByGoodsId.get(goodsId) ?? fallbackPackage;
     const goodsStatusCode = clean(goods.newGoodsStatus);
     const orderStatus = ORDER_STATUS_LABELS[goodsStatusCode] ?? (goodsStatusCode || orderStatusLabel);
 
+    const itemPerformanceFee = amount(goods.performanceServiceCharge);
+    let fulfillmentFeeUsd = 0;
+    if (itemPerformanceFee > 0) {
+      fulfillmentFeeUsd = itemPerformanceFee;
+    } else if (matchedPackage) {
+      const pkgKey =
+        clean(matchedPackage.packageNo || matchedPackage.waybillNo || matchedPackage.deliveryNo)
+        || "__default_pkg__";
+      if (!chargedPackageKeys.has(pkgKey)) {
+        chargedPackageKeys.add(pkgKey);
+        const pkgFee = amount(matchedPackage.performanceServiceCharge);
+        fulfillmentFeeUsd =
+          pkgFee > 0 ? pkgFee : packages.length <= 1 && index === 0 ? orderTotalFulfillmentFeeUsd : 0;
+      }
+    } else if (index === 0) {
+      fulfillmentFeeUsd = orderTotalFulfillmentFeeUsd;
+    }
+
+    const shippingSubsidyUsd = index === 0 ? orderShippingSubsidyUsd : 0;
+
     return {
-      lineId: [orderNumber, goodsId, sheinSku, spec].join("|"),
+      lineId,
       orderNumber,
       orderStatus,
       orderCreatedAt,
@@ -383,6 +432,8 @@ export function mapOrderDetailToLines(
       fulfillmentServiceFeeCny: amount(
         goods.performanceServiceCharge ?? matchedPackage?.performanceServiceCharge,
       ),
+      fulfillmentFeeUsd,
+      shippingSubsidyUsd,
       stockMark: clean(goods.storageTag),
       fulfillmentMode: resolveFulfillmentMode(order, goods, matchedPackage),
       signedAt: resolveSignedAt(order, goods, matchedPackage),

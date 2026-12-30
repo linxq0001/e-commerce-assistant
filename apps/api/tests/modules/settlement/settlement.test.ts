@@ -3,7 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import { createApiApp } from "../../../src/app.js";
+import { createSchemaDatabase } from "../../../src/db/schema-db.js";
 import type { SelectionPricing } from "../../../src/modules/settlement/ports.js";
+import {
+  listOfficialOrderLines,
+  migrateSettlement,
+  upsertSyncedOrders,
+} from "../../../src/modules/settlement/store.js";
 import { createIsolatedTestDatabase } from "../../helpers/test-db.js";
 import { buildWorkbook, type FixtureCell } from "./xlsx-fixture.js";
 
@@ -242,5 +248,106 @@ describe("settlement Hono module", () => {
     );
     expect(summaryRes.status).toBe(200);
     expect(await summaryRes.json()).toMatchObject({ pricingUnavailable: true });
+  });
+
+  test("deduplicates legacy 5-part synced line_ids in upsertSyncedOrders and migrateSettlement", async () => {
+    const db = createSchemaDatabase(dbHandle.ctx.pool, "settlement");
+    const store = { storeId: "store-dedup", storeName: "女鞋-002" };
+
+    // Insert two legacy 5-part rows for the same (store_id, order_number, goodsId) with different spec strings
+    await db.execute(
+      `INSERT INTO official_order_lines
+        (line_id, source_row, order_number, order_status, order_created_at, required_at, product_name, product_code,
+         spec, size, shein_sku, skc, product_id, tracking_number, package_code, currency,
+         expected_income_usd, consumption_tax_cny, fulfillment_service_fee_cny,
+         fulfillment_fee_usd, shipping_subsidy_usd, stock_mark,
+         fulfillment_mode, signed_at, product_image_url, state, city,
+         store_id, store_name, import_id, imported_at, platform_updated_at, source_kind)
+       VALUES
+        ($1, 0, 'GSU-DEDUP-1', '待揽收', '2026-11-27T00:00:00.000Z', '', 'Shoes', '777', 'Apricot(杏色)-CN41', 'CN41',
+         'SKU-A', 'SKC-A', '3398140753496078', 'TRK-1', 'PKG-1', 'USD', 27.94, 0, 0, NULL, NULL, '', '', '', '', '', '',
+         $3, $4, 'run-old', '2026-11-30T09:00:00.000Z', '2026-11-27T19:00:00.000Z', 'sync'),
+        ($2, 0, 'GSU-DEDUP-1', '已退款', '2026-11-27T00:00:00.000Z', '', 'Shoes', '777', '杏色-CN41', 'CN41',
+         'SKU-A', 'SKC-A', '19934118893', 'TRK-1', 'PKG-1', 'USD', 27.94, 0, 0, 2.59, 0, '', '', '', '', '', '',
+         $3, $4, 'run-new', '2026-12-29T13:00:00.000Z', '2026-12-24T10:00:00.000Z', 'sync')`,
+      [
+        `${store.storeId}|GSU-DEDUP-1|19934118893|SKU-A|Apricot(杏色)-CN41`,
+        `${store.storeId}|GSU-DEDUP-1|19934118893|SKU-A|杏色-CN41`,
+        store.storeId,
+        store.storeName,
+      ],
+    );
+
+    await migrateSettlement(db);
+
+    let rows = (await listOfficialOrderLines(db)).filter((r) => r.orderNumber === "GSU-DEDUP-1");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      lineId: `${store.storeId}|GSU-DEDUP-1|19934118893`,
+      orderStatus: "已退款",
+      spec: "杏色-CN41",
+      fulfillmentFeeUsd: 2.59,
+    });
+
+    // Now simulate a legacy 5-part row replaced by upsertSyncedOrders with the stable 2-part lineId
+    await db.execute(
+      `INSERT INTO official_order_lines
+        (line_id, source_row, order_number, order_status, order_created_at, required_at, product_name, product_code,
+         spec, size, shein_sku, skc, product_id, tracking_number, package_code, currency,
+         expected_income_usd, consumption_tax_cny, fulfillment_service_fee_cny,
+         fulfillment_fee_usd, shipping_subsidy_usd, stock_mark,
+         fulfillment_mode, signed_at, product_image_url, state, city,
+         store_id, store_name, import_id, imported_at, platform_updated_at, source_kind)
+       VALUES
+        ($1, 0, 'GSU-DEDUP-2', '待揽收', '2026-11-27T00:00:00.000Z', '', 'Shoes', '888', 'Apricot(杏色)-CN40', 'CN40',
+         'SKU-B', 'SKC-B', '999999', 'TRK-2', 'PKG-2', 'USD', 20, 0, 0, NULL, NULL, '', '', '', '', '', '',
+         $2, $3, 'run-old', '2026-11-30T09:00:00.000Z', '2026-11-27T19:00:00.000Z', 'sync')`,
+      [`${store.storeId}|GSU-DEDUP-2|123456|SKU-B|Apricot(杏色)-CN40`, store.storeId, store.storeName],
+    );
+
+    await upsertSyncedOrders(
+      db,
+      store,
+      [
+        {
+          lineId: "GSU-DEDUP-2|123456",
+          sourceRow: 0,
+          orderNumber: "GSU-DEDUP-2",
+          orderStatus: "已签收",
+          orderCreatedAt: "2026-11-27T00:00:00.000Z",
+          updatedAt: "2026-12-29T12:00:00.000Z",
+          requiredAt: "",
+          productName: "Shoes",
+          productCode: "888",
+          spec: "杏色-CN40",
+          size: "CN40",
+          sheinSku: "SKU-B",
+          skc: "SKC-B",
+          productId: "123456",
+          trackingNumber: "TRK-2",
+          packageCode: "PKG-2",
+          currency: "USD",
+          expectedIncomeUsd: 20,
+          consumptionTaxCny: 0,
+          fulfillmentServiceFeeCny: 0,
+          fulfillmentFeeUsd: 2.1,
+          shippingSubsidyUsd: 0,
+          stockMark: "",
+          state: "",
+          city: "",
+        },
+      ],
+      "run-sync-new",
+      new Date("2026-12-29T14:00:00.000Z"),
+    );
+
+    rows = (await listOfficialOrderLines(db)).filter((r) => r.orderNumber === "GSU-DEDUP-2");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      lineId: `${store.storeId}|GSU-DEDUP-2|123456`,
+      orderStatus: "已签收",
+      spec: "杏色-CN40",
+      fulfillmentFeeUsd: 2.1,
+    });
   });
 });

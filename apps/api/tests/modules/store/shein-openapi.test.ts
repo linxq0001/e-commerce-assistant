@@ -78,14 +78,17 @@ describe("shein-openapi pure functions", () => {
       orderStatus: "5",
       deliveryType: "2",
       orderTime: "2026-10-01 10:00:00",
-      signTime: "2026-11-02 18:30:00",
+      orderReceiptTime: "2026-11-02 18:30:00",
       orderCurrency: "USD",
+      sellerShippingFee: "2.99",
+      totalPerformanceServiceCharge: "2.40",
       receiveMsg: { province: "CA", city: "Los Angeles" },
       packageWaybillList: [
         {
           waybillNo: "1Z999AA101",
           packageNo: "PKG-1",
-          productInventoryList: [{ productId: "G1" }],
+          performanceServiceCharge: "2.40",
+          productInventoryList: [{ productId: "G1" }, { productId: "G2" }],
         },
       ],
       orderGoodsInfoList: [
@@ -98,23 +101,65 @@ describe("shein-openapi pure functions", () => {
           spuPicURL: "https://img.example.com/sandals.jpg",
           estimatedIncome: "19.80",
           saleTax: "1.2",
-          performanceServiceCharge: "3.5",
+          performanceServiceCharge: 0,
           skuAttribute: [{ language: "zh-cn", attrName: "黑色" }, { language: "zh-cn", attrName: "CN38" }],
+        },
+        {
+          goodsId: "G2",
+          skuCode: "SKU-2",
+          goodsTitle: "Women Sandals",
+          goodsSn: "ITEM-100",
+          skc: "SKC-1",
+          spuPicURL: "https://img.example.com/sandals.jpg",
+          estimatedIncome: "19.80",
+          saleTax: "1.2",
+          performanceServiceCharge: 0,
+          skuAttribute: [{ language: "zh-cn", attrName: "黑色" }, { language: "zh-cn", attrName: "CN39" }],
         },
       ],
     });
-    expect(lines).toHaveLength(1);
+    expect(lines).toHaveLength(2);
     expect(lines[0]).toMatchObject({
+      lineId: "GSH001|G1",
       orderNumber: "GSH001",
       productCode: "ITEM-100",
       spec: "黑色-CN38",
       trackingNumber: "1Z999AA101",
       expectedIncome: 19.8,
+      fulfillmentFeeUsd: 2.4,
+      shippingSubsidyUsd: 2.99,
       fulfillmentMode: "商家自发货",
       signedAt: "2026-11-02T10:30:00.000Z",
       productImageUrl: "https://img.example.com/sandals.jpg",
       state: "CA",
     });
+    // 同订单同包裹第二件商品不重复计入订单运补与同包裹履约费
+    expect(lines[1]).toMatchObject({
+      lineId: "GSH001|G2",
+      spec: "黑色-CN39",
+      expectedIncome: 19.8,
+      fulfillmentFeeUsd: 0,
+      shippingSubsidyUsd: 0,
+    });
+
+    // 同一订单商品的规格文案变化时，lineId 应保持稳定；orderCreatedAt 优先取 orderAllocateTime
+    const updatedSpecLines = mapOrderDetailToLines({
+      orderNo: "GSH001",
+      orderStatus: "6",
+      orderTime: "2026-10-01 10:00:00",
+      orderAllocateTime: "2026-10-01 10:25:00",
+      orderGoodsInfoList: [
+        {
+          goodsId: "G1",
+          skuCode: "SKU-1",
+          goodsTitle: "Women Sandals",
+          goodsSn: "ITEM-100",
+          skuAttribute: [{ language: "en", attrName: "Apricot(杏色)" }, { language: "en", attrName: "CN41" }],
+        },
+      ],
+    });
+    expect(updatedSpecLines[0]?.lineId).toBe(lines[0]?.lineId);
+    expect(updatedSpecLines[0]?.orderCreatedAt).toBe("2026-10-01T02:25:00.000Z");
 
     const ret = mapAfterSalesDetailToReturnCase({
       aftersalesOrderNo: "RET-1",

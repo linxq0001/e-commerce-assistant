@@ -77,17 +77,26 @@ export interface OrderSummaryRow {
   signedAtUs: string;
   signedAtChina: string;
   expectedIncomeUsd: number;
+  shippingSubsidyUsd: number | null;
+  fulfillmentFeeUsd: number | null;
+  netExpectedIncomeUsd: number;
+  isSecondaryOrderLine: boolean;
   afterSales: OrderSummaryAfterSale[];
   afterSaleNumber: string;
   afterSaleAtUs: string;
   afterSaleAtChina: string;
   afterSaleReason: string;
+  isUnshippedCancel: boolean;
   isExcludedFromValidIncome: boolean;
 }
 
 export interface OrderSummaryMetrics {
   totalExpectedIncomeUsd: number;
+  totalShippingSubsidyUsd: number;
+  totalFulfillmentFeeUsd: number;
+  totalNetExpectedIncomeUsd: number;
   validExpectedIncomeUsd: number;
+  validNetExpectedIncomeUsd: number;
   orderCount: number;
   lineCount: number;
   afterSaleLineCount: number;
@@ -119,15 +128,27 @@ export interface OrderSummaryReportResult {
   pageSize: number;
 }
 
-function roundMoney(value: number): number {
+export function roundMoney(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+function formatFulfillmentModeDisplay(fulfillmentMode: string | undefined, stockMark: string): string {
+  const mode = (fulfillmentMode ?? "").trim();
+  if (mode && !/^\d+$/.test(mode)) return mode;
+  if (mode === "1") return "平台物流";
+  if (mode === "2") return "商家自发货";
+  if (mode === "4") return "自送自提";
+  if (mode === "21") return "上门查货";
+  const fallback = stockMark.trim();
+  if (!fallback || /^\d+$/.test(fallback)) return "";
+  return fallback;
 }
 
 function normalizeCode(value: string): string {
   return value.trim().toLowerCase();
 }
 
-function isCancelledOrRefundedStatus(status: string): boolean {
+export function isCancelledOrRefundedStatus(status: string): boolean {
   const lowered = status.trim().toLowerCase();
   return (
     status.includes("退款")
@@ -135,6 +156,21 @@ function isCancelledOrRefundedStatus(status: string): boolean {
     || status.includes("拒收")
     || lowered.includes("refund")
     || lowered.includes("cancel")
+  );
+}
+
+export function isUnshippedCancelledOrderLine(
+  line: Pick<OfficialOrderLineRow, "orderStatus" | "trackingNumber" | "signedAt">,
+  hasAfterSale: boolean,
+): boolean {
+  const status = line.orderStatus.trim();
+  if (!status) return false;
+  if (status === "揽收前已取消") return true;
+  return (
+    isCancelledOrRefundedStatus(status)
+    && !hasAfterSale
+    && !line.trackingNumber.trim()
+    && !(line.signedAt ?? "").trim()
   );
 }
 
@@ -173,6 +209,77 @@ function doesReturnMatchOrderLine(
   return "no";
 }
 
+const AFTER_SALE_REASON_ZH_MAP: Record<string, string> = {
+  "size too small": "尺码偏小",
+  "size runs small": "尺码偏小",
+  "size too big": "尺码偏大",
+  "size runs big": "尺码偏大",
+  "size too large": "尺码偏大",
+  "no longer needed": "不想要了",
+  "don't need it anymore": "不想要了",
+  "do not need it": "不想要了",
+  "changed my mind": "不想要了",
+  "product quality issues": "商品质量问题",
+  "poor quality": "商品质量问题",
+  "defective": "商品质量问题",
+  "defective item": "商品质量问题",
+  "product does not match the page description": "与页面描述不符",
+  "not as described": "与页面描述不符",
+  "item not as described": "与页面描述不符",
+  "arrive too late so i don't need it": "物流太慢/到货太晚不想要了",
+  "arrived too late so i don't need it": "物流太慢/到货太晚不想要了",
+  "late delivery": "物流太慢/到货太晚不想要了",
+  "shipping too slow": "物流太慢/到货太晚不想要了",
+  "merchant shipped wrong item": "商家发错货",
+  "received incomplete items (including missing accessories)": "少件/缺少配件",
+  "missing item": "少件/缺少配件",
+  "missing items": "少件/缺少配件",
+  "whole order is wrong": "整单发错",
+  "wrong product": "发错商品",
+  "wrong item": "发错商品",
+  "wrong size": "尺码发错",
+  "wrong color": "颜色发错",
+  "undelivered and returned": "未妥投退回",
+  "damaged": "商品破损",
+  "item arrived damaged": "商品破损",
+  "product damaged": "商品破损",
+  "package not received": "未收到包裹",
+  "not received": "未收到包裹",
+};
+
+function translateReasonSegment(segment: string): string {
+  const trimmed = segment.trim();
+  if (!trimmed) return "";
+  if (/[\u4e00-\u9fff]/.test(trimmed)) return trimmed;
+  const lowered = trimmed.toLowerCase();
+  const exact = AFTER_SALE_REASON_ZH_MAP[lowered];
+  if (exact) return exact;
+  if (/size.*(small|tight)/.test(lowered)) return "尺码偏小";
+  if (/size.*(big|large|loose)/.test(lowered)) return "尺码偏大";
+  if (/quality|defect/.test(lowered)) return "商品质量问题";
+  if (/not match.*description|not as described/.test(lowered)) return "与页面描述不符";
+  if (/late|too slow/.test(lowered)) return "物流太慢/到货太晚不想要了";
+  if (/no longer needed|don't need|changed my mind/.test(lowered)) return "不想要了";
+  if (/incomplete|missing/.test(lowered)) return "少件/缺少配件";
+  if (/whole order.*wrong/.test(lowered)) return "整单发错";
+  if (/wrong.*(item|product)/.test(lowered)) return "发错商品";
+  if (/wrong.*size/.test(lowered)) return "尺码发错";
+  if (/wrong.*color/.test(lowered)) return "颜色发错";
+  if (/undelivered.*return/.test(lowered)) return "未妥投退回";
+  if (/damaged/.test(lowered)) return "商品破损";
+  if (/not received/.test(lowered)) return "未收到包裹";
+  return trimmed;
+}
+
+export function translateAfterSaleReasonToZh(reason: string): string {
+  if (!reason) return "";
+  const parts = reason
+    .split(/[;；]/)
+    .map(translateReasonSegment)
+    .filter(Boolean);
+  return [...new Set(parts)].join("；");
+}
+
 function toSummaryAfterSale(ret: ReturnCaseWithItems): OrderSummaryAfterSale {
   const afterSaleAt = ret.createdAt || ret.updatedAt || "";
   return {
@@ -184,7 +291,7 @@ function toSummaryAfterSale(ret: ReturnCaseWithItems): OrderSummaryAfterSale {
     afterSaleAtUs: formatUsPacificDateTime(afterSaleAt),
     afterSaleAtChina: formatChinaDateTime(afterSaleAt),
     afterSaleDateUs: formatUsPacificDateKey(afterSaleAt),
-    reason: ret.reason,
+    reason: translateAfterSaleReasonToZh(ret.reason),
     currency: ret.currency || "USD",
     refundAmount: ret.refundAmount,
     carrier: ret.carrier ?? "",
@@ -192,14 +299,29 @@ function toSummaryAfterSale(ret: ReturnCaseWithItems): OrderSummaryAfterSale {
   };
 }
 
-export function buildOrderSummaryReport(input: {
+export interface PreparedOrderSummaryRow {
+  row: OrderSummaryRow;
+  rawLine: OfficialOrderLineRow;
+  selection: SelectionPricing | undefined;
+}
+
+export interface PreparedOrderSummaryData {
+  month: string;
+  cutoffDateUs: string;
+  cutoffIso: string;
+  availableMonths: string[];
+  stores: Array<{ storeId: string; storeName: string }>;
+  preparedRows: PreparedOrderSummaryRow[];
+}
+
+export function prepareOrderSummaryData(input: {
   officialLines: OfficialOrderLineRow[];
   returnCases: ReturnCaseWithItems[];
   selections: SelectionPricing[];
   knownStores?: Array<{ storeId: string; storeName: string }>;
   filter?: OrderSummaryFilter;
   now?: Date;
-}): OrderSummaryReportResult {
+}): PreparedOrderSummaryData {
   const now = input.now ?? new Date();
   const currentMonth = getCurrentUsPacificMonth(now);
   const { dateKey: cutoffDateUs, cutoffIso } = getUsPacificTMinusOneCutoff(now);
@@ -301,8 +423,19 @@ export function buildOrderSummaryReport(input: {
     }
   }
 
+  // 标记同单多件中的非首行，方便前端在订单级运补/同包履约费为 0 时展示友好说明
+  const primaryLineIdByOrderKey = new Map<string, string>();
+  for (const [orderKey, orderLines] of linesByOrderKey.entries()) {
+    if (orderLines.length > 1) {
+      const sorted = [...orderLines].sort(
+        (a, b) => a.sourceRow - b.sourceRow || a.lineId.localeCompare(b.lineId),
+      );
+      primaryLineIdByOrderKey.set(orderKey, sorted[0]!.lineId);
+    }
+  }
+
   // 组装展示行
-  let rows: OrderSummaryRow[] = monthLines.map((line) => {
+  let preparedRows: PreparedOrderSummaryRow[] = monthLines.map((line) => {
     const afterSales = (matchedReturnsByLineId.get(line.lineId) ?? []).sort((a, b) => {
       const timeA = parseTimestampMs(a.afterSaleAt) ?? 0;
       const timeB = parseTimestampMs(b.afterSaleAt) ?? 0;
@@ -313,9 +446,25 @@ export function buildOrderSummaryReport(input: {
     const orderDateUs = formatUsPacificDateKey(line.orderCreatedAt);
     const signedAt = line.signedAt ?? "";
     const hasAfterSale = afterSales.length > 0;
+    const isUnshippedCancel = isUnshippedCancelledOrderLine(line, hasAfterSale);
     const isExcluded = isCancelledOrRefundedStatus(line.orderStatus) || hasAfterSale;
+    const expectedIncomeUsd = roundMoney(line.expectedIncomeUsd);
+    const shippingSubsidyUsd =
+      line.shippingSubsidyUsd === null || line.shippingSubsidyUsd === undefined
+        ? null
+        : roundMoney(line.shippingSubsidyUsd);
+    const fulfillmentFeeUsd =
+      line.fulfillmentFeeUsd === null || line.fulfillmentFeeUsd === undefined
+        ? null
+        : roundMoney(line.fulfillmentFeeUsd);
+    const netExpectedIncomeUsd = roundMoney(
+      expectedIncomeUsd + (shippingSubsidyUsd ?? 0) - (fulfillmentFeeUsd ?? 0),
+    );
+    const orderKey = `${line.storeId}|${line.orderNumber}`;
+    const primaryLineId = primaryLineIdByOrderKey.get(orderKey);
+    const isSecondaryOrderLine = Boolean(primaryLineId && primaryLineId !== line.lineId);
 
-    return {
+    const row: OrderSummaryRow = {
       lineId: line.lineId,
       productImageUrl: line.productImageUrl ?? "",
       sourceProductId: selection?.sourceProductId ?? "",
@@ -331,24 +480,34 @@ export function buildOrderSummaryReport(input: {
       orderCreatedAtUs,
       orderCreatedAtChina: formatChinaDateTime(line.orderCreatedAt),
       orderDateUs,
-      fulfillmentMode: line.fulfillmentMode || line.stockMark || "",
+      fulfillmentMode: formatFulfillmentModeDisplay(line.fulfillmentMode, line.stockMark),
       signedAt,
       signedAtUs: signedAt ? formatUsPacificDateTime(signedAt) : "",
       signedAtChina: signedAt ? formatChinaDateTime(signedAt) : "",
-      expectedIncomeUsd: roundMoney(line.expectedIncomeUsd),
+      expectedIncomeUsd,
+      shippingSubsidyUsd,
+      fulfillmentFeeUsd,
+      netExpectedIncomeUsd,
+      isSecondaryOrderLine,
       afterSales,
       afterSaleNumber: afterSales.map((a) => a.returnNumber).join("\n"),
       afterSaleAtUs: afterSales.map((a) => a.afterSaleAtUs).filter(Boolean).join("\n"),
       afterSaleAtChina: afterSales.map((a) => a.afterSaleAtChina).filter(Boolean).join("\n"),
       afterSaleReason: afterSales.map((a) => a.reason || a.status).filter(Boolean).join("\n"),
+      isUnshippedCancel,
       isExcludedFromValidIncome: isExcluded,
     };
+
+    return { row, rawLine: line, selection };
   });
 
   // 应用筛选条件
   const filter = input.filter ?? {};
   const productCodeQuery = normalizeCode(filter.productCode ?? "");
-  const orderNumberQuery = normalizeCode(filter.orderNumber ?? "");
+  const orderNumberQueries = (filter.orderNumber ?? "")
+    .split(/\r?\n/)
+    .map((token) => normalizeCode(token))
+    .filter(Boolean);
   const storeIdFilter = (filter.storeId ?? "").trim();
   const orderDateFrom = (filter.orderDateFrom ?? "").trim();
   const orderDateTo = (filter.orderDateTo ?? "").trim();
@@ -356,22 +515,27 @@ export function buildOrderSummaryReport(input: {
   const afterSaleDateTo = (filter.afterSaleDateTo ?? "").trim();
 
   if (productCodeQuery) {
-    rows = rows.filter((row) => normalizeCode(row.productCode).includes(productCodeQuery));
+    preparedRows = preparedRows.filter(({ row }) =>
+      normalizeCode(row.productCode).includes(productCodeQuery),
+    );
   }
-  if (orderNumberQuery) {
-    rows = rows.filter((row) => normalizeCode(row.orderNumber).includes(orderNumberQuery));
+  if (orderNumberQueries.length > 0) {
+    preparedRows = preparedRows.filter(({ row }) => {
+      const normalized = normalizeCode(row.orderNumber);
+      return orderNumberQueries.some((q) => normalized.includes(q));
+    });
   }
   if (storeIdFilter) {
-    rows = rows.filter((row) => row.storeId === storeIdFilter);
+    preparedRows = preparedRows.filter(({ row }) => row.storeId === storeIdFilter);
   }
   if (orderDateFrom) {
-    rows = rows.filter((row) => row.orderDateUs >= orderDateFrom);
+    preparedRows = preparedRows.filter(({ row }) => row.orderDateUs >= orderDateFrom);
   }
   if (orderDateTo) {
-    rows = rows.filter((row) => row.orderDateUs <= orderDateTo);
+    preparedRows = preparedRows.filter(({ row }) => row.orderDateUs <= orderDateTo);
   }
   if (afterSaleDateFrom || afterSaleDateTo) {
-    rows = rows.filter((row) =>
+    preparedRows = preparedRows.filter(({ row }) =>
       row.afterSales.some((item) => {
         if (!item.afterSaleDateUs) return false;
         if (afterSaleDateFrom && item.afterSaleDateUs < afterSaleDateFrom) return false;
@@ -382,7 +546,9 @@ export function buildOrderSummaryReport(input: {
   }
 
   // 排序：美西日期倒序 -> 店铺名称正序（001 在 002 前）-> 订单创建时间倒序 -> 订单号 -> lineId
-  rows.sort((a, b) => {
+  preparedRows.sort((left, right) => {
+    const a = left.row;
+    const b = right.row;
     const byDay = b.orderDateUs.localeCompare(a.orderDateUs);
     if (byDay !== 0) return byDay;
     const byStore = a.storeName.localeCompare(b.storeName, "zh-CN", { numeric: true });
@@ -392,18 +558,52 @@ export function buildOrderSummaryReport(input: {
     if (timeB !== timeA) return timeB - timeA;
     const byOrder = a.orderNumber.localeCompare(b.orderNumber);
     if (byOrder !== 0) return byOrder;
+    const byPrimary = (a.isSecondaryOrderLine ? 1 : 0) - (b.isSecondaryOrderLine ? 1 : 0);
+    if (byPrimary !== 0) return byPrimary;
     return a.lineId.localeCompare(b.lineId);
   });
 
+  return {
+    month: targetMonth,
+    cutoffDateUs,
+    cutoffIso,
+    availableMonths,
+    stores,
+    preparedRows,
+  };
+}
+
+export function buildOrderSummaryReport(input: {
+  officialLines: OfficialOrderLineRow[];
+  returnCases: ReturnCaseWithItems[];
+  selections: SelectionPricing[];
+  knownStores?: Array<{ storeId: string; storeName: string }>;
+  filter?: OrderSummaryFilter;
+  now?: Date;
+}): OrderSummaryReportResult {
+  const prepared = prepareOrderSummaryData(input);
+  const rows = prepared.preparedRows.map((item) => item.row);
+  const filter = input.filter ?? {};
+
   // 页眉动态汇总（针对当前筛选全量行）
   let totalExpectedIncomeUsd = 0;
+  let totalShippingSubsidyUsd = 0;
+  let totalFulfillmentFeeUsd = 0;
+  let totalNetExpectedIncomeUsd = 0;
   let validExpectedIncomeUsd = 0;
+  let validNetExpectedIncomeUsd = 0;
   let afterSaleLineCount = 0;
   const distinctOrders = new Set<string>();
   for (const row of rows) {
-    totalExpectedIncomeUsd += row.expectedIncomeUsd;
+    if (!row.isUnshippedCancel) {
+      totalExpectedIncomeUsd += row.expectedIncomeUsd;
+      totalNetExpectedIncomeUsd += row.netExpectedIncomeUsd;
+    }
+    totalShippingSubsidyUsd += row.shippingSubsidyUsd ?? 0;
+    totalFulfillmentFeeUsd += row.fulfillmentFeeUsd ?? 0;
     if (!row.isExcludedFromValidIncome) {
       validExpectedIncomeUsd += row.expectedIncomeUsd;
+      validNetExpectedIncomeUsd += row.netExpectedIncomeUsd;
     }
     if (row.afterSales.length > 0) {
       afterSaleLineCount += 1;
@@ -415,7 +615,11 @@ export function buildOrderSummaryReport(input: {
 
   const summary: OrderSummaryMetrics = {
     totalExpectedIncomeUsd: roundMoney(totalExpectedIncomeUsd),
+    totalShippingSubsidyUsd: roundMoney(totalShippingSubsidyUsd),
+    totalFulfillmentFeeUsd: roundMoney(totalFulfillmentFeeUsd),
+    totalNetExpectedIncomeUsd: roundMoney(totalNetExpectedIncomeUsd),
     validExpectedIncomeUsd: roundMoney(validExpectedIncomeUsd),
+    validNetExpectedIncomeUsd: roundMoney(validNetExpectedIncomeUsd),
     orderCount: distinctOrders.size,
     lineCount: rows.length,
     afterSaleLineCount,
@@ -436,11 +640,11 @@ export function buildOrderSummaryReport(input: {
   const items = rows.slice(start, start + pageSize);
 
   return {
-    month: targetMonth,
-    cutoffDateUs,
-    cutoffIso,
-    availableMonths,
-    stores,
+    month: prepared.month,
+    cutoffDateUs: prepared.cutoffDateUs,
+    cutoffIso: prepared.cutoffIso,
+    availableMonths: prepared.availableMonths,
+    stores: prepared.stores,
     summary,
     items,
     total,
@@ -469,6 +673,7 @@ export function serializeOrderSummaryCsv(rows: OrderSummaryRow[]): string {
     "发货模式",
     "订单签收时间(美西)",
     "预计商品收入(USD)",
+    "预计净收入(USD)",
     "售后单号",
     "售后时间(美西)",
     "售后原因",
@@ -480,13 +685,14 @@ export function serializeOrderSummaryCsv(rows: OrderSummaryRow[]): string {
         row.productImageUrl,
         row.storeName,
         row.orderNumber,
-        row.orderStatus,
+        row.isUnshippedCancel ? "用户取消" : row.orderStatus,
         row.productCode,
         row.spec,
         row.orderCreatedAtUs,
         row.fulfillmentMode,
         row.signedAtUs,
         row.expectedIncomeUsd.toFixed(2),
+        row.netExpectedIncomeUsd.toFixed(2),
         row.afterSales.map((item) => item.returnNumber).join(" / "),
         row.afterSales.map((item) => item.afterSaleAtUs).filter(Boolean).join(" / "),
         row.afterSales.map((item) => item.reason || item.status).filter(Boolean).join(" / "),

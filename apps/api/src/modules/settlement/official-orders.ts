@@ -27,6 +27,8 @@ export interface OfficialOrderLine {
   expectedIncomeUsd: number;
   consumptionTaxCny: number;
   fulfillmentServiceFeeCny: number;
+  fulfillmentFeeUsd?: number | null;
+  shippingSubsidyUsd?: number | null;
   stockMark: string;
   fulfillmentMode?: string;
   signedAt?: string;
@@ -75,6 +77,8 @@ export function parseOfficialOrderRows(rows: SheetRow[]): OfficialOrderLine[] {
       expectedIncomeUsd: readColumnNumber(table, row, "预计商品收入"),
       consumptionTaxCny: readColumnNumber(table, row, "消费税"),
       fulfillmentServiceFeeCny: readColumnNumber(table, row, "履约服务费"),
+      fulfillmentFeeUsd: null,
+      shippingSubsidyUsd: null,
       stockMark: readColumnText(table, row, "库存标识"),
       fulfillmentMode: readColumnText(table, row, "发货模式"),
       signedAt: readColumnText(table, row, "订单签收时间", "签收时间"),

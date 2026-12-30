@@ -202,6 +202,8 @@ export interface StoreOrderLine {
   expectedIncome: number;
   consumptionTaxCny: number;
   fulfillmentServiceFeeCny: number;
+  fulfillmentFeeUsd?: number | null;
+  shippingSubsidyUsd?: number | null;
   stockMark: string;
   fulfillmentMode?: string;
   signedAt?: string;

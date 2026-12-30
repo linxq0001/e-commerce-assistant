@@ -4,6 +4,7 @@ import { SettlementRequestError } from "./errors.js";
 import { parseForwarderLedgerRows, requireForwarderLedger } from "./forwarder-ledger.js";
 import { parseOfficialOrderRows } from "./official-orders.js";
 import { buildOrderProfitReport } from "./order-profit.js";
+import { buildOrderSummaryAnalytics } from "./order-summary-analytics.js";
 import {
   buildOrderSummaryReport,
   serializeOrderSummaryCsv,
@@ -239,6 +240,62 @@ export function createSettlementModule(options: SettlementRoutesOptions) {
           "cache-control": "no-store",
         },
       });
+    })
+    .get("/reports/order-summary/analytics", async (c) => {
+      const current = now();
+      const [officialLines, returnCases, selections, receipts, knownStores] = await Promise.all([
+        listOfficialOrderLines(database),
+        listReturnCases(database) as Promise<ReturnCaseWithItems[]>,
+        selectionPricingPort.listSelectionPricing().catch(() => [] as SelectionPricing[]),
+        listForwarderReceipts(database),
+        storeCommercePort
+          ? storeCommercePort
+              .listStores()
+              .then((list) => list.map((s) => ({ storeId: s.storeId, storeName: s.storeName })))
+              .catch(() => [])
+          : Promise.resolve([]),
+      ]);
+
+      const readNumParam = (name: string): number | undefined => {
+        const raw = c.req.query(name);
+        if (raw === undefined || raw.trim() === "") return undefined;
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) ? parsed : undefined;
+      };
+
+      const pseudoMinLines = readNumParam("pseudoMinLines");
+      const pseudoAfterSalePct = readNumParam("pseudoAfterSalePct");
+      const overdueDays = readNumParam("overdueDays");
+      const expandMinLines = readNumParam("expandMinLines");
+      const expandMaxAfterSalePct = readNumParam("expandMaxAfterSalePct");
+
+      const analytics = buildOrderSummaryAnalytics({
+        officialLines,
+        returnCases,
+        selections,
+        receipts,
+        knownStores,
+        filter: {
+          ...(c.req.query("month") ? { month: c.req.query("month")! } : {}),
+          ...(c.req.query("productCode") ? { productCode: c.req.query("productCode")! } : {}),
+          ...(c.req.query("orderNumber") ? { orderNumber: c.req.query("orderNumber")! } : {}),
+          ...(c.req.query("storeId") ? { storeId: c.req.query("storeId")! } : {}),
+          ...(c.req.query("orderDateFrom") ? { orderDateFrom: c.req.query("orderDateFrom")! } : {}),
+          ...(c.req.query("orderDateTo") ? { orderDateTo: c.req.query("orderDateTo")! } : {}),
+          ...(c.req.query("afterSaleDateFrom") ? { afterSaleDateFrom: c.req.query("afterSaleDateFrom")! } : {}),
+          ...(c.req.query("afterSaleDateTo") ? { afterSaleDateTo: c.req.query("afterSaleDateTo")! } : {}),
+        },
+        thresholds: {
+          ...(pseudoMinLines !== undefined ? { pseudoBestSellerMinLines: pseudoMinLines } : {}),
+          ...(pseudoAfterSalePct !== undefined ? { pseudoBestSellerAfterSaleRatePct: pseudoAfterSalePct } : {}),
+          ...(overdueDays !== undefined ? { overdueUnsignedDays: overdueDays } : {}),
+          ...(expandMinLines !== undefined ? { expansionMinValidLines: expandMinLines } : {}),
+          ...(expandMaxAfterSalePct !== undefined ? { expansionMaxAfterSaleRatePct: expandMaxAfterSalePct } : {}),
+        },
+        now: current,
+      });
+
+      return c.json(analytics, 200);
     })
     .get("/returns", async (c) => {
       const storeId = c.req.query("storeId")?.trim() || undefined;

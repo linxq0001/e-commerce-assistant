@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import {
   buildOrderSummaryReport,
   serializeOrderSummaryCsv,
+  translateAfterSaleReasonToZh,
   type ReturnCaseWithItems,
 } from "../../../src/modules/settlement/order-summary-report.js";
 import {
@@ -143,6 +144,7 @@ describe("order summary report & Beijing 07:00 / US Pacific schedule", () => {
   test("matches cross-month after-sales within 3-month window (Dec return -> Oct/Nov/Dec orders) and tracks cross-month sign time", () => {
     const octOrder = makeLine({
       lineId: "s1|ORD-OCT|G1",
+      sourceRow: 0,
       storeId: "s1",
       storeName: "001店",
       orderNumber: "ORD-OCT",
@@ -150,9 +152,12 @@ describe("order summary report & Beijing 07:00 / US Pacific schedule", () => {
       orderCreatedAt: "2026-10-15T18:00:00.000Z", // 10 月订单
       signedAt: "2026-11-05T19:00:00.000Z", // 11 月跨月签收
       expectedIncomeUsd: 30,
+      shippingSubsidyUsd: 2.99,
+      fulfillmentFeeUsd: 2.4,
     });
     const octOrderOtherItem = makeLine({
       lineId: "s1|ORD-OCT|G2",
+      sourceRow: 1,
       storeId: "s1",
       storeName: "001店",
       orderNumber: "ORD-OCT",
@@ -162,6 +167,8 @@ describe("order summary report & Beijing 07:00 / US Pacific schedule", () => {
       orderCreatedAt: "2026-10-15T18:00:00.000Z",
       signedAt: "2026-11-05T19:00:00.000Z",
       expectedIncomeUsd: 40,
+      shippingSubsidyUsd: 0,
+      fulfillmentFeeUsd: 0,
     });
     const decReturnForOct = makeReturn({
       returnId: "s1|RET-DEC-1",
@@ -211,17 +218,21 @@ describe("order summary report & Beijing 07:00 / US Pacific schedule", () => {
     expect(matched.signedAtUs).toBe("2026-11-05 11:00:00");
     expect(unmatched.afterSales).toHaveLength(0);
 
-    // 页眉汇总：总预估收入 70，剔除 G1 售后后有效预估收入 40
+    // 页眉汇总：总预估收入 70，运补 2.99，履约费 2.4，总净收入 70.59；剔除 G1 售后后有效预估收入 40
     expect(octReport.summary).toEqual({
       totalExpectedIncomeUsd: 70,
+      totalShippingSubsidyUsd: 2.99,
+      totalFulfillmentFeeUsd: 2.4,
+      totalNetExpectedIncomeUsd: 70.59,
       validExpectedIncomeUsd: 40,
+      validNetExpectedIncomeUsd: 40,
       orderCount: 1,
       lineCount: 2,
       afterSaleLineCount: 1,
     });
   });
 
-  test("filters by productCode, orderNumber, storeId, orderDate, and afterSaleDate and serializes 13-column CSV", () => {
+  test("filters by productCode, orderNumber, storeId, orderDate, and afterSaleDate and serializes 16-column CSV", () => {
     const line1 = makeLine({
       lineId: "s1|ORD-1|G1",
       storeId: "s1",
@@ -229,6 +240,8 @@ describe("order summary report & Beijing 07:00 / US Pacific schedule", () => {
       orderNumber: "ORD-1",
       productCode: "BOOT-888",
       expectedIncomeUsd: 50,
+      shippingSubsidyUsd: 2.99,
+      fulfillmentFeeUsd: 3.04,
     });
     const line2 = makeLine({
       lineId: "s2|ORD-2|G2",
@@ -268,9 +281,107 @@ describe("order summary report & Beijing 07:00 / US Pacific schedule", () => {
     const csv = serializeOrderSummaryCsv(filtered.items);
     const firstLine = csv.replace(/^\uFEFF/, "").split("\r\n")[0];
     expect(firstLine).toBe(
-      "商品图片,店铺,订单号,订单状态,货号,规格,订单创建时间(美西),发货模式,订单签收时间(美西),预计商品收入(USD),售后单号,售后时间(美西),售后原因",
+      "商品图片,店铺,订单号,订单状态,货号,规格,订单创建时间(美西),发货模式,订单签收时间(美西),预计商品收入(USD),预计净收入(USD),售后单号,售后时间(美西),售后原因",
     );
     expect(csv).toContain("BOOT-888");
+    expect(csv).toContain("50.00,49.95");
     expect(csv).toContain("RET-888");
+
+    const multiOrder = buildOrderSummaryReport({
+      officialLines: [
+        line1,
+        { ...line1, lineId: "L-2", orderNumber: "ORD-2", productCode: "SHOE-2" },
+        { ...line1, lineId: "L-3", orderNumber: "ORD-3", productCode: "SHOE-3" },
+      ],
+      returnCases: [],
+      selections: [],
+      filter: {
+        month: "2026-12",
+        orderNumber: "ORD-1\nORD-3",
+      },
+      now: new Date("2026-12-31T10:00:00.000Z"),
+    });
+    expect(multiOrder.items.map((item) => item.orderNumber)).toEqual(["ORD-1", "ORD-3"]);
+  });
+
+  test("excludes pre-shipment cancelled orders from expected income totals and labels them 用户取消", () => {
+    const validLine = makeLine({
+      lineId: "s1|ORD-VALID|G1",
+      orderNumber: "ORD-VALID",
+      orderStatus: "已签收",
+      trackingNumber: "TRK-V",
+      signedAt: "2026-12-20T10:00:00.000Z",
+      expectedIncomeUsd: 40,
+      fulfillmentFeeUsd: 4,
+    });
+    const shippedRefund = makeLine({
+      lineId: "s1|ORD-REF|G2",
+      orderNumber: "ORD-REF",
+      orderStatus: "已退款",
+      trackingNumber: "TRK-R",
+      signedAt: "",
+      expectedIncomeUsd: 30,
+      fulfillmentFeeUsd: 3,
+    });
+    const unshippedRefund = makeLine({
+      lineId: "s1|ORD-CXL-1|G3",
+      orderNumber: "ORD-CXL-1",
+      orderStatus: "已退款",
+      trackingNumber: "",
+      signedAt: "",
+      expectedIncomeUsd: 25,
+      fulfillmentFeeUsd: 0,
+    });
+    const explicitPrePickupCancel = makeLine({
+      lineId: "s1|ORD-CXL-2|G4",
+      orderNumber: "ORD-CXL-2",
+      orderStatus: "揽收前已取消",
+      trackingNumber: "TRK-UNUSED",
+      signedAt: "",
+      expectedIncomeUsd: 15,
+      fulfillmentFeeUsd: 0,
+    });
+
+    const report = buildOrderSummaryReport({
+      officialLines: [validLine, shippedRefund, unshippedRefund, explicitPrePickupCancel],
+      returnCases: [],
+      selections: [],
+      filter: { month: "2026-12" },
+      now: new Date("2026-12-31T10:00:00.000Z"),
+    });
+
+    // Only validLine (40) + shippedRefund (30) count toward totalExpectedIncomeUsd
+    expect(report.summary.totalExpectedIncomeUsd).toBe(70);
+    expect(report.summary.totalNetExpectedIncomeUsd).toBe(63);
+    expect(report.summary.validExpectedIncomeUsd).toBe(40);
+    expect(report.summary.validNetExpectedIncomeUsd).toBe(36);
+
+    const byOrder = new Map(report.items.map((item) => [item.orderNumber, item]));
+    expect(byOrder.get("ORD-CXL-1")?.isUnshippedCancel).toBe(true);
+    expect(byOrder.get("ORD-CXL-2")?.isUnshippedCancel).toBe(true);
+    expect(byOrder.get("ORD-REF")?.isUnshippedCancel).toBe(false);
+    expect(byOrder.get("ORD-VALID")?.isUnshippedCancel).toBe(false);
+
+    const csv = serializeOrderSummaryCsv(report.items);
+    expect(csv).toContain(",ORD-CXL-1,用户取消,");
+    expect(csv).toContain(",ORD-CXL-2,用户取消,");
+    expect(csv).toContain(",ORD-REF,已退款,");
+  });
+
+  test("translates English SHEIN US after-sale reasons into Chinese", () => {
+    expect(translateAfterSaleReasonToZh("Size too small")).toBe("尺码偏小");
+    expect(translateAfterSaleReasonToZh("Size too big")).toBe("尺码偏大");
+    expect(translateAfterSaleReasonToZh("Size runs big")).toBe("尺码偏大");
+    expect(translateAfterSaleReasonToZh("No longer needed")).toBe("不想要了");
+    expect(translateAfterSaleReasonToZh("Product quality issues")).toBe("商品质量问题");
+    expect(translateAfterSaleReasonToZh("Product does not match the page description")).toBe("与页面描述不符");
+    expect(translateAfterSaleReasonToZh("Arrive too late so I don't need it")).toBe("物流太慢/到货太晚不想要了");
+    expect(translateAfterSaleReasonToZh("Merchant shipped wrong item")).toBe("商家发错货");
+    expect(translateAfterSaleReasonToZh("Received incomplete items (including missing accessories)")).toBe("少件/缺少配件");
+    expect(translateAfterSaleReasonToZh("Whole order is wrong")).toBe("整单发错");
+    expect(translateAfterSaleReasonToZh("Wrong product")).toBe("发错商品");
+    expect(translateAfterSaleReasonToZh("Undelivered and returned")).toBe("未妥投退回");
+    expect(translateAfterSaleReasonToZh("Size too small；Size too small；No longer needed")).toBe("尺码偏小；不想要了");
+    expect(translateAfterSaleReasonToZh("尺码偏小")).toBe("尺码偏小");
   });
 });
