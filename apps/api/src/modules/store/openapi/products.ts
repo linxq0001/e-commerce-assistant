@@ -7,6 +7,8 @@ import type {
   BrowserActionResult,
   Cn46BackfillPlan,
   MaintenanceSubmissionResult,
+  OnlineCatalogSkc,
+  OnlineCatalogSku,
   OnlineProductList,
   OnlineProductSnapshot,
   OnlineProductSummary,
@@ -63,31 +65,279 @@ export function collectStockBySku(
   rawStockInfo: unknown,
   target: Map<string, Array<{ warehouseCode: string; inventory: number }>>,
 ): void {
-  const groups = Array.isArray(rawStockInfo) ? rawStockInfo : [];
-  for (const group of groups) {
-    const goodsInventory = Array.isArray(asRecord(group).goodsInventory)
-      ? (asRecord(group).goodsInventory as unknown[])
-      : [];
-    for (const item of goodsInventory) {
-      const skuList = Array.isArray(asRecord(item).skuList) ? (asRecord(item).skuList as unknown[]) : [];
-      for (const rawSku of skuList) {
-        const sku = asRecord(rawSku);
-        const skuCode = clean(sku.skuCode);
-        if (!skuCode) continue;
-        const whList = Array.isArray(sku.warehouseInventoryList)
-          ? sku.warehouseInventoryList.map(asRecord)
-          : [];
-        const entries = whList.flatMap((wh) => {
-          const warehouseCode = clean(wh.warehouseCode);
-          const inventory = finiteNumber(wh.usableInventory ?? wh.inventoryQuantity);
-          return warehouseCode && inventory !== undefined ? [{ warehouseCode, inventory }] : [];
-        });
-        if (entries.length) {
-          target.set(skuCode, [...(target.get(skuCode) ?? []), ...entries]);
+  const pushSkuList = (rawSkuList: unknown) => {
+    const skuList = Array.isArray(rawSkuList) ? rawSkuList : [];
+    for (const rawSku of skuList) {
+      const sku = asRecord(rawSku);
+      const skuCode = clean(sku.skuCode ?? sku.sku_code);
+      if (!skuCode) continue;
+      const whList = Array.isArray(sku.warehouseInventoryList ?? sku.warehouse_inventory_list)
+        ? ((sku.warehouseInventoryList ?? sku.warehouse_inventory_list) as unknown[]).map(asRecord)
+        : [];
+      const entries = whList.flatMap((wh) => {
+        const warehouseCode = clean(wh.warehouseCode ?? wh.warehouse_code);
+        const inventory = finiteNumber(
+          wh.usableInventory ?? wh.inventoryQuantity ?? wh.usable_inventory ?? wh.inventory_quantity,
+        );
+        return warehouseCode && inventory !== undefined ? [{ warehouseCode, inventory }] : [];
+      });
+      if (entries.length) {
+        target.set(skuCode, [...(target.get(skuCode) ?? []), ...entries]);
+      } else {
+        const directInventory = finiteNumber(
+          sku.usableInventory ?? sku.inventoryQuantity ?? sku.usable_inventory ?? sku.inventory_quantity,
+        );
+        if (directInventory !== undefined) {
+          target.set(skuCode, [...(target.get(skuCode) ?? []), { warehouseCode: "default", inventory: directInventory }]);
         }
       }
     }
+  };
+
+  if (Array.isArray(rawStockInfo)) {
+    for (const group of rawStockInfo) {
+      const rec = asRecord(group);
+      const goodsInventory = Array.isArray(rec.goodsInventory) ? rec.goodsInventory : [];
+      if (goodsInventory.length > 0) {
+        for (const item of goodsInventory) {
+          pushSkuList(asRecord(item).skuList);
+        }
+      } else if (Array.isArray(rec.skuList)) {
+        pushSkuList(rec.skuList);
+      } else if (rec.skuCode || rec.sku_code) {
+        pushSkuList([rec]);
+      }
+    }
+    return;
   }
+
+  const record = asRecord(rawStockInfo);
+  if (Array.isArray(record.goodsInventory)) {
+    for (const item of record.goodsInventory) {
+      pushSkuList(asRecord(item).skuList);
+    }
+  } else if (Array.isArray(record.skuList)) {
+    pushSkuList(record.skuList);
+  } else if (Array.isArray(record.data)) {
+    collectStockBySku(record.data, target);
+  }
+}
+
+export function normalizeSheinFirstShelfTime(raw: unknown): string | null {
+  const text = clean(raw);
+  if (!text || text === "0") return null;
+  if (/^1970[-/]0?1[-/]0?1/.test(text)) return null;
+  const normalized = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/.test(text)
+    ? `${text.replace(" ", "T")}${text.length === 16 ? ":00" : ""}+08:00`
+    : text;
+  const ms = Date.parse(normalized);
+  if (!Number.isFinite(ms)) return null;
+  const parsed = new Date(ms);
+  if (parsed.getUTCFullYear() <= 1971) return null;
+  return parsed.toISOString();
+}
+
+export function isRegularFootwearSize(size: string): boolean {
+  const match = /^(?:CN|EU)\s*(\d+(?:\.\d+)?)$/i.exec(size.trim());
+  if (!match) return true;
+  const numeric = Number(match[1]);
+  if (!Number.isFinite(numeric)) return true;
+  return numeric >= 35 && numeric <= 46;
+}
+
+function compareSizeLabels(left: string, right: string): number {
+  const leftNum = /(\d+(?:\.\d+)?)/.exec(left);
+  const rightNum = /(\d+(?:\.\d+)?)/.exec(right);
+  if (leftNum && rightNum) {
+    const diff = Number(leftNum[1]) - Number(rightNum[1]);
+    if (diff !== 0) return diff;
+  }
+  return left.localeCompare(right);
+}
+
+function pickSkcMainImageUrl(skc: Record<string, unknown>): string {
+  const imageGroup = asRecord(skc.image_info);
+  const rawList =
+    skc.skcImageInfoList
+    ?? skc.imageInfoList
+    ?? imageGroup.image_info_list
+    ?? skc.siteDetailImageInfoList;
+  const images = Array.isArray(rawList) ? rawList.map(asRecord) : [];
+  const main = images.find((img) => {
+    const t = clean(img.imageType ?? img.image_type).toUpperCase();
+    return t === "1" || t === "MAIN";
+  });
+  const candidate = main ?? images[0];
+  return clean(candidate?.imageUrl ?? candidate?.image_url ?? candidate?.url);
+}
+
+function pickSkcTitle(skc: Record<string, unknown>, spuFallback: string): string {
+  const fromSkc =
+    pickLocalizedText(skc.skcTitle, ["title", "name", "productName"], ["en", "zh-cn"])
+    || pickLocalizedText(skc.multiLanguageNameList, ["name", "title"], ["en", "zh-cn"])
+    || (typeof skc.skcTitle === "string" ? clean(skc.skcTitle) : "")
+    || clean(skc.title ?? skc.goodsName ?? skc.productName);
+  return fromSkc || spuFallback;
+}
+
+export function mapSheinSpuInfoToCatalogSkcs(
+  rawSpuInfo: unknown,
+  input: {
+    spu?: string;
+    itemCode?: string;
+    title?: string;
+    stockBySku?: Map<string, Array<{ warehouseCode: string; inventory: number }>>;
+  } = {},
+): OnlineCatalogSkc[] {
+  const info = asRecord(rawSpuInfo);
+  const spu = clean(info.spuName ?? info.spu_name ?? input.spu);
+  if (!spu) return [];
+  const categoryId = clean(info.categoryId ?? info.category_id);
+  const spuTitleFallback =
+    pickLocalizedText(info.multiLanguageNameList, ["name", "title"], ["en", "zh-cn"])
+    || pickLocalizedText(info.spuMultiNameList, ["name", "title", "productName"], ["en", "zh-cn"])
+    || clean(info.productName ?? info.goodsName ?? info.title ?? input.title);
+  const spuProductCode = clean(info.supplierCode ?? info.supplier_code ?? input.itemCode);
+  const spuFirstShelfFallback = normalizeSheinFirstShelfTime(
+    info.firstShelfTime ?? info.first_shelf_time ?? info.shelfTime ?? info.shelf_time,
+  );
+  const skcList = Array.isArray(info.skcInfoList) ? info.skcInfoList.map(asRecord) : [];
+  const result: OnlineCatalogSkc[] = [];
+
+  for (const skc of skcList) {
+    const skcName = clean(skc.skcName ?? skc.skc_name);
+    if (!skcName) continue;
+    const productCode = clean(skc.supplierCode ?? skc.supplier_code) || spuProductCode;
+    const color =
+      pickLocalizedText(skc.attributeValueMultiList, ["attributeValueName"], ["zh-cn", "en"])
+      || clean(skc.attributeValueId)
+      || skcName;
+    const title = pickSkcTitle(skc, spuTitleFallback);
+    const imageUrl = pickSkcMainImageUrl(skc);
+
+    const shelfList = Array.isArray(skc.shelfStatusInfoList) ? skc.shelfStatusInfoList.map(asRecord) : [];
+    const usShelfEntries = shelfList.filter((entry) => {
+      const site = clean(entry.siteAbbr ?? entry.site_abbr).toLowerCase();
+      return site === "shein-us";
+    });
+    const scopedShelfEntries = usShelfEntries.length > 0 ? usShelfEntries : shelfList;
+    const skuList = Array.isArray(skc.skuInfoList) ? skc.skuInfoList.map(asRecord) : [];
+
+    const isOnline =
+      scopedShelfEntries.length > 0
+        ? scopedShelfEntries.some((entry) => Number(entry.shelfStatus ?? entry.shelf_status) === 1)
+        : skuList.some((sku) => Number(sku.mallState ?? sku.mall_state) === 1);
+
+    const shelfTimes: string[] = [];
+    for (const entry of scopedShelfEntries) {
+      const candidate = normalizeSheinFirstShelfTime(
+        entry.firstShelfTime ?? entry.first_shelf_time ?? entry.shelfTime ?? entry.shelf_time,
+      );
+      if (candidate) shelfTimes.push(candidate);
+    }
+    const skcFirstShelfFallback = normalizeSheinFirstShelfTime(
+      skc.firstShelfTime ?? skc.first_shelf_time ?? skc.shelfTime ?? skc.shelf_time,
+    );
+    if (skcFirstShelfFallback) shelfTimes.push(skcFirstShelfFallback);
+    if (shelfTimes.length === 0 && spuFirstShelfFallback) {
+      shelfTimes.push(spuFirstShelfFallback);
+    }
+    shelfTimes.sort((a, b) => a.localeCompare(b));
+    const firstShelfTime = shelfTimes[0] ?? null;
+
+    const skus: OnlineCatalogSku[] = [];
+    const usdCosts: number[] = [];
+    let totalInventory = 0;
+
+    for (const sku of skuList) {
+      const skuCode = clean(sku.skuCode ?? sku.sku_code);
+      const supplierSku = clean(sku.supplierSku ?? sku.supplier_sku);
+      const saleAttrs = Array.isArray(sku.saleAttributeList) ? sku.saleAttributeList.map(asRecord) : [];
+      const sizeLabels = saleAttrs
+        .map((attr) => pickLocalizedText(attr.attributeValueMultiList, ["attributeValueName"], ["zh-cn", "en"]))
+        .filter(Boolean);
+      const size =
+        sizeLabels.find((label) => /^(?:CN|EU|US)\s*\d+/i.test(label))
+        ?? sizeLabels[0]
+        ?? clean(sku.size);
+
+      const costList = Array.isArray(sku.costInfoList) ? sku.costInfoList.map(asRecord) : [];
+      const usdCost = costList.find(
+        (c) => clean(c.currency).toUpperCase() === "USD" && finiteNumber(c.costPrice ?? c.cost_price) !== undefined,
+      );
+      const fallbackCost = costList.find((c) => finiteNumber(c.costPrice ?? c.cost_price) !== undefined);
+      const pickedCost = usdCost ?? fallbackCost;
+      const costPrice = pickedCost ? (finiteNumber(pickedCost.costPrice ?? pickedCost.cost_price) ?? null) : null;
+      const currency = pickedCost ? clean(pickedCost.currency).toUpperCase() : "";
+      if (usdCost) {
+        const val = finiteNumber(usdCost.costPrice ?? usdCost.cost_price);
+        if (val !== undefined) usdCosts.push(val);
+      }
+
+      const skuStockEntries = skuCode ? input.stockBySku?.get(skuCode) : undefined;
+      const inventory =
+        skuStockEntries && skuStockEntries.length > 0
+          ? skuStockEntries.reduce((sum, entry) => sum + entry.inventory, 0)
+          : Math.max(
+              0,
+              Math.round(
+                finiteNumber(sku.usableInventory ?? sku.inventoryNum ?? sku.inventory_num ?? 0) ?? 0,
+              ),
+            );
+      totalInventory += inventory;
+
+      skus.push({
+        skuCode,
+        supplierSku,
+        size,
+        costPrice,
+        currency,
+        inventory,
+        isRegularSize: isRegularFootwearSize(size),
+      });
+    }
+
+    const regularSkus = skus.filter((sku) => sku.isRegularSize);
+    const sizeBasis = regularSkus.length > 0 ? regularSkus : skus;
+    const stockBySize = new Map<string, number>();
+    for (const sku of sizeBasis) {
+      const normalizedSize = (sku.size || "DEFAULT").toUpperCase();
+      stockBySize.set(normalizedSize, (stockBySize.get(normalizedSize) ?? 0) + sku.inventory);
+    }
+    const regularSizeCount = stockBySize.size;
+    let inStockRegularSizeCount = 0;
+    const outOfStockSizes: string[] = [];
+    for (const [size, inv] of stockBySize.entries()) {
+      if (inv > 0) {
+        inStockRegularSizeCount += 1;
+      } else {
+        outOfStockSizes.push(size);
+      }
+    }
+    outOfStockSizes.sort(compareSizeLabels);
+
+    const minCostUsd = usdCosts.length > 0 ? Math.min(...usdCosts) : null;
+
+    result.push({
+      spu,
+      skc: skcName,
+      productCode,
+      title,
+      imageUrl,
+      categoryId,
+      color,
+      shelfStatus: isOnline ? "online" : "offline",
+      firstShelfTime,
+      skus,
+      minCostUsd,
+      totalInventory,
+      regularSizeCount,
+      inStockRegularSizeCount,
+      outOfStockSizes,
+    });
+  }
+
+  return result;
 }
 
 export function sanitizeSheinProductInfo(raw: unknown): string {
@@ -1444,6 +1694,118 @@ export function createOpenApiProductsOps(
     },
     readOnlineProduct: async (credentials: SheinOpenApiStoreCredentials, input: { spu: string; itemCode: string }) =>
       (await readMaintenanceSource(credentials, input)).snapshot,
+    readOnlineProductCatalog: async (credentials: SheinOpenApiStoreCredentials) => {
+      const listRes = await (async (): Promise<OnlineProductList> => {
+        const bySpu = new Map<string, OnlineProductSummary>();
+        let expectedCount: number | undefined;
+        const pageSize = 10;
+        for (let pageNum = 1; pageNum <= 1000; pageNum += 1) {
+          const info = await transport.postBusinessApi<{
+            meta?: { count?: number };
+            data?: unknown[];
+          }>(credentials, "/open-api/goods/searchProduct", {
+            pageNum,
+            pageSize,
+            skcShelfStatus: 1,
+          });
+          const count = Number(info?.meta?.count);
+          if (Number.isFinite(count) && count >= 0) expectedCount = count;
+          const rows = Array.isArray(info?.data) ? info.data : [];
+          for (const item of mapSheinSearchProductRows(rows)) {
+            bySpu.set(item.spu, item);
+          }
+          if (expectedCount !== undefined && bySpu.size >= expectedCount) break;
+          if (rows.length < pageSize) break;
+        }
+        const items = [...bySpu.values()];
+        return {
+          expectedCount: expectedCount ?? items.length,
+          scannedAt: new Date(transport.now()).toISOString(),
+          items,
+        };
+      })();
+
+      const spuDetails: Array<{ summary: OnlineProductSummary; spuInfo: Record<string, unknown> }> = [];
+      let failedSpuCount = 0;
+      const concurrency = 5;
+      let cursor = 0;
+      const workers = Array.from(
+        { length: Math.min(concurrency, listRes.items.length) },
+        async () => {
+          while (cursor < listRes.items.length) {
+            const index = cursor;
+            cursor += 1;
+            const summary = listRes.items[index]!;
+            try {
+              const spuInfo = await transport.postBusinessApi<Record<string, unknown>>(
+                credentials,
+                "/open-api/goods/spu-info",
+                { spuName: summary.spu, languageList: ["zh-cn", "en"] },
+                { language: "zh-cn" },
+              );
+              spuDetails.push({ summary, spuInfo });
+            } catch {
+              failedSpuCount += 1;
+            }
+          }
+        },
+      );
+      await Promise.all(workers);
+
+      const allSkuCodes = new Set<string>();
+      for (const detail of spuDetails) {
+        for (const skuCode of collectSpuSkuCodes(detail.spuInfo)) {
+          allSkuCodes.add(skuCode);
+        }
+      }
+      const skuCodeList = [...allSkuCodes];
+      const stockBySku = new Map<string, Array<{ warehouseCode: string; inventory: number }>>();
+      for (let offset = 0; offset < skuCodeList.length; offset += 50) {
+        const chunk = skuCodeList.slice(offset, offset + 50);
+        const viInfo = await transport
+          .postBusinessApi<unknown>(credentials, "/open-api/stock/stock-query", {
+            invType: "VI",
+            skuCodeList: chunk,
+          })
+          .catch(() => null);
+        const beforeSize = stockBySku.size;
+        if (viInfo !== null) {
+          collectStockBySku(viInfo, stockBySku);
+        }
+        if (stockBySku.size === beforeSize) {
+          const fallbackInfo = await transport
+            .postBusinessApi<unknown>(credentials, "/open-api/stock/stock-query", {
+              warehouseType: 2,
+              skuCodeList: chunk,
+            })
+            .catch(() => []);
+          collectStockBySku(fallbackInfo, stockBySku);
+        }
+      }
+
+      const items: OnlineCatalogSkc[] = [];
+      for (const detail of spuDetails) {
+        const skcs = mapSheinSpuInfoToCatalogSkcs(detail.spuInfo, {
+          spu: detail.summary.spu,
+          itemCode: detail.summary.itemCode,
+          ...(detail.summary.title ? { title: detail.summary.title } : {}),
+          stockBySku,
+        });
+        for (const skc of skcs) {
+          if (skc.shelfStatus === "online") {
+            items.push(skc);
+          }
+        }
+      }
+
+      return {
+        scannedAt: new Date(transport.now()).toISOString(),
+        expectedSpuCount: listRes.expectedCount,
+        scannedSpuCount: spuDetails.length,
+        failedSpuCount,
+        items,
+      };
+    },
     submitCn46Backfill: async (
       credentials: SheinOpenApiStoreCredentials,
       plan: Cn46BackfillPlan,

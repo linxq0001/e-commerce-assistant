@@ -10,7 +10,7 @@ import {
 } from "../../src/components/app-navigation-model.js";
 
 describe("app navigation model", () => {
-  test("organizes workspaces into 5 business groups with independent report items", () => {
+  test("organizes workspaces into 5 business groups with 3 independent report items", () => {
     expect(navigationGroups.map((group) => group.label)).toEqual([
       "工作台",
       "选品与采集",
@@ -32,6 +32,7 @@ describe("app navigation model", () => {
       "/logistics",
       "/reports/order-summary",
       "/reports/analytics",
+      "/reports/product-daily",
       "/stores",
       "/forwarders",
       "/control-plane",
@@ -40,7 +41,7 @@ describe("app navigation model", () => {
     expect(hrefs).not.toContain("/maintenance/cn46");
   });
 
-  test("运营报表 exposes independent 订单明细 and 运营分析 sidebar items with distinct icons", () => {
+  test("运营报表 exposes independent 订单明细, 运营分析, and 商品每日监控 sidebar items with distinct icons", () => {
     const reportsGroup = navigationGroups.find((group) => group.label === "运营报表")!;
     expect(reportsGroup.items.map((item) => ({
       href: item.href,
@@ -49,16 +50,24 @@ describe("app navigation model", () => {
     }))).toEqual([
       { href: "/reports/order-summary", label: "订单明细", icon: "orderDetails" },
       { href: "/reports/analytics", label: "运营分析", icon: "analytics" },
+      { href: "/reports/product-daily", label: "商品每日监控", icon: "productDaily" },
     ]);
 
-    const [orderDetailsItem, analyticsItem] = reportsGroup.items;
+    const [orderDetailsItem, analyticsItem, productDailyItem] = reportsGroup.items;
     expect(isNavigationItemActive(orderDetailsItem!, "/reports")).toBe(true);
     expect(isNavigationItemActive(orderDetailsItem!, "/reports/order-summary")).toBe(true);
     expect(isNavigationItemActive(orderDetailsItem!, "/reports/analytics")).toBe(false);
+    expect(isNavigationItemActive(orderDetailsItem!, "/reports/product-daily")).toBe(false);
 
     expect(isNavigationItemActive(analyticsItem!, "/reports/analytics")).toBe(true);
     expect(isNavigationItemActive(analyticsItem!, "/reports/order-summary")).toBe(false);
     expect(isNavigationItemActive(analyticsItem!, "/reports")).toBe(false);
+    expect(isNavigationItemActive(analyticsItem!, "/reports/product-daily")).toBe(false);
+
+    expect(isNavigationItemActive(productDailyItem!, "/reports/product-daily")).toBe(true);
+    expect(isNavigationItemActive(productDailyItem!, "/reports/order-summary")).toBe(false);
+    expect(isNavigationItemActive(productDailyItem!, "/reports/analytics")).toBe(false);
+    expect(isNavigationItemActive(productDailyItem!, "/reports")).toBe(false);
   });
 
   test("选品中心 matches all 4 selection sub-routes and keeps default entry at /selection", () => {
@@ -150,6 +159,11 @@ describe("app navigation model", () => {
       itemLabel: "运营分析",
       itemHref: "/reports/analytics",
     });
+    expect(resolveNavigationBreadcrumb("/reports/product-daily")).toEqual({
+      groupLabel: "运营报表",
+      itemLabel: "商品每日监控",
+      itemHref: "/reports/product-daily",
+    });
   });
 
   test("exposes all sub-views inside quickJumpTargets for Cmd+K search", () => {
@@ -162,12 +176,16 @@ describe("app navigation model", () => {
     expect(targetHrefs).toContain("/publishing");
     expect(targetHrefs).toContain("/reports/order-summary");
     expect(targetHrefs).toContain("/reports/analytics");
+    expect(targetHrefs).toContain("/reports/product-daily");
 
     const orderDetailsTarget = quickJumpTargets.find(
       (item) => item.href === "/reports/order-summary",
     );
     const analyticsTarget = quickJumpTargets.find(
       (item) => item.href === "/reports/analytics",
+    );
+    const productDailyTarget = quickJumpTargets.find(
+      (item) => item.href === "/reports/product-daily",
     );
     expect(orderDetailsTarget).toMatchObject({
       label: "订单明细",
@@ -181,5 +199,11 @@ describe("app navigation model", () => {
       icon: "analytics",
     });
     expect(analyticsTarget?.keywords).toContain("伪爆款");
+    expect(productDailyTarget).toMatchObject({
+      label: "商品每日监控",
+      groupLabel: "运营报表",
+      icon: "productDaily",
+    });
+    expect(productDailyTarget?.keywords).toContain("14天动销");
   });
 });

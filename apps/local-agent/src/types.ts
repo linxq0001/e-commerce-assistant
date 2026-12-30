@@ -7,6 +7,7 @@ import type {
 } from "@commerce/contracts";
 import type { LocalAgentConfig } from "./config.js";
 import type { KeyedMutex } from "./locks.js";
+import type { SheinProductAnalyticsResult } from "./scrapers/shein-product-analytics.js";
 
 export interface BrowserSessionHandle {
   profileKey: string;
@@ -63,6 +64,11 @@ export interface ZiniaoBridge {
     mode: "keywords" | "trending_products";
     query: Record<string, unknown>;
   }): Promise<Record<string, unknown>>;
+  runProductAnalytics?(options: {
+    externalStoreId: string;
+    storeId: string;
+    maxPages?: number;
+  }): Promise<SheinProductAnalyticsResult>;
   execPageScript?(options: {
     externalStoreId: string;
     script: string;

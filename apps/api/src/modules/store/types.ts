@@ -183,6 +183,42 @@ export interface OnlineProductSnapshot {
   }>;
 }
 
+export interface OnlineCatalogSku {
+  skuCode: string;
+  supplierSku: string;
+  size: string;
+  costPrice: number | null;
+  currency: string;
+  inventory: number;
+  isRegularSize: boolean;
+}
+
+export interface OnlineCatalogSkc {
+  spu: string;
+  skc: string;
+  productCode: string;
+  title: string;
+  imageUrl: string;
+  categoryId: string;
+  color: string;
+  shelfStatus: "online" | "offline";
+  firstShelfTime: string | null;
+  skus: OnlineCatalogSku[];
+  minCostUsd: number | null;
+  totalInventory: number;
+  regularSizeCount: number;
+  inStockRegularSizeCount: number;
+  outOfStockSizes: string[];
+}
+
+export interface OnlineCatalogSnapshot {
+  scannedAt: string;
+  expectedSpuCount: number;
+  scannedSpuCount: number;
+  failedSpuCount: number;
+  items: OnlineCatalogSkc[];
+}
+
 export interface StoreOrderLine {
   lineId: string;
   orderNumber: string;

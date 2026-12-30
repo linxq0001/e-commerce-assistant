@@ -23,6 +23,10 @@ import {
   recordPublishingOperation,
 } from "../modules/publishing/publishing-operation-log.js";
 import {
+  upsertDailyProductTrafficMetrics,
+  type DailyProductTrafficItemInput,
+} from "../modules/settlement/product-daily-store.js";
+import {
   applyStoreConnectionCheck,
   type ConnectionCheckOutcome,
 } from "../modules/store/recovery.js";
@@ -33,11 +37,12 @@ export interface WorkerDomainDatabases {
   storeDb?: SchemaDatabase;
   logisticsDb?: SchemaDatabase;
   publishingDb?: SchemaDatabase;
+  settlementDb?: SchemaDatabase;
 }
 
 export interface DomainSyncSummary {
   handled: boolean;
-  domain?: "collection" | "store" | "logistics" | "publishing" | "selection";
+  domain?: "collection" | "store" | "logistics" | "publishing" | "selection" | "settlement";
   action?: string;
 }
 
@@ -338,6 +343,55 @@ export async function dispatchWorkerJobCompletion(
         now,
       );
       return { handled: true, domain: "publishing", action: "batch_publish_completed" };
+    }
+
+    case "store.product_analytics": {
+      if (!dbs.settlementDb) return { handled: false };
+      const storeId = asString(result.storeId) ?? asString(payload.storeId);
+      const dateUs = asString(result.dateUs);
+      if (!storeId || !dateUs || !/^\d{4}-\d{2}-\d{2}$/.test(dateUs)) {
+        return { handled: false };
+      }
+      const storeName = asString(result.storeName) ?? asString(payload.storeName) ?? storeId;
+      const rawItems = Array.isArray(result.items) ? result.items : [];
+      const nullableNum = (v: unknown): number | null =>
+        typeof v === "number" && Number.isFinite(v) ? v : null;
+      const items: DailyProductTrafficItemInput[] = rawItems.flatMap((entry) => {
+        const row = asRecord(entry);
+        const skc = asString(row.skc);
+        if (!skc) return [];
+        const spu = asString(row.spu);
+        const productCode = asString(row.productCode);
+        const title = asString(row.title);
+        const imageUrl = asString(row.imageUrl);
+        return [
+          {
+            skc,
+            ...(spu ? { spu } : {}),
+            ...(productCode ? { productCode } : {}),
+            ...(title ? { title } : {}),
+            ...(imageUrl ? { imageUrl } : {}),
+            impressions1d: nullableNum(row.impressions1d),
+            clicks1d: nullableNum(row.clicks1d),
+            ctr1dPct: nullableNum(row.ctr1dPct),
+            addToCart1d: nullableNum(row.addToCart1d),
+            visitors1d: nullableNum(row.visitors1d),
+            impressions7d: nullableNum(row.impressions7d),
+            clicks7d: nullableNum(row.clicks7d),
+            ctr7dPct: nullableNum(row.ctr7dPct),
+            addToCart7d: nullableNum(row.addToCart7d),
+            visitors7d: nullableNum(row.visitors7d),
+          },
+        ];
+      });
+      await upsertDailyProductTrafficMetrics(dbs.settlementDb, {
+        dateUs,
+        storeId,
+        storeName,
+        items,
+        now,
+      });
+      return { handled: true, domain: "settlement", action: "product_analytics_synced" };
     }
 
     default:

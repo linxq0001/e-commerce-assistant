@@ -9,6 +9,12 @@ import {
   sheinTrendingProductsUrl,
   type SheinMarketKeywordsOptions,
 } from "../scrapers/shein-market-analysis.js";
+import {
+  parseSheinProductAnalyticsPayload,
+  sheinProductAnalyticsScript,
+  sheinProductAnalyticsUrl,
+  type SheinProductAnalyticsResult,
+} from "../scrapers/shein-product-analytics.js";
 import type { ZiniaoBridge, ZiniaoSessionResult } from "../types.js";
 
 const execFileAsync = promisify(execFile);
@@ -662,6 +668,82 @@ export class CliZiniaoBridge implements ZiniaoBridge {
     return parseSheinMarketKeywordsPayload(parsed, {
       ...(limit !== undefined ? { limit } : {}),
     }) as unknown as Record<string, unknown>;
+  }
+
+  async runProductAnalytics(options: {
+    externalStoreId: string;
+    storeId: string;
+    maxPages?: number;
+  }): Promise<SheinProductAnalyticsResult> {
+    const url = sheinProductAnalyticsUrl;
+    const script = sheinProductAnalyticsScript({
+      ...(options.maxPages !== undefined ? { maxPages: options.maxPages } : {}),
+    });
+
+    let pages: ZiniaoPageEntry[] = [];
+    try {
+      pages = await this.listPages(options.externalStoreId);
+    } catch {
+      pages = [];
+    }
+
+    let targetPage: ZiniaoPageEntry | undefined;
+    if (pages.length === 0) {
+      await this.runCli(
+        [
+          "store",
+          "open",
+          "--id",
+          options.externalStoreId,
+          "--url",
+          url,
+          "--request-timeout",
+          "120s",
+        ],
+        Math.max(this.timeoutMs, 135_000),
+      );
+      pages = await this.listPages(options.externalStoreId).catch(() => []);
+      targetPage = pickPreferredPage(pages, url);
+    } else {
+      targetPage = pickPreferredPage(pages, url);
+      if (!targetPage?.url || !targetPage.url.includes("#/sbn/merchandise/details")) {
+        await this.runCli([
+          "page",
+          "visit",
+          "--store-id",
+          options.externalStoreId,
+          ...(targetPage?.targetId ? ["--target-id", targetPage.targetId] : []),
+          "--url",
+          url,
+          "--wait-until",
+          "domcontentloaded",
+          "--timeout",
+          "30000",
+        ]);
+      }
+    }
+
+    const scriptBase64 = Buffer.from(script, "utf8").toString("base64");
+    const execTimeoutMs = Math.max(this.timeoutMs, 210_000);
+    const { stdout } = await this.runCli(
+      [
+        "page",
+        "exec",
+        "--store-id",
+        options.externalStoreId,
+        ...(targetPage?.targetId ? ["--target-id", targetPage.targetId] : []),
+        "--base64",
+        scriptBase64,
+        "--timeout",
+        "180000",
+        "--request-timeout",
+        "195s",
+      ],
+      execTimeoutMs,
+    );
+
+    const parsed = parsePageExecResult(stdout);
+    return parseSheinProductAnalyticsPayload(parsed);
   }
 
   async execPageScript(options: {

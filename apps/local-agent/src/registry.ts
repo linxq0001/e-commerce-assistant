@@ -25,6 +25,7 @@ export const ALL_SUPPORTED_JOB_TYPES = [
   "store.open_publishing_page",
   "store.confirm_authorization",
   "store.market_analysis",
+  "store.product_analytics",
   "publishing.batch.publish",
   "logistics.connect_system",
   "logistics.sync_run",

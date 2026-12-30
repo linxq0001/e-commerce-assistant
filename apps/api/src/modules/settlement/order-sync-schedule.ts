@@ -38,6 +38,38 @@ export function nextOrderSyncAt(now: Date): string {
   return new Date(latestOrderSyncSlot(now) + dayMs).toISOString();
 }
 
+/**
+ * 每日北京时间 07:10（UTC 23:10）触发一次全量在架商品与每日监控指标同步，
+ * 紧跟在 07:00 订单同步之后执行。
+ */
+export function latestProductCatalogSyncSlot(now: Date): number {
+  const slot = new Date(now).setUTCHours(23, 10, 0, 0);
+  return slot > now.getTime() ? slot - dayMs : slot;
+}
+
+export function nextProductCatalogSyncAt(now: Date): string {
+  return new Date(latestProductCatalogSyncSlot(now) + dayMs).toISOString();
+}
+
+export function shiftUsDateKey(dateKey: string, deltaDays: number): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey.trim());
+  if (!match) return dateKey;
+  const shifted = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + deltaDays));
+  return `${shifted.getUTCFullYear()}-${pad2(shifted.getUTCMonth() + 1)}-${pad2(shifted.getUTCDate())}`;
+}
+
+export function diffUsDateKeys(laterDateKey: string, earlierDateKey: string): number {
+  const parse = (value: string): number | null => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+    if (!match) return null;
+    return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  };
+  const later = parse(laterDateKey);
+  const earlier = parse(earlierDateKey);
+  if (later === null || earlier === null) return 0;
+  return Math.round((later - earlier) / dayMs);
+}
+
 interface ZonedDateParts {
   year: number;
   month: number;

@@ -170,5 +170,33 @@ export function createStoreBrowserJobRoutes(deps: StoreRouteDeps) {
         },
         202,
       );
+    })
+    .post("/:storeId/product-analytics", async (c) => {
+      const store = await getStore(deps.database, c.req.param("storeId"));
+      const resolved = await resolveStoreBrowserCapability(deps.database, store.storeId);
+      const job = await enqueueJob(deps.appDb, {
+        type: "store.product_analytics",
+        capability: resolved.capability,
+        payload: {
+          storeId: store.storeId,
+          storeName: store.name,
+          ...(resolved.binding
+            ? {
+                externalStoreId: resolved.binding.externalStoreId,
+                externalStoreName: resolved.binding.externalStoreName,
+              }
+            : {}),
+        },
+      });
+      return c.json(
+        {
+          queued: true,
+          jobId: job.id,
+          storeId: store.storeId,
+          status: job.status,
+          capability: job.capability,
+        },
+        202,
+      );
     });
 }

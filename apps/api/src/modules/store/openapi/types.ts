@@ -9,6 +9,7 @@ import type {
   BrowserActionResult,
   Cn46BackfillPlan,
   MaintenanceSubmissionResult,
+  OnlineCatalogSnapshot,
   OnlineProductList,
   OnlineProductSnapshot,
   PlatformPublicationObservation,
@@ -219,6 +220,9 @@ export interface SheinOpenApiClient {
     credentials: SheinOpenApiStoreCredentials,
     input: { spu: string; itemCode: string },
   ): Promise<OnlineProductSnapshot>;
+  readOnlineProductCatalog(
+    credentials: SheinOpenApiStoreCredentials,
+  ): Promise<OnlineCatalogSnapshot>;
   submitCn46Backfill(
     credentials: SheinOpenApiStoreCredentials,
     plan: Cn46BackfillPlan,

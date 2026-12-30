@@ -197,6 +197,7 @@ export function createApiApp(options: ApiAppOptions) {
 
   const settlementModule = createSettlementModule({
     database: settlementDb,
+    appDb: options.dbCtx.db,
     selectionPricingPort: settlementSelectionPricingPort,
     storeCommercePort: settlementStoreCommercePort,
     now,
@@ -286,6 +287,7 @@ export function createApiApp(options: ApiAppOptions) {
         collectionDb,
         storeDb,
         logisticsDb,
+        settlementDb,
         selectionDb,
         selectionCollectionPort,
         selectionStorePort,

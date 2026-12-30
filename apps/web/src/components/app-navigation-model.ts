@@ -8,6 +8,7 @@ export type NavigationIconName =
   | "reports"
   | "orderDetails"
   | "analytics"
+  | "productDaily"
   | "logistics"
   | "store"
   | "forwarder"
@@ -154,6 +155,15 @@ export const navigationGroups: NavigationGroup[] = [
         matches: (pathname) =>
           pathname === "/reports/analytics" || pathname.startsWith("/reports/analytics/"),
       },
+      {
+        href: "/reports/product-daily",
+        label: "商品每日监控",
+        shortLabel: "监",
+        icon: "productDaily",
+        keywords: "运营报表 商品每日监控 14天动销 T+7 T+14 汰换 断码 流量",
+        matches: (pathname) =>
+          pathname === "/reports/product-daily" || pathname.startsWith("/reports/product-daily/"),
+      },
     ],
   },
   {
@@ -176,7 +186,10 @@ export const quickJumpTargets: QuickJumpTarget[] = navigationGroups.flatMap((gro
         groupLabel: `${group.label} · ${item.label}`,
         parentLabel: item.label,
         icon: item.icon,
-        keywords: `${item.label} ${sub.label}`,
+        keywords:
+          sub.href === "/reports/product-daily"
+            ? `${item.label} ${sub.label} 14天动销 T+7 T+14 汰换 断码 流量`
+            : `${item.label} ${sub.label}`,
       }));
     }
     return [{

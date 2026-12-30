@@ -269,6 +269,98 @@ export async function migrateSettlement(database: SchemaDatabase): Promise<void>
         SELECT 1 FROM official_order_lines b
         WHERE b.line_id = a.store_id || '|' || a.order_number || '|' || split_part(a.line_id, '|', 3)
       );
+    CREATE TABLE IF NOT EXISTS store_online_products (
+      store_id TEXT NOT NULL,
+      skc TEXT NOT NULL,
+      store_name TEXT NOT NULL DEFAULT '',
+      spu TEXT NOT NULL DEFAULT '',
+      product_code TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL DEFAULT '',
+      image_url TEXT NOT NULL DEFAULT '',
+      category_id TEXT NOT NULL DEFAULT '',
+      color TEXT NOT NULL DEFAULT '',
+      shelf_status TEXT NOT NULL DEFAULT 'online',
+      first_shelf_time TEXT,
+      min_cost_usd REAL,
+      total_inventory INTEGER NOT NULL DEFAULT 0,
+      regular_size_count INTEGER NOT NULL DEFAULT 0,
+      in_stock_regular_size_count INTEGER NOT NULL DEFAULT 0,
+      out_of_stock_sizes_json TEXT NOT NULL DEFAULT '[]',
+      skus_json TEXT NOT NULL DEFAULT '[]',
+      synced_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (store_id, skc)
+    );
+    CREATE INDEX IF NOT EXISTS store_online_products_code_idx
+      ON store_online_products(product_code);
+    CREATE TABLE IF NOT EXISTS daily_product_metrics (
+      date_us TEXT NOT NULL,
+      store_id TEXT NOT NULL,
+      skc TEXT NOT NULL,
+      store_name TEXT NOT NULL DEFAULT '',
+      spu TEXT NOT NULL DEFAULT '',
+      product_code TEXT NOT NULL DEFAULT '',
+      days_online INTEGER,
+      orders_1d INTEGER NOT NULL DEFAULT 0,
+      units_1d INTEGER NOT NULL DEFAULT 0,
+      orders_7d INTEGER NOT NULL DEFAULT 0,
+      units_7d INTEGER NOT NULL DEFAULT 0,
+      orders_14d INTEGER NOT NULL DEFAULT 0,
+      units_14d INTEGER NOT NULL DEFAULT 0,
+      consecutive_sale_days INTEGER NOT NULL DEFAULT 0,
+      net_income_usd_14d REAL NOT NULL DEFAULT 0,
+      return_count_14d INTEGER NOT NULL DEFAULT 0,
+      after_sale_rate_pct REAL NOT NULL DEFAULT 0,
+      estimated_net_profit_cny_14d REAL,
+      total_inventory INTEGER NOT NULL DEFAULT 0,
+      regular_size_count INTEGER NOT NULL DEFAULT 0,
+      in_stock_regular_size_count INTEGER NOT NULL DEFAULT 0,
+      out_of_stock_sizes_json TEXT NOT NULL DEFAULT '[]',
+      impressions_1d INTEGER,
+      clicks_1d INTEGER,
+      ctr_1d_pct REAL,
+      add_to_cart_1d INTEGER,
+      visitors_1d INTEGER,
+      impressions_7d INTEGER,
+      clicks_7d INTEGER,
+      ctr_7d_pct REAL,
+      add_to_cart_7d INTEGER,
+      visitors_7d INTEGER,
+      traffic_synced_at TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (date_us, store_id, skc)
+    );
+    CREATE INDEX IF NOT EXISTS daily_product_metrics_date_store_idx
+      ON daily_product_metrics(date_us, store_id);
+    CREATE TABLE IF NOT EXISTS product_catalog_sync_statuses (
+      store_id TEXT PRIMARY KEY,
+      store_name TEXT NOT NULL,
+      status TEXT NOT NULL,
+      last_success_at TEXT,
+      next_sync_at TEXT NOT NULL,
+      skc_count INTEGER NOT NULL DEFAULT 0,
+      spu_count INTEGER NOT NULL DEFAULT 0,
+      failed_spu_count INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS product_catalog_sync_runs (
+      run_id TEXT PRIMARY KEY,
+      store_id TEXT NOT NULL,
+      store_name TEXT NOT NULL,
+      trigger_kind TEXT NOT NULL,
+      status TEXT NOT NULL,
+      skc_count INTEGER NOT NULL DEFAULT 0,
+      spu_count INTEGER NOT NULL DEFAULT 0,
+      failed_spu_count INTEGER NOT NULL DEFAULT 0,
+      error_detail TEXT,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      completed_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS product_catalog_sync_runs_store_idx
+      ON product_catalog_sync_runs(store_id, created_at);
   `);
 }
 

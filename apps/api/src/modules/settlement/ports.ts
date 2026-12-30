@@ -1,3 +1,4 @@
+import type { OnlineCatalogSnapshot } from "../store/types.js";
 import type { SyncedOrderLine, SyncedReturnCase } from "./store.js";
 
 export interface SelectionPricing {
@@ -20,6 +21,9 @@ export interface SyncedStore {
   storeName: string;
   connectionStatus: string;
   connectionRecoveryActive?: boolean;
+  openApiReady?: boolean;
+  ziniaoExternalStoreId?: string;
+  ziniaoExternalStoreName?: string;
 }
 
 export interface CommercePage<T> {
@@ -37,6 +41,7 @@ export interface SettlementStoreCommercePort {
     storeId: string,
     query: { from: string; to: string; cursor?: string },
   ): Promise<CommercePage<SyncedReturnCase>>;
+  readOnlineProductCatalog?(storeId: string): Promise<OnlineCatalogSnapshot>;
 }
 
 export class StoreCommerceError extends Error {

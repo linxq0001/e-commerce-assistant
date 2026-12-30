@@ -9,10 +9,13 @@ import {
   decryptSheinSecretKey,
   flattenSheinCategoryTree,
   formatSheinUtc8DateTime,
+  isRegularFootwearSize,
   mapAfterSalesDetailToReturnCase,
   mapOrderDetailToLines,
   mapSheinAttributeTemplateToRuleSet,
   mapSheinDiscussToNegotiationTickets,
+  mapSheinSpuInfoToCatalogSkcs,
+  normalizeSheinFirstShelfTime,
   parseSheinDiscussRows,
   signSheinOpenApiRequest,
   splitSheinOrderWindows,
@@ -478,5 +481,193 @@ describe("shein-openapi pure functions", () => {
     expect(calls).toBe(2);
     expect(catalog.categories).toHaveLength(1);
     expect(catalog.categories[0]?.id).toBe("1751");
+  });
+
+  test("maps full online catalog SKCs with all sizes, firstShelfTime filtering, and regular-size stockouts", () => {
+    expect(normalizeSheinFirstShelfTime("")).toBeNull();
+    expect(normalizeSheinFirstShelfTime("1970-01-01 08:00:01")).toBeNull();
+    expect(normalizeSheinFirstShelfTime("2026-12-10 09:30:00")).toBe("2026-12-10T01:30:00.000Z");
+
+    expect(isRegularFootwearSize("CN32")).toBe(false);
+    expect(isRegularFootwearSize("CN48")).toBe(false);
+    expect(isRegularFootwearSize("CN36")).toBe(true);
+    expect(isRegularFootwearSize("CN42")).toBe(true);
+
+    const stockBySku = new Map<string, Array<{ warehouseCode: string; inventory: number }>>([
+      ["SKU-32", [{ warehouseCode: "W1", inventory: 0 }]],
+      ["SKU-36", [{ warehouseCode: "W1", inventory: 12 }]],
+      ["SKU-37", [{ warehouseCode: "W1", inventory: 0 }]],
+      ["SKU-38", [{ warehouseCode: "W1", inventory: 5 }]],
+      ["SKU-48", [{ warehouseCode: "W1", inventory: 0 }]],
+    ]);
+
+    const skcs = mapSheinSpuInfoToCatalogSkcs(
+      {
+        spuName: "SPU-100",
+        supplierCode: "CODE-100",
+        categoryId: "1751",
+        skcInfoList: [
+          {
+            skcName: "SKC-BLK",
+            attributeValueMultiList: [{ language: "zh-cn", attributeValueName: "黑色" }],
+            skcTitle: [{ language: "en", title: "Black Loafers" }],
+            skcImageInfoList: [
+              { imageType: 2, imageUrl: "https://img.example.com/detail.jpg" },
+              { imageType: 1, imageUrl: "https://img.example.com/main.jpg" },
+            ],
+            shelfStatusInfoList: [
+              { siteAbbr: "shein-eu", shelfStatus: 0, firstShelfTime: "1970-01-01 08:00:01" },
+              { siteAbbr: "shein-us", shelfStatus: 1, firstShelfTime: "2026-12-15 10:00:00" },
+            ],
+            skuInfoList: [
+              {
+                skuCode: "SKU-32",
+                supplierSku: "CODE-100-BLK-32",
+                saleAttributeList: [{ attributeValueMultiList: [{ language: "zh-cn", attributeValueName: "CN32" }] }],
+                costInfoList: [{ currency: "USD", costPrice: 12.5 }],
+              },
+              {
+                skuCode: "SKU-36",
+                supplierSku: "CODE-100-BLK-36",
+                saleAttributeList: [{ attributeValueMultiList: [{ language: "zh-cn", attributeValueName: "CN36" }] }],
+                costInfoList: [{ currency: "USD", costPrice: 14.0 }],
+              },
+              {
+                skuCode: "SKU-37",
+                supplierSku: "CODE-100-BLK-37",
+                saleAttributeList: [{ attributeValueMultiList: [{ language: "zh-cn", attributeValueName: "CN37" }] }],
+                costInfoList: [{ currency: "USD", costPrice: 14.0 }],
+              },
+              {
+                skuCode: "SKU-38",
+                supplierSku: "CODE-100-BLK-38",
+                saleAttributeList: [{ attributeValueMultiList: [{ language: "zh-cn", attributeValueName: "CN38" }] }],
+                costInfoList: [{ currency: "USD", costPrice: 13.5 }],
+              },
+              {
+                skuCode: "SKU-48",
+                supplierSku: "CODE-100-BLK-48",
+                saleAttributeList: [{ attributeValueMultiList: [{ language: "zh-cn", attributeValueName: "CN48" }] }],
+                costInfoList: [{ currency: "USD", costPrice: 15.0 }],
+              },
+            ],
+          },
+        ],
+      },
+      { stockBySku },
+    );
+
+    expect(skcs).toHaveLength(1);
+    const item = skcs[0]!;
+    expect(item.spu).toBe("SPU-100");
+    expect(item.skc).toBe("SKC-BLK");
+    expect(item.productCode).toBe("CODE-100");
+    expect(item.categoryId).toBe("1751");
+    expect(item.title).toBe("Black Loafers");
+    expect(item.imageUrl).toBe("https://img.example.com/main.jpg");
+    expect(item.shelfStatus).toBe("online");
+    expect(item.firstShelfTime).toBe("2026-12-15T02:00:00.000Z");
+    expect(item.skus).toHaveLength(5);
+    expect(item.minCostUsd).toBe(12.5);
+    expect(item.totalInventory).toBe(17);
+    expect(item.regularSizeCount).toBe(3); // CN36, CN37, CN38 (excludes CN32 & CN48)
+    expect(item.inStockRegularSizeCount).toBe(2);
+    expect(item.outOfStockSizes).toEqual(["CN37"]);
+  });
+
+  test("readOnlineProductCatalog paginates searchProduct, reads spu-info, and falls back stock-query from VI to warehouseType=2", async () => {
+    const stockPayloads: unknown[] = [];
+    const client = createSheinOpenApiClient({
+      env: "test",
+      baseUrl: "https://openapi-test.example",
+      authorizeBaseUrl: "https://auth.example",
+      appId: "app-1",
+      appSecret: "1234567890abcdef",
+      fetchImpl: async (url, init) => {
+        const urlText = String(url);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (urlText.includes("/open-api/goods/searchProduct")) {
+          return new Response(
+            JSON.stringify({
+              code: "0",
+              info: {
+                meta: { count: 1 },
+                data: [{ spuName: "SPU-1", supplierCode: "P1", skcList: [] }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (urlText.includes("/open-api/goods/spu-info")) {
+          return new Response(
+            JSON.stringify({
+              code: "0",
+              info: {
+                spuName: "SPU-1",
+                supplierCode: "P1",
+                categoryId: "1751",
+                skcInfoList: [
+                  {
+                    skcName: "SKC-1",
+                    shelfStatusInfoList: [{ siteAbbr: "shein-us", shelfStatus: 1, firstShelfTime: "2026-12-01 08:00:00" }],
+                    skuInfoList: [
+                      {
+                        skuCode: "SKU-1",
+                        supplierSku: "P1-37",
+                        saleAttributeList: [{ attributeValueMultiList: [{ language: "zh-cn", attributeValueName: "CN37" }] }],
+                        costInfoList: [{ currency: "USD", costPrice: 11.2 }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (urlText.includes("/open-api/stock/stock-query")) {
+          stockPayloads.push(body);
+          if (body.invType === "VI") {
+            return new Response(JSON.stringify({ code: "0", info: [] }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              code: "0",
+              info: [
+                {
+                  goodsInventory: [
+                    {
+                      skuList: [
+                        {
+                          skuCode: "SKU-1",
+                          warehouseInventoryList: [{ warehouseCode: "W1", usableInventory: 9 }],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected URL: ${urlText}`);
+      },
+    });
+
+    const snapshot = await client.readOnlineProductCatalog({
+      openKeyId: "ok-1",
+      secretKey: "sec-1",
+    });
+    expect(snapshot.scannedSpuCount).toBe(1);
+    expect(snapshot.failedSpuCount).toBe(0);
+    expect(snapshot.items).toHaveLength(1);
+    expect(snapshot.items[0]?.totalInventory).toBe(9);
+    expect(stockPayloads).toHaveLength(2);
+    expect(stockPayloads[0]).toMatchObject({ invType: "VI", skuCodeList: ["SKU-1"] });
+    expect(stockPayloads[1]).toMatchObject({ warehouseType: 2, skuCodeList: ["SKU-1"] });
   });
 });

@@ -162,11 +162,17 @@ export function createInProcessSettlementStoreCommercePort(
         const openApiReady = deps.sheinOpenApi
           ? Boolean(store.openApi && store.openApi.environment === deps.sheinOpenApi.env)
           : Boolean(store.openApi);
+        const ziniao = store.browserBindings.ziniao;
+        const ziniaoExternalStoreId = ziniao?.externalStoreId?.trim();
+        const ziniaoExternalStoreName = ziniao?.externalStoreName?.trim();
         return {
           storeId: store.storeId,
           storeName: store.name,
           connectionStatus: openApiReady ? "connected" : store.connectionStatus || "not_connected",
           connectionRecoveryActive: !openApiReady && recoverySet.has(store.storeId),
+          openApiReady,
+          ...(ziniaoExternalStoreId ? { ziniaoExternalStoreId } : {}),
+          ...(ziniaoExternalStoreName ? { ziniaoExternalStoreName } : {}),
         };
       });
     },
@@ -208,6 +214,9 @@ export function createInProcessSettlementStoreCommercePort(
     },
     readReturns(storeId, query) {
       return runApi(storeId, ({ client, credentials }) => client.readReturns(credentials, query));
+    },
+    readOnlineProductCatalog(storeId) {
+      return runApi(storeId, ({ client, credentials }) => client.readOnlineProductCatalog(credentials));
     },
   };
 }

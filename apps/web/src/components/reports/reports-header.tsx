@@ -17,6 +17,14 @@ export function resolveReportsHeaderMeta(pathname: string): ReportsHeaderMeta {
         "按美西时间自然月分析店铺日销趋势、商品诊断标签、尺码退货归因、毛利健康度与跨店扩品建议，每日北京时间 07:00 自动更新。",
     };
   }
+  if (pathname === "/reports/product-daily" || pathname.startsWith("/reports/product-daily/")) {
+    return {
+      eyebrow: "运营报表",
+      title: "商品每日监控",
+      description:
+        "每日北京时间 07:10 自动同步全量在架商品 14 天动销、T+7 抢救与 T+14 汰换诊断、断码预警，支持紫鸟多店流量一键采集与 CSV 导出。",
+    };
+  }
   return {
     eyebrow: "运营报表",
     title: "订单明细",
