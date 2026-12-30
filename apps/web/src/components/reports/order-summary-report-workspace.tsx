@@ -1,7 +1,13 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PaginationNav } from "@/components/ui/pagination-nav";
+import { OrderSummaryAnalyticsPanel } from "./order-summary-analytics-panel";
+import {
+  DEFAULT_ANALYTICS_THRESHOLDS,
+  type AnalyticsThresholdState,
+  type OrderSummaryAnalyticsResponse,
+} from "./order-summary-brief";
 
 interface OrderSummaryAfterSale {
   returnId: string;
@@ -40,17 +46,26 @@ interface OrderSummaryRow {
   signedAtUs: string;
   signedAtChina: string;
   expectedIncomeUsd: number;
+  shippingSubsidyUsd: number | null;
+  fulfillmentFeeUsd: number | null;
+  netExpectedIncomeUsd: number;
+  isSecondaryOrderLine: boolean;
   afterSales: OrderSummaryAfterSale[];
   afterSaleNumber: string;
   afterSaleAtUs: string;
   afterSaleAtChina: string;
   afterSaleReason: string;
+  isUnshippedCancel?: boolean;
   isExcludedFromValidIncome: boolean;
 }
 
 interface OrderSummaryMetrics {
   totalExpectedIncomeUsd: number;
+  totalShippingSubsidyUsd: number;
+  totalFulfillmentFeeUsd: number;
+  totalNetExpectedIncomeUsd: number;
   validExpectedIncomeUsd: number;
+  validNetExpectedIncomeUsd: number;
   orderCount: number;
   lineCount: number;
   afterSaleLineCount: number;
@@ -124,6 +139,47 @@ function formatMonthLabel(monthKey: string): string {
   return `${match[1]} 年 ${Number(match[2])} 月`;
 }
 
+/**
+ * 获取当前美西时区（America/Los_Angeles）的自然日 YYYY-MM-DD，
+ * 作为所有美西日期选择器的最大可选日期上限（避免浏览器按北京时间多放出未来 1 天）。
+ */
+function getUsPacificTodayDateKey(now = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Los_Angeles",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(now);
+  const year = parts.find((p) => p.type === "year")?.value ?? "";
+  const month = parts.find((p) => p.type === "month")?.value ?? "";
+  const day = parts.find((p) => p.type === "day")?.value ?? "";
+  return year && month && day ? `${year}-${month}-${day}` : "";
+}
+
+function getMonthDateBounds(
+  monthKey: string,
+  usPacificMaxDate: string,
+): { min: string | undefined; max: string } {
+  const match = /^(\d{4})-(\d{2})$/.exec(monthKey);
+  if (!match) {
+    return { min: undefined, max: usPacificMaxDate };
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const min = `${match[1]}-${match[2]}-01`;
+  const monthEnd = `${match[1]}-${match[2]}-${String(lastDay).padStart(2, "0")}`;
+  const max = usPacificMaxDate && usPacificMaxDate < monthEnd ? usPacificMaxDate : monthEnd;
+  return { min, max };
+}
+
+function clampDateValue(value: string, min?: string, max?: string): string {
+  if (!value) return "";
+  if (max && value > max) return max;
+  if (min && value < min) return min;
+  return value;
+}
+
 function formatChinaTimeShort(iso: string | null): string {
   if (!iso) return "尚未同步";
   const parsed = Date.parse(iso);
@@ -170,8 +226,8 @@ function CopyableValue({ value, className = "" }: { value: string; className?: s
       title={`点击复制：${value}`}
       className={`group inline-flex max-w-full items-center gap-1 rounded px-1 py-0.5 text-left transition hover:bg-stone-100 ${className}`}
     >
-      <span className="break-all font-mono text-xs">{value}</span>
-      <span className="shrink-0 text-[10px] text-stone-400 opacity-0 transition group-hover:opacity-100">
+      <span className="whitespace-nowrap tabular-nums">{value}</span>
+      <span className="shrink-0 text-xs text-stone-400 opacity-0 transition group-hover:opacity-100">
         {copied ? "已复制" : "复制"}
       </span>
     </button>
@@ -228,17 +284,23 @@ function buildQueryParams(filters: FilterState, page: number, pageSize: number):
 }
 
 export function OrderSummaryReportWorkspace() {
+  const [activeTab, setActiveTab] = useState<"details" | "analytics">("details");
   const [draftFilters, setDraftFilters] = useState<FilterState>(DEFAULT_FILTERS);
   const [appliedFilters, setAppliedFilters] = useState<FilterState>(DEFAULT_FILTERS);
+  const [thresholds, setThresholds] = useState<AnalyticsThresholdState>(
+    DEFAULT_ANALYTICS_THRESHOLDS,
+  );
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [data, setData] = useState<OrderSummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [analyticsData, setAnalyticsData] = useState<OrderSummaryAnalyticsResponse | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState("");
   const [syncingTrigger, setSyncingTrigger] = useState(false);
   const [syncNotice, setSyncNotice] = useState("");
   const [fallbackImageMap, setFallbackImageMap] = useState<Record<string, string>>({});
-  const [expandedLineIds, setExpandedLineIds] = useState<Record<string, boolean>>({});
   const fetchedFallbackIdsRef = useRef<Set<string>>(new Set());
 
   const [refreshToken, setRefreshToken] = useState(0);
@@ -281,6 +343,50 @@ export function OrderSummaryReportWorkspace() {
     };
   }, [appliedFilters, page, pageSize, refreshToken, loadReportData]);
 
+  // 切换到「运营分析」Tab 时按需拉取聚合分析数据
+  const loadAnalyticsData = useCallback(
+    async (filters: FilterState, currentThresholds: AnalyticsThresholdState) => {
+      const params = buildQueryParams(filters, 1, 50);
+      params.delete("page");
+      params.delete("pageSize");
+      params.set("pseudoMinLines", String(currentThresholds.pseudoBestSellerMinLines));
+      params.set("pseudoAfterSalePct", String(currentThresholds.pseudoBestSellerAfterSaleRatePct));
+      params.set("overdueDays", String(currentThresholds.overdueUnsignedDays));
+      params.set("expandMinLines", String(currentThresholds.expansionMinValidLines));
+      params.set("expandMaxAfterSalePct", String(currentThresholds.expansionMaxAfterSaleRatePct));
+      const response = await fetch(
+        `/api/settlement/reports/order-summary/analytics?${params.toString()}`,
+        { cache: "no-store" },
+      );
+      if (!response.ok) {
+        const body = (await response.json().catch(() => undefined)) as { detail?: string } | undefined;
+        throw new Error(body?.detail || `加载运营分析失败（HTTP ${response.status}）`);
+      }
+      return (await response.json()) as OrderSummaryAnalyticsResponse;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (activeTab !== "analytics") return;
+    let cancelled = false;
+    void loadAnalyticsData(appliedFilters, thresholds)
+      .then((json) => {
+        if (cancelled) return;
+        setAnalyticsData(json);
+        setAnalyticsError("");
+        setAnalyticsLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setAnalyticsError(err instanceof Error ? err.message : "加载运营分析失败");
+        setAnalyticsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, appliedFilters, thresholds, refreshToken, loadAnalyticsData]);
+
   // 当存在同步中的店铺任务时，每 4 秒自动轮询刷新报表
   const syncingCount = data?.syncMeta.syncingCount ?? 0;
   useEffect(() => {
@@ -291,14 +397,18 @@ export function OrderSummaryReportWorkspace() {
     return () => window.clearInterval(timer);
   }, [syncingCount]);
 
-  // 通过官方批量摘要接口按 sourceProductId 一次性获取入选/采集商品主图
+  // 通过官方批量摘要接口按 sourceProductId 一次性获取入选/采集商品主图（兼容明细与运营分析）
   useEffect(() => {
-    if (!data?.items.length) return;
+    const candidateIds = [
+      ...(data?.items ?? []).map((row) => row.sourceProductId),
+      ...(analyticsData?.products ?? []).map((row) => row.sourceProductId),
+    ];
+    if (candidateIds.length === 0) return;
     const missingIds = [
       ...new Set(
-        data.items
-          .map((row) => row.sourceProductId)
-          .filter((id): id is string => Boolean(id && !fetchedFallbackIdsRef.current.has(id))),
+        candidateIds.filter(
+          (id): id is string => Boolean(id && !fetchedFallbackIdsRef.current.has(id)),
+        ),
       ),
     ];
     if (missingIds.length === 0) return;
@@ -338,19 +448,30 @@ export function OrderSummaryReportWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [data]);
+  }, [data, analyticsData]);
 
-  const toggleExpandedLine = (lineId: string) => {
-    setExpandedLineIds((prev) => ({
-      ...prev,
-      [lineId]: !prev[lineId],
-    }));
-  };
+  const handleDrillDown = useCallback(
+    (patch: { productCode?: string; orderNumber?: string; storeId?: string }) => {
+      const activeMonth = data?.month || appliedFilters.month || "";
+      const nextFilters: FilterState = {
+        ...DEFAULT_FILTERS,
+        month: activeMonth,
+        ...(patch.productCode ? { productCode: patch.productCode } : {}),
+        ...(patch.orderNumber ? { orderNumber: patch.orderNumber } : {}),
+        ...(patch.storeId ? { storeId: patch.storeId } : {}),
+      };
+      setLoading(true);
+      setDraftFilters(nextFilters);
+      setAppliedFilters(nextFilters);
+      setPage(1);
+      setActiveTab("details");
+    },
+    [data?.month, appliedFilters.month],
+  );
 
-  const handleApplyFilters = (event: React.FormEvent) => {
-    event.preventDefault();
+  const handleApplyFilters = (event?: React.FormEvent) => {
+    event?.preventDefault();
     setLoading(true);
-    setExpandedLineIds({});
     setPage(1);
     setAppliedFilters({ ...draftFilters });
   };
@@ -359,7 +480,6 @@ export function OrderSummaryReportWorkspace() {
     const activeMonth = data?.month || appliedFilters.month || "";
     const reset: FilterState = { ...DEFAULT_FILTERS, month: activeMonth };
     setLoading(true);
-    setExpandedLineIds({});
     setDraftFilters(reset);
     setAppliedFilters(reset);
     setPage(1);
@@ -373,7 +493,6 @@ export function OrderSummaryReportWorkspace() {
       orderDateTo: "",
     };
     setLoading(true);
-    setExpandedLineIds({});
     setDraftFilters(nextFilters);
     setAppliedFilters(nextFilters);
     setPage(1);
@@ -418,6 +537,32 @@ export function OrderSummaryReportWorkspace() {
 
   const totalPages = data ? Math.max(1, Math.ceil(data.total / data.pageSize)) : 1;
   const activeMonth = data?.month || appliedFilters.month;
+  const usPacificToday = useMemo(() => getUsPacificTodayDateKey(), []);
+  const orderDateBounds = useMemo(
+    () => getMonthDateBounds(activeMonth, usPacificToday),
+    [activeMonth, usPacificToday],
+  );
+  const orderFromMax =
+    draftFilters.orderDateTo && draftFilters.orderDateTo < orderDateBounds.max
+      ? draftFilters.orderDateTo
+      : orderDateBounds.max;
+  const orderToMin =
+    draftFilters.orderDateFrom && (!orderDateBounds.min || draftFilters.orderDateFrom > orderDateBounds.min)
+      ? draftFilters.orderDateFrom
+      : orderDateBounds.min;
+  const afterSaleFromMax =
+    draftFilters.afterSaleDateTo && draftFilters.afterSaleDateTo < usPacificToday
+      ? draftFilters.afterSaleDateTo
+      : usPacificToday;
+  const afterSaleToMin = draftFilters.afterSaleDateFrom || orderDateBounds.min;
+  const draftOrderNumberCount = useMemo(
+    () =>
+      draftFilters.orderNumber
+        .split(/\r?\n/)
+        .map((token) => token.trim())
+        .filter(Boolean).length,
+    [draftFilters.orderNumber],
+  );
   const hasActiveSearch = Boolean(
     appliedFilters.productCode.trim()
     || appliedFilters.orderNumber.trim()
@@ -495,41 +640,68 @@ export function OrderSummaryReportWorkspace() {
         </div>
 
         {/* 页眉核心汇总指标卡片 */}
-        <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
           <div className="rounded-lg border border-stone-200/80 bg-stone-50/70 px-4 py-3">
             <p className="text-xs font-medium text-[var(--text-secondary)]">
-              预估总收入（全部订单 USD）
+              预估商品收入（USD）
               {hasActiveSearch ? <span className="ml-1 text-amber-700">· 已筛选</span> : null}
             </p>
-            <p className="mt-1 font-mono text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+            <p className="mt-1 tabular-nums text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
               {formatUsd(data?.summary.totalExpectedIncomeUsd ?? 0)}
+            </p>
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              有效（剔除退款/售后）：
+              <span className="tabular-nums font-medium text-emerald-700">
+                {formatUsd(data?.summary.validExpectedIncomeUsd ?? 0)}
+              </span>
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-sky-200/80 bg-sky-50/40 px-4 py-3">
+            <p className="text-xs font-medium text-sky-800">运补费用汇总（USD）</p>
+            <p className="mt-1 tabular-nums text-2xl font-semibold tracking-tight text-sky-900">
+              +{formatUsd(data?.summary.totalShippingSubsidyUsd ?? 0)}
+            </p>
+            <p className="mt-0.5 text-xs text-sky-700/85">
+              平台买家运费补贴（sellerShippingFee）
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-amber-200/80 bg-amber-50/40 px-4 py-3">
+            <p className="text-xs font-medium text-amber-800">履约费用汇总（USD）</p>
+            <p className="mt-1 tabular-nums text-2xl font-semibold tracking-tight text-amber-900">
+              −{formatUsd(data?.summary.totalFulfillmentFeeUsd ?? 0)}
+            </p>
+            <p className="mt-0.5 text-xs text-amber-700/85">
+              平台面单尾程履约服务费
             </p>
           </div>
 
           <div className="rounded-lg border border-emerald-200/80 bg-emerald-50/50 px-4 py-3">
             <p className="text-xs font-medium text-emerald-800">
-              有效预估收入（剔除退款/取消及售后 USD）
+              有效预计净收入（商品+运补−履约）
             </p>
-            <p className="mt-1 font-mono text-2xl font-semibold tracking-tight text-emerald-900">
-              {formatUsd(data?.summary.validExpectedIncomeUsd ?? 0)}
+            <p className="mt-1 tabular-nums text-2xl font-semibold tracking-tight text-emerald-900">
+              {formatUsd(data?.summary.validNetExpectedIncomeUsd ?? 0)}
+            </p>
+            <p className="mt-0.5 text-xs text-emerald-800/80">
+              全部订单净收入：
+              <span className="tabular-nums font-medium">
+                {formatUsd(data?.summary.totalNetExpectedIncomeUsd ?? 0)}
+              </span>
             </p>
           </div>
 
           <div className="rounded-lg border border-stone-200/80 bg-stone-50/70 px-4 py-3">
-            <p className="text-xs font-medium text-[var(--text-secondary)]">订单数 / 商品明细行</p>
-            <p className="mt-1 font-mono text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+            <p className="text-xs font-medium text-[var(--text-secondary)]">订单数 / 明细与售后</p>
+            <p className="mt-1 tabular-nums text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
               {data?.summary.orderCount ?? 0}
               <span className="ml-1.5 text-sm font-normal text-[var(--text-secondary)]">
                 单 / {data?.summary.lineCount ?? 0} 行
               </span>
             </p>
-          </div>
-
-          <div className="rounded-lg border border-rose-200/70 bg-rose-50/40 px-4 py-3">
-            <p className="text-xs font-medium text-rose-800">关联售后明细行（含跨月售后）</p>
-            <p className="mt-1 font-mono text-2xl font-semibold tracking-tight text-rose-900">
-              {data?.summary.afterSaleLineCount ?? 0}
-              <span className="ml-1.5 text-sm font-normal text-rose-700/80">行</span>
+            <p className="mt-0.5 text-xs text-rose-700">
+              关联售后：{data?.summary.afterSaleLineCount ?? 0} 行（含跨月售后）
             </p>
           </div>
         </div>
@@ -545,6 +717,52 @@ export function OrderSummaryReportWorkspace() {
           </div>
         ) : null}
       </section>
+
+      {/* 视图切换：订单明细 / 运营分析 */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          role="tablist"
+          aria-label="订单汇总视图切换"
+          className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-stone-100/80 p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "details"}
+            onClick={() => setActiveTab("details")}
+            className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition ${
+              activeTab === "details"
+                ? "bg-white text-[var(--text-primary)] shadow-xs"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            订单明细
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "analytics"}
+            onClick={() => {
+              if (activeTab !== "analytics") {
+                setAnalyticsLoading(true);
+                setActiveTab("analytics");
+              }
+            }}
+            className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition ${
+              activeTab === "analytics"
+                ? "bg-white text-[var(--text-primary)] shadow-xs"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            运营分析
+          </button>
+        </div>
+        {activeTab === "analytics" ? (
+          <span className="text-xs text-[var(--text-secondary)]">
+            点击货号、店铺或超期订单号可一键跳转回「订单明细」查看对应行
+          </span>
+        ) : null}
+      </div>
 
       {/* 筛选/搜索栏 */}
       <form
@@ -564,13 +782,26 @@ export function OrderSummaryReportWorkspace() {
           </label>
 
           <label className="flex flex-col gap-1 text-xs font-medium text-[var(--text-secondary)]">
-            <span>订单号</span>
-            <input
-              type="text"
+            <span className="flex items-center justify-between gap-2">
+              <span>订单号</span>
+              {draftOrderNumberCount > 1 ? (
+                <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-600">
+                  已输入 {draftOrderNumberCount} 个
+                </span>
+              ) : null}
+            </span>
+            <textarea
+              rows={1}
               value={draftFilters.orderNumber}
               onChange={(e) => setDraftFilters((prev) => ({ ...prev, orderNumber: e.target.value }))}
-              placeholder="输入订单号搜索"
-              className="h-9 rounded-lg border border-[var(--border-default)] bg-white px-2.5 text-sm text-[var(--text-primary)] outline-none focus:border-stone-900"
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  handleApplyFilters();
+                }
+              }}
+              placeholder="多个订单号用 Enter 隔开"
+              className="min-h-[36px] max-h-[120px] resize-y rounded-lg border border-[var(--border-default)] bg-white px-2.5 py-1.5 text-sm leading-5 text-[var(--text-primary)] outline-none focus:border-stone-900"
             />
           </label>
 
@@ -591,13 +822,22 @@ export function OrderSummaryReportWorkspace() {
           </label>
 
           <div className="flex flex-col gap-1 text-xs font-medium text-[var(--text-secondary)]">
-            <span>订单创建时间（美西）</span>
+            <span title={usPacificToday ? `当前美西日期上限：${usPacificToday}` : undefined}>
+              订单创建时间（美西）
+            </span>
             <div className="flex items-center gap-1">
               <input
                 type="date"
                 aria-label="订单创建开始日期"
                 value={draftFilters.orderDateFrom}
-                onChange={(e) => setDraftFilters((prev) => ({ ...prev, orderDateFrom: e.target.value }))}
+                min={orderDateBounds.min}
+                max={orderFromMax || undefined}
+                onChange={(e) =>
+                  setDraftFilters((prev) => ({
+                    ...prev,
+                    orderDateFrom: clampDateValue(e.target.value, orderDateBounds.min, orderFromMax),
+                  }))
+                }
                 className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--border-default)] bg-white px-2 text-xs text-[var(--text-primary)] outline-none focus:border-stone-900"
               />
               <span className="text-stone-400">-</span>
@@ -605,21 +845,39 @@ export function OrderSummaryReportWorkspace() {
                 type="date"
                 aria-label="订单创建结束日期"
                 value={draftFilters.orderDateTo}
-                onChange={(e) => setDraftFilters((prev) => ({ ...prev, orderDateTo: e.target.value }))}
+                min={orderToMin}
+                max={orderDateBounds.max || undefined}
+                onChange={(e) =>
+                  setDraftFilters((prev) => ({
+                    ...prev,
+                    orderDateTo: clampDateValue(e.target.value, orderToMin, orderDateBounds.max),
+                  }))
+                }
                 className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--border-default)] bg-white px-2 text-xs text-[var(--text-primary)] outline-none focus:border-stone-900"
               />
             </div>
           </div>
 
           <div className="flex flex-col gap-1 text-xs font-medium text-[var(--text-secondary)]">
-            <span>售后时间（美西）</span>
+            <span title={usPacificToday ? `当前美西日期上限：${usPacificToday}` : undefined}>
+              售后时间（美西）
+            </span>
             <div className="flex items-center gap-1">
               <input
                 type="date"
                 aria-label="售后开始日期"
                 value={draftFilters.afterSaleDateFrom}
+                min={orderDateBounds.min}
+                max={afterSaleFromMax || undefined}
                 onChange={(e) =>
-                  setDraftFilters((prev) => ({ ...prev, afterSaleDateFrom: e.target.value }))
+                  setDraftFilters((prev) => ({
+                    ...prev,
+                    afterSaleDateFrom: clampDateValue(
+                      e.target.value,
+                      orderDateBounds.min,
+                      afterSaleFromMax,
+                    ),
+                  }))
                 }
                 className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--border-default)] bg-white px-2 text-xs text-[var(--text-primary)] outline-none focus:border-stone-900"
               />
@@ -628,8 +886,13 @@ export function OrderSummaryReportWorkspace() {
                 type="date"
                 aria-label="售后结束日期"
                 value={draftFilters.afterSaleDateTo}
+                min={afterSaleToMin}
+                max={usPacificToday || undefined}
                 onChange={(e) =>
-                  setDraftFilters((prev) => ({ ...prev, afterSaleDateTo: e.target.value }))
+                  setDraftFilters((prev) => ({
+                    ...prev,
+                    afterSaleDateTo: clampDateValue(e.target.value, afterSaleToMin, usPacificToday),
+                  }))
                 }
                 className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--border-default)] bg-white px-2 text-xs text-[var(--text-primary)] outline-none focus:border-stone-900"
               />
@@ -654,7 +917,26 @@ export function OrderSummaryReportWorkspace() {
         </div>
       </form>
 
-      {/* 订单汇总数据表（严格 13 列顺序） */}
+      {activeTab === "analytics" ? (
+        <OrderSummaryAnalyticsPanel
+          analytics={analyticsData}
+          loading={analyticsLoading}
+          error={analyticsError}
+          monthLabel={formatMonthLabel(activeMonth)}
+          thresholds={thresholds}
+          onApplyThresholds={(next) => {
+            setAnalyticsLoading(true);
+            setThresholds(next);
+          }}
+          onResetThresholds={() => {
+            setAnalyticsLoading(true);
+            setThresholds(DEFAULT_ANALYTICS_THRESHOLDS);
+          }}
+          onDrillDown={handleDrillDown}
+          fallbackImageMap={fallbackImageMap}
+        />
+      ) : (
+      /* 订单汇总数据表（严格 13 列顺序） */
       <section className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-2.5 text-xs text-[var(--text-secondary)]">
           <span>
@@ -666,32 +948,35 @@ export function OrderSummaryReportWorkspace() {
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[1140px] border-collapse text-left text-xs">
+          <table className="w-full min-w-[1620px] border-collapse text-left text-xs">
             <thead>
-              <tr className="border-b border-[var(--border-subtle)] bg-stone-50/90 text-[11px] font-semibold text-[var(--text-secondary)]">
-                <th className="w-[96px] px-3 py-2.5">商品图片</th>
-                <th className="w-[105px] px-3 py-2.5">店铺</th>
-                <th className="w-[160px] px-3 py-2.5">订单号</th>
-                <th className="w-[96px] px-3 py-2.5">订单状态</th>
-                <th className="w-[130px] px-3 py-2.5">货号</th>
-                <th className="w-[115px] px-3 py-2.5">规格</th>
-                <th className="w-[150px] px-3 py-2.5">订单创建时间</th>
-                <th className="w-[105px] px-3 py-2.5">发货模式</th>
-                <th className="w-[150px] px-3 py-2.5">订单签收时间</th>
-                <th className="w-[110px] px-3 py-2.5 text-right">预计商品收入</th>
-                <th className="w-[120px] px-3 py-2.5 text-center">退货信息</th>
+              <tr className="border-b border-[var(--border-subtle)] bg-stone-50/90 text-xs font-semibold text-[var(--text-secondary)]">
+                <th className="whitespace-nowrap px-3 py-2.5">商品图片</th>
+                <th className="whitespace-nowrap px-3 py-2.5">店铺</th>
+                <th className="whitespace-nowrap px-3 py-2.5">订单号</th>
+                <th className="whitespace-nowrap px-3 py-2.5">订单状态</th>
+                <th className="whitespace-nowrap px-3 py-2.5">货号</th>
+                <th className="min-w-[120px] whitespace-nowrap px-3 py-2.5">规格</th>
+                <th className="whitespace-nowrap px-3 py-2.5">订单创建时间</th>
+                <th className="whitespace-nowrap px-3 py-2.5">发货模式</th>
+                <th className="whitespace-nowrap px-3 py-2.5">订单签收时间</th>
+                <th className="whitespace-nowrap px-3 py-2.5 text-right">预计商品收入</th>
+                <th className="whitespace-nowrap px-3 py-2.5 text-right">预计净收入</th>
+                <th className="whitespace-nowrap px-3 py-2.5">售后单号</th>
+                <th className="whitespace-nowrap px-3 py-2.5">售后时间</th>
+                <th className="min-w-[160px] whitespace-nowrap px-3 py-2.5">售后原因</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
               {loading && !data ? (
                 <tr>
-                  <td colSpan={11} className="px-4 py-14 text-center text-sm text-[var(--text-secondary)]">
+                  <td colSpan={14} className="px-4 py-14 text-center text-sm text-[var(--text-secondary)]">
                     正在加载月度订单汇总...
                   </td>
                 </tr>
               ) : !data || data.items.length === 0 ? (
                 <tr>
-                  <td colSpan={11} className="px-4 py-14 text-center text-sm text-[var(--text-secondary)]">
+                  <td colSpan={14} className="px-4 py-14 text-center text-sm text-[var(--text-secondary)]">
                     当前月份或筛选条件下暂无订单记录。
                   </td>
                 </tr>
@@ -701,15 +986,14 @@ export function OrderSummaryReportWorkspace() {
                   const isNewDayOrStore =
                     !prev || prev.orderDateUs !== row.orderDateUs || prev.storeName !== row.storeName;
                   const hasAfterSales = row.afterSales.length > 0;
-                  const isExpanded = Boolean(hasAfterSales && expandedLineIds[row.lineId]);
 
                   return (
-                    <Fragment key={row.lineId}>
-                      <tr
-                        className={`align-middle transition hover:bg-stone-50/80 ${
-                          isNewDayOrStore && index > 0 ? "border-t-2 border-t-stone-300/80" : ""
-                        } ${hasAfterSales ? "bg-rose-50/20" : ""}`}
-                      >
+                    <tr
+                      key={row.lineId}
+                      className={`align-middle transition hover:bg-stone-50/80 ${
+                        isNewDayOrStore && index > 0 ? "border-t-2 border-t-stone-300/80" : ""
+                      } ${row.isUnshippedCancel ? "bg-stone-100/70" : hasAfterSales ? "bg-rose-50/20" : ""}`}
+                    >
                         {/* 1. 商品图片（放大展示） */}
                         <td className="px-3 py-2.5">
                           <ProductImageCell
@@ -721,33 +1005,31 @@ export function OrderSummaryReportWorkspace() {
                         </td>
 
                         {/* 2. 店铺 */}
-                        <td className="px-3 py-2.5">
-                          <div className="flex flex-col gap-0.5">
-                            <span className="font-medium text-[var(--text-primary)]">{row.storeName}</span>
-                            {isNewDayOrStore && row.orderDateUs ? (
-                              <span className="inline-flex w-fit rounded bg-stone-100 px-1.5 py-0.5 font-mono text-[10px] text-stone-600">
-                                {row.orderDateUs}
-                              </span>
-                            ) : null}
-                          </div>
+                        <td className="whitespace-nowrap px-3 py-2.5">
+                          <span className="font-medium text-[var(--text-primary)]">{row.storeName}</span>
                         </td>
 
                         {/* 3. 订单号 */}
-                        <td className="px-3 py-2.5">
+                        <td className="whitespace-nowrap px-3 py-2.5">
                           <CopyableValue value={row.orderNumber} className="text-[var(--text-primary)]" />
                         </td>
 
                         {/* 4. 订单状态 */}
-                        <td className="px-3 py-2.5">
+                        <td className="whitespace-nowrap px-3 py-2.5">
                           <span
-                            className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${orderStatusBadgeClass(row.orderStatus)}`}
+                            title={
+                              row.isUnshippedCancel
+                                ? `原状态：${row.orderStatus}，发货前取消不计入预计商品收入`
+                                : undefined
+                            }
+                            className={`inline-flex whitespace-nowrap rounded-md border px-2 py-0.5 font-medium ${orderStatusBadgeClass(row.isUnshippedCancel ? "已取消" : row.orderStatus)}`}
                           >
-                            {row.orderStatus || "—"}
+                            {row.isUnshippedCancel ? "用户取消" : row.orderStatus || "—"}
                           </span>
                         </td>
 
                         {/* 5. 货号 */}
-                        <td className="px-3 py-2.5">
+                        <td className="whitespace-nowrap px-3 py-2.5">
                           <CopyableValue value={row.productCode} className="text-[var(--text-primary)]" />
                         </td>
 
@@ -758,20 +1040,20 @@ export function OrderSummaryReportWorkspace() {
 
                         {/* 7. 订单创建时间（美西时间，悬停看北京时间） */}
                         <td
-                          className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-primary)]"
+                          className="whitespace-nowrap px-3 py-2.5 tabular-nums text-[var(--text-primary)]"
                           title={row.orderCreatedAtChina ? `北京时间：${row.orderCreatedAtChina}` : undefined}
                         >
                           {row.orderCreatedAtUs || <span className="text-[var(--text-muted)]">—</span>}
                         </td>
 
                         {/* 8. 发货模式 */}
-                        <td className="px-3 py-2.5 text-[var(--text-primary)]">
+                        <td className="whitespace-nowrap px-3 py-2.5 text-[var(--text-primary)]">
                           {row.fulfillmentMode || <span className="text-[var(--text-muted)]">—</span>}
                         </td>
 
                         {/* 9. 订单签收时间（美西时间，支持跨月更新） */}
                         <td
-                          className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-primary)]"
+                          className="whitespace-nowrap px-3 py-2.5 tabular-nums text-[var(--text-primary)]"
                           title={row.signedAtChina ? `北京时间：${row.signedAtChina}` : undefined}
                         >
                           {row.signedAtUs || <span className="text-[var(--text-muted)]">—</span>}
@@ -779,155 +1061,88 @@ export function OrderSummaryReportWorkspace() {
 
                         {/* 10. 预计商品收入 */}
                         <td
-                          className={`px-3 py-2.5 text-right font-mono text-xs font-medium ${
+                          className={`whitespace-nowrap px-3 py-2.5 text-right font-medium tabular-nums ${
                             row.isExcludedFromValidIncome
                               ? "text-stone-400 line-through"
                               : "text-[var(--text-primary)]"
                           }`}
                           title={
-                            row.isExcludedFromValidIncome
-                              ? "已退款/取消或存在售后，已从有效预估收入中剔除"
-                              : undefined
+                            row.isUnshippedCancel
+                              ? "用户取消（发货前），不计入预计商品收入汇总"
+                              : row.isExcludedFromValidIncome
+                                ? "已退款/取消或存在售后，已从有效预估收入中剔除"
+                                : undefined
                           }
                         >
                           {formatUsd(row.expectedIncomeUsd)}
                         </td>
 
-                        {/* 11. 退货信息（仅在有退货单时渲染点击按钮） */}
-                        <td className="px-3 py-2.5 text-center">
+                        {/* 11. 预计净收入（商品 + 运补 - 履约） */}
+                        <td
+                          className={`whitespace-nowrap px-3 py-2.5 text-right font-semibold tabular-nums ${
+                            row.isExcludedFromValidIncome
+                              ? "text-stone-400 line-through"
+                              : "text-emerald-800"
+                          }`}
+                          title="预计净收入 = 预计商品收入 + 运补费用 − 履约费用"
+                        >
+                          {formatUsd(row.netExpectedIncomeUsd)}
+                        </td>
+
+                        {/* 12. 售后单号 */}
+                        <td className="whitespace-nowrap px-3 py-2.5 align-middle">
                           {hasAfterSales ? (
-                            <button
-                              type="button"
-                              aria-expanded={isExpanded}
-                              onClick={() => toggleExpandedLine(row.lineId)}
-                              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium shadow-2xs transition ${
-                                isExpanded
-                                  ? "border-rose-300 bg-rose-100 text-rose-800 hover:bg-rose-200/70"
-                                  : "border-rose-200 bg-white text-rose-700 hover:bg-rose-50"
-                              }`}
-                            >
-                              <span>
-                                {isExpanded
-                                  ? "收起退货"
-                                  : row.afterSales.length > 1
-                                    ? `查看退货 (${row.afterSales.length})`
-                                    : "查看退货"}
-                              </span>
-                              <span className="font-mono text-xs leading-none">
-                                {isExpanded ? "−" : "+"}
-                              </span>
-                            </button>
-                          ) : null}
+                            <div className="flex flex-col gap-1">
+                              {row.afterSales.map((item) => (
+                                <CopyableValue
+                                  key={item.returnId}
+                                  value={item.returnNumber}
+                                  className="text-rose-700"
+                                />
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-[var(--text-muted)]">—</span>
+                          )}
+                        </td>
+
+                        {/* 13. 售后时间（美西时间，悬停看北京时间） */}
+                        <td className="whitespace-nowrap px-3 py-2.5 align-middle">
+                          {hasAfterSales ? (
+                            <div className="flex flex-col gap-1 tabular-nums text-[var(--text-primary)]">
+                              {row.afterSales.map((item) => (
+                                <span
+                                  key={item.returnId}
+                                  title={
+                                    item.afterSaleAtChina
+                                      ? `北京时间：${item.afterSaleAtChina}`
+                                      : undefined
+                                  }
+                                >
+                                  {item.afterSaleAtUs || "—"}
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-[var(--text-muted)]">—</span>
+                          )}
+                        </td>
+
+                        {/* 14. 售后原因 */}
+                        <td className="px-3 py-2.5 align-middle">
+                          {hasAfterSales ? (
+                            <div className="flex flex-col gap-1 leading-snug text-rose-700">
+                              {row.afterSales.map((item) => (
+                                <span key={item.returnId} className="break-words">
+                                  {item.reason || item.status || "—"}
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-[var(--text-muted)]">—</span>
+                          )}
                         </td>
                       </tr>
-
-                      {/* 按需展开的退货详情子行 */}
-                      {isExpanded ? (
-                        <tr className="bg-stone-50/85">
-                          <td colSpan={11} className="px-4 py-3">
-                            <div className="flex flex-col gap-2 rounded-lg border border-rose-200/80 bg-white px-4 py-3 shadow-2xs">
-                              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 pb-2">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-xs font-semibold text-rose-800">
-                                    退货 / 售后详情
-                                  </span>
-                                  <span className="rounded bg-rose-50 px-1.5 py-0.5 text-[11px] font-medium text-rose-700">
-                                    共 {row.afterSales.length} 笔
-                                  </span>
-                                </div>
-                                <span className="text-[11px] text-[var(--text-secondary)]">
-                                  关联订单：{row.orderNumber}（{row.storeName}）
-                                </span>
-                              </div>
-
-                              <div className="divide-y divide-stone-100">
-                                {row.afterSales.map((item) => (
-                                  <dl
-                                    key={item.returnId}
-                                    className="grid grid-cols-1 gap-x-6 gap-y-2.5 py-2.5 first:pt-0.5 last:pb-0.5 sm:grid-cols-2 lg:grid-cols-5"
-                                  >
-                                    <div className="flex flex-col gap-0.5">
-                                      <dt className="text-[11px] text-[var(--text-secondary)]">
-                                        售后单号
-                                      </dt>
-                                      <dd className="font-medium text-rose-700">
-                                        <CopyableValue
-                                          value={item.returnNumber}
-                                          className=" -ml-1 text-rose-700"
-                                        />
-                                      </dd>
-                                    </div>
-
-                                    <div className="flex flex-col gap-0.5">
-                                      <dt className="text-[11px] text-[var(--text-secondary)]">
-                                        售后时间（美西）
-                                      </dt>
-                                      <dd
-                                        className="font-mono text-xs text-[var(--text-primary)]"
-                                        title={
-                                          item.afterSaleAtChina
-                                            ? `北京时间：${item.afterSaleAtChina}`
-                                            : undefined
-                                        }
-                                      >
-                                        {item.afterSaleAtUs || "—"}
-                                      </dd>
-                                    </div>
-
-                                    <div className="flex flex-col gap-0.5">
-                                      <dt className="text-[11px] text-[var(--text-secondary)]">
-                                        售后状态
-                                      </dt>
-                                      <dd className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-primary)]">
-                                        <span className="font-medium">{item.status || "—"}</span>
-                                        {item.returnPackageStatus ? (
-                                          <span className="rounded border border-stone-200 bg-stone-50 px-1.5 py-0.5 text-[10px] text-stone-600">
-                                            包裹：{item.returnPackageStatus}
-                                          </span>
-                                        ) : null}
-                                      </dd>
-                                    </div>
-
-                                    <div className="flex flex-col gap-0.5">
-                                      <dt className="text-[11px] text-[var(--text-secondary)]">
-                                        售后原因
-                                      </dt>
-                                      <dd className="text-xs font-medium text-rose-700">
-                                        {item.reason || item.status || "—"}
-                                      </dd>
-                                    </div>
-
-                                    <div className="flex flex-col gap-0.5">
-                                      <dt className="text-[11px] text-[var(--text-secondary)]">
-                                        退款金额 / 退货物流
-                                      </dt>
-                                      <dd className="flex flex-col gap-0.5 text-xs text-[var(--text-primary)]">
-                                        <span className="font-mono">
-                                          {item.refundAmount > 0
-                                            ? item.currency && item.currency !== "USD"
-                                              ? `${item.currency} ${item.refundAmount.toFixed(2)}`
-                                              : formatUsd(item.refundAmount)
-                                            : "—"}
-                                        </span>
-                                        {item.trackingNumber ? (
-                                          <span className="inline-flex items-center gap-1 text-[11px] text-stone-600">
-                                            {item.carrier ? <span>{item.carrier}</span> : null}
-                                            <CopyableValue
-                                              value={item.trackingNumber}
-                                              className="-ml-1 text-stone-700"
-                                            />
-                                          </span>
-                                        ) : null}
-                                      </dd>
-                                    </div>
-                                  </dl>
-                                ))}
-                              </div>
-                            </div>
-                          </td>
-                        </tr>
-                      ) : null}
-                    </Fragment>
                   );
                 })
               )}
@@ -947,18 +1162,17 @@ export function OrderSummaryReportWorkspace() {
             itemUnit="行"
             onPageChange={(nextPage) => {
               setLoading(true);
-              setExpandedLineIds({});
               setPage(nextPage);
             }}
             onPageSizeChange={(nextSize) => {
               setLoading(true);
-              setExpandedLineIds({});
               setPageSize(nextSize);
               setPage(1);
             }}
           />
         ) : null}
       </section>
+      )}
     </div>
   );
 }
