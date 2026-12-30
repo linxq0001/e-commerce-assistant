@@ -1,5 +1,6 @@
 "use client";
 
+import { ChartNoAxesCombined, FileSpreadsheet } from "lucide-react";
 import type { NavigationIconName } from "@/components/app-navigation-model";
 
 export function SearchIcon({ className }: { className?: string }) {
@@ -84,6 +85,10 @@ export function NavIcon({ name, className }: { name: NavigationIconName; classNa
           <rect x="10.5" y="2.5" width="2" height="11" rx="0.4" />
         </svg>
       );
+    case "orderDetails":
+      return <FileSpreadsheet className={className} strokeWidth={1.85} aria-hidden="true" />;
+    case "analytics":
+      return <ChartNoAxesCombined className={className} strokeWidth={1.85} aria-hidden="true" />;
     case "logistics":
       return (
         <svg {...props}>

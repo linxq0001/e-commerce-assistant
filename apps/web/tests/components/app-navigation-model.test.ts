@@ -10,11 +10,12 @@ import {
 } from "../../src/components/app-navigation-model.js";
 
 describe("app navigation model", () => {
-  test("organizes workspaces into 4 business groups with 10 top-level items", () => {
+  test("organizes workspaces into 5 business groups with independent report items", () => {
     expect(navigationGroups.map((group) => group.label)).toEqual([
       "工作台",
       "选品与采集",
       "发布与履约",
+      "运营报表",
       "基础与系统",
     ]);
 
@@ -29,12 +30,35 @@ describe("app navigation model", () => {
       "/publishing/drafts",
       "/orders",
       "/logistics",
+      "/reports/order-summary",
+      "/reports/analytics",
       "/stores",
       "/forwarders",
       "/control-plane",
       "/settings",
     ]);
     expect(hrefs).not.toContain("/maintenance/cn46");
+  });
+
+  test("运营报表 exposes independent 订单明细 and 运营分析 sidebar items with distinct icons", () => {
+    const reportsGroup = navigationGroups.find((group) => group.label === "运营报表")!;
+    expect(reportsGroup.items.map((item) => ({
+      href: item.href,
+      label: item.label,
+      icon: item.icon,
+    }))).toEqual([
+      { href: "/reports/order-summary", label: "订单明细", icon: "orderDetails" },
+      { href: "/reports/analytics", label: "运营分析", icon: "analytics" },
+    ]);
+
+    const [orderDetailsItem, analyticsItem] = reportsGroup.items;
+    expect(isNavigationItemActive(orderDetailsItem!, "/reports")).toBe(true);
+    expect(isNavigationItemActive(orderDetailsItem!, "/reports/order-summary")).toBe(true);
+    expect(isNavigationItemActive(orderDetailsItem!, "/reports/analytics")).toBe(false);
+
+    expect(isNavigationItemActive(analyticsItem!, "/reports/analytics")).toBe(true);
+    expect(isNavigationItemActive(analyticsItem!, "/reports/order-summary")).toBe(false);
+    expect(isNavigationItemActive(analyticsItem!, "/reports")).toBe(false);
   });
 
   test("选品中心 matches all 4 selection sub-routes and keeps default entry at /selection", () => {
@@ -111,6 +135,21 @@ describe("app navigation model", () => {
       itemHref: "/publishing/drafts",
       subLabel: "发布管理",
     });
+    expect(resolveNavigationBreadcrumb("/reports")).toEqual({
+      groupLabel: "运营报表",
+      itemLabel: "订单明细",
+      itemHref: "/reports/order-summary",
+    });
+    expect(resolveNavigationBreadcrumb("/reports/order-summary")).toEqual({
+      groupLabel: "运营报表",
+      itemLabel: "订单明细",
+      itemHref: "/reports/order-summary",
+    });
+    expect(resolveNavigationBreadcrumb("/reports/analytics")).toEqual({
+      groupLabel: "运营报表",
+      itemLabel: "运营分析",
+      itemHref: "/reports/analytics",
+    });
   });
 
   test("exposes all sub-views inside quickJumpTargets for Cmd+K search", () => {
@@ -121,5 +160,26 @@ describe("app navigation model", () => {
     expect(targetHrefs).toContain("/selections");
     expect(targetHrefs).toContain("/publishing/drafts");
     expect(targetHrefs).toContain("/publishing");
+    expect(targetHrefs).toContain("/reports/order-summary");
+    expect(targetHrefs).toContain("/reports/analytics");
+
+    const orderDetailsTarget = quickJumpTargets.find(
+      (item) => item.href === "/reports/order-summary",
+    );
+    const analyticsTarget = quickJumpTargets.find(
+      (item) => item.href === "/reports/analytics",
+    );
+    expect(orderDetailsTarget).toMatchObject({
+      label: "订单明细",
+      groupLabel: "运营报表",
+      icon: "orderDetails",
+    });
+    expect(orderDetailsTarget?.keywords).toContain("订单汇总");
+    expect(analyticsTarget).toMatchObject({
+      label: "运营分析",
+      groupLabel: "运营报表",
+      icon: "analytics",
+    });
+    expect(analyticsTarget?.keywords).toContain("伪爆款");
   });
 });

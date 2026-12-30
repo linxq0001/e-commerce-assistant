@@ -6,6 +6,8 @@ export type NavigationIconName =
   | "publishing"
   | "orders"
   | "reports"
+  | "orderDetails"
+  | "analytics"
   | "logistics"
   | "store"
   | "forwarder"
@@ -23,6 +25,7 @@ export interface NavigationItem {
   label: string;
   shortLabel: string;
   icon: NavigationIconName;
+  keywords?: string;
   matches?: (pathname: string, search: string) => boolean;
   subItems?: readonly NavigationSubItem[];
 }
@@ -70,10 +73,6 @@ export const publishingCenterTabs: readonly NavigationSubItem[] = [
     label: "发布管理",
     matches: (pathname) => pathname === "/publishing" || pathname === "/publishing/history",
   },
-];
-
-export const operationReportsTabs: readonly NavigationSubItem[] = [
-  { href: "/reports/order-summary", label: "订单汇总" },
 ];
 
 export const navigationGroups: NavigationGroup[] = [
@@ -137,11 +136,23 @@ export const navigationGroups: NavigationGroup[] = [
     items: [
       {
         href: "/reports/order-summary",
-        label: "运营报表",
-        shortLabel: "报",
-        icon: "reports",
-        subItems: operationReportsTabs,
-        matches: (pathname) => pathname === "/reports" || pathname.startsWith("/reports/"),
+        label: "订单明细",
+        shortLabel: "明",
+        icon: "orderDetails",
+        keywords: "运营报表 订单汇总 订单明细 售后 导出 CSV",
+        matches: (pathname) =>
+          pathname === "/reports" ||
+          pathname === "/reports/order-summary" ||
+          pathname.startsWith("/reports/order-summary/"),
+      },
+      {
+        href: "/reports/analytics",
+        label: "运营分析",
+        shortLabel: "析",
+        icon: "analytics",
+        keywords: "运营报表 运营分析 日销趋势 伪爆款 负毛利 跨店扩品 退货归因 毛利",
+        matches: (pathname) =>
+          pathname === "/reports/analytics" || pathname.startsWith("/reports/analytics/"),
       },
     ],
   },
@@ -173,6 +184,7 @@ export const quickJumpTargets: QuickJumpTarget[] = navigationGroups.flatMap((gro
       label: item.label,
       groupLabel: group.label,
       icon: item.icon,
+      ...(item.keywords ? { keywords: item.keywords } : {}),
     }];
   }),
 );

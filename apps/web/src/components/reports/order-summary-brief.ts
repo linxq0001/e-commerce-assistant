@@ -1,3 +1,8 @@
+import type {
+  OrderSummaryStoreOption,
+  OrderSummarySyncMeta,
+} from "./order-summary-shared";
+
 export interface AnalyticsThresholdState {
   pseudoBestSellerMinLines: number;
   pseudoBestSellerAfterSaleRatePct: number;
@@ -197,6 +202,9 @@ export interface MissingCostProductAlert {
 export interface OrderSummaryAnalyticsResponse {
   month: string;
   cutoffDateUs: string;
+  availableMonths?: string[];
+  availableStores?: OrderSummaryStoreOption[];
+  syncMeta?: OrderSummarySyncMeta;
   thresholds: AnalyticsThresholdState;
   totalStoresCount: number;
   overview: AnalyticsOverview;

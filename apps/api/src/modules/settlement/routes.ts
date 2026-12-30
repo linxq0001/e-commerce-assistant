@@ -243,11 +243,22 @@ export function createSettlementModule(options: SettlementRoutesOptions) {
     })
     .get("/reports/order-summary/analytics", async (c) => {
       const current = now();
-      const [officialLines, returnCases, selections, receipts, knownStores] = await Promise.all([
+      const [officialLines, returnCases, selections, receipts, syncStatuses, knownStores] = await Promise.all([
         listOfficialOrderLines(database),
         listReturnCases(database) as Promise<ReturnCaseWithItems[]>,
         selectionPricingPort.listSelectionPricing().catch(() => [] as SelectionPricing[]),
         listForwarderReceipts(database),
+        listOrderSyncStatuses(database) as Promise<
+          Array<{
+            storeId: string;
+            storeName: string;
+            status: string;
+            lastSuccessAt: string | null;
+            nextSyncAt: string;
+            lastError: string | null;
+            updatedAt: string;
+          }>
+        >,
         storeCommercePort
           ? storeCommercePort
               .listStores()
@@ -295,7 +306,26 @@ export function createSettlementModule(options: SettlementRoutesOptions) {
         now: current,
       });
 
-      return c.json(analytics, 200);
+      const lastSuccessAt = syncStatuses
+        .map((item) => item.lastSuccessAt)
+        .filter((value): value is string => Boolean(value))
+        .sort((a, b) => b.localeCompare(a))[0] ?? null;
+      const syncingCount = syncStatuses.filter(
+        (item) => item.status === "queued" || item.status === "running",
+      ).length;
+
+      return c.json(
+        {
+          ...analytics,
+          syncMeta: {
+            lastSuccessAt,
+            nextSyncAt: nextOrderSyncAt(current),
+            syncingCount,
+            statuses: syncStatuses,
+          },
+        },
+        200,
+      );
     })
     .get("/returns", async (c) => {
       const storeId = c.req.query("storeId")?.trim() || undefined;

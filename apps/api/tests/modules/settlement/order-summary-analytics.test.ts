@@ -285,6 +285,8 @@ describe("order summary analytics engine", () => {
     expect(defaultResult.alerts.expansionCandidates).toHaveLength(0);
     expect(defaultResult.alerts.overdueTotalCount).toBe(1);
     expect(defaultResult.fulfillment.overdueOrders[0]!.orderNumber).toBe("BAD-3");
+    expect(defaultResult.availableMonths).toContain("2026-12");
+    expect(defaultResult.availableStores).toEqual(knownStores);
 
     // 调低阈值至 3 行后同时触发伪爆款与跨店扩品建议
     const customResult = buildOrderSummaryAnalytics({

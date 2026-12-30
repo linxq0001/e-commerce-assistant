@@ -263,6 +263,8 @@ export interface MissingCostProductAlert {
 export interface OrderSummaryAnalyticsResult {
   month: string;
   cutoffDateUs: string;
+  availableMonths: string[];
+  availableStores: Array<{ storeId: string; storeName: string }>;
   thresholds: OrderSummaryAlertThresholds;
   totalStoresCount: number;
   overview: AnalyticsOverview;
@@ -1252,6 +1254,8 @@ export function buildOrderSummaryAnalytics(input: {
   return {
     month: prepared.month,
     cutoffDateUs: prepared.cutoffDateUs,
+    availableMonths: prepared.availableMonths,
+    availableStores: prepared.stores,
     thresholds,
     totalStoresCount,
     overview,
