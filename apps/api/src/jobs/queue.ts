@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq } from "drizzle-orm";
+import { EventEmitter } from "node:events";
+import { and, desc, eq, sql } from "drizzle-orm";
 import type pg from "pg";
 import type {
   CheckpointPayload,
@@ -96,6 +97,52 @@ function mapRawJob(row: RawJobRow): JobRecord {
   };
 }
 
+const jobWakeEmitter = new EventEmitter();
+jobWakeEmitter.setMaxListeners(100);
+
+export function notifyJobQueued(capability: string): void {
+  jobWakeEmitter.emit("queued", capability);
+}
+
+/**
+ * Waits until a job matching one of `capabilities` is queued/resumed, or until
+ * `waitMs` elapses or `signal` aborts. Returns `true` if woken by an enqueue event.
+ */
+export function waitForQueuedJob(
+  capabilities: readonly string[],
+  waitMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (waitMs <= 0 || capabilities.length === 0 || signal?.aborted) {
+    return Promise.resolve(false);
+  }
+  const capabilitySet = new Set(capabilities);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      jobWakeEmitter.off("queued", onQueued);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const finish = (woken: boolean) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(woken);
+    };
+    const onQueued = (capability: string) => {
+      if (capabilitySet.has(capability)) {
+        finish(true);
+      }
+    };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(false), waitMs);
+    timer.unref?.();
+    jobWakeEmitter.on("queued", onQueued);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function enqueueJob(db: AppDatabase, input: EnqueueJobInput): Promise<JobRecord> {
   const id = input.id ?? randomUUID();
   const now = new Date();
@@ -116,7 +163,43 @@ export async function enqueueJob(db: AppDatabase, input: EnqueueJobInput): Promi
   if (!created) {
     throw new Error("Failed to insert job record.");
   }
-  return mapDrizzleJob(created);
+  const record = mapDrizzleJob(created);
+  notifyJobQueued(record.capability);
+  return record;
+}
+
+export interface JobStatusCounts {
+  queued: number;
+  running: number;
+  paused_auth: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+}
+
+export async function countJobsByStatus(db: AppDatabase): Promise<JobStatusCounts> {
+  const rows = await db
+    .select({
+      status: platformJobs.status,
+      count: sql<number>`COUNT(*)::int`,
+    })
+    .from(platformJobs)
+    .groupBy(platformJobs.status);
+
+  const counts: JobStatusCounts = {
+    queued: 0,
+    running: 0,
+    paused_auth: 0,
+    succeeded: 0,
+    failed: 0,
+    cancelled: 0,
+  };
+  for (const row of rows) {
+    if (row.status in counts) {
+      counts[row.status as keyof JobStatusCounts] = Number(row.count) || 0;
+    }
+  }
+  return counts;
 }
 
 export async function getJob(db: AppDatabase, jobId: string): Promise<JobRecord | null> {
@@ -205,60 +288,36 @@ export async function claimNextJob(
   now = new Date(),
 ): Promise<JobRecord | null> {
   const leaseExpiresAt = new Date(now.getTime() + input.leaseSeconds * 1000);
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const selectResult = await client.query<RawJobRow>(
-      `
-        SELECT *
+  const preferredCapability = input.preferredCapability ?? null;
+  const result = await pool.query<RawJobRow>(
+    `
+      WITH candidate AS (
+        SELECT "id"
         FROM "platform"."jobs"
-        WHERE "capability" = ANY($1::text[])
-          AND (
-            "status" = 'queued'
-            OR (
-              "status" = 'running'
-              AND "lease_expires_at" IS NOT NULL
-              AND "lease_expires_at" < $2
-              AND "attempts" < "max_attempts"
-            )
-          )
-        ORDER BY "created_at" ASC
+        WHERE "status" = 'queued'
+          AND "capability" = ANY($1::text[])
+        ORDER BY
+          CASE WHEN $2::text IS NOT NULL AND "capability" = $2::text THEN 0 ELSE 1 END,
+          "created_at" ASC
         FOR UPDATE SKIP LOCKED
         LIMIT 1
-      `,
-      [input.capabilities, now],
-    );
+      )
+      UPDATE "platform"."jobs" AS j
+      SET
+        "status" = 'running',
+        "worker_id" = $3,
+        "lease_expires_at" = $4,
+        "attempts" = j."attempts" + 1,
+        "updated_at" = $5
+      FROM candidate
+      WHERE j."id" = candidate."id"
+      RETURNING j.*
+    `,
+    [input.capabilities, preferredCapability, input.workerId, leaseExpiresAt, now],
+  );
 
-    const candidate = selectResult.rows[0];
-    if (!candidate) {
-      await client.query("COMMIT");
-      return null;
-    }
-
-    const updateResult = await client.query<RawJobRow>(
-      `
-        UPDATE "platform"."jobs"
-        SET
-          "status" = 'running',
-          "worker_id" = $2,
-          "lease_expires_at" = $3,
-          "attempts" = "attempts" + 1,
-          "updated_at" = $4
-        WHERE "id" = $1
-        RETURNING *
-      `,
-      [candidate.id, input.workerId, leaseExpiresAt, now],
-    );
-    await client.query("COMMIT");
-
-    const claimed = updateResult.rows[0];
-    return claimed ? mapRawJob(claimed) : null;
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
+  const claimed = result.rows[0];
+  return claimed ? mapRawJob(claimed) : null;
 }
 
 async function assertActiveOwnedJob(
@@ -408,7 +467,9 @@ export async function resumePausedJob(
   if (!updated) {
     throw new Error("Failed to resume job.");
   }
-  return mapDrizzleJob(updated);
+  const record = mapDrizzleJob(updated);
+  notifyJobQueued(record.capability);
+  return record;
 }
 
 export async function completeJob(

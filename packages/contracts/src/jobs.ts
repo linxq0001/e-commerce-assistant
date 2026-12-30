@@ -51,6 +51,8 @@ export const jobClaimRequestSchema = z.object({
   workerId: z.string().min(1).max(128),
   capabilities: z.array(workerCapabilitySchema).min(1),
   leaseSeconds: z.number().int().min(10).max(3600).default(120),
+  waitMs: z.number().int().min(0).max(25_000).optional(),
+  preferredCapability: workerCapabilitySchema.optional(),
 });
 
 export type JobClaimRequest = z.infer<typeof jobClaimRequestSchema>;
@@ -131,3 +133,15 @@ export const mediaUploadResponseSchema = z.object({
 });
 
 export type MediaUploadResponse = z.infer<typeof mediaUploadResponseSchema>;
+
+export const mediaPrecheckRequestSchema = z.object({
+  hashes: z.array(z.string().length(64)).min(1).max(100),
+});
+
+export type MediaPrecheckRequest = z.infer<typeof mediaPrecheckRequestSchema>;
+
+export const mediaPrecheckResponseSchema = z.object({
+  existing: z.record(z.string(), mediaUploadResponseSchema),
+});
+
+export type MediaPrecheckResponse = z.infer<typeof mediaPrecheckResponseSchema>;

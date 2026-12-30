@@ -1,3 +1,4 @@
+import { schedulerWakeBus } from "../../../schedulers.js";
 import { Hono } from "hono";
 import type { SchemaDatabase } from "../../../db/schema-db.js";
 import { SelectionRequestError } from "../errors.js";
@@ -68,6 +69,7 @@ export function createAutoSelectionRoutes(deps: SelectionAutoSelectionRouteDeps)
         deps.now(),
         deps.storePort,
       );
+      schedulerWakeBus.notify("selection.auto");
       return c.json({ item: run }, 201);
     })
     .post("/runs/trending-products", async (c) => {

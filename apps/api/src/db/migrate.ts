@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type pg from "pg";
 import { createDatabaseContext } from "./pool.js";
@@ -39,6 +40,10 @@ CREATE INDEX IF NOT EXISTS "platform_jobs_status_capability_idx"
 CREATE INDEX IF NOT EXISTS "platform_jobs_lease_idx"
   ON "platform"."jobs" ("status", "lease_expires_at");
 
+CREATE INDEX IF NOT EXISTS "platform_jobs_queued_claim_idx"
+  ON "platform"."jobs" ("capability", "created_at" ASC)
+  WHERE "status" = 'queued';
+
 CREATE TABLE IF NOT EXISTS "platform"."workers" (
   "worker_id" text PRIMARY KEY,
   "capabilities" text[] NOT NULL DEFAULT ARRAY[]::text[],
@@ -55,6 +60,15 @@ CREATE TABLE IF NOT EXISTS "platform"."media" (
   "size_bytes" integer NOT NULL,
   "sha256" text NOT NULL,
   "created_at" timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS "platform_media_sha256_idx"
+  ON "platform"."media" ("sha256", "mime_type");
+
+CREATE TABLE IF NOT EXISTS "platform"."schema_migrations" (
+  "domain" text PRIMARY KEY,
+  "checksum" text NOT NULL,
+  "applied_at" timestamptz NOT NULL DEFAULT now()
 );
 `;
 
@@ -76,17 +90,100 @@ export async function runPlatformMigrations(pool: pg.Pool): Promise<void> {
   }
 }
 
+function computeMigrationChecksum(domain: string, fnRefs: readonly unknown[]): string {
+  const hash = createHash("sha256");
+  hash.update(domain);
+  for (const fn of fnRefs) {
+    hash.update("\0");
+    hash.update(String(fn));
+  }
+  return hash.digest("hex");
+}
+
+async function loadAppliedMigrationChecksums(pool: pg.Pool): Promise<Map<string, string>> {
+  const result = await pool.query<{ domain: string; checksum: string }>(
+    `SELECT "domain", "checksum" FROM "platform"."schema_migrations"`,
+  );
+  return new Map(result.rows.map((row) => [row.domain, row.checksum]));
+}
+
+async function recordAppliedMigration(
+  pool: pg.Pool,
+  domain: string,
+  checksum: string,
+): Promise<void> {
+  await pool.query(
+    `
+      INSERT INTO "platform"."schema_migrations" ("domain", "checksum", "applied_at")
+      VALUES ($1, $2, now())
+      ON CONFLICT ("domain") DO UPDATE SET
+        "checksum" = excluded."checksum",
+        "applied_at" = now()
+    `,
+    [domain, checksum],
+  );
+}
+
 export async function runAllMigrations(pool: pg.Pool): Promise<void> {
   await runPlatformMigrations(pool);
-  const collectionDb = createSchemaDatabase(pool, "collection");
-  await migrateCollectionConnections(collectionDb);
-  await migrateCollectionStore(collectionDb);
-  await migrateMaintenance(createSchemaDatabase(pool, "maintenance"));
-  await migratePublishing(createSchemaDatabase(pool, "publishing"));
-  await migrateProductSelections(createSchemaDatabase(pool, "selection"));
-  await migrateSettlement(createSchemaDatabase(pool, "settlement"));
-  await migrateStore(createSchemaDatabase(pool, "store"));
-  await migrateLogistics(createSchemaDatabase(pool, "logistics"));
+  const applied = await loadAppliedMigrationChecksums(pool);
+
+  const tasks: Array<{
+    domain: string;
+    checksum: string;
+    run: () => Promise<void>;
+  }> = [
+    {
+      domain: "collection",
+      checksum: computeMigrationChecksum("collection", [
+        migrateCollectionConnections,
+        migrateCollectionStore,
+      ]),
+      run: async () => {
+        const collectionDb = createSchemaDatabase(pool, "collection");
+        await migrateCollectionConnections(collectionDb);
+        await migrateCollectionStore(collectionDb);
+      },
+    },
+    {
+      domain: "maintenance",
+      checksum: computeMigrationChecksum("maintenance", [migrateMaintenance]),
+      run: async () => migrateMaintenance(createSchemaDatabase(pool, "maintenance")),
+    },
+    {
+      domain: "publishing",
+      checksum: computeMigrationChecksum("publishing", [migratePublishing]),
+      run: async () => migratePublishing(createSchemaDatabase(pool, "publishing")),
+    },
+    {
+      domain: "selection",
+      checksum: computeMigrationChecksum("selection", [migrateProductSelections]),
+      run: async () => migrateProductSelections(createSchemaDatabase(pool, "selection")),
+    },
+    {
+      domain: "settlement",
+      checksum: computeMigrationChecksum("settlement", [migrateSettlement]),
+      run: async () => migrateSettlement(createSchemaDatabase(pool, "settlement")),
+    },
+    {
+      domain: "store",
+      checksum: computeMigrationChecksum("store", [migrateStore]),
+      run: async () => migrateStore(createSchemaDatabase(pool, "store")),
+    },
+    {
+      domain: "logistics",
+      checksum: computeMigrationChecksum("logistics", [migrateLogistics]),
+      run: async () => migrateLogistics(createSchemaDatabase(pool, "logistics")),
+    },
+  ];
+
+  for (const task of tasks) {
+    if (applied.get(task.domain) === task.checksum) {
+      continue;
+    }
+    await task.run();
+    await recordAppliedMigration(pool, task.domain, task.checksum);
+  }
 }
 
 async function main(): Promise<void> {

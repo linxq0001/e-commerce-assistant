@@ -34,12 +34,49 @@ describe("createSchemaDatabase", () => {
 
     expect(maintRows).toEqual([{ source: "maintenance" }]);
     expect(settleRows).toEqual([{ source: "settlement" }]);
+  });
 
-    // Verify search_path on raw pool connections stays default ("$user", public)
-    const pathRes = await dbHandle.ctx.pool.query<{ search_path: string }>(
-      `SHOW search_path`,
+  test("reuses session-level search_path across single-statement queries and isolates transactions", async () => {
+    const maintenanceDb = createSchemaDatabase(dbHandle.ctx.pool, "maintenance");
+    const settlementDb = createSchemaDatabase(dbHandle.ctx.pool, "settlement");
+
+    const queries: string[] = [];
+    const origConnect = dbHandle.ctx.pool.connect.bind(dbHandle.ctx.pool);
+    const connectSpy = async () => {
+      const client = await origConnect();
+      const origQuery = client.query.bind(client);
+      const wrapped = ((...args: Parameters<typeof origQuery>) => {
+        const text = typeof args[0] === "string" ? args[0] : (args[0] as { text?: string })?.text ?? "";
+        queries.push(text.trim().split(/\s+/)[0]?.toUpperCase() ?? "");
+        return origQuery(...args);
+      }) as typeof client.query;
+      client.query = wrapped;
+      return client;
+    };
+
+    const singlePool = { connect: connectSpy } as unknown as typeof dbHandle.ctx.pool;
+    const singleMaint = createSchemaDatabase(singlePool, "maintenance");
+    await singleMaint.query(`SELECT 1`);
+    await singleMaint.query(`SELECT 1`);
+    // First query sets search_path once + SELECT; second query sends SELECT only (no BEGIN/SET LOCAL/COMMIT).
+    expect(queries.filter((q) => q === "BEGIN").length).toBe(0);
+    expect(queries.filter((q) => q === "COMMIT").length).toBe(0);
+
+    // Transaction rollback must not throw or leak uncommitted writes.
+    await expect(
+      maintenanceDb.transaction(async (tx) => {
+        await tx.execute(`INSERT INTO items (id, source) VALUES ('tx-rollback', 'maintenance')`);
+        throw new Error("force rollback");
+      }),
+    ).rejects.toThrow("force rollback");
+
+    const rolledBack = await maintenanceDb.queryOne(
+      `SELECT id FROM items WHERE id = 'tx-rollback'`,
     );
-    expect(pathRes.rows[0]?.search_path).not.toContain("maintenance");
-    expect(pathRes.rows[0]?.search_path).not.toContain("settlement");
+    expect(rolledBack).toBeUndefined();
+
+    // Settlement schema remains cleanly isolated after maintenance rollback.
+    const settleRows = await settlementDb.query<{ source: string }>(`SELECT source FROM items`);
+    expect(settleRows).toEqual([{ source: "settlement" }]);
   });
 });

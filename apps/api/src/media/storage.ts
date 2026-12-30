@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createReadStream, type ReadStream } from "node:fs";
+import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { MediaUploadResponse } from "@commerce/contracts";
 import type { AppDatabase } from "../db/pool.js";
 import { platformMedia } from "../db/schema/platform.js";
@@ -30,6 +31,14 @@ function resolveExtension(filename: string | undefined, mimeType: string): strin
   return ALLOWED_MIME_EXTENSIONS[mimeType] ?? ".bin";
 }
 
+export interface MediaStreamInfo {
+  stream: ReadStream;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  relativePath: string;
+}
+
 export interface MediaStorage {
   saveMedia: (input: {
     bytes: Uint8Array;
@@ -37,9 +46,22 @@ export interface MediaStorage {
     filename?: string;
     scope?: string;
   }) => Promise<MediaUploadResponse>;
+  findExistingByHashes: (
+    hashes: readonly string[],
+  ) => Promise<Record<string, MediaUploadResponse>>;
   readMedia: (
     mediaId: string,
   ) => Promise<{ bytes: Buffer; mimeType: string; relativePath: string } | null>;
+  openMediaStream: (mediaId: string) => Promise<MediaStreamInfo | null>;
+}
+
+async function fileExists(absolutePath: string): Promise<boolean> {
+  try {
+    await access(absolutePath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function createMediaStorage(db: AppDatabase, baseDir: string): MediaStorage {
@@ -56,9 +78,30 @@ export function createMediaStorage(db: AppDatabase, baseDir: string): MediaStora
         });
       }
 
+      const mimeType = input.mimeType || "application/octet-stream";
+      const sha256 = createHash("sha256").update(input.bytes).digest("hex");
+
+      const [existing] = await db
+        .select()
+        .from(platformMedia)
+        .where(and(eq(platformMedia.sha256, sha256), eq(platformMedia.mimeType, mimeType)))
+        .limit(1);
+      if (existing) {
+        const existingAbsPath = resolve(rootDir, existing.relativePath);
+        if (existingAbsPath.startsWith(rootDir) && (await fileExists(existingAbsPath))) {
+          return {
+            mediaId: existing.mediaId,
+            relativePath: existing.relativePath,
+            sha256: existing.sha256,
+            sizeBytes: existing.sizeBytes,
+            mimeType: existing.mimeType,
+            url: `/api/worker/media/${existing.mediaId}`,
+          };
+        }
+      }
+
       const mediaId = randomUUID();
       const scope = sanitizeScope(input.scope);
-      const mimeType = input.mimeType || "application/octet-stream";
       const ext = resolveExtension(input.filename, mimeType);
       const relativePath = `${scope}/${mediaId}${ext}`;
       const absolutePath = resolve(rootDir, relativePath);
@@ -75,7 +118,6 @@ export function createMediaStorage(db: AppDatabase, baseDir: string): MediaStora
       await mkdir(join(rootDir, scope), { recursive: true });
       await writeFile(absolutePath, input.bytes);
 
-      const sha256 = createHash("sha256").update(input.bytes).digest("hex");
       const sizeBytes = input.bytes.byteLength;
 
       await db.insert(platformMedia).values({
@@ -96,6 +138,37 @@ export function createMediaStorage(db: AppDatabase, baseDir: string): MediaStora
       };
     },
 
+    async findExistingByHashes(hashes) {
+      const uniqueHashes = [...new Set(hashes.map((hash) => hash.trim()).filter(Boolean))];
+      if (uniqueHashes.length === 0) {
+        return {};
+      }
+      const rows = await db
+        .select()
+        .from(platformMedia)
+        .where(inArray(platformMedia.sha256, uniqueHashes));
+
+      const existing: Record<string, MediaUploadResponse> = {};
+      for (const row of rows) {
+        if (existing[row.sha256]) {
+          continue;
+        }
+        const absolutePath = resolve(rootDir, row.relativePath);
+        if (!absolutePath.startsWith(rootDir) || !(await fileExists(absolutePath))) {
+          continue;
+        }
+        existing[row.sha256] = {
+          mediaId: row.mediaId,
+          relativePath: row.relativePath,
+          sha256: row.sha256,
+          sizeBytes: row.sizeBytes,
+          mimeType: row.mimeType,
+          url: `/api/worker/media/${row.mediaId}`,
+        };
+      }
+      return existing;
+    },
+
     async readMedia(mediaId) {
       const [row] = await db
         .select()
@@ -114,6 +187,29 @@ export function createMediaStorage(db: AppDatabase, baseDir: string): MediaStora
       return {
         bytes,
         mimeType: row.mimeType,
+        relativePath: row.relativePath,
+      };
+    },
+
+    async openMediaStream(mediaId) {
+      const [row] = await db
+        .select()
+        .from(platformMedia)
+        .where(eq(platformMedia.mediaId, mediaId))
+        .limit(1);
+      if (!row) {
+        return null;
+      }
+
+      const absolutePath = resolve(rootDir, row.relativePath);
+      if (!absolutePath.startsWith(rootDir) || !(await fileExists(absolutePath))) {
+        return null;
+      }
+      return {
+        stream: createReadStream(absolutePath),
+        mimeType: row.mimeType,
+        sizeBytes: row.sizeBytes,
+        sha256: row.sha256,
         relativePath: row.relativePath,
       };
     },

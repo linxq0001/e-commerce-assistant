@@ -1024,4 +1024,109 @@ describe("Worker & Control-Plane HTTP API", () => {
     const fetched = (await getRes.json()) as { job: { status: string } };
     expect(fetched.job.status).toBe("paused_auth");
   });
+
+  test("supports SHA-256 media precheck, ETag 304 caching, and long-poll job wakeup", async () => {
+    const app = createApiApp({
+      dbCtx: dbHandle.ctx,
+      mediaDir,
+      controlPlaneToken: "cp-token",
+      internalApiToken: "internal-token",
+    });
+    const cpHeaders = {
+      "content-type": "application/json",
+      authorization: "Bearer cp-token",
+    };
+    const workerHeaders = {
+      "content-type": "application/json",
+      "x-internal-token": "internal-token",
+    };
+
+    // Upload a unique blob
+    const bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const form = new FormData();
+    form.set("scope", "precheck-test");
+    form.set("file", new File([bytes], "blob.bin", { type: "application/octet-stream" }));
+    const uploadRes = await app.request("/api/worker/media/upload", {
+      method: "POST",
+      headers: { "x-internal-token": "internal-token" },
+      body: form,
+    });
+    expect(uploadRes.status).toBe(201);
+    const uploaded = (await uploadRes.json()) as {
+      mediaId: string;
+      sha256: string;
+      url: string;
+    };
+
+    // Deduplicate identical upload
+    const dupForm = new FormData();
+    dupForm.set("scope", "precheck-test");
+    dupForm.set("file", new File([bytes], "blob-copy.bin", { type: "application/octet-stream" }));
+    const dupUploadRes = await app.request("/api/worker/media/upload", {
+      method: "POST",
+      headers: { "x-internal-token": "internal-token" },
+      body: dupForm,
+    });
+    expect(dupUploadRes.status).toBe(201);
+    const dupUploaded = (await dupUploadRes.json()) as { mediaId: string };
+    expect(dupUploaded.mediaId).toBe(uploaded.mediaId);
+
+    // Precheck finds existing hash and ignores missing hash
+    const missingHash = "0".repeat(64);
+    const checkRes = await app.request("/api/worker/media/check", {
+      method: "POST",
+      headers: workerHeaders,
+      body: JSON.stringify({ hashes: [uploaded.sha256, missingHash] }),
+    });
+    expect(checkRes.status).toBe(200);
+    const checked = (await checkRes.json()) as { existing: Record<string, { mediaId: string }> };
+    expect(checked.existing[uploaded.sha256]?.mediaId).toBe(uploaded.mediaId);
+    expect(checked.existing[missingHash]).toBeUndefined();
+
+    // Streaming GET returns ETag & immutable cache header; If-None-Match returns 304
+    const getMedia = await app.request(uploaded.url, {
+      headers: { "x-internal-token": "internal-token" },
+    });
+    expect(getMedia.status).toBe(200);
+    expect(getMedia.headers.get("etag")).toBe(`"${uploaded.sha256}"`);
+    expect(getMedia.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    await getMedia.arrayBuffer();
+
+    const notModified = await app.request(uploaded.url, {
+      headers: {
+        "x-internal-token": "internal-token",
+        "if-none-match": `"${uploaded.sha256}"`,
+      },
+    });
+    expect(notModified.status).toBe(304);
+
+    // Long-poll wakes up immediately when a matching job is enqueued
+    const claimPromise = app.request("/api/worker/jobs/claim", {
+      method: "POST",
+      headers: workerHeaders,
+      body: JSON.stringify({
+        workerId: "long-poll-worker",
+        capabilities: ["ziniao"],
+        leaseSeconds: 60,
+        waitMs: 5_000,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const enqueueRes = await app.request("/api/control-plane/jobs", {
+      method: "POST",
+      headers: cpHeaders,
+      body: JSON.stringify({
+        type: "store.verify_connection",
+        capability: "ziniao",
+        payload: { storeId: "store-lp" },
+      }),
+    });
+    expect(enqueueRes.status).toBe(201);
+    const { job: enqueuedJob } = (await enqueueRes.json()) as { job: { id: string } };
+
+    const claimRes = await claimPromise;
+    expect(claimRes.status).toBe(200);
+    const { job: claimedJob } = (await claimRes.json()) as { job: { id: string } | null };
+    expect(claimedJob?.id).toBe(enqueuedJob.id);
+  });
 });

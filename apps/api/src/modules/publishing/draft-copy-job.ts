@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { type SchemaQueryable, type SchemaDatabase } from "../../db/schema-db.js";
+import { schedulerWakeBus } from "../../schedulers.js";
 import {
   readCollectedProduct,
   type CollectionServiceConnection,
@@ -79,6 +80,7 @@ export async function enqueueDraftCopyJob(
     jobId, DRAFT_COPY_JOB_KIND, JSON.stringify(payload), now.toISOString(), now.toISOString(),
   ]);
   await setPlatformCopyGeneration(database, platformProductId, { status: "queued" }, now);
+  schedulerWakeBus.notify("publishing.draft");
 }
 
 /**

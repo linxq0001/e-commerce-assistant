@@ -10,8 +10,10 @@ import type { PlatformDraftAiBoundary } from "../src/modules/publishing/platform
 import type { PublishingAdapters } from "../src/modules/publishing/publishing-browser.js";
 import type { StoreServiceClient } from "../src/modules/publishing/store-service-client.js";
 import {
+  createAdaptiveScheduler,
   drainBounded,
   parseNonNegativeInt,
+  schedulerWakeBus,
   tickLogisticsRefreshScheduler,
   tickPublishingCategoryScheduler,
   tickPublishingDraftCopyScheduler,
@@ -381,5 +383,43 @@ describe("tickSettlementOrderSyncScheduler", () => {
 
     expect(result).toBe(true);
     expect(tick).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("createAdaptiveScheduler", () => {
+  it("backs off exponentially when idle and wakes immediately on schedulerWakeBus notify", async () => {
+    vi.useFakeTimers();
+    try {
+      const tick = vi.fn<() => Promise<boolean>>().mockResolvedValue(false);
+      const handle = createAdaptiveScheduler({
+        label: "test-adaptive",
+        baseMs: 100,
+        maxIdleMs: 800,
+        topics: ["publishing.draft"],
+        tick,
+      });
+      expect(handle).toBeDefined();
+
+      // First tick at 100ms (idle -> next 200ms)
+      await vi.advanceTimersByTimeAsync(100);
+      expect(tick).toHaveBeenCalledTimes(1);
+
+      // Not fired at +100ms, fired at +200ms (idle -> next 400ms)
+      await vi.advanceTimersByTimeAsync(100);
+      expect(tick).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(tick).toHaveBeenCalledTimes(2);
+
+      // Event wakeup fires within 50ms without waiting full 400ms backoff
+      schedulerWakeBus.notify("publishing.draft");
+      await vi.advanceTimersByTimeAsync(60);
+      expect(tick).toHaveBeenCalledTimes(3);
+
+      handle!.stop();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(tick).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

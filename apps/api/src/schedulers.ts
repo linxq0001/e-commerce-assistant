@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { resolve } from "node:path";
 import type { AppDatabase, DatabaseContext } from "./db/pool.js";
 import { createSchemaDatabase, type SchemaDatabase } from "./db/schema-db.js";
@@ -133,11 +134,127 @@ export async function tickLogisticsRefreshScheduler(
   return { enqueued: true, refreshId: created.refreshId };
 }
 
+export type SchedulerWakeTopic =
+  | "publishing.draft"
+  | "publishing.openapi"
+  | "selection.auto";
+
+const wakeEmitter = new EventEmitter();
+wakeEmitter.setMaxListeners(50);
+
+export const schedulerWakeBus = {
+  notify(topic: SchedulerWakeTopic): void {
+    wakeEmitter.emit(topic);
+  },
+  subscribe(topic: SchedulerWakeTopic, listener: () => void): () => void {
+    wakeEmitter.on(topic, listener);
+    return () => {
+      wakeEmitter.off(topic, listener);
+    };
+  },
+};
+
+export interface AdaptiveSchedulerHandle {
+  wake: () => void;
+  stop: () => void;
+}
+
+export interface AdaptiveSchedulerOptions {
+  label: string;
+  baseMs: number;
+  maxIdleMs: number;
+  tick: () => Promise<boolean>;
+  topics?: readonly SchedulerWakeTopic[];
+}
+
+/**
+ * Adaptive polling loop using recursive `setTimeout` with exponential backoff
+ * when idle and immediate wakeups on `schedulerWakeBus` topics.
+ */
+export function createAdaptiveScheduler(
+  options: AdaptiveSchedulerOptions,
+): AdaptiveSchedulerHandle | undefined {
+  if (options.baseMs <= 0) return undefined;
+  const maxIdleMs = Math.max(options.baseMs, options.maxIdleMs);
+  let stopped = false;
+  let running = false;
+  let pendingWake = false;
+  let currentDelayMs = options.baseMs;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const scheduleNext = (delayMs: number) => {
+    if (stopped) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = undefined;
+      void runTick();
+    }, delayMs);
+    timer.unref?.();
+  };
+
+  const runTick = async () => {
+    if (stopped) return;
+    if (running) {
+      pendingWake = true;
+      return;
+    }
+    running = true;
+    pendingWake = false;
+    let progressed = false;
+    try {
+      progressed = await options.tick();
+    } catch (error) {
+      console.error(`${options.label} failed:`, error);
+    } finally {
+      running = false;
+    }
+    if (stopped) return;
+    if (progressed || pendingWake) {
+      currentDelayMs = options.baseMs;
+      scheduleNext(pendingWake ? 50 : options.baseMs);
+    } else {
+      currentDelayMs = Math.min(currentDelayMs * 2, maxIdleMs);
+      scheduleNext(currentDelayMs);
+    }
+  };
+
+  const wake = () => {
+    if (stopped) return;
+    currentDelayMs = options.baseMs;
+    if (running) {
+      pendingWake = true;
+      return;
+    }
+    scheduleNext(50);
+  };
+
+  const unsubscribers = (options.topics ?? []).map((topic) =>
+    schedulerWakeBus.subscribe(topic, wake),
+  );
+
+  // Start initial tick promptly.
+  scheduleNext(options.baseMs);
+
+  return {
+    wake,
+    stop: () => {
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      for (const unsubscribe of unsubscribers) {
+        unsubscribe();
+      }
+    },
+  };
+}
+
 function scheduleGuardedInterval(
   intervalMs: number,
   label: string,
   task: () => Promise<void>,
-): ReturnType<typeof setInterval> | undefined {
+): { stop: () => void } | undefined {
   if (intervalMs <= 0) return undefined;
   let running = false;
   const timer = setInterval(() => {
@@ -152,7 +269,9 @@ function scheduleGuardedInterval(
       });
   }, intervalMs);
   timer.unref();
-  return timer;
+  return {
+    stop: () => clearInterval(timer),
+  };
 }
 
 export interface PublishingTickDeps {
@@ -452,12 +571,16 @@ export function startBackgroundSchedulers(options: {
     });
   }
 
-  const timers = [
+  const handles = [
     scheduleGuardedInterval(autoSelectionCronMs, "Auto-selection cron scheduler", async () => {
       await triggerScheduledAutoSelectionRuns(selectionDb, new Date(), selectionStorePort);
     }),
-    scheduleGuardedInterval(autoSelectionRunnerMs, "Auto-selection runner", async () => {
-      await processAutoSelectionRuns(selectionDb, new Date(), selectionCollectionPort);
+    createAdaptiveScheduler({
+      label: "Auto-selection runner",
+      baseMs: autoSelectionRunnerMs,
+      maxIdleMs: 60_000,
+      topics: ["selection.auto"],
+      tick: () => processAutoSelectionRuns(selectionDb, new Date(), selectionCollectionPort),
     }),
     scheduleGuardedInterval(
       logisticsRefreshMs > 0 ? logisticsPollMs : 0,
@@ -480,24 +603,29 @@ export function startBackgroundSchedulers(options: {
         });
       },
     ),
-    scheduleGuardedInterval(
-      sheinOpenApi ? publishingPollMs : 0,
-      "Publishing OpenAPI scheduler",
-      async () => {
-        await tickPublishingScheduler({
+    createAdaptiveScheduler({
+      label: "Publishing OpenAPI scheduler",
+      baseMs: sheinOpenApi ? publishingPollMs : 0,
+      maxIdleMs: 60_000,
+      topics: ["publishing.openapi"],
+      tick: async () => {
+        const res = await tickPublishingScheduler({
           publishingDb,
           publishingDataDir: resolvedPublishingDataDir,
           adapters: publishingAdapters,
           storePort: publishingStorePort,
           now: new Date(),
         });
+        return res.processed || res.synced || res.firstListingScanned;
       },
-    ),
-    scheduleGuardedInterval(
-      publishingDraftPollMs,
-      "Publishing draft copy scheduler",
-      async () => {
-        await drainBounded(() =>
+    }),
+    createAdaptiveScheduler({
+      label: "Publishing draft copy scheduler",
+      baseMs: publishingDraftPollMs,
+      maxIdleMs: 30_000,
+      topics: ["publishing.draft"],
+      tick: async () =>
+        (await drainBounded(() =>
           tickPublishingDraftCopyScheduler({
             publishingDb,
             draftCopyAi,
@@ -507,14 +635,15 @@ export function startBackgroundSchedulers(options: {
             ...(draftCopyConfig?.maxAttempts !== undefined ? { maxAttempts: draftCopyConfig.maxAttempts } : {}),
             draftCopyVision,
           }),
-        );
-      },
-    ),
-    scheduleGuardedInterval(
-      publishingDraftPollMs,
-      "Publishing category resolution scheduler",
-      async () => {
-        await drainBounded(() =>
+        )) > 0,
+    }),
+    createAdaptiveScheduler({
+      label: "Publishing category resolution scheduler",
+      baseMs: publishingDraftPollMs,
+      maxIdleMs: 30_000,
+      topics: ["publishing.draft"],
+      tick: async () =>
+        (await drainBounded(() =>
           tickPublishingCategoryScheduler({
             publishingDb,
             publishingDataDir: resolvedPublishingDataDir,
@@ -523,28 +652,30 @@ export function startBackgroundSchedulers(options: {
             now: new Date(),
             categoryAi,
           }),
-        );
-      },
-    ),
-    scheduleGuardedInterval(
-      publishingDraftPollMs,
-      "Publishing media backfill scheduler",
-      async () => {
-        await drainBounded(() =>
+        )) > 0,
+    }),
+    createAdaptiveScheduler({
+      label: "Publishing media backfill scheduler",
+      baseMs: publishingDraftPollMs,
+      maxIdleMs: 30_000,
+      topics: ["publishing.draft"],
+      tick: async () =>
+        (await drainBounded(() =>
           tickPublishingMediaScheduler({
             publishingDb,
             collectionPort: publishingCollectionPort,
             publishingDataDir: resolvedPublishingDataDir,
             now: new Date(),
           }),
-        );
-      },
-    ),
-    scheduleGuardedInterval(
-      publishingDraftPollMs,
-      "Publishing image gen scheduler",
-      async () => {
-        await drainBounded(() =>
+        )) > 0,
+    }),
+    createAdaptiveScheduler({
+      label: "Publishing image gen scheduler",
+      baseMs: publishingDraftPollMs,
+      maxIdleMs: 30_000,
+      topics: ["publishing.draft"],
+      tick: async () =>
+        (await drainBounded(() =>
           tickPublishingImageGenScheduler({
             publishingDb,
             imageGenAi,
@@ -553,19 +684,18 @@ export function startBackgroundSchedulers(options: {
             ...(imageGenConfig?.concurrency !== undefined ? { concurrency: imageGenConfig.concurrency } : {}),
             ...(imageGenConfig?.maxAttempts !== undefined ? { maxAttempts: imageGenConfig.maxAttempts } : {}),
           }),
-        );
-      },
-    ),
-  ].filter((timer): timer is ReturnType<typeof setInterval> => timer !== undefined);
+        )) > 0,
+    }),
+  ].filter((handle): handle is { stop: () => void } => handle !== undefined);
 
   console.log(
-    `Background schedulers started: autoSelectionCron=${autoSelectionCronMs}ms, autoSelectionRunner=${autoSelectionRunnerMs}ms, logisticsRefresh=${logisticsRefreshMs}ms (poll ${logisticsPollMs}ms), settlementOrderSync=${sheinOpenApi ? settlementOrderSyncPollMs : 0}ms, publishing=${sheinOpenApi ? publishingPollMs : 0}ms, publishingDraft=${publishingDraftPollMs}ms`,
+    `Background schedulers started: autoSelectionCron=${autoSelectionCronMs}ms, autoSelectionRunner=${autoSelectionRunnerMs}ms (adaptive), logisticsRefresh=${logisticsRefreshMs}ms (poll ${logisticsPollMs}ms), settlementOrderSync=${sheinOpenApi ? settlementOrderSyncPollMs : 0}ms, publishing=${sheinOpenApi ? publishingPollMs : 0}ms (adaptive), publishingDraft=${publishingDraftPollMs}ms (adaptive)`,
   );
 
   return {
     stop: () => {
-      for (const timer of timers) {
-        clearInterval(timer);
+      for (const handle of handles) {
+        handle.stop();
       }
     },
   };

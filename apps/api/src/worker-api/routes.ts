@@ -3,23 +3,15 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { zValidator } from "@hono/zod-validator";
 import {
-  jobClaimRequestSchema,
-  jobCompleteRequestSchema,
-  jobFailRequestSchema,
-  jobProgressRequestSchema,
   publicationSteps,
-  workerHeartbeatRequestSchema,
 } from "@commerce/contracts";
 import type { DatabaseContext } from "../db/pool.js";
-import {
-  claimNextJob,
-  completeJob,
-  failJob,
-  heartbeatWorker,
-  reportJobProgress,
-} from "../jobs/queue.js";
 import type { MediaStorage } from "../media/storage.js";
 import { AppError } from "../middleware/errors.js";
+import { createWorkerCoreRoutes } from "./core.js";
+import { createWorkerRadarRoutes } from "./radar.js";
+import type { WorkerRoutesOptions } from "./types.js";
+export type { WorkerRoutesOptions } from "./types.js";
 import { join } from "node:path";
 import type { SchemaDatabase } from "../db/schema-db.js";
 import {
@@ -285,28 +277,6 @@ const workerPublishingStepResultSchema = z.object({
     .optional(),
 });
 
-export interface WorkerRoutesOptions extends WorkerDomainDatabases {
-  mediaDir?: string;
-  selectionDb?: SchemaDatabase;
-  selectionCollectionPort?: SelectionCollectionPort;
-  selectionStorePort?: SelectionStorePort;
-  selectionSettlementFeedbackPort?: SettlementFeedbackPort;
-  logisticsExportDir?: string;
-  miaoshouOpenApiConfig?: MiaoshouOpenApiConfig;
-  publishingDataDir?: string;
-  publishingAdapters?: PublishingAdapters;
-  publishingCollectionPort?: CollectionServiceConnection;
-  publishingSelectionPort?: SelectionServiceConnection;
-  publishingStorePort?: StoreServiceClient;
-  now?: () => Date;
-}
-
-const workerRadarExecuteSchema = z.object({
-  method: z.literal("POST").default("POST"),
-  path: z.string().min(1),
-  body: z.record(z.string(), z.unknown()).default({}),
-});
-
 const LOGISTICS_EXCLUDED_ORDER = "GSU19543U000BW8";
 const SHOPMELL_RETRYABLE_STATUSES = new Set([
   "pending",
@@ -456,63 +426,8 @@ export function createWorkerRoutes(
   const now = options.now ?? (() => new Date());
 
   return new Hono()
-    .post("/heartbeat", zValidator("json", workerHeartbeatRequestSchema), async (c) => {
-      const body = c.req.valid("json");
-      const worker = await heartbeatWorker(dbCtx.db, body, now());
-      const runtimeConfig = options.storeDb
-        ? { headless: await getBrowserHeadless(options.storeDb) }
-        : undefined;
-      return c.json({ worker, ...(runtimeConfig ? { runtimeConfig } : {}) }, 200);
-    })
-    .post("/jobs/claim", zValidator("json", jobClaimRequestSchema), async (c) => {
-      const body = c.req.valid("json");
-      const job = await claimNextJob(dbCtx.pool, body, now());
-      const runtimeConfig = options.storeDb
-        ? { headless: await getBrowserHeadless(options.storeDb) }
-        : undefined;
-      return c.json({ job, ...(runtimeConfig ? { runtimeConfig } : {}) }, 200);
-    })
-    .post(
-      "/jobs/:jobId/progress",
-      zValidator("json", jobProgressRequestSchema),
-      async (c) => {
-        const jobId = c.req.param("jobId");
-        const body = c.req.valid("json");
-        const job = await reportJobProgress(dbCtx.db, jobId, body, now());
-        return c.json({ job }, 200);
-      },
-    )
-    .post(
-      "/jobs/:jobId/complete",
-      zValidator("json", jobCompleteRequestSchema),
-      async (c) => {
-        const jobId = c.req.param("jobId");
-        const body = c.req.valid("json");
-        const timestamp = now();
-        const job = await completeJob(dbCtx.db, jobId, body, timestamp);
-        const domainSync = await dispatchWorkerJobCompletion(
-          options,
-          job,
-          body.result,
-          timestamp,
-        );
-        return c.json({ job, domainSync }, 200);
-      },
-    )
-    .post("/jobs/:jobId/fail", zValidator("json", jobFailRequestSchema), async (c) => {
-      const jobId = c.req.param("jobId");
-      const body = c.req.valid("json");
-      const timestamp = now();
-      const job = await failJob(dbCtx.db, jobId, body, timestamp);
-      const domainSync = await dispatchWorkerJobFailure(
-        options,
-        job,
-        body.errorCode,
-        body.errorDetail,
-        timestamp,
-      );
-      return c.json({ job, domainSync }, 200);
-    })
+    .route("/", createWorkerCoreRoutes(dbCtx, mediaStorage, options))
+    .route("/", createWorkerRadarRoutes(options))
     .get("/collection/batches/:batchId", async (c) => {
       if (!options.collectionDb) {
         throw new AppError({
@@ -1937,111 +1852,5 @@ export function createWorkerRoutes(
         }
         throw error;
       }
-    })
-    .post("/media/upload", async (c) => {
-      const formData = await c.req.formData();
-      const fileEntry = formData.get("file");
-      if (!(fileEntry instanceof File)) {
-        throw new AppError({
-          status: 400,
-          code: "missing_media_file",
-          title: "Missing media file",
-          detail: "Multipart field 'file' is required.",
-        });
-      }
-      const scopeEntry = formData.get("scope");
-      const scope = typeof scopeEntry === "string" ? scopeEntry : undefined;
-      const arrayBuffer = await fileEntry.arrayBuffer();
-      const saved = await mediaStorage.saveMedia({
-        bytes: new Uint8Array(arrayBuffer),
-        mimeType: fileEntry.type || "application/octet-stream",
-        ...(fileEntry.name ? { filename: fileEntry.name } : {}),
-        ...(scope !== undefined ? { scope } : {}),
-      });
-      return c.json(saved, 201);
-    })
-    .post(
-      "/selection/radar/execute",
-      zValidator("json", workerRadarExecuteSchema),
-      async (c) => {
-        if (!options.selectionDb || !options.selectionCollectionPort) {
-          throw new AppError({
-            status: 503,
-            code: "selection_radar_unavailable",
-            title: "Selection radar context unavailable",
-            detail: "Selection schema or collection port is not attached to worker routes.",
-          });
-        }
-        const input = c.req.valid("json");
-        const normalizedPath = input.path.startsWith("/") ? input.path : `/${input.path}`;
-        if (!normalizedPath.startsWith("/v2/radar/")) {
-          throw new AppError({
-            status: 400,
-            code: "unsupported_radar_path",
-            title: "Unsupported radar path",
-            detail: `Expected /v2/radar/* path, received: ${input.path}`,
-          });
-        }
-        const subPath = normalizedPath.slice("/v2/radar".length) || "/";
-        const radarApp = new Hono();
-        radarApp.onError((err, errCtx) => {
-          if (err instanceof SelectionRequestError) {
-            return errCtx.json(
-              {
-                code: err.code,
-                detail: err.message,
-              },
-              err.status as 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503,
-            );
-          }
-          const message = err instanceof Error ? err.message : String(err);
-          return errCtx.json({ code: "internal_error", detail: message }, 500);
-        });
-        radarApp.route(
-          "/",
-          createRadarRoutes({
-            database: options.selectionDb,
-            collectionPort: options.selectionCollectionPort,
-            ...(options.selectionStorePort ? { storePort: options.selectionStorePort } : {}),
-            ...(options.selectionSettlementFeedbackPort
-              ? { settlementFeedbackPort: options.selectionSettlementFeedbackPort }
-              : {}),
-            radarExecuteInline: true,
-            now,
-          }),
-        );
-        const response = await radarApp.request(`http://in-process.local${subPath}`, {
-          method: input.method,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(input.body),
-        });
-        const text = await response.text();
-        let parsedBody: unknown = text;
-        try {
-          parsedBody = text ? JSON.parse(text) : null;
-        } catch {
-          parsedBody = text;
-        }
-        return c.json({ status: response.status, body: parsedBody }, 200);
-      },
-    )
-    .get("/media/:mediaId", async (c) => {
-      const mediaId = c.req.param("mediaId");
-      const media = await mediaStorage.readMedia(mediaId);
-      if (!media) {
-        throw new AppError({
-          status: 404,
-          code: "media_not_found",
-          title: "Media not found",
-          detail: `Media ${mediaId} does not exist.`,
-        });
-      }
-      return new Response(new Uint8Array(media.bytes), {
-        status: 200,
-        headers: {
-          "content-type": media.mimeType,
-          "cache-control": "private, max-age=31536000, immutable",
-        },
-      });
     });
 }

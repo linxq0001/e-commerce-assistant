@@ -7,7 +7,15 @@ import {
   workerCapabilitySchema,
 } from "@commerce/contracts";
 import type { DatabaseContext } from "../db/pool.js";
-import { enqueueJob, getJob, listJobs, listWorkers, resumePausedJob } from "../jobs/queue.js";
+import { createSchemaDatabase } from "../db/schema-db.js";
+import {
+  countJobsByStatus,
+  enqueueJob,
+  getJob,
+  listJobs,
+  listWorkers,
+  resumePausedJob,
+} from "../jobs/queue.js";
 
 const jobIdParamSchema = z.string().uuid();
 
@@ -26,19 +34,187 @@ const listJobsQuerySchema = z.object({
 export function createControlPlaneRoutes(dbCtx: DatabaseContext) {
   return new Hono()
     .get("/health", async (c) => {
-      const [workers, pausedJobs, queuedJobs] = await Promise.all([
+      const [workers, jobCounts] = await Promise.all([
         listWorkers(dbCtx.db),
-        listJobs(dbCtx.db, { status: "paused_auth", limit: 20 }),
-        listJobs(dbCtx.db, { status: "queued", limit: 20 }),
+        countJobsByStatus(dbCtx.db),
       ]);
       return c.json(
         {
           status: "ok",
           workers,
           counts: {
-            pausedAuth: pausedJobs.length,
-            queued: queuedJobs.length,
+            pausedAuth: jobCounts.paused_auth,
+            queued: jobCounts.queued,
+            running: jobCounts.running,
+            failed: jobCounts.failed,
           },
+        },
+        200,
+      );
+    })
+    .get("/dashboard", async (c) => {
+      const selectionDb = createSchemaDatabase(dbCtx.pool, "selection");
+      const publishingDb = createSchemaDatabase(dbCtx.pool, "publishing");
+      const storeDb = createSchemaDatabase(dbCtx.pool, "store");
+      const settlementDb = createSchemaDatabase(dbCtx.pool, "settlement");
+      const collectionDb = createSchemaDatabase(dbCtx.pool, "collection");
+      const logisticsDb = createSchemaDatabase(dbCtx.pool, "logistics");
+
+      const [
+        selectionRes,
+        publishingRes,
+        storeRes,
+        orderRes,
+        orderSyncRes,
+        collectionRes,
+        logisticsRes,
+      ] = await Promise.all([
+        selectionDb
+          .queryOne<{ total: number }>(`SELECT COUNT(*)::int AS total FROM product_selections`)
+          .then(
+            (row) => ({ available: true, total: Number(row?.total ?? 0) }),
+            () => ({ available: false, total: 0 }),
+          ),
+        publishingDb
+          .queryOne<{ total: number; pending: number }>(
+            `SELECT
+               COUNT(*)::int AS total,
+               COUNT(*) FILTER (WHERE status = 'needs_input')::int AS pending
+             FROM platform_products`,
+          )
+          .then(
+            (row) => ({
+              available: true,
+              total: Number(row?.total ?? 0),
+              pending: Number(row?.pending ?? 0),
+            }),
+            () => ({ available: false, total: 0, pending: 0 }),
+          ),
+        storeDb
+          .query<{ store_id: string; name: string; status: string }>(
+            `SELECT store_id, name, status FROM stores ORDER BY created_at DESC LIMIT 50`,
+          )
+          .then(
+            (rows) => ({
+              available: true,
+              stores: rows.map((r) => ({
+                storeId: r.store_id,
+                name: r.name,
+                connectionStatus: r.status,
+              })),
+            }),
+            () => ({ available: false, stores: [] as Array<{ storeId: string; name: string; connectionStatus: string }> }),
+          ),
+        settlementDb
+          .queryOne<{ order_count: number; line_count: number }>(
+            `SELECT COUNT(DISTINCT order_number)::int AS order_count, COUNT(*)::int AS line_count FROM official_order_lines`,
+          )
+          .then(
+            (row) => ({
+              available: true,
+              officialOrderCount: Number(row?.order_count ?? 0),
+              officialLineCount: Number(row?.line_count ?? 0),
+            }),
+            () => ({ available: false, officialOrderCount: 0, officialLineCount: 0 }),
+          ),
+        settlementDb
+          .query<{
+            run_id: string;
+            store_id: string;
+            store_name: string;
+            status: string;
+            order_count: number;
+            return_count: number;
+            created_at: string;
+            completed_at: string | null;
+          }>(
+            `SELECT run_id, store_id, store_name, status, order_count, return_count, created_at, completed_at
+             FROM order_sync_runs ORDER BY created_at DESC LIMIT 1`,
+          )
+          .then(
+            (rows) => ({
+              available: true,
+              runs: rows.map((r) => ({
+                runId: r.run_id,
+                storeId: r.store_id,
+                storeName: r.store_name,
+                status: r.status,
+                orderCount: Number(r.order_count ?? 0),
+                returnCount: Number(r.return_count ?? 0),
+                createdAt: r.created_at,
+                completedAt: r.completed_at,
+              })),
+            }),
+            () => ({ available: false, runs: [] }),
+          ),
+        Promise.all([
+          collectionDb.query<{ platform: string; status: string }>(
+            `SELECT platform, status FROM collection_connections`,
+          ),
+          collectionDb.query<{
+            batch_id: string;
+            status: string;
+            discovered_count: number;
+          }>(
+            `SELECT batch_id, status, discovered_count FROM collection_batches ORDER BY created_at DESC LIMIT 1`,
+          ),
+        ]).then(
+          ([conns, batches]) => ({
+            available: true,
+            connections: conns.map((c) => ({ platform: c.platform, status: c.status })),
+            latestBatch: batches[0]
+              ? {
+                  batchId: batches[0].batch_id,
+                  status: batches[0].status,
+                  discoveredCount: Number(batches[0].discovered_count ?? 0),
+                }
+              : null,
+          }),
+          () => ({ available: false, connections: [], latestBatch: null }),
+        ),
+        Promise.all([
+          logisticsDb.query<{ system: string; status: string }>(
+            `SELECT system, status FROM logistics_connections`,
+          ),
+          logisticsDb.query<{
+            run_id: string;
+            status: string;
+            source_count: number;
+            created_at: string;
+            updated_at: string;
+            completed_at: string | null;
+          }>(
+            `SELECT run_id, status, source_count, created_at, updated_at, completed_at
+             FROM logistics_sync_runs ORDER BY created_at DESC LIMIT 1`,
+          ),
+        ]).then(
+          ([conns, runs]) => ({
+            available: true,
+            connections: conns.map((c) => ({ system: c.system, status: c.status })),
+            latestRun: runs[0]
+              ? {
+                  runId: runs[0].run_id,
+                  status: runs[0].status,
+                  sourceCount: Number(runs[0].source_count ?? 0),
+                  createdAt: runs[0].created_at,
+                  updatedAt: runs[0].updated_at,
+                  completedAt: runs[0].completed_at,
+                }
+              : null,
+          }),
+          () => ({ available: false, connections: [], latestRun: null }),
+        ),
+      ]);
+
+      return c.json(
+        {
+          selection: selectionRes,
+          publishing: publishingRes,
+          stores: storeRes,
+          orders: orderRes,
+          orderSync: orderSyncRes,
+          collection: collectionRes,
+          logistics: logisticsRes,
         },
         200,
       );

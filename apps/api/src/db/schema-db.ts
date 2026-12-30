@@ -47,22 +47,51 @@ function makeClientQueryable(client: pg.PoolClient): SchemaQueryable {
   };
 }
 
+const clientSearchPathCache = new WeakMap<pg.PoolClient, DomainSchemaName>();
+
+async function ensureClientSearchPath(
+  client: pg.PoolClient,
+  schema: DomainSchemaName,
+): Promise<void> {
+  if (clientSearchPathCache.get(client) === schema) {
+    return;
+  }
+  await client.query(`SET search_path TO "${schema}", public`);
+  clientSearchPathCache.set(client, schema);
+}
+
 export function createSchemaDatabase(
   pool: pg.Pool,
   schema: DomainSchemaName,
 ): SchemaDatabase {
-  const setSearchPathSql = `SET LOCAL search_path TO "${schema}", public`;
+  const setLocalSearchPathSql = `SET LOCAL search_path TO "${schema}", public`;
+
+  const runSingle = async <T>(fn: (q: SchemaQueryable) => Promise<T>): Promise<T> => {
+    const client = await pool.connect();
+    const queryable = makeClientQueryable(client);
+    try {
+      await ensureClientSearchPath(client, schema);
+      return await fn(queryable);
+    } catch (error) {
+      // Clear cached search_path on errors that might invalidate or reset the session state.
+      clientSearchPathCache.delete(client);
+      throw error;
+    } finally {
+      client.release();
+    }
+  };
 
   const runScoped = async <T>(fn: (tx: SchemaQueryable) => Promise<T>): Promise<T> => {
     const client = await pool.connect();
     const queryable = makeClientQueryable(client);
     try {
       await client.query("BEGIN");
-      await client.query(setSearchPathSql);
+      await client.query(setLocalSearchPathSql);
       const result = await fn(queryable);
       await client.query("COMMIT");
       return result;
     } catch (error) {
+      clientSearchPathCache.delete(client);
       await client.query("ROLLBACK").catch(() => undefined);
       throw error;
     } finally {
@@ -77,19 +106,19 @@ export function createSchemaDatabase(
       sql: string,
       values: unknown[] = [],
     ): Promise<T[]> {
-      return runScoped((tx) => tx.query<T>(sql, values));
+      return runSingle((q) => q.query<T>(sql, values));
     },
     queryOne<T extends Record<string, unknown> = Record<string, unknown>>(
       sql: string,
       values: unknown[] = [],
     ): Promise<T | undefined> {
-      return runScoped((tx) => tx.queryOne<T>(sql, values));
+      return runSingle((q) => q.queryOne<T>(sql, values));
     },
     execute(sql: string, values: unknown[] = []): Promise<{ rowCount: number }> {
-      return runScoped((tx) => tx.execute(sql, values));
+      return runSingle((q) => q.execute(sql, values));
     },
     exec(sql: string): Promise<void> {
-      return runScoped((tx) => tx.exec(sql));
+      return runSingle((q) => q.exec(sql));
     },
     transaction<T>(fn: (tx: SchemaQueryable) => Promise<T>): Promise<T> {
       return runScoped(fn);
