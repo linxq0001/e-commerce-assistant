@@ -16,6 +16,7 @@ import {
   isEstimatedCompetitorPrice,
   formatReviewStatus,
 } from "./auto-selection-helpers";
+import { SelectionProductImage } from "./selection-product-image";
 import type { AutoSelectionWorkspaceState } from "./use-auto-selection-workspace";
 
 export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceState }) {
@@ -130,11 +131,11 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
                         </td>
                         <td className="py-2.5 pr-3">
                           <div className="flex items-center gap-2">
-                            <img
+                            <SelectionProductImage
                               src={item.competitorImageUrl}
                               alt={item.competitorTitle}
-                              referrerPolicy="no-referrer"
-                              className="h-12 w-12 rounded object-cover border border-[var(--border)]"
+                              className="h-12 w-12 shrink-0 rounded object-cover border border-[var(--border)]"
+                              emptyLabel="无图"
                             />
                             <div className="max-w-xs">
                               <a

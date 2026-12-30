@@ -13,6 +13,7 @@ import {
 } from "./radar-labels";
 import type { CandidateItem } from "./radar-types";
 import { REJECT_REASONS, radarApi, toneStyle } from "./radar-api";
+import { SelectionProductImage } from "@/components/selection/selection-product-image";
 
 export function RadarCandidatesTab({
   busy,
@@ -90,13 +91,12 @@ export function RadarCandidatesTab({
               >
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="flex min-w-0 flex-1 items-start gap-3.5">
-                    {cand.primaryImageUrl ? (
-                      <img src={cand.primaryImageUrl} alt={cand.title} className="size-20 shrink-0 rounded-lg border object-cover" style={{ borderColor: "var(--border-default)" }} />
-                    ) : (
-                      <div className="flex size-20 shrink-0 items-center justify-center rounded-lg border text-[11px]" style={{ background: "var(--bg-subtle)", borderColor: "var(--border-default)", color: "var(--text-subtle)" }}>
-                        暂无图片
-                      </div>
-                    )}
+                    <SelectionProductImage
+                      src={cand.primaryImageUrl}
+                      alt={cand.title}
+                      className="size-20 shrink-0 rounded-lg border border-[var(--border-default)] object-cover"
+                      emptyLabel="暂无图片"
+                    />
 
                     <div className="min-w-0 flex-1 space-y-1.5">
                       <div className="flex flex-wrap items-center gap-2 text-xs">

@@ -26,6 +26,7 @@ import {
   reSourceAutoSelectionCandidate,
   refreshAutoSelectionCandidatePrice,
 } from "../auto-selection-runner.js";
+import { fetchProxiedImage } from "../image-proxy.js";
 import {
   CollectionDiscoveryAuthError,
   type SelectionCollectionPort,
@@ -42,6 +43,21 @@ export interface SelectionAutoSelectionRouteDeps {
 
 export function createAutoSelectionRoutes(deps: SelectionAutoSelectionRouteDeps) {
   return new Hono()
+    .get("/image-proxy", async (c) => {
+      const rawUrl = c.req.query("url")?.trim() ?? "";
+      if (!rawUrl) {
+        throw new SelectionRequestError("invalid_request", "Provide an image url query parameter.", 400);
+      }
+      const image = await fetchProxiedImage(rawUrl);
+      return new Response(new Uint8Array(image.bytes), {
+        status: 200,
+        headers: {
+          "content-type": image.contentType,
+          "cache-control": "public, max-age=86400, stale-while-revalidate=604800",
+          "x-content-type-options": "nosniff",
+        },
+      });
+    })
     .get("/keywords", async (c) => {
       const category = c.req.query("category")?.trim() || "women_shoes";
       return c.json(await getKeywordsOverview(deps.database, category), 200);

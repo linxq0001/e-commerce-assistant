@@ -858,12 +858,14 @@ export function sheinTrendingProductsScript(options: SheinMarketKeywordsOptions)
           const fiberData = readFiberRowData(tr);
           if (fiberData && (fiberData.goodsName || fiberData.skc || fiberData.goodsId)) {
             const rankNum = Number(fiberData.rank) || ((pageIndex - 1) * pageSizeEstimate + rowIdx + 1);
+            const domImgEl = tr.querySelector('img');
+            const domImgUrl = domImgEl?.currentSrc || domImgEl?.getAttribute('src') || domImgEl?.getAttribute('data-src') || '';
             parsed.push({
               rank: rankNum,
               skc: fiberData.skc,
               goodsId: fiberData.goodsId ?? fiberData.goods_id,
               goodsName: fiberData.goodsName ?? fiberData.goods_name,
-              imgUrl: fiberData.imgUrl ?? fiberData.goodsImg,
+              imgUrl: fiberData.imgUrl ?? fiberData.goodsImg ?? (domImgUrl || undefined),
               cateInfo: fiberData.cateInfo,
               relatedSearchWordList: fiberData.relatedSearchWordList,
               rankIncrease: fiberData.rankIncrease,
@@ -1178,10 +1180,16 @@ export function sheinTrendingProductsScript(options: SheinMarketKeywordsOptions)
   })()`;
 }
 
+const SHEIN_DEFAULT_IMAGE_HOST = "img.ltwebstatic.com";
+
 function normalizeSellerImageUrl(value: unknown): string {
   const text = cleanText(value);
   if (!text) return "";
   if (text.startsWith("//")) return `https:${text}`;
+  if (/^http:\/\//i.test(text)) return `https://${text.slice(7)}`;
+  if (/^\/?(?:images\d*_pi|images\d*\/)/i.test(text)) {
+    return `https://${SHEIN_DEFAULT_IMAGE_HOST}/${text.replace(/^\/+/, "")}`;
+  }
   return text;
 }
 

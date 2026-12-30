@@ -9,6 +9,7 @@ import type { CandidateDraftEdit } from "./auto-selection-helpers";
 import {
   isEstimatedCompetitorPrice,
 } from "./auto-selection-helpers";
+import { SelectionProductImage } from "./selection-product-image";
 
 export function RapidCandidateComparison({
   candidate,
@@ -72,10 +73,9 @@ export function RapidCandidateComparison({
             </div>
           </div>
           <div className="flex gap-3">
-            <img
+            <SelectionProductImage
               src={candidate.competitorImageUrl}
               alt={candidate.competitorTitle}
-              referrerPolicy="no-referrer"
               className="h-52 w-44 shrink-0 rounded-md object-cover border border-[var(--border)]"
             />
             <div className="min-w-0 flex-1 space-y-2 text-xs">
@@ -191,18 +191,11 @@ export function RapidCandidateComparison({
 
           {activeMatch ? (
             <div className="flex gap-3">
-              {activeMatch.mainImageUrl ? (
-                <img
-                  src={activeMatch.mainImageUrl}
-                  alt={activeMatch.title}
-                  referrerPolicy="no-referrer"
-                  className="h-52 w-44 shrink-0 rounded-md object-cover border border-[var(--border)]"
-                />
-              ) : (
-                <div className="flex h-52 w-44 shrink-0 items-center justify-center rounded-md border border-[var(--border)] text-xs text-[var(--text-secondary)]">
-                  无主图
-                </div>
-              )}
+              <SelectionProductImage
+                src={activeMatch.mainImageUrl}
+                alt={activeMatch.title}
+                className="h-52 w-44 shrink-0 rounded-md object-cover border border-[var(--border)]"
+              />
               <div className="min-w-0 flex-1 space-y-2 text-xs">
                 <a
                   href={activeMatch.canonicalUrl}
