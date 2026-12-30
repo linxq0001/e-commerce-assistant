@@ -1,3 +1,4 @@
+import { runSourcingWindow } from "./sourcing-window.js";
 import type { SchemaQueryable, SchemaDatabase } from "../../db/schema-db.js";
 import {
   applyCategorySearchAnchor,
@@ -578,7 +579,7 @@ export async function processAutoSelectionRuns(
   }
 
   // Phase B: 对通过第一道门控的竞品跑 1688 以图寻源与利润评估
-  const batchLimit = Math.max(1, Math.min(5, options.candidateBatchSize ?? 1));
+  const batchLimit = Math.max(1, Math.min(10, options.candidateBatchSize ?? 10));
   const pendingRows = await database.query<AutoSelectionCandidateRow>(
     `
       SELECT ${candidateSelectColumns}
@@ -587,7 +588,7 @@ export async function processAutoSelectionRuns(
         AND filter_status = 'passed'
         AND supplier_matches_json IS NULL
         AND sourcing_error IS NULL
-      ORDER BY created_at ASC
+      ORDER BY created_at ASC, candidate_id ASC
       LIMIT $2
     `,
     [run.runId, batchLimit],
@@ -604,80 +605,84 @@ export async function processAutoSelectionRuns(
 
     let anyAdvanced = false;
     const maxConsecutiveErrors = Math.max(1, options.maxConsecutiveSourcingErrors ?? DEFAULT_CONSECUTIVE_SOURCING_ERROR_LIMIT);
-    for (const pendingCandidateRow of pendingRows) {
-      const candidate = mapCandidateRow(pendingCandidateRow);
-      const sourcingDelayMs = resolveSourcingThrottleMs(options);
-      if (sourcingDelayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, sourcingDelayMs));
-      }
-      const result = await sourceAndEvaluateCandidate(
-        database,
-        run,
-        candidate,
-        now,
-        collectionService,
-        {
+    let stopped = false;
+    await runSourcingWindow({
+      candidates: pendingRows.map(mapCandidateRow),
+      port: collectionService,
+      reviewer: resolvedVlmReviewer,
+      throttleMs: resolveSourcingThrottleMs(options),
+      async isActive() {
+        if (stopped) return false;
+        const row = await database.queryOne<{ status: string }>(
+          "SELECT status FROM auto_selection_runs WHERE run_id = $1",
+          [run.runId],
+        );
+        return !stopped && row?.status === "running";
+      },
+      async process(candidate, service, reviewer, beforeCommit) {
+        const result = await sourceAndEvaluateCandidate(database, run, candidate, now, service, {
           supplierRisk,
           strategyPack,
-          vlmReviewer: resolvedVlmReviewer,
+          vlmReviewer: reviewer,
           maxConsecutiveSourcingErrors: maxConsecutiveErrors,
-        },
-      );
-      if (result.kind === "busy") {
-        return anyAdvanced;
-      }
-      if (result.kind === "paused") {
-        return true;
-      }
-      anyAdvanced = true;
-      if (result.kind === "matched") {
-        run.progress = syncAutoSelectionProgressTelemetry(
-          {
-            ...run.progress,
-            matchedCandidates: run.progress.matchedCandidates + 1,
-            recommendedCount: run.progress.recommendedCount + (result.recommended ? 1 : 0),
-            consecutiveSourcingErrors: 0,
-            sourcingFailureSource: "",
-            consecutiveSourcingErrorCandidateIds: [],
-          },
-          "running",
-          now.toISOString(),
-          { currentStage: "evaluate" },
-        );
-      } else if (result.kind === "failed_sourcing") {
-        const previousStreak = result.failureSource === (run.progress.sourcingFailureSource ?? "");
-        const nextConsecutive = result.retryableError !== undefined
-          ? (previousStreak ? run.progress.consecutiveSourcingErrors ?? 0 : 0) + 1
-          : 0;
-        run.progress = syncAutoSelectionProgressTelemetry(
-          {
-            ...run.progress,
-            failedSourcingCount: run.progress.failedSourcingCount + 1,
-            consecutiveSourcingErrors: nextConsecutive,
-            sourcingFailureSource: result.failureSource ?? "",
-            consecutiveSourcingErrorCandidateIds: result.retryableError !== undefined
-              ? [...(previousStreak ? run.progress.consecutiveSourcingErrorCandidateIds ?? [] : []), candidate.candidateId]
-              : [],
-          },
-          "running",
-          now.toISOString(),
-          { currentStage: "source_1688" },
-        );
-      }
-      if (result.kind === "failed_sourcing" && result.retryableError !== undefined) {
-        const message = result.retryableError;
-        await database.transaction(async (tx) => {
-          await tx.execute(
-            `UPDATE auto_selection_candidates SET sourcing_error = $1, updated_at = $2 WHERE candidate_id = $3`,
-            [message.slice(0, 500), now.toISOString(), candidate.candidateId],
-          );
-          await updateRunProgress(tx, run.runId, run.progress, now);
+          beforeCommit,
         });
-      } else {
-        await updateRunProgress(database, run.runId, run.progress, now);
-      }
-    }
-    return true;
+        if (result.kind === "busy" || result.kind === "paused") {
+          stopped = true;
+          if (result.kind === "paused") anyAdvanced = true;
+          return;
+        }
+        const completedAt = new Date();
+        anyAdvanced = true;
+        if (result.kind === "matched") {
+          run.progress = syncAutoSelectionProgressTelemetry(
+            {
+              ...run.progress,
+              matchedCandidates: run.progress.matchedCandidates + 1,
+              recommendedCount: run.progress.recommendedCount + (result.recommended ? 1 : 0),
+              consecutiveSourcingErrors: 0,
+              sourcingFailureSource: "",
+              consecutiveSourcingErrorCandidateIds: [],
+            },
+            "running",
+            completedAt.toISOString(),
+            { currentStage: "evaluate" },
+          );
+        } else if (result.kind === "failed_sourcing") {
+          const previousStreak = result.failureSource === (run.progress.sourcingFailureSource ?? "");
+          const nextConsecutive = result.retryableError !== undefined
+            ? (previousStreak ? run.progress.consecutiveSourcingErrors ?? 0 : 0) + 1
+            : 0;
+          run.progress = syncAutoSelectionProgressTelemetry(
+            {
+              ...run.progress,
+              failedSourcingCount: run.progress.failedSourcingCount + 1,
+              consecutiveSourcingErrors: nextConsecutive,
+              sourcingFailureSource: result.failureSource ?? "",
+              consecutiveSourcingErrorCandidateIds: result.retryableError !== undefined
+                ? [...(previousStreak ? run.progress.consecutiveSourcingErrorCandidateIds ?? [] : []), candidate.candidateId]
+                : [],
+            },
+            "running",
+            completedAt.toISOString(),
+            { currentStage: "source_1688" },
+          );
+        }
+        if (result.kind === "failed_sourcing" && result.retryableError !== undefined) {
+          const message = result.retryableError;
+          await database.transaction(async (tx) => {
+            await tx.execute(
+              `UPDATE auto_selection_candidates SET sourcing_error = $1, updated_at = $2 WHERE candidate_id = $3`,
+              [message.slice(0, 500), completedAt.toISOString(), candidate.candidateId],
+            );
+            await updateRunProgress(tx, run.runId, run.progress, completedAt);
+          });
+        } else {
+          await updateRunProgress(database, run.runId, run.progress, completedAt);
+        }
+      },
+    });
+    return anyAdvanced;
   }
 
   // 所有关键词与合格竞品都处理完成
@@ -956,6 +961,7 @@ async function sourceAndEvaluateCandidate(
     strategyPack: CategoryStrategyPack;
     vlmReviewer: SelectionVlmReviewer | null;
     skipRunPauseOnAuth?: boolean;
+    beforeCommit?: () => Promise<boolean>;
     maxConsecutiveSourcingErrors?: number;
   },
 ): Promise<
@@ -1106,6 +1112,7 @@ async function sourceAndEvaluateCandidate(
       return !usedSuppliers.has(productId) && !context.supplierRisk.blocked.has(productId);
     });
     if (rankedIndices.length === 0) {
+      if (context.beforeCommit && !await context.beforeCommit()) return { kind: "busy" };
       await database.execute(
         `
           UPDATE auto_selection_candidates
@@ -1377,6 +1384,7 @@ async function sourceAndEvaluateCandidate(
     const winner = bestResult!;
     const recommended = winner.funnel.recommended;
 
+    if (context.beforeCommit && !await context.beforeCommit()) return { kind: "busy" };
     const persisted = await database.transaction(async (tx) => {
       if (recommended) {
         await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`auto-selection-supplier:${winner.match.productId}`]);
@@ -1448,6 +1456,7 @@ async function sourceAndEvaluateCandidate(
     if (!persisted) return { kind: "failed_sourcing" };
     return { kind: "matched", recommended };
   } catch (error) {
+    if (context.beforeCommit && !await context.beforeCommit()) return { kind: "busy" };
     if (error instanceof CollectionDiscoveryAuthError) {
       if (context.skipRunPauseOnAuth) {
         return { kind: "auth_error", error };
@@ -1538,7 +1547,7 @@ async function pauseRunForAuth(
       UPDATE auto_selection_runs
       SET status = 'paused_auth', pause_platform = $1, pause_reason = $2,
           pause_recovery_url = $3, updated_at = $4, progress_json = COALESCE($6, progress_json)
-      WHERE run_id = $5
+      WHERE run_id = $5 AND status = 'running'
     `,
     [error.platform, error.message, error.recoveryUrl, now.toISOString(), runId, progress ? JSON.stringify(progress) : null],
   );

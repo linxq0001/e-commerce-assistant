@@ -248,10 +248,24 @@ export async function runMarketPullEngine(
     let rawOffers: SupplierOfferInput[] = seed.suppliers ? [...seed.suppliers] : [];
     if (rawOffers.length === 0 && seed.imageUrl && deps.collectionService?.search1688ByImage) {
       try {
-        const matches = await deps.collectionService.search1688ByImage({
+        const shouldUseCloudEnrich = Boolean(deps.collectionService.enrich1688Suppliers);
+        let matches = await deps.collectionService.search1688ByImage({
           imageUrl: seed.imageUrl,
           limit: 6,
+          ...(shouldUseCloudEnrich ? { enrichDetails: false } : {}),
         });
+        if (shouldUseCloudEnrich && matches.length > 0 && deps.collectionService.enrich1688Suppliers) {
+          try {
+            const enriched = await deps.collectionService.enrich1688Suppliers({
+              candidates: matches,
+            });
+            if (enriched.items.length > 0) {
+              matches = enriched.items;
+            }
+          } catch {
+            // Keep initial image-search matches if cloud enrichment fails
+          }
+        }
         rawOffers = matches.map((m) => ({
           offerId: m.productId,
           offerUrl: m.canonicalUrl,
@@ -261,6 +275,7 @@ export async function runMarketPullEngine(
           moq: m.moq,
           availableSizes: m.availableSizes,
           weightGrams: m.weightKg ? Math.round(m.weightKg * 1000) : null,
+          ...(m.packageDimensionsCm ? { dimensionsCm: m.packageDimensionsCm } : {}),
         }));
       } catch {
         // Keep empty offers (strictly recorded as missing)

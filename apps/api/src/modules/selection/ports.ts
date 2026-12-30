@@ -393,24 +393,32 @@ export function createInProcessSelectionCollectionPort(deps: {
         ...(input.sizeConfig ? { sizeConfig: input.sizeConfig } : {}),
         ...(deps.miaoshou1688 ? { runtime: deps.miaoshou1688 } : {}),
         fallbackToBrowser: async (failedCandidates) => {
-          const result = await enqueueAndWaitForJob(
-            deps.appDb,
-            {
-              type: "collection.discovery.1688_enrich_details",
-              capability: "1688",
-              payload: {
-                ...input,
-                candidates: failedCandidates,
-              } as unknown as Record<string, unknown>,
-            },
-            { platform: "1688" },
-          );
-          return {
-            items: Array.isArray(result.items) ? (result.items as AlibabaSupplierMatch[]) : [],
-            warnings: Array.isArray(result.warnings)
-              ? result.warnings.filter((w): w is string => typeof w === "string")
-              : [],
-          };
+          // The local-agent enrich-details contract accepts at most five offers per job.
+          const items = [...failedCandidates];
+          const warnings: string[] = [];
+          for (let start = 0; start < failedCandidates.length; start += 5) {
+            const candidates = failedCandidates.slice(start, start + 5);
+            const result = await enqueueAndWaitForJob(
+              deps.appDb,
+              {
+                type: "collection.discovery.1688_enrich_details",
+                capability: "1688",
+                payload: { ...input, candidates },
+              },
+              { platform: "1688" },
+            );
+            const enriched = Array.isArray(result.items) ? result.items as AlibabaSupplierMatch[] : [];
+            const byId = new Map(enriched.map((item) => [item.productId, item]));
+            candidates.forEach((candidate, index) => {
+              items[start + index] = byId.get(candidate.productId) ?? candidate;
+            });
+            if (Array.isArray(result.warnings)) {
+              warnings.push(...result.warnings.filter((w): w is string => typeof w === "string"));
+            }
+            if (enriched.some((item) => item.detailAuthBlocked) ||
+                warnings.some((warning) => /风控|验证|登录|captcha/i.test(warning))) break;
+          }
+          return { items, warnings };
         },
       });
     },

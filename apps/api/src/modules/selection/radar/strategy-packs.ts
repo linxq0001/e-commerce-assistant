@@ -562,7 +562,7 @@ export const SHEIN_US_WOMEN_BAGS_PACK: CategoryStrategyPack = {
     includeTerms: [
       "handbag", "handbags", "purse", "purses", "tote", "crossbody", "shoulder bag", "bucket bag", "fashion bag",
       "hobo bag", "satchel", "backpack", "backpacks", "rucksack", "laptop bag", "work bag",
-      "女包", "手提包", "托特包", "斜挎包", "单肩包", "水桶包", "腋下包", "通勤包", "双肩包", "背包", "电脑包",
+      "女包", "女士包包", "手提包", "托特包", "斜挎包", "单肩包", "水桶包", "腋下包", "通勤包", "双肩包", "背包", "电脑包",
     ],
     excludeTerms: [
       "bag charm", "replacement strap", "bag organizer", "card holder", "wallet", "luggage", "suitcase",
