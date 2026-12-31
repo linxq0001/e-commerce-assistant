@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
+import { computeMigrationChecksum, runAllMigrations } from "../../../src/db/migrate.js";
 import { createSchemaDatabase } from "../../../src/db/schema-db.js";
+import { migratePublishing } from "../../../src/modules/publishing/publishing-migrations.js";
 import {
   enrollFirstListing,
   mergeSkcNamesJson,
@@ -221,5 +223,38 @@ describe("first-listing marketing linkage", () => {
       spu: "x2612161107827316",
       skcNames: ["sx261216110782731605906", "sx261216110782731649840"],
     });
+  });
+
+  test("P0-1: runAllMigrations re-runs publishing migration when old wrapper-only checksum is seeded", async () => {
+    const legacyChecksum = computeMigrationChecksum("publishing", [migratePublishing]);
+    await dbHandle.ctx.pool.query(
+      `ALTER TABLE "publishing"."first_listing_runs" DROP COLUMN IF EXISTS "skc_names"`,
+    );
+    await dbHandle.ctx.pool.query(
+      `
+        INSERT INTO "platform"."schema_migrations" ("domain", "checksum", "applied_at")
+        VALUES ('publishing', $1, now())
+        ON CONFLICT ("domain") DO UPDATE SET "checksum" = excluded."checksum"
+      `,
+      [legacyChecksum],
+    );
+
+    await runAllMigrations(dbHandle.ctx.pool);
+
+    const colCheck = await dbHandle.ctx.pool.query(
+      `
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'publishing'
+          AND table_name = 'first_listing_runs'
+          AND column_name = 'skc_names'
+      `,
+    );
+    expect(colCheck.rowCount).toBe(1);
+
+    const checksumRow = await dbHandle.ctx.pool.query<{ checksum: string }>(
+      `SELECT "checksum" FROM "platform"."schema_migrations" WHERE "domain" = 'publishing'`,
+    );
+    expect(checksumRow.rows[0]?.checksum).not.toBe(legacyChecksum);
   });
 });
