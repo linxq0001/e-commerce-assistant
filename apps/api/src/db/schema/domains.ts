@@ -8,6 +8,7 @@ export const DOMAIN_SCHEMAS = [
   "settlement",
   "maintenance",
   "logistics",
+  "marketing",
 ] as const;
 
 export type DomainSchemaName = (typeof DOMAIN_SCHEMAS)[number];
@@ -19,3 +20,4 @@ export const storeSchema = pgSchema("store");
 export const settlementSchema = pgSchema("settlement");
 export const maintenanceSchema = pgSchema("maintenance");
 export const logisticsSchema = pgSchema("logistics");
+export const marketingSchema = pgSchema("marketing");

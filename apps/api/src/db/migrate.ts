@@ -8,6 +8,7 @@ import { migrateCollectionConnections } from "../modules/collection/connections.
 import { migrateCollectionStore } from "../modules/collection/store.js";
 import { migrateLogistics } from "../modules/logistics/store.js";
 import { migrateMaintenance } from "../modules/maintenance/store.js";
+import { migrateMarketing } from "../modules/marketing/store.js";
 import { migratePublishing } from "../modules/publishing/publishing-migrations.js";
 import { migrateProductSelections } from "../modules/selection/product-selection.js";
 import { migrateSettlement } from "../modules/settlement/store.js";
@@ -174,6 +175,11 @@ export async function runAllMigrations(pool: pg.Pool): Promise<void> {
       domain: "logistics",
       checksum: computeMigrationChecksum("logistics", [migrateLogistics]),
       run: async () => migrateLogistics(createSchemaDatabase(pool, "logistics")),
+    },
+    {
+      domain: "marketing",
+      checksum: computeMigrationChecksum("marketing", [migrateMarketing]),
+      run: async () => migrateMarketing(createSchemaDatabase(pool, "marketing")),
     },
   ];
 

@@ -9,11 +9,14 @@ import type {
   SelectionStorePort,
   SettlementFeedbackPort,
 } from "../modules/selection/ports.js";
+import type { SheinOpenApiClient } from "../modules/store/openapi/types.js";
 import type { WorkerDomainDatabases } from "./result-handlers.js";
 
 export interface WorkerRoutesOptions extends WorkerDomainDatabases {
   mediaDir?: string;
   selectionDb?: SchemaDatabase;
+  marketingDb?: SchemaDatabase;
+  sheinOpenApi?: SheinOpenApiClient;
   selectionCollectionPort?: SelectionCollectionPort;
   selectionStorePort?: SelectionStorePort;
   selectionSettlementFeedbackPort?: SettlementFeedbackPort;

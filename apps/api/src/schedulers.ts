@@ -7,9 +7,11 @@ import {
   createRefreshRun,
   getLatestRefreshActivityTime,
 } from "./modules/logistics/store.js";
+import { triggerReadOnlyInspectionOnFirstListing } from "./modules/marketing/ingestion.js";
 import {
   processScheduledFirstListings,
   type FirstListingBrowser,
+  type FirstListingListedEvent,
 } from "./modules/publishing/first-listing-workflow.js";
 import {
   createInProcessCloudPublishingAdapters,
@@ -282,6 +284,7 @@ export interface PublishingTickDeps {
   publishingDataDir: string;
   adapters: PublishingAdapters;
   storePort?: StoreServiceClient;
+  onFirstListingListed?: (event: FirstListingListedEvent) => Promise<void> | void;
   now: Date;
   processPublicationBatchFn?: typeof processPublicationBatch;
   syncDueApiPublicationsFn?: typeof syncDueApiPublications;
@@ -312,6 +315,7 @@ export async function tickPublishingScheduler(deps: PublishingTickDeps): Promise
     const browser: FirstListingBrowser = {
       now: () => deps.now,
       review: listingReviewer(deps.publishingDb, deps.publishingDataDir, deps.adapters),
+      ...(deps.onFirstListingListed ? { onListed: deps.onFirstListingListed } : {}),
       observeFirstListing: deps.storePort.observeFirstListing,
       applyFirstListing: deps.storePort.applyFirstListing,
     };
@@ -653,6 +657,16 @@ export function startBackgroundSchedulers(options: {
           publishingDataDir: resolvedPublishingDataDir,
           adapters: publishingAdapters,
           storePort: publishingStorePort,
+          onFirstListingListed: async (event) => {
+            await triggerReadOnlyInspectionOnFirstListing({
+              appDb: dbCtx.db,
+              storeDb,
+              storeId: event.storeId,
+              spu: event.spu,
+              skcNames: event.skcNames,
+              now: event.listedAt,
+            });
+          },
           now: new Date(),
         });
         return res.processed || res.synced || res.firstListingScanned;

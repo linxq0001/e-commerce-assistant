@@ -17,6 +17,8 @@ import { createLogisticsRoutes } from "./modules/logistics/routes.js";
 import type { MiaoshouOpenApiConfig } from "./modules/logistics/miaoshou-openapi.js";
 import { createMaintenanceRoutes } from "./modules/maintenance/routes.js";
 import type { MaintenanceStorePort } from "./modules/maintenance/types.js";
+import { triggerReadOnlyInspectionOnFirstListing } from "./modules/marketing/ingestion.js";
+import { createMarketingRoutes } from "./modules/marketing/routes.js";
 import {
   createInProcessCloudPublishingAdapters,
   createInProcessPublishingCollectionPort,
@@ -86,6 +88,7 @@ export function createApiApp(options: ApiAppOptions) {
   const collectionDb = createSchemaDatabase(options.dbCtx.pool, "collection");
   const logisticsDb = createSchemaDatabase(options.dbCtx.pool, "logistics");
   const maintenanceDb = createSchemaDatabase(options.dbCtx.pool, "maintenance");
+  const marketingDb = createSchemaDatabase(options.dbCtx.pool, "marketing");
   const publishingDb = createSchemaDatabase(options.dbCtx.pool, "publishing");
   const selectionDb = createSchemaDatabase(options.dbCtx.pool, "selection");
   const settlementDb = createSchemaDatabase(options.dbCtx.pool, "settlement");
@@ -220,6 +223,23 @@ export function createApiApp(options: ApiAppOptions) {
 
   const publishingCategoryAi = options.publishingCategoryAi ?? createPlatformDraftAi();
 
+  const onFirstListingListed = async (event: {
+    storeId: string;
+    attemptId: string;
+    spu: string;
+    skcNames: string[];
+    listedAt: Date;
+  }) => {
+    await triggerReadOnlyInspectionOnFirstListing({
+      appDb: options.dbCtx.db,
+      storeDb,
+      storeId: event.storeId,
+      spu: event.spu,
+      skcNames: event.skcNames,
+      now: event.listedAt,
+    });
+  };
+
   const publishingRouter = createPublishingRoutes({
     database: publishingDb,
     appDb: options.dbCtx.db,
@@ -228,6 +248,7 @@ export function createApiApp(options: ApiAppOptions) {
     collectionPort: publishingCollectionPort,
     selectionPort: publishingSelectionPort,
     storePort: publishingStorePort,
+    onFirstListingListed,
     ...(publishingCategoryAi ? { categoryAi: publishingCategoryAi } : {}),
     ...(options.publishingBatchPublishExecuteInline !== undefined
       ? { batchPublishExecuteInline: options.publishingBatchPublishExecuteInline }
@@ -245,6 +266,16 @@ export function createApiApp(options: ApiAppOptions) {
     ...(options.selectionRadarExecuteInline !== undefined
       ? { radarExecuteInline: options.selectionRadarExecuteInline }
       : {}),
+    now,
+  });
+
+  const marketingRouter = createMarketingRoutes({
+    marketingDb,
+    storeDb,
+    publishingDb,
+    selectionDb,
+    appDb: options.dbCtx.db,
+    ...(sheinOpenApi ? { sheinOpenApi } : {}),
     now,
   });
 
@@ -289,6 +320,8 @@ export function createApiApp(options: ApiAppOptions) {
         logisticsDb,
         settlementDb,
         selectionDb,
+        marketingDb,
+        ...(sheinOpenApi ? { sheinOpenApi } : {}),
         selectionCollectionPort,
         selectionStorePort,
         selectionSettlementFeedbackPort,
@@ -308,6 +341,7 @@ export function createApiApp(options: ApiAppOptions) {
     .route("/collection", collectionRouter)
     .route("/logistics", logisticsRouter)
     .route("/maintenance", maintenanceRouter)
+    .route("/marketing", marketingRouter)
     .route("/publishing", publishingRouter)
     .route("/selection", selectionRouter)
     .route("/settlement", settlementModule.router)
