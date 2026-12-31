@@ -180,10 +180,20 @@ export function MarketingCampaignsTab({
                         className={`inline-flex rounded border px-1.5 py-0.5 text-[11px] font-medium ${
                           c.status === "hosted" || c.status === "enrolled"
                             ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                            : "border-slate-200 bg-slate-50 text-slate-700"
+                            : c.status === "ended" || c.status === "unknown"
+                              ? "border-slate-200 bg-slate-100 text-slate-600"
+                              : "border-slate-200 bg-slate-50 text-slate-700"
                         }`}
                       >
-                        {c.status === "hosted" ? "活动托管中" : c.status === "enrolled" ? "已报名" : "可报名"}
+                        {c.status === "hosted"
+                          ? "活动托管中"
+                          : c.status === "enrolled"
+                            ? "已报名"
+                            : c.status === "available"
+                              ? "可报名"
+                              : c.status === "ended"
+                                ? "已结束"
+                                : "未知"}
                       </span>
                     </td>
                     <td className="px-3 py-2.5 font-mono text-[var(--text-secondary)]">

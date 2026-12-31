@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   MarketingDiscountCampaignView,
   MarketingOverviewResponse,
@@ -10,6 +10,7 @@ import type {
 } from "@commerce/contracts";
 import {
   approveMarketingProposal,
+  executeMarketingProposal,
   fetchMarketingOverview,
   fetchMarketingProposals,
   fetchMarketingStoreCampaigns,
@@ -39,14 +40,25 @@ export function MarketingWorkspace() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+  const skipNextEffectStoreIdRef = useRef<string | null>(null);
+
   const loadAll = useCallback(async (requestedStoreId?: string, silent = false) => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
     if (!silent) setLoading(true);
     setError(null);
     try {
-      const ov = await fetchMarketingOverview(requestedStoreId || undefined);
+      const ov = await fetchMarketingOverview(requestedStoreId || undefined, controller.signal);
+      if (controller.signal.aborted || seq !== requestSeqRef.current) return;
       setOverview(ov);
       const effectiveStoreId = requestedStoreId || ov.selectedStoreId || "";
       if (effectiveStoreId && effectiveStoreId !== requestedStoreId) {
+        skipNextEffectStoreIdRef.current = effectiveStoreId;
         setSelectedStoreId(effectiveStoreId);
       }
       if (!effectiveStoreId) {
@@ -57,31 +69,43 @@ export function MarketingWorkspace() {
         return;
       }
       const [propRes, campRes, skcRes] = await Promise.all([
-        fetchMarketingProposals(effectiveStoreId),
-        fetchMarketingStoreCampaigns(effectiveStoreId),
-        fetchMarketingStoreSkcs(effectiveStoreId),
+        fetchMarketingProposals(effectiveStoreId, undefined, controller.signal),
+        fetchMarketingStoreCampaigns(effectiveStoreId, controller.signal),
+        fetchMarketingStoreSkcs(effectiveStoreId, {}, controller.signal),
       ]);
+      if (controller.signal.aborted || seq !== requestSeqRef.current) return;
       setProposals(propRes.items);
       setDiscountCampaigns(campRes.discountCampaigns);
       setPlatformCampaigns(campRes.platformCampaigns);
       setSkcs(skcRes.items);
     } catch (err) {
+      if (controller.signal.aborted || seq !== requestSeqRef.current) return;
       setError(err instanceof Error ? err.message : "加载营销活动数据失败");
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && !controller.signal.aborted && seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
+    if (skipNextEffectStoreIdRef.current !== null && skipNextEffectStoreIdRef.current === selectedStoreId) {
+      skipNextEffectStoreIdRef.current = null;
+      return;
+    }
+    abortControllerRef.current?.abort();
     const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const seq = ++requestSeqRef.current;
     const requestedStoreId = selectedStoreId || undefined;
     void (async () => {
       try {
         const ov = await fetchMarketingOverview(requestedStoreId, controller.signal);
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || seq !== requestSeqRef.current) return;
         setOverview(ov);
         const effectiveStoreId = requestedStoreId || ov.selectedStoreId || "";
         if (effectiveStoreId && effectiveStoreId !== requestedStoreId) {
+          skipNextEffectStoreIdRef.current = effectiveStoreId;
           setSelectedStoreId(effectiveStoreId);
         }
         if (!effectiveStoreId) {
@@ -97,17 +121,19 @@ export function MarketingWorkspace() {
           fetchMarketingStoreCampaigns(effectiveStoreId, controller.signal),
           fetchMarketingStoreSkcs(effectiveStoreId, {}, controller.signal),
         ]);
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || seq !== requestSeqRef.current) return;
         setProposals(propRes.items);
         setDiscountCampaigns(campRes.discountCampaigns);
         setPlatformCampaigns(campRes.platformCampaigns);
         setSkcs(skcRes.items);
         setError(null);
       } catch (err) {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || seq !== requestSeqRef.current) return;
         setError(err instanceof Error ? err.message : "加载营销活动数据失败");
       } finally {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted && seq === requestSeqRef.current) {
+          setLoading(false);
+        }
       }
     })();
     return () => {
@@ -178,6 +204,25 @@ export function MarketingWorkspace() {
       await loadAll(selectedStoreId || undefined, true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "批准提案失败");
+    } finally {
+      setBusyProposalId(null);
+    }
+  };
+
+  const handleExecuteProposal = async (proposalId: string, dryRun: boolean) => {
+    setBusyProposalId(proposalId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await executeMarketingProposal(proposalId, { dryRun });
+      setNotice(
+        dryRun
+          ? `已派发 Dry Run 预演任务（Job ${res.execution.jobId.slice(0, 8)}），将在点击提交前停止。`
+          : `已转为正式执行并派发任务（Job ${res.execution.jobId.slice(0, 8)}），完成后将回读详情页核验 Activity ID。`,
+      );
+      await loadAll(selectedStoreId || undefined, true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "派发执行任务失败");
     } finally {
       setBusyProposalId(null);
     }
@@ -343,6 +388,7 @@ export function MarketingWorkspace() {
           busyProposalId={busyProposalId}
           onPatchProposal={handlePatchProposal}
           onApproveProposal={handleApproveProposal}
+          onExecuteProposal={handleExecuteProposal}
           onRejectProposal={handleRejectProposal}
         />
       ) : activeTab === "campaigns" ? (

@@ -225,6 +225,8 @@ describe("Web <-> API route & contract parity", () => {
       { path: "/api/settlement/order-sync-runs" },
       { path: "/api/settlement/returns" },
       { path: "/api/settlement/order-profits" },
+      { path: "/api/marketing/overview", expectedKey: "kpis" },
+      { path: "/api/marketing/proposals", expectedKey: "items" },
     ];
 
     const failures: string[] = [];

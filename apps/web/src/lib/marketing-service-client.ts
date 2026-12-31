@@ -1,6 +1,7 @@
 import type {
   MarketingApproveProposalRequest,
   MarketingDiscountCampaignView,
+  MarketingExecuteProposalRequest,
   MarketingOverviewResponse,
   MarketingPatchProposalRequest,
   MarketingPlatformCampaignView,
@@ -99,6 +100,22 @@ export async function approveMarketingProposal(
         ...(options.approvedBy ? { approvedBy: options.approvedBy } : {}),
         enqueueExecution: options.enqueueExecution ?? true,
       }),
+    },
+  );
+}
+
+export async function executeMarketingProposal(
+  proposalId: string,
+  options: Partial<MarketingExecuteProposalRequest> = {},
+): Promise<{
+  proposal: MarketingProposalView;
+  execution: { jobId: string; dryRun: boolean };
+}> {
+  return await apiJsonFetch(
+    `/api/marketing/proposals/${encodeURIComponent(proposalId)}/execute`,
+    {
+      method: "POST",
+      body: JSON.stringify({ dryRun: options.dryRun ?? false }),
     },
   );
 }

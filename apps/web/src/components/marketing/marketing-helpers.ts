@@ -191,7 +191,7 @@ export function formatDateTimeLa(iso: string | null | undefined): string {
   if (!iso) return "-";
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return iso;
-  return new Intl.DateTimeFormat("en-CA", {
+  const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "America/Los_Angeles",
     year: "numeric",
     month: "2-digit",
@@ -200,7 +200,9 @@ export function formatDateTimeLa(iso: string | null | undefined): string {
     minute: "2-digit",
     second: "2-digit",
     hour12: false,
-  })
-    .format(new Date(ms))
-    .replace(",", "");
+  }).formatToParts(new Date(ms));
+  const pick = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
+  const rawHour = pick("hour");
+  const hour = rawHour === "24" ? "00" : rawHour;
+  return `${pick("year")}/${pick("month")}/${pick("day")} ${hour}:${pick("minute")}:${pick("second")}`;
 }

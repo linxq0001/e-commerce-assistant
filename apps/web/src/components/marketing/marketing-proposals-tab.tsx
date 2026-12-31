@@ -35,6 +35,7 @@ export interface MarketingProposalsTabProps {
     patch: { targetDropPct?: number; items?: Array<{ skc: string; included: boolean }> },
   ) => Promise<void>;
   onApproveProposal: (proposalId: string, dryRun: boolean) => Promise<void>;
+  onExecuteProposal?: (proposalId: string, dryRun: boolean) => Promise<void>;
   onRejectProposal: (proposalId: string, reason: string) => Promise<void>;
 }
 
@@ -43,12 +44,18 @@ export function MarketingProposalsTab({
   busyProposalId,
   onPatchProposal,
   onApproveProposal,
+  onExecuteProposal,
   onRejectProposal,
 }: MarketingProposalsTabProps) {
   const [dropDrafts, setDropDrafts] = useState<Record<string, string>>({});
+  const [dropErrors, setDropErrors] = useState<Record<string, string | null>>({});
   const [dryRunMap, setDryRunMap] = useState<Record<string, boolean>>({});
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [confirmProposal, setConfirmProposal] = useState<MarketingProposalView | null>(null);
+  const [executeTarget, setExecuteTarget] = useState<{
+    proposal: MarketingProposalView;
+    dryRun: boolean;
+  } | null>(null);
   const [rejectTarget, setRejectTarget] = useState<MarketingProposalView | null>(null);
   const [rejectReason, setRejectReason] = useState("暂不执行，待重新核价");
 
@@ -76,8 +83,18 @@ export function MarketingProposalsTab({
 
       {activeProposals.map((proposal) => {
         const isPending = proposal.status === "pending_approval";
+        const isAppendExisting = proposal.actionMode === "append_existing";
+        const canPromoteDryRun =
+          proposal.status === "dry_run_verified" && proposal.dryRun && Boolean(onExecuteProposal);
+        const canRunApproved =
+          proposal.status === "approved" && !proposal.executionJobId && Boolean(onExecuteProposal);
         const isBusy = busyProposalId === proposal.proposalId;
         const draftDrop = dropDrafts[proposal.proposalId] ?? String(proposal.targetDropPct);
+        const hasUnsavedDrop =
+          !isAppendExisting
+          && dropDrafts[proposal.proposalId] !== undefined
+          && dropDrafts[proposal.proposalId] !== String(proposal.targetDropPct);
+        const dropError = dropErrors[proposal.proposalId] ?? null;
         const isDryRun = dryRunMap[proposal.proposalId] ?? proposal.dryRun;
         const isExpanded = expandedIds[proposal.proposalId] ?? isPending;
         const detailVerification = (proposal.receipt as {
@@ -170,36 +187,63 @@ export function MarketingProposalsTab({
               <div className="flex flex-wrap items-center gap-2">
                 {isPending ? (
                   <>
-                    <div className="flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)]/50 px-2 py-1">
-                      <label htmlFor={`drop-${proposal.proposalId}`} className="text-xs text-[var(--text-muted)]">
-                        降幅%
-                      </label>
-                      <input
-                        id={`drop-${proposal.proposalId}`}
-                        type="number"
-                        min={5}
-                        max={90}
-                        step={1}
-                        value={draftDrop}
-                        onChange={(e) =>
-                          setDropDrafts((prev) => ({ ...prev, [proposal.proposalId]: e.target.value }))
-                        }
-                        className="w-14 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-xs text-[var(--text-primary)]"
-                      />
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => {
-                          const parsed = Number(draftDrop);
-                          if (Number.isInteger(parsed) && parsed >= 5 && parsed <= 90) {
-                            void onPatchProposal(proposal.proposalId, { targetDropPct: parsed });
-                          }
-                        }}
-                        className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-                      >
-                        更新降幅
-                      </button>
-                    </div>
+                    {isAppendExisting ? (
+                      <span className="rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)]/60 px-2.5 py-1.5 text-xs text-[var(--text-secondary)]">
+                        沿用原活动降幅 {proposal.targetDropPct}%
+                      </span>
+                    ) : (
+                      <div className="flex flex-col gap-1">
+                        <div className="flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-subtle)]/50 px-2 py-1">
+                          <label htmlFor={`drop-${proposal.proposalId}`} className="text-xs text-[var(--text-muted)]">
+                            降幅%
+                          </label>
+                          <input
+                            id={`drop-${proposal.proposalId}`}
+                            type="number"
+                            min={5}
+                            max={90}
+                            step={1}
+                            value={draftDrop}
+                            onChange={(e) => {
+                              const next = e.target.value;
+                              setDropDrafts((prev) => ({ ...prev, [proposal.proposalId]: next }));
+                              setDropErrors((prev) => ({ ...prev, [proposal.proposalId]: null }));
+                            }}
+                            className="w-14 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-xs text-[var(--text-primary)]"
+                          />
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              const parsed = Number(draftDrop);
+                              if (!Number.isInteger(parsed) || parsed < 5 || parsed > 90) {
+                                setDropErrors((prev) => ({
+                                  ...prev,
+                                  [proposal.proposalId]: "降幅需为 5–90 的整数",
+                                }));
+                                return;
+                              }
+                              setDropErrors((prev) => ({ ...prev, [proposal.proposalId]: null }));
+                              void onPatchProposal(proposal.proposalId, { targetDropPct: parsed }).then(() => {
+                                setDropDrafts((prev) => {
+                                  const next = { ...prev };
+                                  delete next[proposal.proposalId];
+                                  return next;
+                                });
+                              });
+                            }}
+                            className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                          >
+                            更新降幅
+                          </button>
+                        </div>
+                        {dropError ? (
+                          <span className="text-[11px] text-rose-600">{dropError}</span>
+                        ) : hasUnsavedDrop ? (
+                          <span className="text-[11px] text-amber-700">有未保存修改，请先点击「更新降幅」</span>
+                        ) : null}
+                      </div>
+                    )}
 
                     <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border-default)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)]">
                       <input
@@ -218,13 +262,57 @@ export function MarketingProposalsTab({
 
                     <button
                       type="button"
-                      disabled={isBusy || proposal.summary.includedSkcCount === 0}
+                      disabled={isBusy || proposal.summary.includedSkcCount === 0 || hasUnsavedDrop}
                       onClick={() => setConfirmProposal(proposal)}
                       className="rounded-md bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-white shadow-2xs transition-opacity hover:opacity-90 disabled:opacity-50"
                     >
                       {isDryRun ? "批准并预演" : "批准并执行"}
                     </button>
 
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => {
+                        setRejectReason("暂不执行，待重新核价");
+                        setRejectTarget(proposal);
+                      }}
+                      className="rounded-md border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                    >
+                      驳回
+                    </button>
+                  </>
+                ) : canPromoteDryRun ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isBusy || proposal.summary.includedSkcCount === 0}
+                      onClick={() => setExecuteTarget({ proposal, dryRun: false })}
+                      className="rounded-md bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-white shadow-2xs transition-opacity hover:opacity-90 disabled:opacity-50"
+                    >
+                      转为正式提交
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => {
+                        setRejectReason("预演后决定暂不执行");
+                        setRejectTarget(proposal);
+                      }}
+                      className="rounded-md border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                    >
+                      驳回
+                    </button>
+                  </>
+                ) : canRunApproved ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isBusy || proposal.summary.includedSkcCount === 0}
+                      onClick={() => setExecuteTarget({ proposal, dryRun: proposal.dryRun })}
+                      className="rounded-md bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-white shadow-2xs transition-opacity hover:opacity-90 disabled:opacity-50"
+                    >
+                      {proposal.dryRun ? "执行 Dry Run" : "执行提交"}
+                    </button>
                     <button
                       type="button"
                       disabled={isBusy}
@@ -446,6 +534,55 @@ export function MarketingProposalsTab({
               }}
             >
               确认批准
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Promote dry_run_verified / execute approved confirmation dialog */}
+      <AlertDialog
+        open={executeTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setExecuteTarget(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {executeTarget?.dryRun
+                ? "确认派发 Dry Run 预演？"
+                : "确认将提案转为正式提交 SHEIN 限时折扣？"}
+            </AlertDialogTitle>
+            {executeTarget ? (
+              <AlertDialogDescription asChild>
+                <div className="space-y-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+                  <p>
+                    活动名称：<span className="font-mono text-[var(--text-primary)]">{executeTarget.proposal.activityName}</span>
+                  </p>
+                  <p>
+                    目标降幅：<strong>{executeTarget.proposal.targetDropPct}%</strong> · 勾选 SKC：
+                    <strong>{executeTarget.proposal.summary.includedSkcCount}</strong> 个
+                  </p>
+                  <p className="text-[var(--text-muted)]">
+                    {executeTarget.dryRun
+                      ? "预演会在点击「提交」前停止。"
+                      : "本次将实际点击 SellerHub「提交」且仅点击一次，完成后强制回读详情页核验 Activity ID。"}
+                  </p>
+                </div>
+              </AlertDialogDescription>
+            ) : null}
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (!executeTarget || !onExecuteProposal) return;
+                const { proposal, dryRun } = executeTarget;
+                setExecuteTarget(null);
+                void onExecuteProposal(proposal.proposalId, dryRun);
+              }}
+            >
+              确认执行
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

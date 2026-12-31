@@ -9,9 +9,11 @@ import type {
 import { MarketingCampaignsTab } from "../../src/components/marketing/marketing-campaigns-tab.js";
 import { MarketingProposalsTab } from "../../src/components/marketing/marketing-proposals-tab.js";
 import { MarketingSkcsTab } from "../../src/components/marketing/marketing-skcs-tab.js";
+import { formatDateTimeLa } from "../../src/components/marketing/marketing-helpers.js";
 import { MarketingWorkspace } from "../../src/components/marketing/marketing-workspace.js";
 import {
   approveMarketingProposal,
+  executeMarketingProposal,
   patchMarketingProposal,
   rejectMarketingProposal,
   triggerMarketingInspection,
@@ -120,12 +122,25 @@ describe("marketing dashboard components & client", () => {
         },
       },
     };
+    const dryRunVerified: MarketingProposalView = {
+      ...sampleProposal,
+      proposalId: "prop-dry",
+      status: "dry_run_verified",
+      dryRun: true,
+    };
+    const appendExisting: MarketingProposalView = {
+      ...sampleProposal,
+      proposalId: "prop-append",
+      actionMode: "append_existing",
+      targetActivityId: "109737025",
+    };
     const html = renderToStaticMarkup(
       <MarketingProposalsTab
-        proposals={[sampleProposal, executed]}
+        proposals={[sampleProposal, executed, dryRunVerified, appendExisting]}
         busyProposalId={null}
         onPatchProposal={async () => undefined}
         onApproveProposal={async () => undefined}
+        onExecuteProposal={async () => undefined}
         onRejectProposal={async () => undefined}
       />,
     );
@@ -133,9 +148,64 @@ describe("marketing dashboard components & client", () => {
     expect(html).toContain("估算亏损");
     expect(html).toContain("Dry Run 预演");
     expect(html).toContain("批准并执行");
+    expect(html).toContain("转为正式提交");
+    expect(html).toContain("沿用原活动降幅 50%");
     expect(html).toContain("驳回");
     expect(html).toContain("活动ID: 110602990");
     expect(html).toContain("回读核验：通过");
+  });
+
+  test("P1-5/P2-4: formats LA timestamps consistently across PST/PDT/midnight and renders ended/unknown platform statuses explicitly", () => {
+    expect(formatDateTimeLa("2027-01-01T12:56:00.000Z")).toBe("2027/01/01 04:56:00");
+    expect(formatDateTimeLa("2027-07-01T11:56:00.000Z")).toBe("2027/07/01 04:56:00");
+    expect(formatDateTimeLa("2027-01-01T08:05:00.000Z")).toBe("2027/01/01 00:05:00");
+
+    const html = renderToStaticMarkup(
+      <MarketingCampaignsTab
+        discountCampaigns={[]}
+        platformCampaigns={[
+          {
+            storeId: "s1",
+            campaignId: "c-ended",
+            name: "已过期活动",
+            campaignType: "platform_activity",
+            status: "ended",
+            hostedCount: null,
+            eligibleCount: null,
+            merchantFundedPct: null,
+            stacksWithLimitedDiscount: false,
+            nonCancellable: false,
+            startAt: null,
+            endAt: null,
+            recommendation: "review",
+            riskFlags: [],
+            riskReason: null,
+            syncedAt: "2026-12-31T04:00:00.000Z",
+          },
+          {
+            storeId: "s1",
+            campaignId: "c-unknown",
+            name: "状态未知活动",
+            campaignType: "platform_activity",
+            status: "unknown",
+            hostedCount: null,
+            eligibleCount: null,
+            merchantFundedPct: null,
+            stacksWithLimitedDiscount: false,
+            nonCancellable: false,
+            startAt: null,
+            endAt: null,
+            recommendation: "review",
+            riskFlags: [],
+            riskReason: null,
+            syncedAt: "2026-12-31T04:00:00.000Z",
+          },
+        ]}
+      />,
+    );
+    expect(html).toContain("已结束");
+    expect(html).toContain("未知");
+    expect(html).not.toContain(">可报名<");
   });
 
   test("renders campaigns tab with 34810 stacking coupon warning and SKC coverage table", () => {
@@ -254,6 +324,7 @@ describe("marketing dashboard components & client", () => {
       await triggerMarketingInspection("store-shoe-01", true);
       await patchMarketingProposal("prop-1", { targetDropPct: 30, items: [{ skc: "skc-1", included: false }] });
       await approveMarketingProposal("prop-1", { dryRun: true, enqueueExecution: true });
+      await executeMarketingProposal("prop-1", { dryRun: false });
       await rejectMarketingProposal("prop-1", "test reject");
 
       expect(calls[0]).toMatchObject({ url: "/api/marketing/stores/store-shoe-01/inspect", method: "POST" });
@@ -264,6 +335,11 @@ describe("marketing dashboard components & client", () => {
         body: JSON.stringify({ dryRun: true, enqueueExecution: true }),
       });
       expect(calls[3]).toMatchObject({
+        url: "/api/marketing/proposals/prop-1/execute",
+        method: "POST",
+        body: JSON.stringify({ dryRun: false }),
+      });
+      expect(calls[4]).toMatchObject({
         url: "/api/marketing/proposals/prop-1/reject",
         method: "POST",
         body: JSON.stringify({ reason: "test reject" }),
