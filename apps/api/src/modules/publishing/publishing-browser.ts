@@ -97,6 +97,7 @@ export interface BrowserActionResult {
   expectedIdentity?: Partial<BrowserExecutionIdentity>;
   observedIdentity?: Partial<BrowserExecutionIdentity>;
   platformProductId?: string;
+  skcNames?: string[];
   mediaUpload?: import("@commerce/contracts").MediaUploadProgress;
   firstListingPads?: import("@commerce/contracts").FirstListingPad[];
   firstListingGalleries?: import("@commerce/contracts").FirstListingTarget["galleries"];

@@ -20,7 +20,7 @@ import {
 } from "@commerce/contracts";
 import type { BrowserActionResult, BrowserBinding } from "./publishing-browser.js";
 import { firstListingMedia } from "./first-listing-rules.js";
-import { advanceReviewedListing, enrollFirstListing, migrateFirstListing, refreshFirstListingQuote, type FirstListingBrowser, type ReviewBatch, type FirstListingPlan } from "./first-listing-workflow.js";
+import { advanceReviewedListing, enrollFirstListing, migrateFirstListing, recordFirstListingSkcNames, refreshFirstListingQuote, type FirstListingBrowser, type ReviewBatch, type FirstListingPlan } from "./first-listing-workflow.js";
 export type { PublicationStep } from "@commerce/contracts";
 
 /**
@@ -1493,6 +1493,7 @@ function publicationObservationFromStep(result: BrowserActionResult): {
   state: "platform_processing" | "published" | "rejected" | "result_unknown" | "provider_busy" | "not_found";
   platformProductId?: string;
   reason?: string;
+  skcNames?: string[];
 } {
   if (result.state === "platform_processing" || result.state === "published" || result.state === "rejected" ||
     result.state === "result_unknown" || result.state === "provider_busy" || result.state === "not_found") {
@@ -1500,6 +1501,7 @@ function publicationObservationFromStep(result: BrowserActionResult): {
       state: result.state,
       ...(result.platformProductId ? { platformProductId: result.platformProductId } : {}),
       ...(result.reason ? { reason: result.reason } : {}),
+      ...(result.skcNames?.length ? { skcNames: result.skcNames } : {}),
     };
   }
   return {
@@ -1901,7 +1903,7 @@ interface PublicationContent {
 async function applyObservation(
   database: SchemaQueryable,
   attemptId: string,
-  observation: { state: string; platformProductId?: string; reason?: string },
+  observation: { state: string; platformProductId?: string; reason?: string; skcNames?: string[] },
   now: Date,
   submitted = false,
 ): Promise<void> {
@@ -1921,4 +1923,7 @@ async function applyObservation(
     randomUUID(), attemptId, observation.state, observation.platformProductId ?? null,
     observation.reason ?? null, now.toISOString(),
   ]);
+  if (observation.skcNames?.length) {
+    await recordFirstListingSkcNames(database, attemptId, observation.skcNames);
+  }
 }

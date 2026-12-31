@@ -7,6 +7,7 @@ import {
   retryStoreQuotaExhaustedListings,
   scanFirstListingStore,
   updateFirstListingStoreSettings,
+  type FirstListingListedEvent,
 } from "../first-listing-workflow.js";
 import { listingReviewer } from "../publication-lifecycle.js";
 import type { PublishingAdapters } from "../publishing-browser.js";
@@ -19,6 +20,7 @@ export interface PublishingFirstListingRouteDeps {
   dataDir: string;
   adapters: PublishingAdapters;
   storePort?: StoreServiceClient;
+  onFirstListingListed?: (event: FirstListingListedEvent) => Promise<void> | void;
   now: () => Date;
 }
 
@@ -35,6 +37,7 @@ export function createPublishingFirstListingRoutes(deps: PublishingFirstListingR
     return {
       now: deps.now,
       review: listingReviewer(deps.database, deps.dataDir, deps.adapters),
+      ...(deps.onFirstListingListed ? { onListed: deps.onFirstListingListed } : {}),
       observeFirstListing: browser.observeFirstListing,
       applyFirstListing: browser.applyFirstListing,
     };

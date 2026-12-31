@@ -138,6 +138,7 @@ export interface PlatformPublicationObservation {
   platformProductId?: string;
   reason?: string;
   identity?: BrowserExecutionIdentity;
+  skcNames?: string[];
 }
 
 export interface OnlineProductSummary {
@@ -217,6 +218,22 @@ export interface OnlineCatalogSnapshot {
   scannedSpuCount: number;
   failedSpuCount: number;
   items: OnlineCatalogSkc[];
+}
+
+export interface OnlineSkcPricingSnapshot extends OnlineCatalogSkc {
+  mainPriceUsd: number | null;
+  ppPriceUsd: number | null;
+  mainInventory: number;
+  ppInventory: number;
+  regularSizePricesUsd: number[];
+}
+
+export interface OnlineSkcSnapshotList {
+  scannedAt: string;
+  expectedSpuCount: number;
+  scannedSpuCount: number;
+  failedSpuCount: number;
+  items: OnlineSkcPricingSnapshot[];
 }
 
 export interface StoreOrderLine {

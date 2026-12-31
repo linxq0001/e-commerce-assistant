@@ -6,6 +6,7 @@ import type { PlatformDraftAiBoundary } from "../platform-draft-ai.js";
 import type { PublishingAiBoundary } from "../publishing-ai.js";
 import type { PublishingAdapters } from "../publishing-browser.js";
 import type { SelectionServiceConnection } from "../selection-service-client.js";
+import type { FirstListingListedEvent } from "../first-listing-workflow.js";
 import type { StoreServiceClient } from "../store-service-client.js";
 import { createPublishingAdminRoutes } from "./admin.js";
 import { createPublishingDraftRoutes } from "./drafts.js";
@@ -20,6 +21,7 @@ export interface PublishingRoutesOptions {
   collectionPort?: CollectionServiceConnection;
   selectionPort?: SelectionServiceConnection;
   storePort?: StoreServiceClient;
+  onFirstListingListed?: (event: FirstListingListedEvent) => Promise<void> | void;
   ai?: PublishingAiBoundary;
   categoryAi?: PlatformDraftAiBoundary;
   imageGenConfigured?: boolean;
@@ -37,6 +39,7 @@ export function createPublishingRoutes(options: PublishingRoutesOptions) {
         dataDir: options.dataDir,
         adapters: options.adapters,
         ...(options.storePort ? { storePort: options.storePort } : {}),
+        ...(options.onFirstListingListed ? { onFirstListingListed: options.onFirstListingListed } : {}),
         now,
       }),
     )

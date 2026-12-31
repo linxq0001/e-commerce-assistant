@@ -12,6 +12,8 @@ import type {
   OnlineProductList,
   OnlineProductSnapshot,
   OnlineProductSummary,
+  OnlineSkcPricingSnapshot,
+  OnlineSkcSnapshotList,
   PlatformPublicationObservation,
   SheinCategorySuggestion,
   StoreCategoryCatalog,
@@ -338,6 +340,105 @@ export function mapSheinSpuInfoToCatalogSkcs(
   }
 
   return result;
+}
+
+export interface SkcMainAndPpPricing {
+  mainPriceUsd: number | null;
+  ppPriceUsd: number | null;
+  mainInventory: number;
+  ppInventory: number;
+  totalInventory: number;
+  regularSizePricesUsd: number[];
+}
+
+/**
+ * Separates main-size quote from PP-size (~50% quote, CN32 or smallest regular size)
+ * on an SKC's SKU rows. Main price picks the mode rounded to cents (tie-break highest
+ * price so $0.01 rounding diffs like [28.74, 28.75] resolve deterministically to 28.75).
+ */
+export function extractSkcMainAndPpPricing(skus: readonly OnlineCatalogSku[]): SkcMainAndPpPricing {
+  const usdSkus = skus.filter(
+    (sku) =>
+      (sku.currency === "" || sku.currency.toUpperCase() === "USD")
+      && typeof sku.costPrice === "number"
+      && Number.isFinite(sku.costPrice)
+      && sku.costPrice > 0,
+  );
+  if (usdSkus.length === 0) {
+    const totalInventory = skus.reduce((sum, sku) => sum + sku.inventory, 0);
+    return {
+      mainPriceUsd: null,
+      ppPriceUsd: null,
+      mainInventory: totalInventory,
+      ppInventory: 0,
+      totalInventory,
+      regularSizePricesUsd: [],
+    };
+  }
+
+  const maxUsd = Math.max(...usdSkus.map((sku) => sku.costPrice!));
+  const ppThreshold = maxUsd * 0.65;
+  const isPpPrice = (price: number | null | undefined, currency: string): boolean =>
+    (currency === "" || currency.toUpperCase() === "USD")
+    && typeof price === "number"
+    && Number.isFinite(price)
+    && price > 0
+    && price <= ppThreshold;
+
+  const ppSkus = usdSkus.filter((sku) => isPpPrice(sku.costPrice, sku.currency));
+  const mainPool = usdSkus.filter((sku) => !isPpPrice(sku.costPrice, sku.currency));
+  const effectiveMainPool = mainPool.length > 0 ? mainPool : usdSkus;
+
+  const pickModeHighest = (pool: readonly OnlineCatalogSku[]): number | null => {
+    if (pool.length === 0) return null;
+    const counts = new Map<number, number>();
+    for (const sku of pool) {
+      const rounded = Math.round(sku.costPrice! * 100) / 100;
+      counts.set(rounded, (counts.get(rounded) ?? 0) + 1);
+    }
+    let bestPrice: number | null = null;
+    let bestCount = -1;
+    for (const [price, count] of counts.entries()) {
+      if (count > bestCount || (count === bestCount && (bestPrice === null || price > bestPrice))) {
+        bestPrice = price;
+        bestCount = count;
+      }
+    }
+    return bestPrice;
+  };
+
+  const mainPriceUsd = pickModeHighest(effectiveMainPool);
+  const ppPriceUsd =
+    ppSkus.length > 0
+      ? Math.min(...ppSkus.map((sku) => Math.round(sku.costPrice! * 100) / 100))
+      : null;
+
+  let mainInventory = 0;
+  let ppInventory = 0;
+  for (const sku of skus) {
+    if (isPpPrice(sku.costPrice, sku.currency)) {
+      ppInventory += sku.inventory;
+    } else {
+      mainInventory += sku.inventory;
+    }
+  }
+
+  const regularSizePricesUsd = [
+    ...new Set(
+      effectiveMainPool
+        .filter((sku) => sku.isRegularSize)
+        .map((sku) => Math.round(sku.costPrice! * 100) / 100),
+    ),
+  ].sort((a, b) => a - b);
+
+  return {
+    mainPriceUsd,
+    ppPriceUsd,
+    mainInventory,
+    ppInventory,
+    totalInventory: mainInventory + ppInventory,
+    regularSizePricesUsd,
+  };
 }
 
 export function sanitizeSheinProductInfo(raw: unknown): string {
@@ -1469,9 +1570,11 @@ export function createOpenApiProductsOps(
     }
     stagedPublications.delete(staged.attemptId);
     const published = await publishOrEdit(credentials, built.payload);
+    const skcNames = [...new Set(published.skcList.map((s) => s.skcName).filter(Boolean))];
     return {
       state: "platform_processing",
       platformProductId: published.spuName,
+      ...(skcNames.length > 0 ? { skcNames } : {}),
     };
   }
 
@@ -1794,6 +1897,126 @@ export function createOpenApiProductsOps(
         for (const skc of skcs) {
           if (skc.shelfStatus === "online") {
             items.push(skc);
+          }
+        }
+      }
+
+      return {
+        scannedAt: new Date(transport.now()).toISOString(),
+        expectedSpuCount: listRes.expectedCount,
+        scannedSpuCount: spuDetails.length,
+        failedSpuCount,
+        items,
+      };
+    },
+    readOnlineSkcSnapshots: async (credentials: SheinOpenApiStoreCredentials): Promise<OnlineSkcSnapshotList> => {
+      const listRes = await (async (): Promise<OnlineProductList> => {
+        const bySpu = new Map<string, OnlineProductSummary>();
+        let expectedCount: number | undefined;
+        const pageSize = 10;
+        for (let pageNum = 1; pageNum <= 1000; pageNum += 1) {
+          const info = await transport.postBusinessApi<{
+            meta?: { count?: number };
+            data?: unknown[];
+          }>(credentials, "/open-api/goods/searchProduct", {
+            pageNum,
+            pageSize,
+            skcShelfStatus: 1,
+          });
+          const count = Number(info?.meta?.count);
+          if (Number.isFinite(count) && count >= 0) expectedCount = count;
+          const rows = Array.isArray(info?.data) ? info.data : [];
+          for (const item of mapSheinSearchProductRows(rows)) {
+            bySpu.set(item.spu, item);
+          }
+          if (expectedCount !== undefined && bySpu.size >= expectedCount) break;
+          if (rows.length < pageSize) break;
+        }
+        const items = [...bySpu.values()];
+        return {
+          expectedCount: expectedCount ?? items.length,
+          scannedAt: new Date(transport.now()).toISOString(),
+          items,
+        };
+      })();
+
+      const spuDetails: Array<{ summary: OnlineProductSummary; spuInfo: Record<string, unknown> }> = [];
+      let failedSpuCount = 0;
+      const concurrency = 5;
+      let cursor = 0;
+      const workers = Array.from(
+        { length: Math.min(concurrency, listRes.items.length) },
+        async () => {
+          while (cursor < listRes.items.length) {
+            const index = cursor;
+            cursor += 1;
+            const summary = listRes.items[index]!;
+            try {
+              const spuInfo = await transport.postBusinessApi<Record<string, unknown>>(
+                credentials,
+                "/open-api/goods/spu-info",
+                { spuName: summary.spu, languageList: ["zh-cn", "en"] },
+                { language: "zh-cn" },
+              );
+              spuDetails.push({ summary, spuInfo });
+            } catch {
+              failedSpuCount += 1;
+            }
+          }
+        },
+      );
+      await Promise.all(workers);
+
+      const allSkuCodes = new Set<string>();
+      for (const detail of spuDetails) {
+        for (const skuCode of collectSpuSkuCodes(detail.spuInfo)) {
+          allSkuCodes.add(skuCode);
+        }
+      }
+      const skuCodeList = [...allSkuCodes];
+      const stockBySku = new Map<string, Array<{ warehouseCode: string; inventory: number }>>();
+      for (let offset = 0; offset < skuCodeList.length; offset += 50) {
+        const chunk = skuCodeList.slice(offset, offset + 50);
+        const viInfo = await transport
+          .postBusinessApi<unknown>(credentials, "/open-api/stock/stock-query", {
+            invType: "VI",
+            skuCodeList: chunk,
+          })
+          .catch(() => null);
+        const beforeSize = stockBySku.size;
+        if (viInfo !== null) {
+          collectStockBySku(viInfo, stockBySku);
+        }
+        if (stockBySku.size === beforeSize) {
+          const fallbackInfo = await transport
+            .postBusinessApi<unknown>(credentials, "/open-api/stock/stock-query", {
+              warehouseType: 2,
+              skuCodeList: chunk,
+            })
+            .catch(() => []);
+          collectStockBySku(fallbackInfo, stockBySku);
+        }
+      }
+
+      const items: OnlineSkcPricingSnapshot[] = [];
+      for (const detail of spuDetails) {
+        const skcs = mapSheinSpuInfoToCatalogSkcs(detail.spuInfo, {
+          spu: detail.summary.spu,
+          itemCode: detail.summary.itemCode,
+          ...(detail.summary.title ? { title: detail.summary.title } : {}),
+          stockBySku,
+        });
+        for (const skc of skcs) {
+          if (skc.shelfStatus === "online") {
+            const pricing = extractSkcMainAndPpPricing(skc.skus);
+            items.push({
+              ...skc,
+              mainPriceUsd: pricing.mainPriceUsd,
+              ppPriceUsd: pricing.ppPriceUsd,
+              mainInventory: pricing.mainInventory,
+              ppInventory: pricing.ppInventory,
+              regularSizePricesUsd: pricing.regularSizePricesUsd,
+            });
           }
         }
       }
@@ -2218,6 +2441,7 @@ export function createOpenApiProductsOps(
           verified: true,
           ...(observation.platformProductId ? { platformProductId: observation.platformProductId } : {}),
           ...(observation.reason ? { reason: observation.reason } : {}),
+          ...(observation.skcNames?.length ? { skcNames: observation.skcNames } : {}),
           identity,
         };
       }

@@ -71,6 +71,7 @@ export interface FirstListingObservation {
   canHoldListing?: boolean;
   canList: boolean;
   listed: boolean;
+  skcNames?: string[];
 }
 
 export interface MediaUploadProgress {

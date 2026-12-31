@@ -106,7 +106,14 @@ export function createInProcessPublishingSelectionPort(deps: {
     decision?: string;
     input?: { category?: string; productCode?: string };
     forwarder?: { forwarderId?: string };
-    pricingPlans?: Array<{ planId?: string; forwarderId?: string; quoteUsd?: number; isCurrent?: boolean }>;
+    pricingPlans?: Array<{
+      planId?: string;
+      forwarderId?: string;
+      name?: string;
+      quoteUsd?: number;
+      discountRate?: number;
+      isCurrent?: boolean;
+    }>;
   }): FirstListingQuote | undefined => {
     if (!selected.selectionId || selected.decision !== "selected") throw unavailable();
     if (selected.input?.category !== "women_shoes") return undefined;
@@ -122,11 +129,21 @@ export function createInProcessPublishingSelectionPort(deps: {
         409,
       );
     }
+    const discountRate =
+      typeof plan.discountRate === "number"
+      && Number.isFinite(plan.discountRate)
+      && plan.discountRate > 0
+      && plan.discountRate <= 1
+        ? plan.discountRate
+        : undefined;
+    const planName = typeof plan.name === "string" && plan.name.trim() ? plan.name.trim() : undefined;
     return {
       selectionId: selected.selectionId,
       forwarderId,
       planId: plan.planId,
       quoteCents,
+      ...(discountRate !== undefined ? { discountRate } : {}),
+      ...(planName !== undefined ? { planName } : {}),
     };
   };
 
