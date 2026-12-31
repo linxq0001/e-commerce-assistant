@@ -7,7 +7,29 @@ import type {
 } from "@commerce/contracts";
 import type { LocalAgentConfig } from "./config.js";
 import type { KeyedMutex } from "./locks.js";
+import type {
+  MarketingExecuteDiscountJobPayload,
+  MarketingExecuteDiscountJobResult,
+  MarketingInspectJobResult,
+} from "@commerce/contracts";
 import type { SheinProductAnalyticsResult } from "./scrapers/shein-product-analytics.js";
+
+export interface ZiniaoPageDriver {
+  ensureStoreReady(options: {
+    externalStoreId: string;
+    storeId: string;
+    externalStoreName?: string;
+  }): Promise<{
+    connected: boolean;
+    blockedCaptcha?: boolean;
+    href?: string;
+    detailCode?: string;
+  }>;
+  visit(url: string): Promise<void>;
+  exec(script: string, timeoutMs?: number): Promise<Record<string, unknown> | undefined>;
+  clickViewportCss(x: number, y: number): Promise<void>;
+  inputBySelector(selector: string, text: string, options?: { clear?: boolean }): Promise<void>;
+}
 
 export interface BrowserSessionHandle {
   profileKey: string;
@@ -69,6 +91,14 @@ export interface ZiniaoBridge {
     storeId: string;
     maxPages?: number;
   }): Promise<SheinProductAnalyticsResult>;
+  runMarketingInspect?(options: {
+    externalStoreId: string;
+    storeId: string;
+    externalStoreName?: string;
+  }): Promise<MarketingInspectJobResult>;
+  runMarketingExecuteDiscount?(
+    payload: MarketingExecuteDiscountJobPayload,
+  ): Promise<MarketingExecuteDiscountJobResult>;
   execPageScript?(options: {
     externalStoreId: string;
     script: string;

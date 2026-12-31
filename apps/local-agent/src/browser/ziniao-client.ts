@@ -9,13 +9,21 @@ import {
   sheinTrendingProductsUrl,
   type SheinMarketKeywordsOptions,
 } from "../scrapers/shein-market-analysis.js";
+import type {
+  MarketingExecuteDiscountJobPayload,
+  MarketingExecuteDiscountJobResult,
+  MarketingInspectJobResult,
+} from "@commerce/contracts";
+import { runSheinDiscountExecution } from "../marketing/shein-discount-executor.js";
+import { buildCaptchaProbeScript, isCaptchaChallengeResult } from "../marketing/shein-marketing-common.js";
+import { runSheinMarketingInspect } from "../marketing/shein-marketing-inspect.js";
 import {
   parseSheinProductAnalyticsPayload,
   sheinProductAnalyticsScript,
   sheinProductAnalyticsUrl,
   type SheinProductAnalyticsResult,
 } from "../scrapers/shein-product-analytics.js";
-import type { ZiniaoBridge, ZiniaoSessionResult } from "../types.js";
+import type { ZiniaoBridge, ZiniaoPageDriver, ZiniaoSessionResult } from "../types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -984,6 +992,144 @@ export class CliZiniaoBridge implements ZiniaoBridge {
       }
     }
     return parseSheinProductAnalyticsPayload(parsed);
+  }
+
+  createPageDriver(externalStoreId: string): ZiniaoPageDriver {
+    let activeTargetId: string | undefined;
+
+    const ensureTargetId = async (): Promise<string | undefined> => {
+      if (activeTargetId) return activeTargetId;
+      const pages = await this.listPages(externalStoreId).catch(() => []);
+      activeTargetId = pickPreferredPage(pages)?.targetId;
+      return activeTargetId;
+    };
+
+    return {
+      ensureStoreReady: async ({ storeId, externalStoreName }) => {
+        let pages = await this.listPages(externalStoreId).catch(() => []);
+        if (pages.length === 0) {
+          const opened = await this.openStore({
+            externalStoreId,
+            storeId,
+            ...(externalStoreName ? { externalStoreName } : {}),
+          });
+          if (!opened.connected) {
+            return { connected: false, detailCode: opened.detailCode ?? "ziniao_login_required" };
+          }
+          pages = await this.listPages(externalStoreId).catch(() => []);
+        }
+        const preferred = pickPreferredPage(pages);
+        activeTargetId = preferred?.targetId;
+        const probe = await this.execPageScript({
+          externalStoreId,
+          script: buildCaptchaProbeScript(),
+          timeoutMs: 15_000,
+          ...(activeTargetId ? { targetId: activeTargetId } : {}),
+        });
+        if (isCaptchaChallengeResult(probe)) {
+          return {
+            connected: false,
+            blockedCaptcha: true,
+            ...(typeof probe?.href === "string" ? { href: probe.href } : {}),
+            detailCode: "blocked_captcha",
+          };
+        }
+        if (probe?.needsLogin === true) {
+          const autoLogin = await this.tryAutoSubmitLogin(externalStoreId, activeTargetId);
+          if (!autoLogin.loggedIn) {
+            return {
+              connected: false,
+              ...(autoLogin.href ? { href: autoLogin.href } : {}),
+              detailCode: "ziniao_login_required",
+            };
+          }
+          return {
+            connected: true,
+            ...(autoLogin.href ? { href: autoLogin.href } : {}),
+          };
+        }
+        return {
+          connected: true,
+          ...(typeof probe?.href === "string"
+            ? { href: probe.href }
+            : preferred?.url
+              ? { href: preferred.url }
+              : {}),
+        };
+      },
+      visit: async (url: string) => {
+        const targetId = await ensureTargetId();
+        await this.runCli([
+          "page",
+          "visit",
+          "--store-id",
+          externalStoreId,
+          ...(targetId ? ["--target-id", targetId] : []),
+          "--url",
+          url,
+          "--wait-until",
+          "domcontentloaded",
+          "--timeout",
+          "30000",
+        ]);
+      },
+      exec: async (script: string, timeoutMs = 30_000) => {
+        const targetId = await ensureTargetId();
+        return await this.execPageScript({
+          externalStoreId,
+          script,
+          timeoutMs,
+          ...(targetId ? { targetId } : {}),
+        });
+      },
+      clickViewportCss: async (x: number, y: number) => {
+        const targetId = await ensureTargetId();
+        await this.runCli([
+          "page",
+          "click",
+          "--store-id",
+          externalStoreId,
+          ...(targetId ? ["--target-id", targetId] : []),
+          "--x",
+          String(Math.round(x)),
+          "--y",
+          String(Math.round(y)),
+          "--coordinate-space",
+          "viewport-css",
+        ]);
+      },
+      inputBySelector: async (selector: string, text: string, opts?: { clear?: boolean }) => {
+        const targetId = await ensureTargetId();
+        await this.runCli([
+          "page",
+          "input",
+          "--store-id",
+          externalStoreId,
+          ...(targetId ? ["--target-id", targetId] : []),
+          "--selector",
+          selector,
+          "--text",
+          text,
+          ...(opts?.clear !== false ? ["--clear"] : []),
+        ]);
+      },
+    };
+  }
+
+  async runMarketingInspect(options: {
+    externalStoreId: string;
+    storeId: string;
+    externalStoreName?: string;
+  }): Promise<MarketingInspectJobResult> {
+    const driver = this.createPageDriver(options.externalStoreId);
+    return await runSheinMarketingInspect(driver, options);
+  }
+
+  async runMarketingExecuteDiscount(
+    payload: MarketingExecuteDiscountJobPayload,
+  ): Promise<MarketingExecuteDiscountJobResult> {
+    const driver = this.createPageDriver(payload.externalStoreId ?? payload.storeId);
+    return await runSheinDiscountExecution(driver, payload);
   }
 
   async execPageScript(options: {
