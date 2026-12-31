@@ -215,6 +215,86 @@ export interface UpsertSkcSnapshotInput {
   capturedAt: Date;
 }
 
+async function insertOrUpsertStoreSkcSnapshot(
+  database: SchemaQueryable,
+  item: UpsertSkcSnapshotInput,
+  upsert: boolean,
+): Promise<void> {
+  const conflictClause = upsert
+    ? `
+        ON CONFLICT (store_id, skc) DO UPDATE SET
+          spu = excluded.spu,
+          product_code = excluded.product_code,
+          title = excluded.title,
+          color = excluded.color,
+          image_url = excluded.image_url,
+          shelf_status = excluded.shelf_status,
+          first_shelf_time = excluded.first_shelf_time,
+          main_price_usd = excluded.main_price_usd,
+          pp_price_usd = excluded.pp_price_usd,
+          main_inventory = excluded.main_inventory,
+          pp_inventory = excluded.pp_inventory,
+          total_inventory = excluded.total_inventory,
+          regular_size_prices_json = excluded.regular_size_prices_json,
+          matched_selection_id = excluded.matched_selection_id,
+          matched_plan_id = excluded.matched_plan_id,
+          matched_plan_name = excluded.matched_plan_name,
+          matched_plan_quote_usd = excluded.matched_plan_quote_usd,
+          matched_discount_rate = excluded.matched_discount_rate,
+          target_drop_pct = excluded.target_drop_pct,
+          match_source = excluded.match_source,
+          total_cost_cny = excluded.total_cost_cny,
+          quote_drift_note = excluded.quote_drift_note,
+          captured_at = excluded.captured_at
+      `
+    : "";
+  await database.execute(
+    `
+      INSERT INTO store_skc_snapshots (
+        store_id, skc, spu, product_code, title, color, image_url, shelf_status,
+        first_shelf_time, main_price_usd, pp_price_usd, main_inventory, pp_inventory,
+        total_inventory, regular_size_prices_json, matched_selection_id, matched_plan_id,
+        matched_plan_name, matched_plan_quote_usd, matched_discount_rate, target_drop_pct,
+        match_source, total_cost_cny, quote_drift_note, captured_at
+      ) VALUES (
+        $1, $2, $3, $4, $5, $6, $7, $8,
+        $9, $10, $11, $12, $13,
+        $14, $15::jsonb, $16, $17,
+        $18, $19, $20, $21,
+        $22, $23, $24, $25
+      )
+      ${conflictClause}
+    `,
+    [
+      item.storeId,
+      item.skc,
+      item.spu,
+      item.productCode,
+      item.title,
+      item.color,
+      item.imageUrl,
+      item.shelfStatus,
+      item.firstShelfTime,
+      item.mainPriceUsd,
+      item.ppPriceUsd,
+      item.mainInventory,
+      item.ppInventory,
+      item.totalInventory,
+      JSON.stringify(item.regularSizePricesUsd),
+      item.matchedSelectionId,
+      item.matchedPlanId,
+      item.matchedPlanName,
+      item.matchedPlanQuoteUsd,
+      item.matchedDiscountRate,
+      item.targetDropPct,
+      item.matchSource,
+      item.totalCostCny,
+      item.quoteDriftNote,
+      item.capturedAt.toISOString(),
+    ],
+  );
+}
+
 export async function replaceStoreSkcSnapshots(
   database: SchemaQueryable,
   storeId: string,
@@ -222,51 +302,79 @@ export async function replaceStoreSkcSnapshots(
 ): Promise<void> {
   await database.execute(`DELETE FROM store_skc_snapshots WHERE store_id = $1`, [storeId]);
   for (const item of items) {
-    await database.execute(
-      `
-        INSERT INTO store_skc_snapshots (
-          store_id, skc, spu, product_code, title, color, image_url, shelf_status,
-          first_shelf_time, main_price_usd, pp_price_usd, main_inventory, pp_inventory,
-          total_inventory, regular_size_prices_json, matched_selection_id, matched_plan_id,
-          matched_plan_name, matched_plan_quote_usd, matched_discount_rate, target_drop_pct,
-          match_source, total_cost_cny, quote_drift_note, captured_at
-        ) VALUES (
-          $1, $2, $3, $4, $5, $6, $7, $8,
-          $9, $10, $11, $12, $13,
-          $14, $15::jsonb, $16, $17,
-          $18, $19, $20, $21,
-          $22, $23, $24, $25
-        )
-      `,
-      [
-        item.storeId,
-        item.skc,
-        item.spu,
-        item.productCode,
-        item.title,
-        item.color,
-        item.imageUrl,
-        item.shelfStatus,
-        item.firstShelfTime,
-        item.mainPriceUsd,
-        item.ppPriceUsd,
-        item.mainInventory,
-        item.ppInventory,
-        item.totalInventory,
-        JSON.stringify(item.regularSizePricesUsd),
-        item.matchedSelectionId,
-        item.matchedPlanId,
-        item.matchedPlanName,
-        item.matchedPlanQuoteUsd,
-        item.matchedDiscountRate,
-        item.targetDropPct,
-        item.matchSource,
-        item.totalCostCny,
-        item.quoteDriftNote,
-        item.capturedAt.toISOString(),
-      ],
-    );
+    await insertOrUpsertStoreSkcSnapshot(database, item, false);
   }
+}
+
+export async function upsertStoreSkcSnapshots(
+  database: SchemaQueryable,
+  items: readonly UpsertSkcSnapshotInput[],
+): Promise<void> {
+  for (const item of items) {
+    await insertOrUpsertStoreSkcSnapshot(database, item, true);
+  }
+}
+
+export async function reconcileMissingDiscountCampaigns(
+  database: SchemaQueryable,
+  storeId: string,
+  seenActivityIds: readonly string[],
+  now: Date,
+): Promise<number> {
+  const timestamp = now.toISOString();
+  if (seenActivityIds.length === 0) {
+    const res = await database.execute(
+      `
+        UPDATE discount_campaigns
+        SET status = 'ended', synced_at = $2
+        WHERE store_id = $1 AND status IN ('active', 'pending')
+      `,
+      [storeId, timestamp],
+    );
+    return res.rowCount;
+  }
+  const res = await database.execute(
+    `
+      UPDATE discount_campaigns
+      SET status = 'ended', synced_at = $2
+      WHERE store_id = $1
+        AND status IN ('active', 'pending')
+        AND NOT (activity_id = ANY($3::text[]))
+    `,
+    [storeId, timestamp, [...seenActivityIds]],
+  );
+  return res.rowCount;
+}
+
+export async function reconcileMissingPlatformCampaigns(
+  database: SchemaQueryable,
+  storeId: string,
+  seenCampaignIds: readonly string[],
+  now: Date,
+): Promise<number> {
+  const timestamp = now.toISOString();
+  if (seenCampaignIds.length === 0) {
+    const res = await database.execute(
+      `
+        UPDATE platform_campaigns
+        SET status = 'ended', synced_at = $2
+        WHERE store_id = $1 AND status IN ('hosted', 'enrolled', 'available')
+      `,
+      [storeId, timestamp],
+    );
+    return res.rowCount;
+  }
+  const res = await database.execute(
+    `
+      UPDATE platform_campaigns
+      SET status = 'ended', synced_at = $2
+      WHERE store_id = $1
+        AND status IN ('hosted', 'enrolled', 'available')
+        AND NOT (campaign_id = ANY($3::text[]))
+    `,
+    [storeId, timestamp, [...seenCampaignIds]],
+  );
+  return res.rowCount;
 }
 
 export interface UpsertDiscountCampaignInput {
@@ -426,7 +534,7 @@ export async function supersedePendingProposals(
     `
       UPDATE discount_proposals
       SET status = 'superseded', updated_at = $2
-      WHERE store_id = $1 AND status = 'pending_approval'
+      WHERE store_id = $1 AND status IN ('pending_approval', 'dry_run_verified')
     `,
     [storeId, now.toISOString()],
   );

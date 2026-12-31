@@ -422,6 +422,7 @@ export async function dispatchWorkerJobCompletion(
       if (!dbs.marketingDb) return { handled: false };
       await ingestMarketingExecutionResult({
         marketingDb: dbs.marketingDb,
+        jobId: job.id,
         jobPayload: payload,
         result,
         now,
@@ -542,6 +543,7 @@ export async function dispatchWorkerJobFailure(
       if (!dbs.marketingDb) return { handled: false };
       await ingestMarketingExecutionFailure({
         marketingDb: dbs.marketingDb,
+        jobId: job.id,
         jobPayload: payload,
         errorCode,
         errorDetail,

@@ -23,12 +23,82 @@ import {
 } from "./proposal-engine.js";
 import {
   insertGeneratedProposals,
+  listRawStoreSkcSnapshots,
+  reconcileMissingDiscountCampaigns,
+  reconcileMissingPlatformCampaigns,
   replaceStoreSkcSnapshots,
   supersedePendingProposals,
   upsertDiscountCampaigns,
   upsertPlatformCampaigns,
+  upsertStoreSkcSnapshots,
   type UpsertSkcSnapshotInput,
 } from "./store.js";
+
+const SHEIN_LA_TIMEZONE = "America/Los_Angeles";
+
+function getLaOffsetMinutes(utcDate: Date): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: SHEIN_LA_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(utcDate);
+  const pick = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+  const rawHour = pick("hour");
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const asUtcMs = Date.UTC(
+    pick("year"),
+    pick("month") - 1,
+    pick("day"),
+    hour,
+    pick("minute"),
+    pick("second"),
+  );
+  return Math.round((asUtcMs - utcDate.getTime()) / 60_000);
+}
+
+function parseLaDateTimeToIso(raw: string | null | undefined): string | null {
+  const text = (raw ?? "").trim();
+  if (!text) return null;
+  if (/[zZ]|[+-]\d{2}:\d{2}$/.test(text)) {
+    const ms = Date.parse(text);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  const match = /^(\d{4})[-/](\d{2})[-/](\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/.exec(text);
+  if (!match) {
+    const ms = Date.parse(text);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  const [, y, m, d, hh, mm, ss = "00"] = match;
+  const naiveUtcMs = Date.UTC(
+    Number(y),
+    Number(m) - 1,
+    Number(d),
+    Number(hh),
+    Number(mm),
+    Number(ss),
+  );
+  const pass1 = new Date(naiveUtcMs - getLaOffsetMinutes(new Date(naiveUtcMs)) * 60_000);
+  const resolvedMs = naiveUtcMs - getLaOffsetMinutes(pass1) * 60_000;
+  return Number.isFinite(resolvedMs) ? new Date(resolvedMs).toISOString() : null;
+}
+
+function toIsoOrNull(value: unknown): string | null {
+  if (!value) return null;
+  if (value instanceof Date) return value.toISOString();
+  const ms = Date.parse(String(value));
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function asStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -86,18 +156,23 @@ export async function ingestMarketingInspectionResult(
   }
 
   const storeId = parsed.storeId;
+  const includeOpenApi = input.jobPayload.includeOpenApi !== false;
   let storeCode = storeId;
   let rawSkcs: ScrapedSkcSnapshot[] = parsed.skcSnapshots ?? [];
+  let hasFreshSnapshots = Array.isArray(parsed.skcSnapshots) && parsed.skcSnapshots.length > 0;
+  let failedSpuCount = 0;
 
   if (input.storeDb) {
     const store = await getStore(input.storeDb, storeId).catch(() => null);
     if (store) {
       storeCode = store.platformStoreId || store.name || storeId;
     }
-    if (input.sheinOpenApi) {
+    if (includeOpenApi && input.sheinOpenApi) {
       const creds = await getStoreOpenApiCredentials(input.storeDb, storeId).catch(() => null);
       if (creds && creds.environment === input.sheinOpenApi.env && input.sheinOpenApi.readOnlineSkcSnapshots) {
         const openApiSnapshots = await input.sheinOpenApi.readOnlineSkcSnapshots(creds);
+        failedSpuCount = openApiSnapshots.failedSpuCount ?? 0;
+        hasFreshSnapshots = true;
         rawSkcs = openApiSnapshots.items.map((item) => ({
           spu: item.spu,
           skc: item.skc,
@@ -118,51 +193,83 @@ export async function ingestMarketingInspectionResult(
     }
   }
 
-  const resolvedPlans =
-    input.publishingDb && input.selectionDb && rawSkcs.length > 0
-      ? await resolveSkcPricingPlans({
-          publishingDb: input.publishingDb,
-          selectionDb: input.selectionDb,
-          storeId,
-          skcs: rawSkcs.map((skc) => ({
-            spu: skc.spu,
-            skc: skc.skc,
-            productCode: skc.productCode,
-            mainPriceUsd: skc.mainPriceUsd,
-          })),
-        })
-      : new Map();
+  let snapshotInputs: UpsertSkcSnapshotInput[] = [];
+  if (hasFreshSnapshots) {
+    const resolvedPlans =
+      input.publishingDb && input.selectionDb && rawSkcs.length > 0
+        ? await resolveSkcPricingPlans({
+            publishingDb: input.publishingDb,
+            selectionDb: input.selectionDb,
+            storeId,
+            skcs: rawSkcs.map((skc) => ({
+              spu: skc.spu,
+              skc: skc.skc,
+              productCode: skc.productCode,
+              mainPriceUsd: skc.mainPriceUsd,
+            })),
+          })
+        : new Map();
 
-  const snapshotInputs: UpsertSkcSnapshotInput[] = rawSkcs.map((skc) => {
-    const plan = resolvedPlans.get(skc.skc);
-    return {
-      storeId,
-      skc: skc.skc,
-      spu: skc.spu,
-      productCode: skc.productCode,
-      title: skc.title,
-      color: skc.color,
-      imageUrl: skc.imageUrl,
-      shelfStatus: skc.shelfStatus,
-      firstShelfTime: skc.firstShelfTime ?? null,
-      mainPriceUsd: skc.mainPriceUsd,
-      ppPriceUsd: skc.ppPriceUsd ?? null,
-      mainInventory: skc.mainInventory,
-      ppInventory: skc.ppInventory,
-      totalInventory: skc.totalInventory,
-      regularSizePricesUsd: skc.regularSizePricesUsd,
-      matchedSelectionId: plan?.selectionId ?? null,
-      matchedPlanId: plan?.planId ?? null,
-      matchedPlanName: plan?.planName ?? null,
-      matchedPlanQuoteUsd: plan?.planQuoteUsd ?? null,
-      matchedDiscountRate: plan?.discountRate ?? null,
-      targetDropPct: plan?.targetDropPct ?? null,
-      matchSource: plan?.matchSource ?? "unmatched",
-      totalCostCny: plan?.totalCostCny ?? null,
-      quoteDriftNote: plan?.quoteDriftNote ?? null,
-      capturedAt: input.now,
-    };
-  });
+    snapshotInputs = rawSkcs.map((skc) => {
+      const plan = resolvedPlans.get(skc.skc);
+      return {
+        storeId,
+        skc: skc.skc,
+        spu: skc.spu,
+        productCode: skc.productCode,
+        title: skc.title,
+        color: skc.color,
+        imageUrl: skc.imageUrl,
+        shelfStatus: skc.shelfStatus,
+        firstShelfTime: skc.firstShelfTime ?? null,
+        mainPriceUsd: skc.mainPriceUsd,
+        ppPriceUsd: skc.ppPriceUsd ?? null,
+        mainInventory: skc.mainInventory,
+        ppInventory: skc.ppInventory,
+        totalInventory: skc.totalInventory,
+        regularSizePricesUsd: skc.regularSizePricesUsd,
+        matchedSelectionId: plan?.selectionId ?? null,
+        matchedPlanId: plan?.planId ?? null,
+        matchedPlanName: plan?.planName ?? null,
+        matchedPlanQuoteUsd: plan?.planQuoteUsd ?? null,
+        matchedDiscountRate: plan?.discountRate ?? null,
+        targetDropPct: plan?.targetDropPct ?? null,
+        matchSource: plan?.matchSource ?? "unmatched",
+        totalCostCny: plan?.totalCostCny ?? null,
+        quoteDriftNote: plan?.quoteDriftNote ?? null,
+        capturedAt: input.now,
+      };
+    });
+  } else {
+    const persisted = await listRawStoreSkcSnapshots(input.marketingDb, storeId);
+    snapshotInputs = persisted.map((row) => ({
+      storeId: row.storeId,
+      skc: row.skc,
+      spu: row.spu,
+      productCode: row.productCode,
+      title: row.title,
+      color: row.color,
+      imageUrl: row.imageUrl,
+      shelfStatus: row.shelfStatus,
+      firstShelfTime: row.firstShelfTime,
+      mainPriceUsd: row.mainPriceUsd,
+      ppPriceUsd: row.ppPriceUsd,
+      mainInventory: row.mainInventory,
+      ppInventory: row.ppInventory,
+      totalInventory: row.totalInventory,
+      regularSizePricesUsd: row.regularSizePricesUsd,
+      matchedSelectionId: row.matchedSelectionId,
+      matchedPlanId: row.matchedPlanId,
+      matchedPlanName: row.matchedPlanName,
+      matchedPlanQuoteUsd: row.matchedPlanQuoteUsd,
+      matchedDiscountRate: row.matchedDiscountRate,
+      targetDropPct: row.targetDropPct,
+      matchSource: row.matchSource,
+      totalCostCny: row.totalCostCny,
+      quoteDriftNote: row.quoteDriftNote,
+      capturedAt: new Date(row.capturedAt),
+    }));
+  }
 
   const discountCampaignInputs = parsed.discountCampaigns.map((c) => {
     const skcNames = [
@@ -264,15 +371,31 @@ export async function ingestMarketingInspectionResult(
   });
 
   const proposalIds = await input.marketingDb.transaction(async (tx) => {
-    if (snapshotInputs.length > 0) {
-      await replaceStoreSkcSnapshots(tx, storeId, snapshotInputs);
+    if (hasFreshSnapshots && snapshotInputs.length > 0) {
+      if (failedSpuCount > 0) {
+        await upsertStoreSkcSnapshots(tx, snapshotInputs);
+      } else {
+        await replaceStoreSkcSnapshots(tx, storeId, snapshotInputs);
+      }
     }
     if (discountCampaignInputs.length > 0) {
       await upsertDiscountCampaigns(tx, discountCampaignInputs);
     }
+    await reconcileMissingDiscountCampaigns(
+      tx,
+      storeId,
+      discountCampaignInputs.map((c) => c.activityId),
+      input.now,
+    );
     if (platformCampaignInputs.length > 0) {
       await upsertPlatformCampaigns(tx, platformCampaignInputs);
     }
+    await reconcileMissingPlatformCampaigns(
+      tx,
+      storeId,
+      platformCampaignInputs.map((c) => c.campaignId),
+      input.now,
+    );
     await supersedePendingProposals(tx, storeId, input.now);
     return await insertGeneratedProposals(tx, storeId, generated, input.now);
   });
@@ -288,6 +411,7 @@ export async function ingestMarketingInspectionResult(
 
 export async function ingestMarketingExecutionResult(input: {
   marketingDb: SchemaDatabase;
+  jobId?: string;
   jobPayload: Record<string, unknown>;
   result: Record<string, unknown>;
   now: Date;
@@ -308,9 +432,11 @@ export async function ingestMarketingExecutionResult(input: {
           ? "blocked_captcha"
           : "failed";
   const timestamp = input.now.toISOString();
+  const jobIdFilter = input.jobId ?? null;
+  let applied = false;
 
   await input.marketingDb.transaction(async (tx) => {
-    await tx.execute(
+    const updateRes = await tx.execute(
       `
         UPDATE discount_proposals
         SET
@@ -323,6 +449,8 @@ export async function ingestMarketingExecutionResult(input: {
           executed_at = CASE WHEN $2 IN ('executed', 'dry_run_verified') THEN $8 ELSE executed_at END,
           updated_at = $8
         WHERE proposal_id = $1
+          AND status IN ('approved', 'executing')
+          AND ($9::text IS NULL OR execution_job_id IS NULL OR execution_job_id = $9)
       `,
       [
         parsed.proposalId,
@@ -333,13 +461,19 @@ export async function ingestMarketingExecutionResult(input: {
         parsed.errorCode ?? null,
         parsed.errorDetail ?? null,
         timestamp,
+        jobIdFilter,
       ],
     );
+    if (updateRes.rowCount !== 1) {
+      return;
+    }
+    applied = true;
 
     if (parsed.preSubmitAudit?.rows?.length) {
       const priceBySkc = new Map<string, number>();
       for (const row of parsed.preSubmitAudit.rows) {
-        if (!priceBySkc.has(row.skc)) {
+        const prev = priceBySkc.get(row.skc);
+        if (prev === undefined || row.activityUsd > prev) {
           priceBySkc.set(row.skc, row.activityUsd);
         }
       }
@@ -367,21 +501,94 @@ export async function ingestMarketingExecutionResult(input: {
         : [];
       const targetDropPct =
         typeof input.jobPayload.targetDropPct === "number" ? input.jobPayload.targetDropPct : null;
+      const existingCampaign = await tx.queryOne<{
+        name: string | null;
+        dropPct: number | null;
+        startAt: Date | string | null;
+        endAt: Date | string | null;
+        skcCount: number | null;
+        skcNamesJson: unknown;
+        skcDetailsJson: unknown;
+      }>(
+        `
+          SELECT
+            name,
+            drop_pct AS "dropPct",
+            start_at AS "startAt",
+            end_at AS "endAt",
+            skc_count AS "skcCount",
+            skc_names_json AS "skcNamesJson",
+            skc_details_json AS "skcDetailsJson"
+          FROM discount_campaigns
+          WHERE store_id = $1 AND activity_id = $2
+        `,
+        [parsed.storeId, parsed.activityId],
+      );
+
+      const existingSkcNames = asStringArray(existingCampaign?.skcNamesJson);
+      const detailSkcNames = asStringArray(parsed.detailVerification?.skcNames);
+      const mergedSkcNames =
+        parsed.actionMode === "append_existing"
+          ? [...new Set([...existingSkcNames, ...detailSkcNames, ...skcs])]
+          : detailSkcNames.length > 0
+            ? [...new Set([...detailSkcNames, ...skcs])]
+            : skcs;
+
+      const existingDetails = Array.isArray(existingCampaign?.skcDetailsJson)
+        ? existingCampaign.skcDetailsJson
+        : [];
+      const newDetails = parsed.preSubmitAudit?.rows ?? [];
+      let mergedSkcDetails: unknown[] = newDetails;
+      if (parsed.actionMode === "append_existing" && existingDetails.length > 0) {
+        const bySkc = new Map<string, unknown>();
+        for (const item of existingDetails) {
+          const rec = asRecord(item);
+          const skc = asString(rec.skc);
+          if (skc) bySkc.set(skc, item);
+        }
+        for (const item of newDetails) {
+          bySkc.set(item.skc, item);
+        }
+        mergedSkcDetails = [...bySkc.values()];
+      }
+
+      const detailStartIso = parseLaDateTimeToIso(parsed.detailVerification?.startLa);
+      const detailEndIso = parseLaDateTimeToIso(parsed.detailVerification?.endLa);
+      const existingStartIso = toIsoOrNull(existingCampaign?.startAt);
+      const existingEndIso = toIsoOrNull(existingCampaign?.endAt);
+      const fallbackStartIso = parsed.plannedStartAt ?? asString(input.jobPayload.plannedStartAt) ?? null;
+      const fallbackEndIso = parsed.plannedEndAt ?? asString(input.jobPayload.plannedEndAt) ?? null;
+
       await upsertDiscountCampaigns(tx, [
         {
           storeId: parsed.storeId,
           activityId: parsed.activityId,
-          name: parsed.activityName ?? asString(input.jobPayload.activityName) ?? parsed.activityId,
-          status: parsed.detailVerification?.campaignStatus ?? (parsed.actionMode === "seamless_renewal" ? "pending" : "active"),
+          name:
+            parsed.activityName
+            ?? existingCampaign?.name
+            ?? asString(input.jobPayload.activityName)
+            ?? parsed.activityId,
+          status:
+            parsed.detailVerification?.campaignStatus
+            ?? (parsed.actionMode === "seamless_renewal" ? "pending" : "active"),
           toolId: "30",
-          dropPct: targetDropPct,
+          dropPct: targetDropPct ?? existingCampaign?.dropPct ?? null,
           stockMode: parsed.detailVerification?.stockMode ?? "unlimited",
           purchaseLimitMode: parsed.detailVerification?.purchaseLimitMode ?? "unlimited",
-          startAt: parsed.plannedStartAt ?? asString(input.jobPayload.plannedStartAt) ?? null,
-          endAt: parsed.plannedEndAt ?? asString(input.jobPayload.plannedEndAt) ?? null,
-          skcCount: parsed.detailVerification?.verifiedSkcCount ?? skcs.length,
-          skcNames: skcs,
-          skcDetails: parsed.preSubmitAudit?.rows ?? [],
+          startAt:
+            parsed.actionMode === "append_existing"
+              ? (detailStartIso ?? existingStartIso ?? fallbackStartIso)
+              : (detailStartIso ?? fallbackStartIso ?? existingStartIso),
+          endAt:
+            parsed.actionMode === "append_existing"
+              ? (detailEndIso ?? existingEndIso ?? fallbackEndIso)
+              : (detailEndIso ?? fallbackEndIso ?? existingEndIso),
+          skcCount: Math.max(
+            parsed.detailVerification?.verifiedSkcCount ?? 0,
+            mergedSkcNames.length,
+          ),
+          skcNames: mergedSkcNames,
+          skcDetails: mergedSkcDetails,
           detailUrl: parsed.detailVerification?.detailUrl ?? null,
           syncedAt: input.now,
         },
@@ -389,11 +596,12 @@ export async function ingestMarketingExecutionResult(input: {
     }
   });
 
-  return { proposalId: parsed.proposalId, status: nextStatus };
+  return { proposalId: parsed.proposalId, status: applied ? nextStatus : "ignored" };
 }
 
 export async function ingestMarketingExecutionFailure(input: {
   marketingDb: SchemaDatabase;
+  jobId?: string;
   jobPayload: Record<string, unknown>;
   errorCode: string;
   errorDetail: string;
@@ -401,11 +609,16 @@ export async function ingestMarketingExecutionFailure(input: {
 }): Promise<{ proposalId?: string; status?: string }> {
   const proposalId = asString(input.jobPayload.proposalId);
   if (!proposalId) return {};
+  const isLeaseExpired = input.errorCode === "lease_expired";
+  const effectiveErrorCode = isLeaseExpired ? "lease_expired_uncertain" : input.errorCode;
+  const effectiveErrorDetail = isLeaseExpired
+    ? `提交结果未知（执行租约已过期），请先在 SellerHub 只读核实后再决定是否重建提案。原始原因：${input.errorDetail}`
+    : input.errorDetail;
   const status =
     input.errorCode === "blocked_captcha" || input.errorCode === "needs_human"
       ? "blocked_captcha"
       : "failed";
-  await input.marketingDb.execute(
+  const res = await input.marketingDb.execute(
     `
       UPDATE discount_proposals
       SET
@@ -414,9 +627,21 @@ export async function ingestMarketingExecutionFailure(input: {
         error_detail = $4,
         updated_at = $5
       WHERE proposal_id = $1
+        AND status IN ('approved', 'executing')
+        AND ($6::text IS NULL OR execution_job_id IS NULL OR execution_job_id = $6)
     `,
-    [proposalId, status, input.errorCode, input.errorDetail, input.now.toISOString()],
+    [
+      proposalId,
+      status,
+      effectiveErrorCode,
+      effectiveErrorDetail,
+      input.now.toISOString(),
+      input.jobId ?? null,
+    ],
   );
+  if (res.rowCount !== 1) {
+    return { proposalId, status: "ignored" };
+  }
   return { proposalId, status };
 }
 

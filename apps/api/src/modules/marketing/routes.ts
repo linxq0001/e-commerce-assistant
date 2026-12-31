@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import { zValidator } from "@hono/zod-validator";
 import {
@@ -9,6 +10,7 @@ import {
   type MarketingJobSummary,
   type MarketingKpiSummary,
   type MarketingOverviewResponse,
+  type MarketingProposalView,
   type MarketingRiskFlag,
   type MarketingStoreOption,
   type MarketingStoreSkcView,
@@ -27,6 +29,7 @@ import {
   SHEIN_MAX_SKCS_PER_CAMPAIGN,
 } from "./pricing-engine.js";
 import {
+  buildProposalItemRiskNotes,
   collectProposalRiskFlags,
   formatSellerHubCampaignName,
   summarizeProposalItems,
@@ -91,6 +94,170 @@ async function listRecentMarketingJobs(
   }));
 }
 
+const DAY_MS = 86_400_000;
+
+function asStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
+}
+
+function toIsoStringOrNull(value: unknown): string | null {
+  if (!value) return null;
+  if (value instanceof Date) return value.toISOString();
+  const ms = Date.parse(String(value));
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function validateScheduleWindow(input: {
+  startAt: string | null;
+  endAt: string | null;
+  now: Date;
+  requireFutureStart: boolean;
+  code?: string;
+}): void {
+  const errCode = input.code ?? "invalid_schedule_window";
+  if (input.startAt !== null) {
+    const startMs = Date.parse(input.startAt);
+    if (!Number.isFinite(startMs)) {
+      throw new MarketingRequestError(errCode, "活动开始时间格式无效。", 400);
+    }
+    if (input.requireFutureStart && startMs <= input.now.getTime()) {
+      throw new MarketingRequestError(errCode, "活动开始时间必须晚于当前时间。", 400);
+    }
+    if (input.endAt !== null) {
+      const endMs = Date.parse(input.endAt);
+      if (!Number.isFinite(endMs) || endMs <= startMs) {
+        throw new MarketingRequestError(errCode, "活动结束时间必须晚于开始时间。", 400);
+      }
+      const durationDays = (endMs - startMs) / DAY_MS;
+      if (durationDays < 1 - 1e-6 || durationDays > 30 + 1e-6) {
+        throw new MarketingRequestError(errCode, "活动持续时间必须在 1 到 30 天之间。", 400);
+      }
+    }
+  } else if (input.endAt !== null) {
+    const endMs = Date.parse(input.endAt);
+    if (!Number.isFinite(endMs)) {
+      throw new MarketingRequestError(errCode, "活动结束时间格式无效。", 400);
+    }
+  }
+}
+
+async function validateProposalScheduleAndTarget(input: {
+  marketingDb: SchemaDatabase;
+  proposal: MarketingProposalView;
+  includedSkcs: readonly string[];
+  now: Date;
+}): Promise<{ sourceEndAt?: string }> {
+  const { proposal, includedSkcs, now } = input;
+  if (includedSkcs.length === 0) {
+    throw new MarketingRequestError("no_skcs_selected", "至少需要勾选 1 个 SKC 才能执行。", 400);
+  }
+  if (includedSkcs.length > SHEIN_MAX_SKCS_PER_CAMPAIGN) {
+    throw new MarketingRequestError(
+      "too_many_skcs",
+      `单个限时折扣活动最多支持 ${SHEIN_MAX_SKCS_PER_CAMPAIGN} 个 SKC。`,
+      400,
+    );
+  }
+  if (proposal.targetDropPct < 5 || proposal.targetDropPct > 90) {
+    throw new MarketingRequestError("invalid_drop_pct", "降幅比例必须在 5% 到 90% 之间。", 400);
+  }
+  if (proposal.durationDays < 1 || proposal.durationDays > 30) {
+    throw new MarketingRequestError("invalid_duration", "活动持续天数必须在 1 到 30 天之间。", 400);
+  }
+
+  if (proposal.actionMode === "append_existing") {
+    if (!proposal.targetActivityId) {
+      throw new MarketingRequestError(
+        "target_activity_id_required",
+        "追加模式提案缺少 targetActivityId。",
+        409,
+      );
+    }
+    const targetRow = await input.marketingDb.queryOne<{
+      status: string;
+      stockMode: string;
+      purchaseLimitMode: string;
+      skcCount: number;
+      skcNamesJson: unknown;
+    }>(
+      `
+        SELECT
+          status,
+          stock_mode AS "stockMode",
+          purchase_limit_mode AS "purchaseLimitMode",
+          skc_count AS "skcCount",
+          skc_names_json AS "skcNamesJson"
+        FROM discount_campaigns
+        WHERE store_id = $1 AND activity_id = $2
+      `,
+      [proposal.storeId, proposal.targetActivityId],
+    );
+    if (!targetRow) {
+      throw new MarketingRequestError(
+        "target_campaign_not_found",
+        `未找到目标活动 ${proposal.targetActivityId}，请先刷新只读巡检。`,
+        409,
+      );
+    }
+    if (targetRow.status !== "active") {
+      throw new MarketingRequestError(
+        "target_campaign_not_active",
+        `目标活动 ${proposal.targetActivityId} 当前状态为 '${targetRow.status}'，不可追加。`,
+        409,
+      );
+    }
+    if (targetRow.stockMode !== "unlimited" || targetRow.purchaseLimitMode !== "unlimited") {
+      throw new MarketingRequestError(
+        "limited_stock_campaign_forbidden",
+        `禁止向非不限量/限购活动 ${proposal.targetActivityId} 追加 SKC（stock=${targetRow.stockMode}, limit=${targetRow.purchaseLimitMode}）。`,
+        409,
+      );
+    }
+    const existingSet = new Set(asStringArray(targetRow.skcNamesJson));
+    const newUniqueCount = includedSkcs.filter((skc) => !existingSet.has(skc)).length;
+    const projectedCount = Math.max(Number(targetRow.skcCount ?? 0), existingSet.size) + newUniqueCount;
+    if (projectedCount > SHEIN_MAX_SKCS_PER_CAMPAIGN) {
+      throw new MarketingRequestError(
+        "campaign_capacity_exceeded",
+        `追加后活动 ${proposal.targetActivityId} SKC 总数 ${projectedCount} 超过上限 ${SHEIN_MAX_SKCS_PER_CAMPAIGN}。`,
+        409,
+      );
+    }
+    return {};
+  }
+
+  let sourceEndAt: string | undefined;
+  if (proposal.actionMode === "seamless_renewal" && proposal.sourceActivityId) {
+    const campaignRow = await input.marketingDb.queryOne<{ endAt: Date | string | null }>(
+      `SELECT end_at AS "endAt" FROM discount_campaigns WHERE store_id = $1 AND activity_id = $2`,
+      [proposal.storeId, proposal.sourceActivityId],
+    );
+    const iso = toIsoStringOrNull(campaignRow?.endAt);
+    if (iso) {
+      if (Date.parse(iso) <= now.getTime()) {
+        throw new MarketingRequestError(
+          "seamless_renewal_source_expired",
+          `原活动 ${proposal.sourceActivityId} 已过期（${iso}），请重新发起只读巡检生成新提案。`,
+          409,
+        );
+      }
+      sourceEndAt = iso;
+    }
+  }
+
+  validateScheduleWindow({
+    startAt: proposal.plannedStartAt,
+    endAt: proposal.plannedEndAt,
+    now,
+    requireFutureStart: true,
+    code: "invalid_schedule_window",
+  });
+
+  return sourceEndAt ? { sourceEndAt } : {};
+}
+
 async function enqueueApprovedProposalExecution(input: {
   marketingDb: SchemaDatabase;
   storeDb: SchemaDatabase;
@@ -103,25 +270,42 @@ async function enqueueApprovedProposalExecution(input: {
   if (!proposal) {
     throw new MarketingRequestError("proposal_not_found", "找不到该折扣提案。", 404);
   }
-  // HARD SAFETY GATE: NEVER enqueue execution for any proposal not explicitly approved.
-  if (proposal.status !== "approved") {
+  const canExecuteApproved = proposal.status === "approved" && proposal.executionJobId === null;
+  const canPromoteDryRun = proposal.status === "dry_run_verified" && proposal.dryRun === true;
+  if (!canExecuteApproved && !canPromoteDryRun) {
+    if (
+      proposal.status === "executing"
+      || (proposal.status === "approved" && proposal.executionJobId !== null)
+    ) {
+      throw new MarketingRequestError(
+        "proposal_already_executing",
+        `提案当前正在执行或已派发任务（job=${proposal.executionJobId ?? "-"}），严禁重复提交。`,
+        409,
+      );
+    }
+    if (proposal.status === "executed") {
+      throw new MarketingRequestError(
+        "proposal_already_executed",
+        `提案已正式执行完成（活动ID=${proposal.resultActivityId ?? "-"}），不可重复提交。`,
+        409,
+      );
+    }
+    // HARD SAFETY GATE: NEVER enqueue execution for any proposal not explicitly approved (or dry-run verified).
     throw new MarketingRequestError(
       "proposal_not_approved",
-      `拒绝执行：提案当前状态为 '${proposal.status}'，必须先经人工批准为 'approved' 状态后才能提交执行。`,
+      `拒绝执行：提案当前状态为 '${proposal.status}'，必须先经人工批准为 'approved' 状态（或 'dry_run_verified' 预演通过）后才能提交执行。`,
       409,
     );
   }
+
   const includedSkcs = proposal.items.filter((i) => i.included).map((i) => i.skc);
-  if (includedSkcs.length === 0) {
-    throw new MarketingRequestError("no_skcs_selected", "至少需要勾选 1 个 SKC 才能执行。", 400);
-  }
-  if (includedSkcs.length > SHEIN_MAX_SKCS_PER_CAMPAIGN) {
-    throw new MarketingRequestError(
-      "too_many_skcs",
-      `单个限时折扣活动最多支持 ${SHEIN_MAX_SKCS_PER_CAMPAIGN} 个 SKC。`,
-      400,
-    );
-  }
+  const { sourceEndAt } = await validateProposalScheduleAndTarget({
+    marketingDb: input.marketingDb,
+    proposal,
+    includedSkcs,
+    now: input.now,
+  });
+
   const store = await getStore(input.storeDb, proposal.storeId).catch(() => null);
   const binding = await getStoreBrowserBinding(input.storeDb, proposal.storeId, "ziniao").catch(
     () => null,
@@ -134,56 +318,81 @@ async function enqueueApprovedProposalExecution(input: {
     );
   }
 
-  let sourceEndAt: string | undefined;
-  if (proposal.actionMode === "seamless_renewal" && proposal.sourceActivityId) {
-    const campaignRow = await input.marketingDb.queryOne<{ endAt: Date | string | null }>(
-      `SELECT end_at AS "endAt" FROM discount_campaigns WHERE store_id = $1 AND activity_id = $2`,
-      [proposal.storeId, proposal.sourceActivityId],
-    );
-    if (campaignRow?.endAt) {
-      sourceEndAt =
-        campaignRow.endAt instanceof Date
-          ? campaignRow.endAt.toISOString()
-          : new Date(String(campaignRow.endAt)).toISOString();
-    }
-  }
+  const jobId = randomUUID();
+  const prevStatus = proposal.status;
+  const prevDryRun = proposal.dryRun;
+  const prevJobId = proposal.executionJobId;
 
-  const job = await enqueueJob(input.appDb, {
-    type: "marketing.shein.execute_discount",
-    capability: "ziniao",
-    maxAttempts: 1,
-    payload: {
-      proposalId: proposal.proposalId,
-      storeId: proposal.storeId,
-      ...(store?.name ? { storeName: store.name } : {}),
-      externalStoreId: binding.externalStoreId,
-      ...(binding.externalStoreName ? { externalStoreName: binding.externalStoreName } : {}),
-      actionMode: proposal.actionMode,
-      activityName: proposal.activityName,
-      ...(proposal.targetActivityId ? { targetActivityId: proposal.targetActivityId } : {}),
-      ...(proposal.sourceActivityId ? { sourceActivityId: proposal.sourceActivityId } : {}),
-      ...(sourceEndAt ? { sourceEndAt } : {}),
-      targetDropPct: proposal.targetDropPct,
-      stockMode: "unlimited",
-      purchaseLimitMode: "unlimited",
-      durationDays: proposal.durationDays,
-      ...(proposal.plannedStartAt ? { plannedStartAt: proposal.plannedStartAt } : {}),
-      ...(proposal.plannedEndAt ? { plannedEndAt: proposal.plannedEndAt } : {}),
-      skcs: includedSkcs,
-      dryRun: input.dryRun,
-    },
+  await input.marketingDb.transaction(async (tx) => {
+    const claimRes = await tx.execute(
+      `
+        UPDATE discount_proposals
+        SET
+          status = 'executing',
+          dry_run = $2,
+          execution_job_id = $3,
+          error_code = NULL,
+          error_detail = NULL,
+          updated_at = $4
+        WHERE proposal_id = $1
+          AND (
+            (status = 'approved' AND execution_job_id IS NULL)
+            OR (status = 'dry_run_verified' AND dry_run = TRUE)
+          )
+      `,
+      [proposal.proposalId, input.dryRun, jobId, input.now.toISOString()],
+    );
+    if (claimRes.rowCount !== 1) {
+      throw new MarketingRequestError(
+        "proposal_already_executing",
+        "提案已被并发请求派发执行或状态已变更，已阻止重复提交。",
+        409,
+      );
+    }
   });
 
-  await input.marketingDb.execute(
-    `
-      UPDATE discount_proposals
-      SET execution_job_id = $2, dry_run = $3, updated_at = $4
-      WHERE proposal_id = $1
-    `,
-    [proposal.proposalId, job.id, input.dryRun, input.now.toISOString()],
-  );
+  try {
+    await enqueueJob(input.appDb, {
+      id: jobId,
+      type: "marketing.shein.execute_discount",
+      capability: "ziniao",
+      maxAttempts: 1,
+      payload: {
+        proposalId: proposal.proposalId,
+        storeId: proposal.storeId,
+        ...(store?.name ? { storeName: store.name } : {}),
+        externalStoreId: binding.externalStoreId,
+        ...(binding.externalStoreName ? { externalStoreName: binding.externalStoreName } : {}),
+        actionMode: proposal.actionMode,
+        activityName: proposal.activityName,
+        ...(proposal.targetActivityId ? { targetActivityId: proposal.targetActivityId } : {}),
+        ...(proposal.sourceActivityId ? { sourceActivityId: proposal.sourceActivityId } : {}),
+        ...(sourceEndAt ? { sourceEndAt } : {}),
+        targetDropPct: proposal.targetDropPct,
+        stockMode: "unlimited",
+        purchaseLimitMode: "unlimited",
+        durationDays: proposal.durationDays,
+        ...(proposal.plannedStartAt ? { plannedStartAt: proposal.plannedStartAt } : {}),
+        ...(proposal.plannedEndAt ? { plannedEndAt: proposal.plannedEndAt } : {}),
+        skcs: includedSkcs,
+        dryRun: input.dryRun,
+      },
+    });
+  } catch (error) {
+    await input.marketingDb
+      .execute(
+        `
+          UPDATE discount_proposals
+          SET status = $2, dry_run = $3, execution_job_id = $4, updated_at = $5
+          WHERE proposal_id = $1 AND execution_job_id = $6
+        `,
+        [proposal.proposalId, prevStatus, prevDryRun, prevJobId, new Date().toISOString(), jobId],
+      )
+      .catch(() => undefined);
+    throw error;
+  }
 
-  return { jobId: job.id, dryRun: input.dryRun };
+  return { jobId, dryRun: input.dryRun };
 }
 
 export function createMarketingRoutes(options: MarketingRoutesOptions) {
@@ -496,19 +705,49 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
             409,
           );
         }
+        if (
+          existing.actionMode === "append_existing"
+          && (patch.targetDropPct !== undefined
+            || patch.durationDays !== undefined
+            || patch.plannedStartAt !== undefined
+            || patch.plannedEndAt !== undefined)
+        ) {
+          throw new MarketingRequestError(
+            "append_existing_immutable_schedule_or_drop",
+            "追加至在跑活动提案不允许修改降幅比例或活动时间，仅允许增减 SKC 勾选。",
+            409,
+          );
+        }
 
+        const current = now();
         const nextDropPct = patch.targetDropPct ?? existing.targetDropPct;
         const nextDurationDays = patch.durationDays ?? existing.durationDays;
         const store = await getStore(options.storeDb, existing.storeId).catch(() => null);
         const storeCode = store?.platformStoreId || store?.name || existing.storeId;
         const nextStartAt = patch.plannedStartAt ?? existing.plannedStartAt;
-        const nextEndAt = patch.plannedEndAt ?? existing.plannedEndAt;
+        const nextEndAt =
+          patch.plannedEndAt !== undefined
+            ? patch.plannedEndAt
+            : patch.durationDays !== undefined && nextStartAt
+              ? new Date(Date.parse(nextStartAt) + nextDurationDays * DAY_MS).toISOString()
+              : existing.plannedEndAt;
+
+        if (existing.actionMode !== "append_existing") {
+          validateScheduleWindow({
+            startAt: nextStartAt,
+            endAt: nextEndAt,
+            now: current,
+            requireFutureStart: true,
+            code: "invalid_schedule_window",
+          });
+        }
+
         const nextActivityName =
           patch.activityName
           ?? (patch.targetDropPct !== undefined && existing.actionMode !== "append_existing"
             ? formatSellerHubCampaignName(
                 storeCode,
-                nextStartAt ? new Date(nextStartAt) : now(),
+                nextStartAt ? new Date(nextStartAt) : current,
                 nextDropPct,
               )
             : existing.activityName);
@@ -535,6 +774,18 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
           );
           if (economics.lossRisk) nextFlags.add("loss_risk");
           if (nextDropPct >= 50) nextFlags.add("high_drop_confirmation_required");
+          const riskNotes = buildProposalItemRiskNotes({
+            mainPriceUsd: item.mainPriceUsd,
+            matchedPlanQuoteUsd: item.matchedPlanQuoteUsd,
+            matchSource: item.matchSource,
+            matchedPlanId: item.matchedPlanId,
+            currentDropPct: item.currentDropPct,
+            planTargetDropPct: item.planTargetDropPct,
+            targetDropPct: nextDropPct,
+            limitedStockExisting: item.riskFlags.includes("limited_stock_existing"),
+            lossRisk: economics.lossRisk,
+            profitCny: economics.profitCny,
+          });
           return {
             ...item,
             included,
@@ -545,15 +796,16 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
             estimatedProfitCny: economics.profitCny,
             estimatedCostMarginPct: economics.costMarginPct,
             riskFlags: [...nextFlags],
+            riskNotes,
           };
         });
 
         const nextSummary = summarizeProposalItems(updatedItems);
         const nextRiskFlags = collectProposalRiskFlags(updatedItems, nextDropPct);
-        const timestamp = now().toISOString();
+        const timestamp = current.toISOString();
 
         await options.marketingDb.transaction(async (tx) => {
-          await tx.execute(
+          const updateRes = await tx.execute(
             `
               UPDATE discount_proposals
               SET
@@ -565,7 +817,7 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
                 risk_flags_json = $7::jsonb,
                 summary_json = $8::jsonb,
                 updated_at = $9
-              WHERE proposal_id = $1
+              WHERE proposal_id = $1 AND status = 'pending_approval'
             `,
             [
               proposalId,
@@ -579,6 +831,13 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
               timestamp,
             ],
           );
+          if (updateRes.rowCount !== 1) {
+            throw new MarketingRequestError(
+              "proposal_not_editable",
+              "提案状态已变更，无法继续编辑。",
+              409,
+            );
+          }
           for (const item of updatedItems) {
             await tx.execute(
               `
@@ -591,7 +850,8 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
                   estimated_settlement_cny = $7,
                   estimated_profit_cny = $8,
                   estimated_cost_margin_pct = $9,
-                  risk_flags_json = $10::jsonb
+                  risk_flags_json = $10::jsonb,
+                  risk_notes = $11
                 WHERE proposal_id = $1 AND skc = $2
               `,
               [
@@ -605,6 +865,7 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
                 item.estimatedProfitCny,
                 item.estimatedCostMarginPct,
                 JSON.stringify(item.riskFlags),
+                item.riskNotes,
               ],
             );
           }
@@ -632,26 +893,30 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
             409,
           );
         }
-        const includedItems = existing.items.filter((i) => i.included);
-        if (includedItems.length === 0) {
-          throw new MarketingRequestError("no_skcs_selected", "至少勾选 1 个 SKC 才能批准。", 400);
-        }
-        if (includedItems.length > SHEIN_MAX_SKCS_PER_CAMPAIGN) {
-          throw new MarketingRequestError(
-            "too_many_skcs",
-            `单个限时折扣活动最多支持 ${SHEIN_MAX_SKCS_PER_CAMPAIGN} 个 SKC。`,
-            400,
-          );
-        }
-        if (existing.targetDropPct < 5 || existing.targetDropPct > 90) {
-          throw new MarketingRequestError("invalid_drop_pct", "降幅比例必须在 5% 到 90% 之间。", 400);
-        }
-        if (existing.durationDays < 1 || existing.durationDays > 30) {
-          throw new MarketingRequestError("invalid_duration", "活动持续天数必须在 1 到 30 天之间。", 400);
+        const includedSkcs = existing.items.filter((i) => i.included).map((i) => i.skc);
+        const current = now();
+        await validateProposalScheduleAndTarget({
+          marketingDb: options.marketingDb,
+          proposal: existing,
+          includedSkcs,
+          now: current,
+        });
+        if (body.enqueueExecution !== false) {
+          const binding = await getStoreBrowserBinding(
+            options.storeDb,
+            existing.storeId,
+            "ziniao",
+          ).catch(() => null);
+          if (!binding) {
+            throw new MarketingRequestError(
+              "ziniao_binding_required",
+              "该店铺尚未绑定紫鸟浏览器，无法派发 SellerHub 折扣执行任务。",
+              409,
+            );
+          }
         }
 
-        const current = now();
-        await options.marketingDb.execute(
+        const approveRes = await options.marketingDb.execute(
           `
             UPDATE discount_proposals
             SET
@@ -664,6 +929,13 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
           `,
           [proposalId, body.dryRun ?? false, current.toISOString(), body.approvedBy ?? "owner"],
         );
+        if (approveRes.rowCount !== 1) {
+          throw new MarketingRequestError(
+            "invalid_proposal_status",
+            "提案已被并发审批或状态已变更，请刷新后重试。",
+            409,
+          );
+        }
 
         let execution: { jobId: string; dryRun: boolean } | null = null;
         if (body.enqueueExecution !== false) {
@@ -711,15 +983,45 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
         if (!existing) {
           throw new MarketingRequestError("proposal_not_found", "找不到该折扣提案。", 404);
         }
-        if (existing.status !== "pending_approval" && existing.status !== "approved") {
+        if (
+          existing.status !== "pending_approval"
+          && existing.status !== "approved"
+          && existing.status !== "dry_run_verified"
+        ) {
           throw new MarketingRequestError(
             "invalid_proposal_status",
             `当前状态 '${existing.status}' 不可驳回。`,
             409,
           );
         }
+        let cancelledQueuedJob = false;
+        if (existing.status === "approved" && existing.executionJobId) {
+          const cancelledRows = await options.appDb
+            .update(platformJobs)
+            .set({
+              status: "cancelled",
+              errorCode: "proposal_rejected",
+              errorDetail: body.reason?.trim() || "人工驳回",
+              updatedAt: now(),
+            })
+            .where(
+              and(
+                eq(platformJobs.id, existing.executionJobId),
+                eq(platformJobs.status, "queued"),
+              ),
+            )
+            .returning({ id: platformJobs.id });
+          if (cancelledRows.length !== 1) {
+            throw new MarketingRequestError(
+              "proposal_already_executing",
+              "提案对应的执行任务已在运行或已结束，不可驳回。",
+              409,
+            );
+          }
+          cancelledQueuedJob = true;
+        }
         const timestamp = now().toISOString();
-        await options.marketingDb.execute(
+        const rejectRes = await options.marketingDb.execute(
           `
             UPDATE discount_proposals
             SET
@@ -728,9 +1030,20 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
               rejected_reason = $3,
               updated_at = $2
             WHERE proposal_id = $1
+              AND (
+                status IN ('pending_approval', 'dry_run_verified')
+                OR (status = 'approved' AND ($4::boolean OR execution_job_id IS NULL))
+              )
           `,
-          [proposalId, timestamp, body.reason?.trim() || "人工驳回"],
+          [proposalId, timestamp, body.reason?.trim() || "人工驳回", cancelledQueuedJob],
         );
+        if (rejectRes.rowCount !== 1) {
+          throw new MarketingRequestError(
+            "invalid_proposal_status",
+            "提案状态已变更，无法驳回。",
+            409,
+          );
+        }
         const updated = await getProposalView(options.marketingDb, proposalId, nameMap);
         return c.json({ proposal: updated }, 200);
       },

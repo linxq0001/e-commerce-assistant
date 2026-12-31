@@ -202,6 +202,58 @@ export function collectProposalRiskFlags(
   return [...flags];
 }
 
+export function buildProposalItemRiskNotes(input: {
+  mainPriceUsd: number | null;
+  matchedPlanQuoteUsd: number | null;
+  matchSource: string;
+  matchedPlanId: string | null;
+  currentDropPct: number | null;
+  planTargetDropPct: number | null;
+  targetDropPct: number;
+  limitedStockExisting: boolean;
+  lossRisk: boolean;
+  profitCny: number | null;
+  quoteDriftNote?: string | null;
+}): string | null {
+  const notes: string[] = [];
+  if (input.mainPriceUsd === null || input.mainPriceUsd <= 0) {
+    notes.push("缺少主码美元报价");
+  }
+  if (input.matchSource === "unmatched" || input.matchedPlanId === null) {
+    notes.push("未匹配到选品定价方案，已使用默认降幅");
+  }
+  if (input.lossRisk && input.profitCny !== null) {
+    notes.push(`按主码折后估算亏损 ¥${Math.abs(input.profitCny).toFixed(2)}`);
+  }
+  if (
+    input.mainPriceUsd !== null
+    && input.matchedPlanQuoteUsd !== null
+    && Math.abs(input.mainPriceUsd - input.matchedPlanQuoteUsd) > QUOTE_DRIFT_TOLERANCE_USD
+  ) {
+    const diff = input.mainPriceUsd - input.matchedPlanQuoteUsd;
+    notes.push(
+      `线上主码 $${input.mainPriceUsd.toFixed(2)} 与方案报价 $${input.matchedPlanQuoteUsd.toFixed(2)} 差 ${diff >= 0 ? "+" : ""}${diff.toFixed(2)}`,
+    );
+  }
+  if (
+    input.currentDropPct !== null
+    && input.planTargetDropPct !== null
+    && Math.abs(input.currentDropPct - input.planTargetDropPct) >= 1
+  ) {
+    notes.push(`现活动降幅 ${input.currentDropPct}% 与方案目标 ${input.planTargetDropPct}% 不一致`);
+  }
+  if (input.limitedStockExisting) {
+    notes.push("同降幅在跑活动为限量库存，不可直接追加，已独立新建不限量活动");
+  }
+  if (input.targetDropPct >= 50) {
+    notes.push("降幅 ≥50%，提交时需二次校验平台确认弹窗");
+  }
+  if (input.quoteDriftNote) {
+    notes.push(input.quoteDriftNote);
+  }
+  return notes.length > 0 ? notes.join("；") : null;
+}
+
 function buildProposalItem(input: {
   skc: ProposalSkcInput;
   targetDropPct: number;
@@ -220,19 +272,14 @@ function buildProposalItem(input: {
   });
 
   const riskFlags = new Set<MarketingRiskFlag>();
-  const notes: string[] = [];
-
   if (skc.mainPriceUsd === null || skc.mainPriceUsd <= 0) {
     riskFlags.add("missing_main_price");
-    notes.push("缺少主码美元报价");
   }
   if (skc.matchSource === "unmatched" || skc.matchedPlanId === null) {
     riskFlags.add("unmatched_plan");
-    notes.push("未匹配到选品定价方案，已使用默认降幅");
   }
   if (economics.lossRisk) {
     riskFlags.add("loss_risk");
-    notes.push(`按主码折后估算亏损 ¥${Math.abs(economics.profitCny!).toFixed(2)}`);
   }
   if (
     skc.mainPriceUsd !== null
@@ -240,8 +287,6 @@ function buildProposalItem(input: {
     && Math.abs(skc.mainPriceUsd - skc.matchedPlanQuoteUsd) > QUOTE_DRIFT_TOLERANCE_USD
   ) {
     riskFlags.add("legacy_plan_mismatch");
-    const diff = skc.mainPriceUsd - skc.matchedPlanQuoteUsd;
-    notes.push(`线上主码 $${skc.mainPriceUsd.toFixed(2)} 与方案报价 $${skc.matchedPlanQuoteUsd.toFixed(2)} 差 ${diff >= 0 ? "+" : ""}${diff.toFixed(2)}`);
   }
   if (
     currentDropPct !== null
@@ -249,19 +294,27 @@ function buildProposalItem(input: {
     && Math.abs(currentDropPct - skc.planTargetDropPct) >= 1
   ) {
     riskFlags.add("legacy_plan_mismatch");
-    notes.push(`现活动降幅 ${currentDropPct}% 与方案目标 ${skc.planTargetDropPct}% 不一致`);
   }
   if (limitedStockExisting) {
     riskFlags.add("limited_stock_existing");
-    notes.push("同降幅在跑活动为限量库存，不可直接追加，已独立新建不限量活动");
   }
   if (targetDropPct >= 50) {
     riskFlags.add("high_drop_confirmation_required");
-    notes.push("降幅 ≥50%，提交时需二次校验平台确认弹窗");
   }
-  if (skc.quoteDriftNote) {
-    notes.push(skc.quoteDriftNote);
-  }
+
+  const riskNotes = buildProposalItemRiskNotes({
+    mainPriceUsd: skc.mainPriceUsd,
+    matchedPlanQuoteUsd: skc.matchedPlanQuoteUsd,
+    matchSource: skc.matchSource,
+    matchedPlanId: skc.matchedPlanId,
+    currentDropPct,
+    planTargetDropPct: skc.planTargetDropPct,
+    targetDropPct,
+    limitedStockExisting,
+    lossRisk: economics.lossRisk,
+    profitCny: economics.profitCny,
+    quoteDriftNote: skc.quoteDriftNote ?? null,
+  });
 
   return {
     skc: skc.skc,
@@ -291,7 +344,7 @@ function buildProposalItem(input: {
     estimatedProfitCny: economics.profitCny,
     estimatedCostMarginPct: economics.costMarginPct,
     riskFlags: [...riskFlags],
-    riskNotes: notes.length > 0 ? notes.join("；") : null,
+    riskNotes,
   };
 }
 
@@ -330,7 +383,14 @@ export function generateDiscountProposals(
   const expiringSoonDays = input.expiringSoonDays ?? APPEND_MIN_REMAINING_DAYS;
   const now = input.now;
 
-  const activeCampaigns = input.campaigns.filter((c) => c.status === "active");
+  const activeCampaigns = input.campaigns.filter((c) => {
+    if (c.status !== "active") return false;
+    if (c.endAt !== null) {
+      const endMs = Date.parse(c.endAt);
+      if (Number.isFinite(endMs) && endMs <= now.getTime()) return false;
+    }
+    return true;
+  });
   const pendingCampaigns = input.campaigns.filter((c) => c.status === "pending");
 
   const activeBySkc = new Map<string, ProposalCampaignInput>();
@@ -403,7 +463,7 @@ export function generateDiscountProposals(
 
     // Active campaign exists: check whether expiring soon without a scheduled seamless renewal.
     const rem = remainingDaysUntil(active.endAt, now);
-    if (rem === null || rem > expiringSoonDays) continue;
+    if (rem === null || rem <= 0 || rem > expiringSoonDays) continue;
 
     const activeEndMs = Date.parse(active.endAt!);
     const alreadyRenewed = pendingList.some((pending) => {

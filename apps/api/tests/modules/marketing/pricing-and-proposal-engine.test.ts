@@ -77,6 +77,23 @@ describe("marketing pricing engine", () => {
     expect(losing.settlementCny).toBe(96.29);
     expect(losing.profitCny).toBe(-14.51);
     expect(losing.lossRisk).toBe(true);
+
+    // P2-4: non-finite ppPriceUsd must not produce NaN
+    const badPp = evaluateSkcDiscountEconomics({
+      mainPriceUsd: 42.54,
+      ppPriceUsd: Number.NaN,
+      dropPct: 35,
+      totalCostCny: 164.0,
+    });
+    expect(badPp.ppActivityUsd).toBeNull();
+    expect(badPp.activityUsd).toBe(27.65);
+    const infPp = evaluateSkcDiscountEconomics({
+      mainPriceUsd: 42.54,
+      ppPriceUsd: Number.POSITIVE_INFINITY,
+      dropPct: 35,
+      totalCostCny: 164.0,
+    });
+    expect(infPp.ppActivityUsd).toBeNull();
   });
 
   test("classifies 34810 and 100%-merchant-funded stacking coupon campaigns as skip_recommended", () => {
@@ -228,5 +245,30 @@ describe("marketing proposal engine", () => {
     expect(proposals[0]!.items).toHaveLength(500);
     expect(proposals[1]!.items).toHaveLength(5);
     expect(proposals[0]!.riskFlags).toContain("unmatched_plan");
+  });
+
+  test("P1-2: skips already-expired active campaigns instead of scheduling past seamless_renewal", () => {
+    const proposals = generateDiscountProposals({
+      storeCode: "GS1466983",
+      now,
+      campaigns: [
+        {
+          activityId: "105060001",
+          name: "#GS1466983#已过期",
+          status: "active",
+          dropPct: 35,
+          stockMode: "unlimited",
+          purchaseLimitMode: "unlimited",
+          startAt: "2026-11-01T00:00:00.000Z",
+          endAt: "2026-12-30T00:00:00.000Z",
+          skcCount: 1,
+          skcNames: ["skc-expired"],
+        },
+      ],
+      skcSnapshots: [makeSkc({ skc: "skc-expired", planTargetDropPct: 35 })],
+    });
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]!.actionMode).toBe("create_new");
+    expect(Date.parse(proposals[0]!.plannedStartAt!)).toBeGreaterThan(now.getTime());
   });
 });

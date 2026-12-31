@@ -88,7 +88,10 @@ export function evaluateSkcDiscountEconomics(
 ): SkcDiscountEconomics {
   const fx = input.exchangeRateCnyPerUsd ?? DEFAULT_EXCHANGE_RATE_CNY_PER_USD;
   const ppActivityUsd =
-    input.ppPriceUsd !== undefined && input.ppPriceUsd !== null && input.ppPriceUsd > 0
+    input.ppPriceUsd !== undefined
+    && input.ppPriceUsd !== null
+    && Number.isFinite(input.ppPriceUsd)
+    && input.ppPriceUsd > 0
       ? calculateSheinActivityPriceUsd(input.ppPriceUsd, input.dropPct)
       : null;
 

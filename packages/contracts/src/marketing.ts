@@ -289,6 +289,7 @@ export const marketingExecuteDiscountJobResultSchema = z.object({
       verifiedSkcCount: z.number().int().nonnegative(),
       missingSkcs: z.array(z.string()).default([]),
       mismatchedSkcs: z.array(z.string()).default([]),
+      skcNames: z.array(z.string()).optional(),
       startLa: z.string().optional(),
       endLa: z.string().optional(),
     })

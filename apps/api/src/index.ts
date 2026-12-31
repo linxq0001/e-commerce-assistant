@@ -13,6 +13,7 @@ import {
 import { syncStaleStorePublishQuotas } from "./modules/store/publish-quotas.js";
 import { getStoreOpenApiCredentials } from "./modules/store/stores.js";
 import { startBackgroundSchedulers } from "./schedulers.js";
+import { dispatchWorkerJobFailure } from "./worker-api/result-handlers.js";
 
 const LEASE_RECLAIM_INTERVAL_MS = 30_000;
 
@@ -55,8 +56,23 @@ async function main(): Promise<void> {
     hostname,
   });
 
+  const storeDb = createSchemaDatabase(dbCtx.pool, "store");
+  const marketingDb = createSchemaDatabase(dbCtx.pool, "marketing");
+  const logisticsDb = createSchemaDatabase(dbCtx.pool, "logistics");
+  const publishingDb = createSchemaDatabase(dbCtx.pool, "publishing");
+
   const reclaimTimer = setInterval(() => {
-    void reclaimExpiredLeases(dbCtx.pool).catch((error) => {
+    void reclaimExpiredLeases(dbCtx.pool, new Date(), {
+      onJobFailed: async (job) => {
+        await dispatchWorkerJobFailure(
+          { marketingDb, logisticsDb, publishingDb },
+          job,
+          job.errorCode ?? "lease_expired",
+          job.errorDetail ?? "Worker lease expired after maximum attempts.",
+          new Date(),
+        );
+      },
+    }).catch((error) => {
       console.error("Failed to reclaim expired job leases:", error);
     });
   }, LEASE_RECLAIM_INTERVAL_MS);
@@ -65,7 +81,6 @@ async function main(): Promise<void> {
   const quotaSyncIntervalMs = Number(
     process.env.STORE_PUBLISH_QUOTA_SYNC_INTERVAL_MS ?? 15 * 60_000,
   );
-  const storeDb = createSchemaDatabase(dbCtx.pool, "store");
   const quotaSyncTimer =
     sheinOpenApi && quotaSyncIntervalMs > 0
       ? setInterval(() => {

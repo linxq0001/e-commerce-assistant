@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createApiApp } from "../../../src/app.js";
 import { createSchemaDatabase } from "../../../src/db/schema-db.js";
+import { enqueueJob, reclaimExpiredLeases } from "../../../src/jobs/queue.js";
 import {
   ingestMarketingExecutionFailure,
   ingestMarketingExecutionResult,
@@ -11,6 +12,8 @@ import {
   triggerReadOnlyInspectionOnFirstListing,
 } from "../../../src/modules/marketing/ingestion.js";
 import { resolveSkcPricingPlans } from "../../../src/modules/marketing/pricing-resolver.js";
+import type { SheinOpenApiClient } from "../../../src/modules/store/openapi/types.js";
+import { dispatchWorkerJobFailure } from "../../../src/worker-api/result-handlers.js";
 import { createIsolatedTestDatabase } from "../../helpers/test-db.js";
 
 describe("marketing API, 3-tier resolver, ingestion, and semi-auto safety gates", () => {
@@ -398,7 +401,7 @@ describe("marketing API, 3-tier resolver, ingestion, and semi-auto safety gates"
     expect(patched.targetDropPct).toBe(30);
     expect(patched.summary.includedSkcCount).toBe(1);
 
-    // 4. Approve (with dryRun=true) -> sets approved & enqueues execute job
+    // 4. Approve (with dryRun=true) -> sets executing & enqueues execute job
     const approveRes = await app.request(`/api/marketing/proposals/${proposalId}/approve`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -409,7 +412,7 @@ describe("marketing API, 3-tier resolver, ingestion, and semi-auto safety gates"
       proposal: { status: string; dryRun: boolean };
       execution: { jobId: string; dryRun: boolean };
     };
-    expect(approvedBody.proposal.status).toBe("approved");
+    expect(approvedBody.proposal.status).toBe("executing");
     expect(approvedBody.execution.dryRun).toBe(true);
 
     // Approving twice MUST reject non-pending_approval
@@ -420,9 +423,35 @@ describe("marketing API, 3-tier resolver, ingestion, and semi-auto safety gates"
     });
     expect(doubleApprove.status).toBe(409);
 
-    // 5. Execution completion receipt ingestion
+    // P0-2: duplicate /execute while executing MUST be rejected with 409
+    const dupExec = await app.request(`/api/marketing/proposals/${proposalId}/execute`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dryRun: false }),
+    });
+    expect(dupExec.status).toBe(409);
+    expect(((await dupExec.json()) as { code: string }).code).toBe("proposal_already_executing");
+
+    // P0-2: PATCH and reject while executing MUST be rejected with 409
+    const patchAfterApprove = await app.request(`/api/marketing/proposals/${proposalId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ targetDropPct: 20 }),
+    });
+    expect(patchAfterApprove.status).toBe(409);
+    expect(((await patchAfterApprove.json()) as { code: string }).code).toBe("proposal_not_editable");
+
+    const rejectWhileExecuting = await app.request(`/api/marketing/proposals/${proposalId}/reject`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reason: "too late" }),
+    });
+    expect(rejectWhileExecuting.status).toBe(409);
+
+    // 5. Execution completion receipt ingestion (P2-3: PP row before main row -> takes Math.max)
     await ingestMarketingExecutionResult({
       marketingDb: mktDb,
+      jobId: approvedBody.execution.jobId,
       jobPayload: {
         proposalId,
         storeId: "store-shoe-01",
@@ -444,11 +473,14 @@ describe("marketing API, 3-tier resolver, ingestion, and semi-auto safety gates"
         preSubmitAudit: {
           passed: true,
           skcCount: 1,
-          skuCount: 1,
+          skuCount: 2,
           minDropPct: 30,
           maxDropPct: 30,
           mismatches: [],
-          rows: [{ skc: "skc-t1", origUsd: 42.54, activityUsd: 29.77, dropPct: 30.02 }],
+          rows: [
+            { skc: "skc-t1", sku: "pp-cn32", origUsd: 21.27, activityUsd: 14.88, dropPct: 30.04 },
+            { skc: "skc-t1", sku: "main-38", origUsd: 42.54, activityUsd: 29.77, dropPct: 30.02 },
+          ],
         },
         detailVerification: {
           verified: true,
@@ -466,23 +498,33 @@ describe("marketing API, 3-tier resolver, ingestion, and semi-auto safety gates"
 
     const afterExec = await app.request(`/api/marketing/proposals/${proposalId}`);
     const afterExecBody = (await afterExec.json()) as {
-      proposal: { status: string; resultActivityId: string };
+      proposal: {
+        status: string;
+        resultActivityId: string;
+        items: Array<{ skc: string; verifiedActivityUsd: number | null }>;
+      };
     };
     expect(afterExecBody.proposal.status).toBe("executed");
     expect(afterExecBody.proposal.resultActivityId).toBe("110602560");
+    // P2-3: must capture main-size 29.77, NOT PP 14.88
+    expect(
+      afterExecBody.proposal.items.find((i) => i.skc === "skc-t1")?.verifiedActivityUsd,
+    ).toBe(29.77);
 
-    // 6. CAPTCHA failure ingestion marks blocked_captcha
-    await ingestMarketingExecutionFailure({
+    // 6. P0-2: stale failure MUST NOT overwrite already-executed proposal
+    const ignoredFailure = await ingestMarketingExecutionFailure({
       marketingDb: mktDb,
+      jobId: approvedBody.execution.jobId,
       jobPayload: { proposalId },
       errorCode: "blocked_captcha",
       errorDetail: "needs_human: captcha encountered",
       now,
     });
-    const afterCaptcha = await app.request(`/api/marketing/proposals/${proposalId}`);
-    expect(((await afterCaptcha.json()) as { proposal: { status: string } }).proposal.status).toBe(
-      "blocked_captcha",
-    );
+    expect(ignoredFailure.status).toBe("ignored");
+    const afterStaleFailure = await app.request(`/api/marketing/proposals/${proposalId}`);
+    expect(
+      ((await afterStaleFailure.json()) as { proposal: { status: string } }).proposal.status,
+    ).toBe("executed");
 
     // 7. Read-only first_listing listed hook enqueues ONLY marketing.shein.inspect & deduplicates
     await dbHandle.ctx.pool.query(
@@ -508,5 +550,521 @@ describe("marketing API, 3-tier resolver, ingestion, and semi-auto safety gates"
     });
     expect(hook2.enqueued).toBe(false);
     expect(hook2.reason).toBe("already_queued");
+    await dbHandle.ctx.pool.query(
+      `UPDATE "platform"."jobs" SET status = 'cancelled' WHERE id = $1`,
+      [hook1.jobId],
+    );
+  });
+
+  test("P0-2/P1-6: concurrent double-approve enqueues once, CAPTCHA marks blocked_captcha, dry_run_verified promotes to live, and lease expiry marks uncertain", async () => {
+    const mktDb = createSchemaDatabase(dbHandle.ctx.pool, "marketing");
+    const storeDb = createSchemaDatabase(dbHandle.ctx.pool, "store");
+    const pubDb = createSchemaDatabase(dbHandle.ctx.pool, "publishing");
+    const selDb = createSchemaDatabase(dbHandle.ctx.pool, "selection");
+
+    const seed = await ingestMarketingInspectionResult({
+      marketingDb: mktDb,
+      storeDb,
+      publishingDb: pubDb,
+      selectionDb: selDb,
+      jobPayload: { storeId: "store-shoe-01" },
+      now,
+      result: {
+        storeId: "store-shoe-01",
+        status: "ok",
+        inspectedAt: now.toISOString(),
+        skcSnapshots: [
+          {
+            spu: "SPU-T1",
+            skc: "skc-race-1",
+            productCode: "CODE-T1",
+            shelfStatus: "online",
+            mainPriceUsd: 42.54,
+            ppPriceUsd: 21.27,
+            mainInventory: 100,
+            ppInventory: 0,
+            totalInventory: 100,
+          },
+        ],
+        discountCampaigns: [],
+        platformCampaigns: [],
+      },
+    });
+    const propId = seed.proposalIds[0]!;
+
+    // P2-2: PATCH updates risk_notes when drop % increases to >=50% (loss + high drop)
+    const patchHighDrop = await app.request(`/api/marketing/proposals/${propId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ targetDropPct: 55 }),
+    });
+    expect(patchHighDrop.status).toBe(200);
+    const patchedItem = ((await patchHighDrop.json()) as {
+      proposal: { items: Array<{ riskNotes: string | null }> };
+    }).proposal.items[0]!;
+    expect(patchedItem.riskNotes).toContain("降幅 ≥50%");
+
+    // P0-2: concurrent double-approve -> exactly one 200 and one 409
+    const jobsBefore = await dbHandle.ctx.pool.query(
+      `SELECT id FROM "platform"."jobs" WHERE type = 'marketing.shein.execute_discount'`,
+    );
+    const [r1, r2] = await Promise.all([
+      app.request(`/api/marketing/proposals/${propId}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ dryRun: true, enqueueExecution: true }),
+      }),
+      app.request(`/api/marketing/proposals/${propId}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ dryRun: true, enqueueExecution: true }),
+      }),
+    ]);
+    expect([r1.status, r2.status].sort()).toEqual([200, 409]);
+    const winnerBody = (await (r1.status === 200 ? r1 : r2).json()) as {
+      execution: { jobId: string };
+    };
+    const jobsAfter = await dbHandle.ctx.pool.query(
+      `SELECT id FROM "platform"."jobs" WHERE type = 'marketing.shein.execute_discount'`,
+    );
+    expect((jobsAfter.rowCount ?? 0) - (jobsBefore.rowCount ?? 0)).toBe(1);
+
+    // P1-6: dry_run_verified can be explicitly promoted to live execution via POST /execute
+    await ingestMarketingExecutionResult({
+      marketingDb: mktDb,
+      jobId: winnerBody.execution.jobId,
+      jobPayload: { proposalId: propId, storeId: "store-shoe-01", actionMode: "create_new" },
+      result: {
+        proposalId: propId,
+        storeId: "store-shoe-01",
+        actionMode: "create_new",
+        status: "dry_run_verified",
+        dryRun: true,
+        needsHuman: false,
+        submitClickCount: 0,
+      },
+      now,
+    });
+    const promoteRes = await app.request(`/api/marketing/proposals/${propId}/execute`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dryRun: false }),
+    });
+    expect(promoteRes.status).toBe(202);
+    const promoted = (await promoteRes.json()) as {
+      proposal: { status: string; dryRun: boolean };
+      execution: { jobId: string; dryRun: boolean };
+    };
+    expect(promoted.proposal.status).toBe("executing");
+    expect(promoted.execution.dryRun).toBe(false);
+
+    // P0-2: reclaimExpiredLeases invokes failure callback & flags lease_expired_uncertain
+    await dbHandle.ctx.pool.query(
+      `
+        UPDATE "platform"."jobs"
+        SET status = 'running', attempts = max_attempts, lease_expires_at = $2
+        WHERE id = $1
+      `,
+      [promoted.execution.jobId, new Date(now.getTime() - 60_000)],
+    );
+    const reclaimed = await reclaimExpiredLeases(dbHandle.ctx.pool, now, {
+      onJobFailed: async (job) => {
+        await dispatchWorkerJobFailure(
+          { marketingDb: mktDb },
+          job,
+          job.errorCode ?? "lease_expired",
+          job.errorDetail ?? "Worker lease expired",
+          now,
+        );
+      },
+    });
+    expect(reclaimed.failed).toBe(1);
+    const afterLease = (await (await app.request(`/api/marketing/proposals/${propId}`)).json()) as {
+      proposal: { status: string; errorCode: string | null };
+    };
+    expect(afterLease.proposal.status).toBe("failed");
+    expect(afterLease.proposal.errorCode).toBe("lease_expired_uncertain");
+
+    // Re-execute after lease_expired_uncertain MUST be rejected
+    const retryAfterLease = await app.request(`/api/marketing/proposals/${propId}/execute`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dryRun: false }),
+    });
+    expect(retryAfterLease.status).toBe(409);
+
+    // CAPTCHA failure on executing proposal transitions to blocked_captcha
+    const seed2 = await ingestMarketingInspectionResult({
+      marketingDb: mktDb,
+      storeDb,
+      publishingDb: pubDb,
+      selectionDb: selDb,
+      jobPayload: { storeId: "store-shoe-01", includeOpenApi: false },
+      now,
+      result: {
+        storeId: "store-shoe-01",
+        status: "ok",
+        inspectedAt: now.toISOString(),
+        discountCampaigns: [],
+        platformCampaigns: [],
+      },
+    });
+    // P1-3: includeOpenApi: false reused persisted store_skc_snapshots instead of wiping proposals
+    expect(seed2.proposalIds).toHaveLength(1);
+    const prop2 = seed2.proposalIds[0]!;
+    const approve2 = await app.request(`/api/marketing/proposals/${prop2}/approve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dryRun: false, enqueueExecution: true }),
+    });
+    expect(approve2.status).toBe(200);
+    const exec2 = ((await approve2.json()) as { execution: { jobId: string } }).execution;
+    await ingestMarketingExecutionFailure({
+      marketingDb: mktDb,
+      jobId: exec2.jobId,
+      jobPayload: { proposalId: prop2 },
+      errorCode: "blocked_captcha",
+      errorDetail: "needs_human: captcha encountered",
+      now,
+    });
+    const afterCaptcha = await app.request(`/api/marketing/proposals/${prop2}`);
+    expect(((await afterCaptcha.json()) as { proposal: { status: string } }).proposal.status).toBe(
+      "blocked_captcha",
+    );
+  });
+
+  test("P1-1/P1-2/P1-3/P1-6: append_existing preserves SKCs/dates, enforces server safety gates, reconciles ended campaigns, and supersedes dry_run_verified", async () => {
+    const mktDb = createSchemaDatabase(dbHandle.ctx.pool, "marketing");
+    const storeDb = createSchemaDatabase(dbHandle.ctx.pool, "store");
+    const pubDb = createSchemaDatabase(dbHandle.ctx.pool, "publishing");
+    const selDb = createSchemaDatabase(dbHandle.ctx.pool, "selection");
+
+    const origStart = "2026-12-20T12:00:00.000Z";
+    const origEnd = "2027-01-18T12:00:00.000Z";
+    const seeded = await ingestMarketingInspectionResult({
+      marketingDb: mktDb,
+      storeDb,
+      publishingDb: pubDb,
+      selectionDb: selDb,
+      jobPayload: { storeId: "store-shoe-01" },
+      now,
+      result: {
+        storeId: "store-shoe-01",
+        status: "ok",
+        inspectedAt: now.toISOString(),
+        skcSnapshots: [
+          {
+            spu: "SPU-T1",
+            skc: "skc-append-new",
+            productCode: "CODE-T1",
+            shelfStatus: "online",
+            mainPriceUsd: 42.54,
+            mainInventory: 100,
+            totalInventory: 100,
+          },
+        ],
+        discountCampaigns: [
+          {
+            activityId: "109737025",
+            name: "#GS1466983#不限量降35%",
+            status: "active",
+            dropPct: 35,
+            stockMode: "unlimited",
+            purchaseLimitMode: "unlimited",
+            startAt: origStart,
+            endAt: origEnd,
+            skcCount: 2,
+            skcNames: ["skc-old-1", "skc-old-2"],
+          },
+          {
+            activityId: "109737999",
+            name: "#GS1466983#即将消失",
+            status: "active",
+            dropPct: 30,
+            stockMode: "unlimited",
+            purchaseLimitMode: "unlimited",
+            startAt: origStart,
+            endAt: origEnd,
+            skcCount: 1,
+            skcNames: ["skc-gone"],
+          },
+        ],
+        platformCampaigns: [
+          {
+            campaignId: "34810",
+            name: "平台优惠券",
+            status: "available",
+            merchantFundedPct: 100,
+            stacksWithLimitedDiscount: true,
+            nonCancellable: true,
+          },
+        ],
+      },
+    });
+    const appendPropId = seeded.proposalIds[0]!;
+
+    // P1-2: PATCH rejects drop/schedule edits on append_existing
+    const badPatch = await app.request(`/api/marketing/proposals/${appendPropId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ targetDropPct: 40 }),
+    });
+    expect(badPatch.status).toBe(409);
+    expect(((await badPatch.json()) as { code: string }).code).toBe(
+      "append_existing_immutable_schedule_or_drop",
+    );
+
+    // P1-2: approve rejects append_existing when target campaign became limited
+    await mktDb.execute(
+      `UPDATE discount_campaigns SET stock_mode = 'limited' WHERE store_id = 'store-shoe-01' AND activity_id = '109737025'`,
+    );
+    const limitedReject = await app.request(`/api/marketing/proposals/${appendPropId}/approve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(limitedReject.status).toBe(409);
+    expect(((await limitedReject.json()) as { code: string }).code).toBe(
+      "limited_stock_campaign_forbidden",
+    );
+
+    // Restore unlimited and verify >500 SKC capacity check rejects
+    await mktDb.execute(
+      `UPDATE discount_campaigns SET stock_mode = 'unlimited', skc_count = 500 WHERE store_id = 'store-shoe-01' AND activity_id = '109737025'`,
+    );
+    const overflowReject = await app.request(`/api/marketing/proposals/${appendPropId}/approve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(overflowReject.status).toBe(409);
+    expect(((await overflowReject.json()) as { code: string }).code).toBe(
+      "campaign_capacity_exceeded",
+    );
+
+    // Restore count=2, approve + execute receipt -> P1-1 preserves existing SKCs and start/end dates
+    await mktDb.execute(
+      `UPDATE discount_campaigns SET skc_count = 2 WHERE store_id = 'store-shoe-01' AND activity_id = '109737025'`,
+    );
+    const okApprove = await app.request(`/api/marketing/proposals/${appendPropId}/approve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dryRun: false, enqueueExecution: true }),
+    });
+    expect(okApprove.status).toBe(200);
+    const okJobId = ((await okApprove.json()) as { execution: { jobId: string } }).execution.jobId;
+    await ingestMarketingExecutionResult({
+      marketingDb: mktDb,
+      jobId: okJobId,
+      jobPayload: {
+        proposalId: appendPropId,
+        storeId: "store-shoe-01",
+        actionMode: "append_existing",
+        targetActivityId: "109737025",
+        targetDropPct: 35,
+        plannedStartAt: now.toISOString(),
+        plannedEndAt: "2027-01-29T00:00:00.000Z",
+        skcs: ["skc-append-new"],
+      },
+      result: {
+        proposalId: appendPropId,
+        storeId: "store-shoe-01",
+        actionMode: "append_existing",
+        status: "verified",
+        dryRun: false,
+        needsHuman: false,
+        activityId: "109737025",
+        submitClickCount: 1,
+        detailVerification: {
+          verified: true,
+          campaignStatus: "active",
+          stockMode: "unlimited",
+          purchaseLimitMode: "unlimited",
+          expectedSkcCount: 3,
+          verifiedSkcCount: 3,
+          missingSkcs: [],
+          mismatchedSkcs: [],
+        },
+      },
+      now,
+    });
+    const campAfter = await mktDb.queryOne<{
+      skcNamesJson: string[];
+      startAt: Date | string;
+      endAt: Date | string;
+    }>(
+      `SELECT skc_names_json AS "skcNamesJson", start_at AS "startAt", end_at AS "endAt" FROM discount_campaigns WHERE store_id = 'store-shoe-01' AND activity_id = '109737025'`,
+    );
+    expect(campAfter?.skcNamesJson).toEqual(["skc-old-1", "skc-old-2", "skc-append-new"]);
+    expect(new Date(campAfter!.startAt).toISOString()).toBe(origStart);
+    expect(new Date(campAfter!.endAt).toISOString()).toBe(origEnd);
+
+    // P1-3: fresh inspect reconciles missing campaigns (109737999 & 34810) as ended
+    // and P1-6 supersedes dry_run_verified proposals
+    await mktDb.execute(
+      `INSERT INTO discount_proposals (proposal_id, store_id, action_mode, status, activity_name, target_drop_pct, dry_run)
+       VALUES ('prop-dry-old', 'store-shoe-01', 'create_new', 'dry_run_verified', 'old-dry', 35, TRUE)`,
+    );
+    await ingestMarketingInspectionResult({
+      marketingDb: mktDb,
+      storeDb,
+      publishingDb: pubDb,
+      selectionDb: selDb,
+      jobPayload: { storeId: "store-shoe-01", includeOpenApi: false },
+      now,
+      result: {
+        storeId: "store-shoe-01",
+        status: "ok",
+        inspectedAt: now.toISOString(),
+        discountCampaigns: [],
+        platformCampaigns: [],
+      },
+    });
+    const goneDiscount = await mktDb.queryOne<{ status: string }>(
+      `SELECT status FROM discount_campaigns WHERE store_id = 'store-shoe-01' AND activity_id = '109737999'`,
+    );
+    const gonePlatform = await mktDb.queryOne<{ status: string }>(
+      `SELECT status FROM platform_campaigns WHERE store_id = 'store-shoe-01' AND campaign_id = '34810'`,
+    );
+    const dryOld = await mktDb.queryOne<{ status: string }>(
+      `SELECT status FROM discount_proposals WHERE proposal_id = 'prop-dry-old'`,
+    );
+    expect(goneDiscount?.status).toBe("ended");
+    expect(gonePlatform?.status).toBe("ended");
+    expect(dryOld?.status).toBe("superseded");
+
+    // P1-3: failedSpuCount > 0 upserts without deleting existing SKCs
+    await storeDb.execute(
+      `INSERT INTO store_openapi_credentials (store_id, provider, open_key_id, secret_key, environment, authorized_at, updated_at)
+       VALUES ('store-shoe-01', 'shein-openapi', 'k1', 's1', 'prod', $1, $1)
+       ON CONFLICT (store_id) DO NOTHING`,
+      [now.toISOString()],
+    );
+    await ingestMarketingInspectionResult({
+      marketingDb: mktDb,
+      storeDb,
+      publishingDb: pubDb,
+      selectionDb: selDb,
+      sheinOpenApi: {
+        env: "prod",
+        readOnlineSkcSnapshots: async () => ({
+          scannedAt: now.toISOString(),
+          expectedSpuCount: 2,
+          scannedSpuCount: 1,
+          failedSpuCount: 1,
+          items: [
+            {
+              spu: "SPU-PARTIAL",
+              skc: "skc-partial-new",
+              productCode: "CODE-P",
+              title: "Partial",
+              color: "红",
+              imageUrl: "",
+              shelfStatus: "online",
+              firstShelfTime: null,
+              mainPriceUsd: 35,
+              ppPriceUsd: 17.5,
+              mainInventory: 10,
+              ppInventory: 0,
+              totalInventory: 10,
+              regularSizePricesUsd: [35],
+              skus: [],
+            },
+          ],
+        }),
+      } as unknown as SheinOpenApiClient,
+      jobPayload: { storeId: "store-shoe-01", includeOpenApi: true },
+      now,
+      result: {
+        storeId: "store-shoe-01",
+        status: "ok",
+        inspectedAt: now.toISOString(),
+        discountCampaigns: [],
+        platformCampaigns: [],
+      },
+    });
+    const skcAfterPartial = await mktDb.query<{ skc: string }>(
+      `SELECT skc FROM store_skc_snapshots WHERE store_id = 'store-shoe-01' ORDER BY skc`,
+    );
+    expect(skcAfterPartial.map((r) => r.skc)).toEqual(["skc-append-new", "skc-partial-new"]);
+
+    // P1-3: OpenAPI error during /api/worker/jobs/:id/complete fails job with domain_sync_failed (not succeeded)
+    const failApp = createApiApp({
+      dbCtx: dbHandle.ctx,
+      mediaDir,
+      controlPlaneToken: "",
+      internalApiToken: "test-internal-token",
+      sheinOpenApi: {
+        env: "prod",
+        readOnlineSkcSnapshots: async () => {
+          throw new Error("openapi_503_boom");
+        },
+      } as unknown as SheinOpenApiClient,
+      now: () => now,
+    });
+    const inspectJob = await enqueueJob(dbHandle.ctx.db, {
+      type: "marketing.shein.inspect",
+      capability: "ziniao",
+      maxAttempts: 1,
+      payload: { storeId: "store-shoe-01", includeOpenApi: true },
+    });
+    await dbHandle.ctx.pool.query(
+      `UPDATE "platform"."jobs" SET status = 'running', worker_id = 'w-test', attempts = 1 WHERE id = $1`,
+      [inspectJob.id],
+    );
+    const completeRes = await failApp.request(`/api/worker/jobs/${inspectJob.id}/complete`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-internal-token": "test-internal-token",
+      },
+      body: JSON.stringify({
+        workerId: "w-test",
+        result: {
+          storeId: "store-shoe-01",
+          status: "ok",
+          inspectedAt: now.toISOString(),
+          discountCampaigns: [],
+          platformCampaigns: [],
+        },
+      }),
+    });
+    expect(completeRes.status).toBeGreaterThanOrEqual(500);
+    const jobAfter = await dbHandle.ctx.pool.query<{ status: string; error_code: string }>(
+      `SELECT status, error_code FROM "platform"."jobs" WHERE id = $1`,
+      [inspectJob.id],
+    );
+    expect(jobAfter.rows[0]?.status).toBe("failed");
+    expect(jobAfter.rows[0]?.error_code).toBe("domain_sync_failed");
+  });
+
+  test("P2-4: Tier 1 resolver prefers snapshot quoteCents/100 when snapshotDiscountRate is present", async () => {
+    const pubDb = createSchemaDatabase(dbHandle.ctx.pool, "publishing");
+    const selDb = createSchemaDatabase(dbHandle.ctx.pool, "selection");
+    await pubDb.execute(
+      `INSERT INTO first_listing_runs (attempt_id, store_id, spu, stage, plan_json)
+       VALUES ('att-t2', 'store-shoe-01', 'SPU-SNAP-DRIFT', 'listed', $1)`,
+      [
+        JSON.stringify({
+          selectionId: "sel-tier1",
+          forwarderId: "fwd-yuntu",
+          planId: "plan-t1",
+          quoteCents: 3900,
+          discountRate: 0.6,
+          planName: "上架时快照",
+        }),
+      ],
+    );
+    const resolved = await resolveSkcPricingPlans({
+      publishingDb: pubDb,
+      selectionDb: selDb,
+      storeId: "store-shoe-01",
+      skcs: [{ spu: "SPU-SNAP-DRIFT", skc: "skc-snap", productCode: "CODE-T1", mainPriceUsd: 39.0 }],
+    });
+    expect(resolved.get("skc-snap")).toMatchObject({
+      discountRate: 0.6,
+      targetDropPct: 40,
+      planQuoteUsd: 39.0,
+    });
   });
 });

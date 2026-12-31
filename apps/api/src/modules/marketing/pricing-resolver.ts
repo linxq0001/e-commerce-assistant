@@ -430,9 +430,11 @@ export async function resolveSkcPricingPlans(input: {
         ?? (dbPlan ? asValidRetentionRate(dbPlan.discountRate) : null)
         ?? (fallback?.plan ? asValidRetentionRate(fallback.plan.discountRate) : null)
         ?? asValidRetentionRate(selection?.pricingDiscountRate);
+      const snapshotQuoteUsd = quoteCents !== null ? round2(quoteCents / 100) : null;
       const planQuoteUsd =
-        (dbPlan ? dbPlan.quoteUsd : null)
-        ?? (quoteCents !== null ? round2(quoteCents / 100) : null)
+        (snapshotDiscountRate !== null ? snapshotQuoteUsd : null)
+        ?? (dbPlan ? dbPlan.quoteUsd : null)
+        ?? snapshotQuoteUsd
         ?? (fallback?.plan ? fallback.plan.quoteUsd : null)
         ?? asPositiveNumber(selection?.pricingQuoteUsd);
       const resolvedPlanId = dbPlan?.planId ?? planId ?? fallback?.plan?.planId ?? null;
