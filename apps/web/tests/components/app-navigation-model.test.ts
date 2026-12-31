@@ -28,6 +28,7 @@ describe("app navigation model", () => {
       "/collection",
       "/shared-products",
       "/publishing/drafts",
+      "/marketing",
       "/orders",
       "/logistics",
       "/reports/order-summary",
@@ -144,6 +145,11 @@ describe("app navigation model", () => {
       itemHref: "/publishing/drafts",
       subLabel: "发布管理",
     });
+    expect(resolveNavigationBreadcrumb("/marketing")).toEqual({
+      groupLabel: "发布与履约",
+      itemLabel: "营销活动",
+      itemHref: "/marketing",
+    });
     expect(resolveNavigationBreadcrumb("/reports")).toEqual({
       groupLabel: "运营报表",
       itemLabel: "订单明细",
@@ -174,6 +180,7 @@ describe("app navigation model", () => {
     expect(targetHrefs).toContain("/selections");
     expect(targetHrefs).toContain("/publishing/drafts");
     expect(targetHrefs).toContain("/publishing");
+    expect(targetHrefs).toContain("/marketing");
     expect(targetHrefs).toContain("/reports/order-summary");
     expect(targetHrefs).toContain("/reports/analytics");
     expect(targetHrefs).toContain("/reports/product-daily");
