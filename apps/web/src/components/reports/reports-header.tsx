@@ -27,7 +27,7 @@ export function resolveReportsHeaderMeta(pathname: string): ReportsHeaderMeta {
   }
   return {
     eyebrow: "运营报表",
-    title: "订单明细",
+    title: "订单汇总",
     description:
       "按美西时间自然月展示全店铺订单明细、跨月签收时间及近 3 个月隔月售后单关联，支持多条件筛选与 CSV 导出，每日北京时间 07:00 自动更新。",
   };

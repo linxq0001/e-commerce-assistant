@@ -28,6 +28,18 @@ export function formatLogisticsTime(value: string): string {
   }).format(new Date(value));
 }
 
+export interface PausedLogisticsJob {
+  type: string;
+  payload: { refreshId?: string };
+  checkpoint: { reason: string } | null;
+}
+
+export function pausedRefreshReason(jobs: PausedLogisticsJob[], refreshId: string) {
+  return jobs.find((job) =>
+    job.type === "logistics.refresh_run" && job.payload.refreshId === refreshId
+  )?.checkpoint?.reason;
+}
+
 export function mergeInboundExports(
   inboundExports: LogisticsInboundExport[] | undefined,
   runs: LogisticsSyncRun[],
@@ -37,8 +49,11 @@ export function mergeInboundExports(
     byId.set(item.exportId, item);
   }
   for (const run of runs) {
-    if (run.inboundExport && !byId.has(run.inboundExport.exportId)) {
-      byId.set(run.inboundExport.exportId, run.inboundExport);
+    const next = run.inboundExport;
+    if (!next) continue;
+    const current = byId.get(next.exportId);
+    if (!current || (current.importStatus !== "imported" && next.importStatus !== "generated")) {
+      byId.set(next.exportId, next);
     }
   }
   return [...byId.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));

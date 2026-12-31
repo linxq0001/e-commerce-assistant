@@ -42,19 +42,21 @@ describe("app navigation model", () => {
     expect(hrefs).not.toContain("/maintenance/cn46");
   });
 
-  test("运营报表 exposes independent 订单明细, 运营分析, and 商品每日监控 sidebar items with distinct icons", () => {
+  test("运营报表 exposes independent 订单汇总, 运营分析, and 商品每日监控 sidebar items with distinct icons", () => {
     const reportsGroup = navigationGroups.find((group) => group.label === "运营报表")!;
     expect(reportsGroup.items.map((item) => ({
       href: item.href,
       label: item.label,
       icon: item.icon,
     }))).toEqual([
-      { href: "/reports/order-summary", label: "订单明细", icon: "orderDetails" },
+      { href: "/reports/order-summary", label: "订单汇总", icon: "orderDetails" },
       { href: "/reports/analytics", label: "运营分析", icon: "analytics" },
       { href: "/reports/product-daily", label: "商品每日监控", icon: "productDaily" },
     ]);
 
     const [orderDetailsItem, analyticsItem, productDailyItem] = reportsGroup.items;
+    expect(orderDetailsItem?.shortLabel).toBe("汇");
+    expect(orderDetailsItem?.subItems).toBeUndefined();
     expect(isNavigationItemActive(orderDetailsItem!, "/reports")).toBe(true);
     expect(isNavigationItemActive(orderDetailsItem!, "/reports/order-summary")).toBe(true);
     expect(isNavigationItemActive(orderDetailsItem!, "/reports/analytics")).toBe(false);
@@ -152,12 +154,12 @@ describe("app navigation model", () => {
     });
     expect(resolveNavigationBreadcrumb("/reports")).toEqual({
       groupLabel: "运营报表",
-      itemLabel: "订单明细",
+      itemLabel: "订单汇总",
       itemHref: "/reports/order-summary",
     });
     expect(resolveNavigationBreadcrumb("/reports/order-summary")).toEqual({
       groupLabel: "运营报表",
-      itemLabel: "订单明细",
+      itemLabel: "订单汇总",
       itemHref: "/reports/order-summary",
     });
     expect(resolveNavigationBreadcrumb("/reports/analytics")).toEqual({
@@ -195,11 +197,11 @@ describe("app navigation model", () => {
       (item) => item.href === "/reports/product-daily",
     );
     expect(orderDetailsTarget).toMatchObject({
-      label: "订单明细",
+      label: "订单汇总",
       groupLabel: "运营报表",
       icon: "orderDetails",
     });
-    expect(orderDetailsTarget?.keywords).toContain("订单汇总");
+    expect(orderDetailsTarget?.keywords).toContain("订单明细");
     expect(analyticsTarget).toMatchObject({
       label: "运营分析",
       groupLabel: "运营报表",

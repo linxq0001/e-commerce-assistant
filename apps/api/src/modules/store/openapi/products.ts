@@ -277,16 +277,11 @@ export function mapSheinSpuInfoToCatalogSkcs(
       }
 
       const skuStockEntries = skuCode ? input.stockBySku?.get(skuCode) : undefined;
-      const inventory =
-        skuStockEntries && skuStockEntries.length > 0
-          ? skuStockEntries.reduce((sum, entry) => sum + entry.inventory, 0)
-          : Math.max(
-              0,
-              Math.round(
-                finiteNumber(sku.usableInventory ?? sku.inventoryNum ?? sku.inventory_num ?? 0) ?? 0,
-              ),
-            );
-      totalInventory += inventory;
+      const reported = skuStockEntries?.length
+        ? skuStockEntries.reduce((sum, entry) => sum + entry.inventory, 0)
+        : finiteNumber(sku.usableInventory ?? sku.inventoryNum ?? sku.inventory_num);
+      const inventory = reported === undefined ? null : Math.max(0, Math.round(reported));
+      if (inventory !== null) totalInventory += inventory;
 
       skus.push({
         skuCode,
@@ -301,15 +296,18 @@ export function mapSheinSpuInfoToCatalogSkcs(
 
     const regularSkus = skus.filter((sku) => sku.isRegularSize);
     const sizeBasis = regularSkus.length > 0 ? regularSkus : skus;
-    const stockBySize = new Map<string, number>();
+    const stockBySize = new Map<string, number | null>();
     for (const sku of sizeBasis) {
       const normalizedSize = (sku.size || "DEFAULT").toUpperCase();
-      stockBySize.set(normalizedSize, (stockBySize.get(normalizedSize) ?? 0) + sku.inventory);
+      const previous = stockBySize.get(normalizedSize);
+      stockBySize.set(normalizedSize, previous === null || sku.inventory === null
+        ? null : (previous ?? 0) + sku.inventory);
     }
     const regularSizeCount = stockBySize.size;
     let inStockRegularSizeCount = 0;
     const outOfStockSizes: string[] = [];
     for (const [size, inv] of stockBySize.entries()) {
+      if (inv === null) continue;
       if (inv > 0) {
         inStockRegularSizeCount += 1;
       } else {
@@ -365,7 +363,7 @@ export function extractSkcMainAndPpPricing(skus: readonly OnlineCatalogSku[]): S
       && sku.costPrice > 0,
   );
   if (usdSkus.length === 0) {
-    const totalInventory = skus.reduce((sum, sku) => sum + sku.inventory, 0);
+    const totalInventory = skus.reduce((sum, sku) => sum + (sku.inventory ?? 0), 0);
     return {
       mainPriceUsd: null,
       ppPriceUsd: null,
@@ -417,9 +415,9 @@ export function extractSkcMainAndPpPricing(skus: readonly OnlineCatalogSku[]): S
   let ppInventory = 0;
   for (const sku of skus) {
     if (isPpPrice(sku.costPrice, sku.currency)) {
-      ppInventory += sku.inventory;
+      ppInventory += sku.inventory ?? 0;
     } else {
-      mainInventory += sku.inventory;
+      mainInventory += sku.inventory ?? 0;
     }
   }
 

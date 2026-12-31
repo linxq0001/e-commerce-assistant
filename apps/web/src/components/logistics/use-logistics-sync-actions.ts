@@ -1,11 +1,15 @@
 "use client";
 
+import { useQuery } from "@tanstack/react-query";
+import { apiJsonFetch } from "@/lib/api-client";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import {
   isUnverifiedFulfillment,
   mergeInboundExports,
+  pausedRefreshReason,
+  type PausedLogisticsJob,
   systemLabel,
 } from "@/components/logistics/logistics-sync-helpers";
 import type {
@@ -66,30 +70,45 @@ export function useLogisticsSyncState({
   const [manualMode, setManualMode] = useState<"create" | "update">();
   const [deletedExportIds, setDeletedExportIds] = useState<string[]>([]);
   const [deleteFeedback, setDeleteFeedback] = useState<{ tone: "success" | "danger"; text: string }>();
+  const [runsOverride, setRunsOverride] = useState<{ base: LogisticsSyncRun[]; items: LogisticsSyncRun[] }>();
+  const [refreshRunsOverride, setRefreshRunsOverride] = useState<{ base: LogisticsRefreshRun[]; items: LogisticsRefreshRun[] }>();
+  const [bindRunsOverride, setBindRunsOverride] = useState<{ base: ShopmellBindRun[]; items: ShopmellBindRun[] }>();
 
-  const mergedExports = mergeInboundExports(inboundExports, runs).filter(
+  const liveRuns = runsOverride && runsOverride.base === runs ? runsOverride.items : runs;
+  const liveRefreshRuns = refreshRunsOverride && refreshRunsOverride.base === refreshRuns ? refreshRunsOverride.items : refreshRuns;
+  const liveBindRuns = bindRunsOverride && bindRunsOverride.base === bindRuns ? bindRunsOverride.items : bindRuns;
+
+  const mergedExports = mergeInboundExports(inboundExports, liveRuns).filter(
     ({ exportId }) => !deletedExportIds.includes(exportId),
   );
   const visibleExports = inboundQuery
     ? inboundSearchResults.filter(({ exportId }) => !deletedExportIds.includes(exportId))
     : mergedExports;
   const hasPendingInboundExports = mergedExports.some((item) => item.importStatus !== "imported");
-  const activeRun = runs.find((run) => run.status === "queued" || run.status === "running");
-  const activeRefreshRun = refreshRuns.find((run) => run.status === "queued" || run.status === "running");
-  const activeBindRun = bindRuns.find((run) => run.status === "queued" || run.status === "running");
-  const latestRefreshRun = refreshRuns[0];
-  const latestBindRun = bindRuns[0];
+  const activeRun = liveRuns.find((run) => run.status === "queued" || run.status === "running");
+  const activeRefreshRun = liveRefreshRuns.find((run) => run.status === "queued" || run.status === "running");
+  const activeBindRun = liveBindRuns.find((run) => run.status === "queued" || run.status === "running");
+  const latestRefreshRun = liveRefreshRuns[0];
+  const latestBindRun = liveBindRuns[0];
   const hasActiveRun = activeRun !== undefined;
-  const hasActiveRefresh = activeRefreshRun !== undefined;
+  const pausedRefresh = useQuery({
+    queryKey: ["control-plane", "jobs", "paused_auth", "logistics", activeRefreshRun?.refreshId],
+    enabled: Boolean(activeRefreshRun),
+    queryFn: () => apiJsonFetch<{ jobs: PausedLogisticsJob[] }>("/api/control-plane/jobs?status=paused_auth&limit=200"),
+    select: ({ jobs }) => pausedRefreshReason(jobs, activeRefreshRun!.refreshId),
+    refetchInterval: 15_000,
+  });
+  const refreshPause = activeRefreshRun ? pausedRefresh.data : undefined;
+  const hasActiveRefresh = activeRefreshRun !== undefined && !refreshPause;
   const hasActiveBind = activeBindRun !== undefined;
   const hasActiveImport = mergedExports.some((item) => item.importStatus === "importing");
   const needsLoginSystems = connections.filter((item) =>
     item.status === "needs_login" && !(item.system === "miaoshou" && miaoshouSourceMode === "openapi"),
   );
-  const runningNode = activeRun?.nodes?.find((node) => node.status === "running")
-    ?? activeRun?.nodes?.find((node) => node.nodeKey === "collect_miaoshou");
-  const activeProgressSummary = runningNode?.summary;
-  const trackedRun = trackedRunId ? runs.find((run) => run.runId === trackedRunId) : undefined;
+  const runningNode = activeRun?.nodes?.find((node) => node.status === "running");
+  const pendingNode = activeRun?.nodes?.find((node) => node.status === "pending");
+  const activeProgressSummary = runningNode?.summary ?? (pendingNode ? `等待执行「${pendingNode.title}」…` : undefined);
+  const trackedRun = trackedRunId ? liveRuns.find((run) => run.runId === trackedRunId) : undefined;
   const trackedFinished = trackedRun !== undefined && trackedRun.status !== "queued" && trackedRun.status !== "running";
   const trackedFailed = trackedFinished && (
     trackedRun.status === "failed"
@@ -107,24 +126,24 @@ export function useLogisticsSyncState({
           ? `同步完成：已生成入库单任务记录 ${trackedRun.inboundExport.fileName}（共 ${trackedRun.inboundExport.rowCount} 单）。`
           : (trackedCollectNode?.summary ?? "同步完成：暂无新增待建入库单的订单。"))
     : undefined;
-  const unfinishedFailedRun = runs.find((run) =>
+  const unfinishedFailedRun = liveRuns.find((run) =>
     run.inboundExport
     && run.inboundExport.importStatus !== "imported"
     && (run.nodes?.some((node) => node.status === "failed") ?? false),
   );
-  const latestRunWithNodes = runs.find((run) => (run.nodes?.length ?? 0) > 0);
+  const latestRunWithNodes = liveRuns.find((run) => (run.nodes?.length ?? 0) > 0);
   const displaySyncRun = activeRun
     ?? trackedRun
     ?? (latestRunWithNodes?.inboundExport === null && !latestRunWithNodes.nodes?.some((node) => node.status === "failed")
       ? (unfinishedFailedRun ?? latestRunWithNodes)
       : latestRunWithNodes);
-  const trackedRefresh = trackedRefreshId ? refreshRuns.find((run) => run.refreshId === trackedRefreshId) : undefined;
+  const trackedRefresh = trackedRefreshId ? liveRefreshRuns.find((run) => run.refreshId === trackedRefreshId) : undefined;
   const trackedRefreshFinished = trackedRefresh !== undefined && trackedRefresh.status !== "queued" && trackedRefresh.status !== "running";
   const trackedRefreshFailed = trackedRefreshFinished && (trackedRefresh.status === "failed" || trackedRefresh.status === "needs_login");
   const trackedRefreshSummary = trackedRefreshFinished
     ? `物流刷新完成：检查 ${trackedRefresh.checkedOrderCount} 单，更新 ${trackedRefresh.updatedOrderCount} 单，回写 ShopMell ${trackedRefresh.shopmellUpdatedCount} 单${trackedRefresh.errorCount > 0 ? `（异常 ${trackedRefresh.errorCount} 单）` : ""}。`
     : undefined;
-  const trackedBind = trackedBindId ? bindRuns.find((run) => run.bindId === trackedBindId) : undefined;
+  const trackedBind = trackedBindId ? liveBindRuns.find((run) => run.bindId === trackedBindId) : undefined;
   const trackedBindFinished = trackedBind !== undefined && trackedBind.status !== "queued" && trackedBind.status !== "running";
   const trackedBindFailed = trackedBindFinished && (
     trackedBind.status === "failed"
@@ -159,7 +178,7 @@ export function useLogisticsSyncState({
     : undefined;
   const effectiveMessage = effectiveError
     ? ""
-    : (!hasActiveRun && !hasActiveRefresh && !hasActiveBind && !hasActiveImport
+    : (!hasActiveRun && !hasActiveBind && !hasActiveImport
         ? (pendingConnectMessage ?? trackedImportSummary ?? trackedSummary ?? trackedRefreshSummary ?? trackedBindSummary ?? message)
         : (pendingConnectMessage ?? message));
 
@@ -171,11 +190,17 @@ export function useLogisticsSyncState({
   const effectiveAwaitingServerStart = awaitingServerStart && !hasActiveActivity;
   const shouldPoll = hasActiveActivity || effectiveAwaitingServerStart;
 
+  const wasActive = useRef(hasActiveActivity);
   useEffect(() => {
-    if (!effectiveAwaitingServerStart) return;
+    if (wasActive.current && !hasActiveActivity) router.refresh();
+    wasActive.current = hasActiveActivity;
+  }, [hasActiveActivity, router]);
+
+  useEffect(() => {
+    if (!awaitingServerStart) return;
     const timeout = window.setTimeout(() => setAwaitingServerStart(false), 15_000);
     return () => window.clearTimeout(timeout);
-  }, [effectiveAwaitingServerStart]);
+  }, [awaitingServerStart]);
 
   useEffect(() => {
     const onVisibilityChange = () => {
@@ -191,37 +216,28 @@ export function useLogisticsSyncState({
     if (!shouldPoll) return;
     let cancelled = false;
     let timer: number | undefined;
-    const isRunActive = (status?: string) =>
-      status === "queued" || status === "running" || status === "stop_requested";
+    const readRuns = async <T>(path: string) => {
+      const data = await apiJsonFetch<{ items: T[] }>(path, { signal: AbortSignal.timeout(10_000) });
+      return Array.isArray(data.items) ? data.items : undefined;
+    };
     const poll = async () => {
       if (cancelled) return;
       if (document.visibilityState !== "visible") {
         timer = window.setTimeout(poll, 3_000);
         return;
       }
-      try {
-        const [syncRes, refreshRes, bindRes] = await Promise.all([
-          fetch("/api/logistics/sync-runs", { cache: "no-store" }),
-          fetch("/api/logistics/refresh-runs", { cache: "no-store" }),
-          fetch("/api/logistics/bind-runs", { cache: "no-store" }),
-        ]);
-        if (cancelled) return;
-        const [syncJson, refreshJson, bindJson] = await Promise.all([
-          syncRes.ok ? (syncRes.json() as Promise<{ items?: Array<{ status?: string }> }>) : Promise.resolve({ items: [] }),
-          refreshRes.ok ? (refreshRes.json() as Promise<{ items?: Array<{ status?: string }> }>) : Promise.resolve({ items: [] }),
-          bindRes.ok ? (bindRes.json() as Promise<{ items?: Array<{ status?: string }> }>) : Promise.resolve({ items: [] }),
-        ]);
-        const stillActive =
-          (syncJson.items ?? []).some((r) => isRunActive(r.status))
-          || (refreshJson.items ?? []).some((r) => isRunActive(r.status))
-          || (bindJson.items ?? []).some((r) => isRunActive(r.status));
-        if (!stillActive) {
-          router.refresh();
-          return;
-        }
-      } catch {
-        // Keep last state on transient failure.
-      }
+      await Promise.allSettled([
+        readRuns<LogisticsSyncRun>("/api/logistics/sync-runs").then((items) => {
+          if (!cancelled && items) setRunsOverride({ base: runs, items });
+        }),
+        readRuns<LogisticsRefreshRun>("/api/logistics/refresh-runs").then((items) => {
+          if (!cancelled && items) setRefreshRunsOverride({ base: refreshRuns, items });
+        }),
+        readRuns<ShopmellBindRun>("/api/logistics/bind-runs").then((items) => {
+          if (!cancelled && items) setBindRunsOverride({ base: bindRuns, items });
+        }),
+      ]);
+      if (!cancelled && (hasActiveImport || activePendingConnectSystem)) router.refresh();
       if (!cancelled) {
         timer = window.setTimeout(poll, 3_000);
       }
@@ -231,7 +247,7 @@ export function useLogisticsSyncState({
       cancelled = true;
       if (timer) window.clearTimeout(timer);
     };
-  }, [shouldPoll, router]);
+  }, [shouldPoll, hasActiveImport, activePendingConnectSystem, runs, refreshRuns, bindRuns, router]);
 
   useEffect(() => {
     if (!activePendingConnectSystem) return;
@@ -312,9 +328,15 @@ export function useLogisticsSyncState({
     setError("");
     try {
       const response = await fetch("/api/logistics/sync-runs", { method: "POST" });
-      const body = await response.json().catch(() => ({})) as { runId?: string; detail?: string };
+      const body = await response.json().catch(() => ({})) as { runId?: string; run?: LogisticsSyncRun | null; detail?: string };
       if (response.ok) {
         if (body.runId) setTrackedRunId(body.runId);
+        if (body.run) {
+          setRunsOverride((prev) => {
+            const current = prev && prev.base === runs ? prev.items : runs;
+            return { base: runs, items: [body.run!, ...current.filter((r) => r.runId !== body.run!.runId)] };
+          });
+        }
         setAwaitingServerStart(true);
         setMessage("已开始执行「采集妙手 → 同步店铺订单 → 绑定商品 → 线上履行 → 导入建入库单」，请稍候…");
       } else {
@@ -341,8 +363,14 @@ export function useLogisticsSyncState({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ nodeKey }),
       });
-      const body = await response.json().catch(() => ({})) as { detail?: string };
+      const body = await response.json().catch(() => ({})) as { run?: LogisticsSyncRun | null; detail?: string };
       if (response.ok) {
+        if (body.run) {
+          setRunsOverride((prev) => {
+            const current = prev && prev.base === runs ? prev.items : runs;
+            return { base: runs, items: [body.run!, ...current.filter((r) => r.runId !== body.run!.runId)] };
+          });
+        }
         setAwaitingServerStart(true);
         setMessage("已开始重试失败节点，成功后将继续执行剩余节点，请稍候…");
       } else {
@@ -541,6 +569,9 @@ export function useLogisticsSyncState({
     setError,
     deleteFeedback,
     mergedExports,
+    liveRuns,
+    liveBindRuns,
+    refreshPause,
     visibleExports,
     hasPendingInboundExports,
     activeBindRun,

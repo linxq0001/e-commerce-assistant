@@ -51,9 +51,9 @@ describe("reports navigation and split pages", () => {
     navMocks.redirect.mockClear();
   });
 
-  test("resolves reports header metadata for 订单明细, 运营分析, and 商品每日监控 routes", () => {
-    expect(resolveReportsHeaderMeta("/reports").title).toBe("订单明细");
-    expect(resolveReportsHeaderMeta("/reports/order-summary").title).toBe("订单明细");
+  test("resolves reports header metadata for 订单汇总, 运营分析, and 商品每日监控 routes", () => {
+    expect(resolveReportsHeaderMeta("/reports").title).toBe("订单汇总");
+    expect(resolveReportsHeaderMeta("/reports/order-summary").title).toBe("订单汇总");
     expect(resolveReportsHeaderMeta("/reports/analytics").title).toBe("运营分析");
     expect(resolveReportsHeaderMeta("/reports/analytics").eyebrow).toBe("运营报表");
     expect(resolveReportsHeaderMeta("/reports/product-daily").title).toBe("商品每日监控");

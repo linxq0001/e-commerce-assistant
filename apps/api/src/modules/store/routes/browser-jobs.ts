@@ -1,4 +1,6 @@
 import { Hono } from "hono";
+import { getUsPacificTMinusOneCutoff } from "../../settlement/order-sync-schedule.js";
+import { enqueueProductTraffic } from "../../settlement/product-traffic-sync.js";
 import { enqueueJob } from "../../../jobs/queue.js";
 import { StoreRequestError } from "../errors.js";
 import { getStore } from "../stores.js";
@@ -174,27 +176,22 @@ export function createStoreBrowserJobRoutes(deps: StoreRouteDeps) {
     .post("/:storeId/product-analytics", async (c) => {
       const store = await getStore(deps.database, c.req.param("storeId"));
       const resolved = await resolveStoreBrowserCapability(deps.database, store.storeId);
-      const job = await enqueueJob(deps.appDb, {
-        type: "store.product_analytics",
-        capability: resolved.capability,
-        payload: {
-          storeId: store.storeId,
-          storeName: store.name,
-          ...(resolved.binding
-            ? {
-                externalStoreId: resolved.binding.externalStoreId,
-                externalStoreName: resolved.binding.externalStoreName,
-              }
-            : {}),
-        },
-      });
+      if (resolved.capability !== "ziniao" || !resolved.binding?.externalStoreId) {
+        throw new StoreRequestError("invalid_request", "请先绑定紫鸟店铺。", 409);
+      }
+      const job = await enqueueProductTraffic(deps.appDb, {
+        storeId: store.storeId,
+        storeName: store.name,
+        ziniaoExternalStoreId: resolved.binding.externalStoreId,
+      }, getUsPacificTMinusOneCutoff(deps.now()).dateKey, "manual");
       return c.json(
         {
-          queued: true,
+          queued: job.status === "queued",
           jobId: job.id,
           storeId: store.storeId,
           status: job.status,
-          capability: job.capability,
+          capability: "ziniao",
+          reused: job.reused,
         },
         202,
       );

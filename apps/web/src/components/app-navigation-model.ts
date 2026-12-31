@@ -146,8 +146,8 @@ export const navigationGroups: NavigationGroup[] = [
     items: [
       {
         href: "/reports/order-summary",
-        label: "订单明细",
-        shortLabel: "明",
+        label: "订单汇总",
+        shortLabel: "汇",
         icon: "orderDetails",
         keywords: "运营报表 订单汇总 订单明细 售后 导出 CSV",
         matches: (pathname) =>

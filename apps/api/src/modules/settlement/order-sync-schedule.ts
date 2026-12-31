@@ -188,6 +188,11 @@ export function shiftMonthKey(monthKey: string, deltaMonths: number): string {
   return `${year}-${pad2(month)}`;
 }
 
+export function usPacificDayStart(dateKey: string): number {
+  const [year, month, day] = dateKey.split("-").map(Number);
+  return zonedDateTimeToUtcMs(year!, month!, day!, 0, 0, 0, 0, usPacificPartsFormatter);
+}
+
 /**
  * 返回给定美西自然月（YYYY-MM）起点的 UTC 毫秒时间戳（即该月 1 日 00:00:00.000 美西时间）。
  */

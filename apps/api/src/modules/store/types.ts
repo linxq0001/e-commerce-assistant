@@ -190,7 +190,7 @@ export interface OnlineCatalogSku {
   size: string;
   costPrice: number | null;
   currency: string;
-  inventory: number;
+  inventory: number | null;
   isRegularSize: boolean;
 }
 

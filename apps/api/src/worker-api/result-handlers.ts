@@ -22,6 +22,7 @@ import { logisticsSystems } from "../modules/logistics/types.js";
 import {
   recordPublishingOperation,
 } from "../modules/publishing/publishing-operation-log.js";
+import { shiftUsDateKey } from "../modules/settlement/order-sync-schedule.js";
 import {
   upsertDailyProductTrafficMetrics,
   type DailyProductTrafficItemInput,
@@ -356,13 +357,18 @@ export async function dispatchWorkerJobCompletion(
 
     case "store.product_analytics": {
       if (!dbs.settlementDb) return { handled: false };
-      const storeId = asString(result.storeId) ?? asString(payload.storeId);
+      const storeId = asString(payload.storeId);
       const dateUs = asString(result.dateUs);
       if (!storeId || !dateUs || !/^\d{4}-\d{2}-\d{2}$/.test(dateUs)) {
         return { handled: false };
       }
       const storeName = asString(result.storeName) ?? asString(payload.storeName) ?? storeId;
       const rawItems = Array.isArray(result.items) ? result.items : [];
+      if (result.storeId !== storeId || !rawItems.length || (payload.dateUs && (
+        dateUs !== payload.dateUs || result.period7dEnd !== dateUs || result.period7dStart !== shiftUsDateKey(dateUs, -6)
+        || result.externalStoreId !== payload.externalStoreId || result.siteUsed !== "shein-us"
+        || result.totalSkcs !== rawItems.length
+      ))) return { handled: false };
       const nullableNum = (v: unknown): number | null =>
         typeof v === "number" && Number.isFinite(v) ? v : null;
       const items: DailyProductTrafficItemInput[] = rawItems.flatMap((entry) => {
@@ -393,6 +399,7 @@ export async function dispatchWorkerJobCompletion(
           },
         ];
       });
+      if (new Set(items.map((item) => item.skc)).size !== rawItems.length) return { handled: false };
       await upsertDailyProductTrafficMetrics(dbs.settlementDb, {
         dateUs,
         storeId,

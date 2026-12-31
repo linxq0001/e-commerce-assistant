@@ -16,10 +16,12 @@ import {
 
 const VIEW_TABS: Array<{ key: ProductDailyView; label: string }> = [
   { key: "all", label: "全部在架" },
-  { key: "t7_rescue", label: "T+7 抢救" },
-  { key: "t14_delist", label: "T+14 淘汰" },
+  { key: "t7_rescue", label: "待优化 · T+7" },
+  { key: "t14_delist", label: "待下架" },
+  { key: "t14_watch", label: "延看至 T+21" },
+  { key: "pending", label: "待核实" },
   { key: "potential", label: "潜力放大" },
-  { key: "size_stockout", label: "断码预警" },
+  { key: "size_stockout", label: "待补货 · 断码" },
 ];
 
 export function ProductDailyWorkspace() {
@@ -165,6 +167,7 @@ export function ProductDailyWorkspace() {
         body: JSON.stringify(storeId ? { storeId } : {}),
       });
       const body = (await response.json().catch(() => null)) as {
+        dateUs?: string;
         jobs?: Array<{ storeName: string; reused?: boolean }>;
         skippedStores?: Array<{ storeName: string; reason: string }>;
         detail?: string;
@@ -173,11 +176,11 @@ export function ProductDailyWorkspace() {
         throw new Error(body?.detail ?? `流量采集任务派发失败 (${response.status})`);
       }
       const jobCount = body?.jobs?.length ?? 0;
-      const skipped = body?.skippedStores?.length ?? 0;
-      const skippedHint = skipped > 0 ? `（跳过 ${skipped} 家未绑定紫鸟店铺）` : "";
+      const reused = body?.jobs?.filter((job) => job.reused).length ?? 0;
+      const skippedHint = body?.skippedStores?.map((store) => ` ${store.storeName} · ${store.reason}`).join("") ?? "";
       setNotice(
         jobCount > 0
-          ? `已派发 ${jobCount} 家店铺的紫鸟流量采集任务${skippedHint}，请保持本机 local-agent 与紫鸟店铺已登录。`
+          ? `美西 ${body?.dateUs} 流量任务新增 ${jobCount - reused} 家，复用 ${reused} 家${skippedHint}，请保持本机 local-agent 与紫鸟店铺已登录。`
           : `没有可派发的紫鸟流量采集任务${skippedHint}。`,
       );
       await fetchReport(true);
@@ -204,7 +207,11 @@ export function ProductDailyWorkspace() {
       case "t7_rescue":
         return data.summary.t7RescueCount;
       case "t14_delist":
-        return data.summary.t14DelistCount + data.summary.t14WatchCount;
+        return data.summary.t14DelistCount;
+      case "t14_watch":
+        return data.summary.t14WatchCount;
+      case "pending":
+        return data.summary.pendingCount;
       case "potential":
         return data.summary.potentialCount;
       case "size_stockout":
@@ -229,18 +236,18 @@ export function ProductDailyWorkspace() {
         />
         <KpiCard
           title="在架动销率"
-          value={data ? `${data.summary.sellThroughRatePct.toFixed(1)}%` : "—"}
-          subtitle={data ? `近14天有销 ${data.summary.activeSellingSkcs} 款` : "近14天动销"}
+          value={data?.summary.sellThroughRatePct != null ? `${data.summary.sellThroughRatePct.toFixed(1)}%` : "—"}
+          subtitle={data?.summary.activeSellingSkcs != null ? `近14天有销 ${data.summary.activeSellingSkcs} 款` : "等待完整订单"}
           tone="sky"
         />
         <KpiCard
-          title="T+7 待抢救"
+          title="待优化"
           value={data ? String(data.summary.t7RescueCount) : "—"}
           subtitle="在架7-13天且0单"
           tone="amber"
         />
         <KpiCard
-          title="T+14 建议下架"
+          title="待下架复核"
           value={data ? String(data.summary.t14DelistCount) : "—"}
           subtitle={
             data && data.summary.t14WatchCount > 0
@@ -256,9 +263,9 @@ export function ProductDailyWorkspace() {
           tone="emerald"
         />
         <KpiCard
-          title="主力码断码"
+          title="待补货复核"
           value={data ? String(data.summary.sizeStockoutCount) : "—"}
-          subtitle="CN35-CN46 缺码预警"
+          subtitle="独立断码预警，可与其他清单重叠"
           tone="amber"
         />
       </section>
@@ -282,6 +289,8 @@ export function ProductDailyWorkspace() {
               {formatShortDateTime(data?.catalogSyncMeta.nextSyncAt ?? null)}
             </strong>
           </span>
+          <span>{data?.trafficSyncMeta.atBjt ? `北京时间 ${data.trafficSyncMeta.atBjt} 起采集美西前一完整日流量` : "自动流量采集已关闭"}</span>
+          <span>历史日期仅供回看，缺失或异常数据标记待核实。库存以最近在架同步为准。</span>
           {hasActiveTasks ? (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 font-medium text-sky-700">
               正在同步/采集中，自动刷新中…
@@ -302,7 +311,7 @@ export function ProductDailyWorkspace() {
                   className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-medium ${display.className}`}
                 >
                   <span>{st.storeName}</span>
-                  <span>{display.label}</span>
+                  <span>{display.label} {st.dateUs ?? ""}</span>
                   {st.collectedSkcCount !== null && st.status === "succeeded" ? (
                     <span className="opacity-80">({st.collectedSkcCount})</span>
                   ) : null}
@@ -340,8 +349,8 @@ export function ProductDailyWorkspace() {
             {triggeringTraffic
               ? "派发中…"
               : storeId
-                ? "紫鸟采集当前店流量"
-                : "紫鸟一键采集 7 店流量"}
+                ? "采集当前店最新完整日"
+                : "采集全部绑定店最新完整日"}
           </button>
 
           <select
@@ -461,7 +470,7 @@ export function ProductDailyWorkspace() {
                 <th className="px-3 py-2.5">店铺</th>
                 <th className="px-3 py-2.5 min-w-[260px]">商品信息</th>
                 <th className="px-3 py-2.5">上架日期 / T+N</th>
-                <th className="px-3 py-2.5">流量漏斗（昨日 / 近7天）</th>
+                <th className="px-3 py-2.5">流量漏斗（当日 / 近7天）</th>
                 <th className="px-3 py-2.5">销量（日 / 7天 / 14天）</th>
                 <th className="px-3 py-2.5">售后退货率</th>
                 <th className="px-3 py-2.5">预估净利（CNY）</th>
@@ -485,7 +494,7 @@ export function ProductDailyWorkspace() {
               ) : (
                 (data?.items ?? []).map((item) => {
                   const hasTraffic = Boolean(item.trafficSyncedAt);
-                  const isHighReturn = item.afterSaleRatePct > 25 && (item.units14d >= 3 || item.returnCount14d >= 2);
+                  const isHighReturn = item.diagnosis.triggeredRedLines.some((reason) => reason.includes("高退货"));
                   const isNegativeProfit = item.estimatedNetProfitCny14d !== null && item.estimatedNetProfitCny14d < 0;
                   return (
                     <tr
@@ -533,7 +542,7 @@ export function ProductDailyWorkspace() {
                         {hasTraffic ? (
                           <div className="flex flex-col gap-1">
                             <div className="text-[11px] text-[var(--text-primary)]">
-                              <span className="mr-1 text-[var(--text-muted)]">日:</span>
+                              <span className="mr-1 text-[var(--text-muted)]">{item.trafficDateUs}</span>
                               曝 {formatIntMetric(item.impressions1d)} / 点 {formatIntMetric(item.clicks1d)} /{" "}
                               {formatCtrPct(item.ctr1dPct)} / 加购 {formatIntMetric(item.addToCart1d)}
                             </div>
@@ -551,18 +560,18 @@ export function ProductDailyWorkspace() {
                       </td>
                       <td className="px-3 py-3 whitespace-nowrap">
                         <div className="font-medium text-[var(--text-primary)]">
-                          {item.units1d} / {item.units7d} / {item.units14d}
+                          {formatIntMetric(item.units1d)} / {formatIntMetric(item.units7d)} / {formatIntMetric(item.units14d)}
                         </div>
                         <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                          {item.consecutiveSaleDays > 0 ? `连出 ${item.consecutiveSaleDays} 天` : "无连续出单"}
+                          {item.consecutiveSaleDays === null ? "订单待同步" : item.consecutiveSaleDays > 0 ? `连出 ${item.consecutiveSaleDays} 天` : "无连续出单"}
                         </div>
                       </td>
                       <td className="px-3 py-3 whitespace-nowrap">
                         <div className={isHighReturn ? "font-semibold text-rose-700" : "text-[var(--text-primary)]"}>
-                          {item.afterSaleRatePct.toFixed(1)}%
+                          {item.afterSaleRatePct === null ? "—" : `${item.afterSaleRatePct.toFixed(1)}%`}
                         </div>
                         <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                          退货 {item.returnCount14d} 单
+                          退货 {formatIntMetric(item.returnCount14d)} 单
                         </div>
                       </td>
                       <td className="px-3 py-3 whitespace-nowrap">
@@ -578,17 +587,17 @@ export function ProductDailyWorkspace() {
                           {formatCny(item.estimatedNetProfitCny14d)}
                         </div>
                         <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                          净收 ${item.netIncomeUsd14d.toFixed(2)}
+                          净收 ${item.netIncomeUsd14d?.toFixed(2) ?? "—"}
                         </div>
                       </td>
                       <td className="px-3 py-3">
                         <div className="font-medium text-[var(--text-primary)]">
-                          常规码 {item.inStockRegularSizeCount}/{item.regularSizeCount}
+                          常规码 {item.inStockRegularSizeCount ?? "—"}/{item.regularSizeCount ?? "—"}
                           <span className="ml-1.5 text-[11px] font-normal text-[var(--text-muted)]">
-                            总库 {item.totalInventory}
+                            总库 {item.totalInventory ?? "—"}
                           </span>
                         </div>
-                        {item.outOfStockSizes.length > 0 ? (
+                        {item.totalInventory === null ? <span>库存待核实</span> : item.outOfStockSizes.length > 0 ? (
                           <div className="mt-1 flex flex-wrap gap-1">
                             {item.outOfStockSizes.map((size) => (
                               <span
@@ -621,6 +630,7 @@ export function ProductDailyWorkspace() {
                         </div>
                         <div className="mt-0.5 text-[11px] leading-4 text-[var(--text-secondary)]">
                           {item.diagnosis.actionAdvice}
+                          {item.restockAdvice ? <div>{item.restockAdvice}</div> : null}
                         </div>
                       </td>
                     </tr>

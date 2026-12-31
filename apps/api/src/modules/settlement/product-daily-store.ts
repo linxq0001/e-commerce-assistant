@@ -376,16 +376,16 @@ export async function upsertDailyProductTrafficMetrics(
       store_name = COALESCE(NULLIF(daily_product_metrics.store_name, ''), excluded.store_name),
       spu = COALESCE(NULLIF(daily_product_metrics.spu, ''), excluded.spu),
       product_code = COALESCE(NULLIF(daily_product_metrics.product_code, ''), excluded.product_code),
-      impressions_1d = COALESCE(excluded.impressions_1d, daily_product_metrics.impressions_1d),
-      clicks_1d = COALESCE(excluded.clicks_1d, daily_product_metrics.clicks_1d),
-      ctr_1d_pct = COALESCE(excluded.ctr_1d_pct, daily_product_metrics.ctr_1d_pct),
-      add_to_cart_1d = COALESCE(excluded.add_to_cart_1d, daily_product_metrics.add_to_cart_1d),
-      visitors_1d = COALESCE(excluded.visitors_1d, daily_product_metrics.visitors_1d),
-      impressions_7d = COALESCE(excluded.impressions_7d, daily_product_metrics.impressions_7d),
-      clicks_7d = COALESCE(excluded.clicks_7d, daily_product_metrics.clicks_7d),
-      ctr_7d_pct = COALESCE(excluded.ctr_7d_pct, daily_product_metrics.ctr_7d_pct),
-      add_to_cart_7d = COALESCE(excluded.add_to_cart_7d, daily_product_metrics.add_to_cart_7d),
-      visitors_7d = COALESCE(excluded.visitors_7d, daily_product_metrics.visitors_7d),
+      impressions_1d = excluded.impressions_1d,
+      clicks_1d = excluded.clicks_1d,
+      ctr_1d_pct = excluded.ctr_1d_pct,
+      add_to_cart_1d = excluded.add_to_cart_1d,
+      visitors_1d = excluded.visitors_1d,
+      impressions_7d = excluded.impressions_7d,
+      clicks_7d = excluded.clicks_7d,
+      ctr_7d_pct = excluded.ctr_7d_pct,
+      add_to_cart_7d = excluded.add_to_cart_7d,
+      visitors_7d = excluded.visitors_7d,
       traffic_synced_at = excluded.traffic_synced_at,
       updated_at = excluded.updated_at
   `;
@@ -513,46 +513,11 @@ export async function listDailyProductMetrics(
   return rows.map(mapDailyMetricRow);
 }
 
-export async function listLatestTrafficMetricsByStoreSkc(
-  database: SchemaDatabase,
-  options: { minDateUs: string; maxDateUs: string; storeId?: string },
-): Promise<DailyProductMetricRow[]> {
-  const params: unknown[] = [options.minDateUs, options.maxDateUs];
-  let storeClause = "";
-  if (options.storeId) {
-    params.push(options.storeId);
-    storeClause = `AND store_id = $${params.length}`;
-  }
-  const rows = await database.query<Record<string, unknown>>(
-    `
-      SELECT DISTINCT ON (store_id, skc)
-        date_us AS "dateUs", store_id AS "storeId", skc, store_name AS "storeName", spu,
-        product_code AS "productCode", days_online AS "daysOnline",
-        orders_1d AS "orders1d", units_1d AS "units1d",
-        orders_7d AS "orders7d", units_7d AS "units7d",
-        orders_14d AS "orders14d", units_14d AS "units14d",
-        consecutive_sale_days AS "consecutiveSaleDays",
-        net_income_usd_14d AS "netIncomeUsd14d",
-        return_count_14d AS "returnCount14d",
-        after_sale_rate_pct AS "afterSaleRatePct",
-        estimated_net_profit_cny_14d AS "estimatedNetProfitCny14d",
-        total_inventory AS "totalInventory", regular_size_count AS "regularSizeCount",
-        in_stock_regular_size_count AS "inStockRegularSizeCount",
-        out_of_stock_sizes_json AS "outOfStockSizesJson",
-        impressions_1d AS "impressions1d", clicks_1d AS "clicks1d",
-        ctr_1d_pct AS "ctr1dPct", add_to_cart_1d AS "addToCart1d", visitors_1d AS "visitors1d",
-        impressions_7d AS "impressions7d", clicks_7d AS "clicks7d",
-        ctr_7d_pct AS "ctr7dPct", add_to_cart_7d AS "addToCart7d", visitors_7d AS "visitors7d",
-        traffic_synced_at AS "trafficSyncedAt", updated_at AS "updatedAt"
-      FROM daily_product_metrics
-      WHERE traffic_synced_at IS NOT NULL
-        AND date_us >= $1 AND date_us <= $2
-        ${storeClause}
-      ORDER BY store_id, skc, date_us DESC
-    `,
-    params,
-  );
-  return rows.map(mapDailyMetricRow);
+export async function listProductOrderCoverage(database: SchemaDatabase, dateUs: string) {
+  return database.query<{ storeId: string; windowFrom: string; windowTo: string }>(`
+    SELECT store_id AS "storeId", window_from AS "windowFrom", window_to AS "windowTo"
+    FROM order_sync_runs WHERE status = 'completed' AND window_to >= $1
+  `, [dateUs]);
 }
 
 export async function listAvailableMetricDates(database: SchemaDatabase, limit = 30): Promise<string[]> {

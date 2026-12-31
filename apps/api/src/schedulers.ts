@@ -67,6 +67,7 @@ import {
   createInProcessSelectionStorePort,
 } from "./modules/selection/ports.js";
 import { createOrderSyncController } from "./modules/settlement/order-sync.js";
+import { tickProductTraffic } from "./modules/settlement/product-traffic-sync.js";
 import { createProductCatalogSyncController } from "./modules/settlement/product-daily-sync.js";
 import { createInProcessSelectionPricingPort } from "./modules/selection/ports.js";
 import {
@@ -635,6 +636,13 @@ export function startBackgroundSchedulers(options: {
         await tickSettlementOrderSyncScheduler({
           orderSync: settlementOrderSync,
         });
+      },
+    ),
+    scheduleGuardedInterval(
+      process.env.SETTLEMENT_PRODUCT_TRAFFIC_AT_BJT === "off" ? 0 : 5 * 60_000,
+      "Settlement product traffic scheduler",
+      async () => {
+        await tickProductTraffic(dbCtx.db, settlementStoreCommercePort, new Date());
       },
     ),
     scheduleGuardedInterval(

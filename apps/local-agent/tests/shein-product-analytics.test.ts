@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import { describe, expect, test } from "vitest";
 import type { JobRecord } from "@commerce/contracts";
 import { PausedAuthError } from "../src/errors.js";
@@ -43,7 +44,7 @@ describe("shein-product-analytics scraper", () => {
           skc: "SKC-1",
           impressions7d: 1162,
           clicks7d: 46,
-          ctr7dPct: 0.0396,
+          ctr7dPct: 3.96,
           addToCart7d: 8,
           visitors7d: 46,
         },
@@ -66,6 +67,43 @@ describe("shein-product-analytics scraper", () => {
       clicks7d: 46,
       ctr7dPct: 3.96,
       addToCart7d: 8,
+    });
+  });
+
+  test("pins both windows to the requested day and rejects stale, capped or failed pages", async () => {
+    const execute = (dt: string, count: number, maxPages: number) => {
+      class MockRequest {
+        open(...args: string[]) { void args; }
+        setRequestHeader(...args: string[]) { void args; }
+        send(body: string) { void body; }
+      }
+      return runInNewContext(sheinProductAnalyticsScript({ dateUs: "2026-12-29", maxPages }), {
+        location: { origin: "https://sso.geiwohuo.com", href: "https://sso.geiwohuo.com/#/sbn/merchandise/details" },
+        document: { body: { innerText: "商品明细" } },
+        XMLHttpRequest: MockRequest,
+        setTimeout(resolve: () => void) {
+          const request = new MockRequest();
+          request.open("POST", "/sbn/new_goods/get_skc_diagnose_list");
+          request.setRequestHeader("x-gw-auth", "mock");
+          request.send(JSON.stringify({ dt }));
+          resolve();
+        },
+        fetch: async (_url: string, init: { body: string }) => {
+          const payload = JSON.parse(init.body);
+          expect(payload.countrySite).toEqual(["shein-us"]);
+          expect(payload.endDate).toBe("20261229");
+          expect(["20261223", "20261229"]).toContain(payload.startDate);
+          return { ok: true, json: async () => payload.pageNum === 1
+            ? { code: "0", info: { meta: { count }, data: [{ skc: "A", epsUv: 200, goodsUv: 1, epsGdsCtr: 0.005, cartPv: 0 }] } }
+            : { code: "500" } };
+        },
+      }) as Promise<unknown>;
+    };
+    expect(await execute("20261228", 1, 1)).toMatchObject({ ok: false, code: "traffic_date_not_ready" });
+    await expect(execute("20261229", 2, 1)).rejects.toThrow("traffic_incomplete");
+    await expect(execute("20261229", 2, 2)).rejects.toThrow("traffic_page_failed");
+    expect(parseSheinProductAnalyticsPayload(await execute("20261230", 1, 1))).toMatchObject({
+      dateUs: "2026-12-29", period7dStart: "2026-12-23", items: [{ ctr7dPct: 0.5, ctr1dPct: 0.5 }],
     });
   });
 
@@ -102,6 +140,7 @@ describe("shein-product-analytics scraper", () => {
         status: "running",
         payload: {
           storeId: "store-a",
+          dateUs: "2026-12-28",
           storeName: "鞋05",
           externalStoreId: "27901406274756",
         },

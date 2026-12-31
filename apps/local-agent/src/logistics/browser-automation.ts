@@ -1629,7 +1629,7 @@ async function bindSingleScrapedCard(
   }
 
   await trigger.click();
-  const dialog = await findVisibleBindDialog(page);
+  const dialog = page.getByRole("dialog", { name: "绑定商品", exact: true });
   try {
     await dialog.waitFor({ state: "visible", timeout: 8_000 });
   } catch {
@@ -1757,8 +1757,17 @@ async function bindSingleScrapedCard(
           throw new Error(`已点击候选商品 ${match.candidate.sku0}，但「确认」按钮仍处于禁用状态，请检查弹窗滚动或单选状态。`);
         }
       }
-      await confirmButton.click();
-      await dialog.waitFor({ state: "hidden", timeout: 10_000 });
+      // CloakBrowser can send a coordinate click to the page after the SKU list scrolls.
+      await confirmButton.evaluate(confirmShopmellBinding, match.candidate.sku0);
+      const outcome = await Promise.race([
+        dialog.waitFor({ state: "hidden", timeout: 10_000 }).then(() => "closed", () => "timeout"),
+        page.locator(".el-message--error:visible, .el-message--warning:visible").first()
+          .innerText({ timeout: 10_000 }).catch(() => "timeout"),
+      ]);
+      if (outcome === "timeout") {
+        throw new Error(`绑定 ${match.candidate.sku0} 后弹窗未关闭，请核对订单绑定状态。`);
+      }
+      if (outcome !== "closed") throw new Error(`ShopMell 绑定报错：${outcome}`);
       await page.locator(".el-loading-mask:visible").first().waitFor({ state: "hidden", timeout: 5_000 });
 
       const errorBanner = await readShopmellErrorBanner(page, dialog);
@@ -1921,19 +1930,14 @@ async function collectBindDialogCandidates(
   }, dialogId);
 }
 
-async function findVisibleBindDialog(page: Page): Promise<ReturnType<Page["locator"]>> {
-  const all = page.locator(".el-dialog, [role=dialog]").filter({ hasText: "绑定商品" });
-  if (typeof all.count === "function") {
-    const count = await all.count().catch(() => 0);
-    for (let index = 0; index < count; index += 1) {
-      const candidate = all.nth(index);
-      if (!(await candidate.isVisible().catch(() => false))) continue;
-      const ariaLabel = await candidate.getAttribute("aria-label").catch(() => null);
-      if (ariaLabel === "快捷绑定商品") continue;
-      return candidate;
-    }
+export function confirmShopmellBinding(button: HTMLButtonElement, sku0: string): void {
+  const selected = button.closest('[role="dialog"]')?.querySelector(
+    '[data-logistics-bind-candidate]:is(.is-checked, [aria-checked="true"], :checked, :has(input:checked))',
+  );
+  if (selected?.getAttribute("data-logistics-bind-candidate") !== sku0) {
+    throw new Error(`未选中目标商品 ${sku0}，已停止绑定。`);
   }
-  return all.first();
+  button.click();
 }
 
 async function closeDialogGracefully(dialog: ReturnType<Page["locator"]>): Promise<void> {

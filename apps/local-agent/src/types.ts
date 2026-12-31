@@ -90,6 +90,7 @@ export interface ZiniaoBridge {
     externalStoreId: string;
     storeId: string;
     maxPages?: number;
+    dateUs?: string;
   }): Promise<SheinProductAnalyticsResult>;
   runMarketingInspect?(options: {
     externalStoreId: string;

@@ -2,6 +2,7 @@ export const sheinProductAnalyticsUrl = "https://sso.geiwohuo.com/#/sbn/merchand
 
 export interface SheinProductAnalyticsOptions {
   maxPages?: number;
+  dateUs?: string;
   pageSize?: number;
 }
 
@@ -110,6 +111,8 @@ export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOption
   const maxPages = Math.min(40, Math.max(1, Math.floor(options.maxPages ?? 40)));
   const pageSize = Math.min(100, Math.max(10, Math.floor(options.pageSize ?? 100)));
   return `(async () => {
+    const requested = ${JSON.stringify(options.dateUs?.replaceAll("-", "") ?? "")};
+    if (location.origin !== "https://sso.geiwohuo.com") return { ok: false, code: "needs_login" };
     const MAX_PAGES = ${maxPages};
     const PAGE_SIZE = ${pageSize};
     const TARGET_PATH = "/sbn/new_goods/get_skc_diagnose_list";
@@ -236,17 +239,6 @@ export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOption
         replayHeaders["Content-Type"] = "application/json;charset=UTF-8";
       }
 
-      const usYesterdayYyyymmdd = () => {
-        const parts = new Intl.DateTimeFormat("en-CA", {
-          timeZone: "America/Los_Angeles",
-          year: "numeric",
-          month: "2-digit",
-          day: "2-digit",
-        }).formatToParts(new Date(Date.now() - 86400000));
-        const pick = (t) => String((parts.find((p) => p.type === t) || {}).value || "");
-        return pick("year") + pick("month") + pick("day");
-      };
-
       const shiftYyyymmdd = (raw, deltaDays) => {
         const d = String(raw || "").replace(/\\D/g, "");
         if (d.length !== 8) return raw;
@@ -259,13 +251,12 @@ export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOption
 
       const baseBody = captured.body && typeof captured.body === "object" ? captured.body : {};
       const dtRaw = String(baseBody.dt || baseBody.endDate || "").replace(/\\D/g, "");
-      const dt = dtRaw.length === 8 ? dtRaw : usYesterdayYyyymmdd();
+      if (dtRaw.length !== 8 || (requested && dtRaw < requested)) {
+        return { ok: false, code: "traffic_date_not_ready" };
+      }
+      const dt = requested || dtRaw;
       const start7d = shiftYyyymmdd(dt, -6);
-      const areaCd = typeof baseBody.areaCd === "string" && baseBody.areaCd ? baseBody.areaCd : "us";
-      const fallbackSites =
-        Array.isArray(baseBody.countrySite) && baseBody.countrySite.length > 0
-          ? baseBody.countrySite
-          : ["shein-all"];
+      const areaCd = "us";
 
       const postPage = async (startDate, endDate, countrySite, pageNum) => {
         const payload = {
@@ -283,6 +274,7 @@ export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOption
           headers: replayHeaders,
           body: JSON.stringify(payload),
         });
+        if (resp.status === 401 || resp.status === 403 || isLoginPage()) throw new Error("needs_login");
         if (!resp.ok) {
           throw new Error("HTTP " + resp.status);
         }
@@ -290,41 +282,30 @@ export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOption
       };
 
       const fetchWindow = async (startDate, endDate) => {
-        let siteToUse = ["shein-us"];
-        let first = await postPage(startDate, endDate, siteToUse, 1);
-        if (String(first && first.code) !== "0") {
-          throw new Error("API error code=" + String(first && first.code) + " msg=" + String(first && first.msg));
-        }
-        let totalCount = Number(first && first.info && first.info.meta && first.info.meta.count);
-        let firstRows = Array.isArray(first && first.info && first.info.data) ? first.info.data : [];
-
-        if (firstRows.length === 0 && (!Number.isFinite(totalCount) || totalCount === 0)) {
-          const altSite = fallbackSites.join(",") === "shein-us" ? ["shein-all"] : fallbackSites;
-          const retry = await postPage(startDate, endDate, altSite, 1);
-          if (String(retry && retry.code) === "0") {
-            const retryRows = Array.isArray(retry && retry.info && retry.info.data) ? retry.info.data : [];
-            if (retryRows.length > 0) {
-              siteToUse = altSite;
-              first = retry;
-              firstRows = retryRows;
-              totalCount = Number(retry && retry.info && retry.info.meta && retry.info.meta.count);
-            }
+        const rows = [];
+        const seen = new Set();
+        let expected;
+        for (let page = 1; page <= MAX_PAGES; page++) {
+          const result = await postPage(startDate, endDate, ["shein-us"], page);
+          if (String(result?.code) !== "0") {
+            if (/登录|login|unauth/i.test(String(result?.msg))) throw new Error("needs_login");
+            throw new Error("traffic_page_failed");
           }
-        }
-
-        const collected = [...firstRows];
-        const expected = Number.isFinite(totalCount) && totalCount >= 0 ? totalCount : Infinity;
-        if (firstRows.length >= PAGE_SIZE && collected.length < expected) {
-          for (let pageNum = 2; pageNum <= MAX_PAGES; pageNum += 1) {
-            const next = await postPage(startDate, endDate, siteToUse, pageNum);
-            if (String(next && next.code) !== "0") break;
-            const rows = Array.isArray(next && next.info && next.info.data) ? next.info.data : [];
-            if (rows.length === 0) break;
-            collected.push(...rows);
-            if (collected.length >= expected || rows.length < PAGE_SIZE) break;
+          const count = Number(result.info?.meta?.count);
+          const batch = result.info?.data;
+          if (!Number.isSafeInteger(count) || count <= 0 || (expected !== undefined && expected !== count)
+            || !Array.isArray(batch) || !batch.length) throw new Error("traffic_incomplete");
+          expected = count;
+          for (const row of batch) {
+            const key = String(row.skc || "").trim();
+            if (!key || seen.has(key)) throw new Error("traffic_invalid_skc");
+            seen.add(key);
+            rows.push(row);
           }
+          if (rows.length === expected) return { siteUsed: "shein-us", rows };
+          if (rows.length > expected) break;
         }
-        return { siteUsed: siteToUse.join(","), totalCount: collected.length, rows: collected };
+        throw new Error("traffic_incomplete");
       };
 
       const win1d = await fetchWindow(dt, dt);
@@ -342,7 +323,9 @@ export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOption
       const toCtrPct = (ratioRaw, clicks, impressions) => {
         const direct = toNum(ratioRaw);
         if (direct !== null) {
-          const pct = direct <= 1 && direct >= 0 ? direct * 100 : direct;
+          const ratio = impressions > 0 && clicks !== null ? clicks / impressions : null;
+          const pct = direct <= 1 || (ratio !== null && Math.abs(direct - ratio) < 0.0001)
+            ? direct * 100 : direct;
           return Math.round((pct + Number.EPSILON) * 100) / 100;
         }
         if (clicks !== null && impressions !== null && impressions > 0) {
@@ -426,6 +409,9 @@ export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOption
         totalSkcs: items.length,
         items,
       };
+    } catch (error) {
+      if (error.message === "needs_login") return { ok: false, code: "needs_login" };
+      throw error;
     } finally {
       XMLHttpRequest.prototype.open = origOpen;
       XMLHttpRequest.prototype.setRequestHeader = origSetHeader;
@@ -475,7 +461,7 @@ export function parseSheinProductAnalyticsPayload(raw: unknown): SheinProductAna
           impressions: intOrNull(row.impressions1d),
           clicks: intOrNull(row.clicks1d),
           visitors: intOrNull(row.visitors1d ?? row.clicks1d),
-          ctrPct: normalizeCtrPct(row.ctr1dPct, intOrNull(row.clicks1d), intOrNull(row.impressions1d)),
+          ctrPct: finiteOrNull(row.ctr1dPct),
           addToCart: intOrNull(row.addToCart1d),
         }
       : extractWindowMetrics(row);
@@ -485,7 +471,7 @@ export function parseSheinProductAnalyticsPayload(raw: unknown): SheinProductAna
           impressions: intOrNull(row.impressions7d),
           clicks: intOrNull(row.clicks7d),
           visitors: intOrNull(row.visitors7d ?? row.clicks7d),
-          ctrPct: normalizeCtrPct(row.ctr7dPct, intOrNull(row.clicks7d), intOrNull(row.impressions7d)),
+          ctrPct: finiteOrNull(row.ctr7dPct),
           addToCart: intOrNull(row.addToCart7d),
         }
       : {

@@ -483,6 +483,19 @@ describe("shein-openapi pure functions", () => {
     expect(catalog.categories[0]?.id).toBe("1751");
   });
 
+  test("keeps unavailable inventory distinct from reported zero stock", () => {
+    const [item] = mapSheinSpuInfoToCatalogSkcs({
+      spuName: "spu", skcInfoList: [{
+        skcName: "skc", skuInfoList: [
+          { skuCode: "unknown", size: "CN36" },
+          { skuCode: "empty", size: "CN37", usableInventory: 0 },
+        ],
+      }],
+    });
+    expect(item?.skus.map((sku) => sku.inventory)).toEqual([null, 0]);
+    expect(item?.outOfStockSizes).toEqual(["CN37"]);
+  });
+
   test("maps full online catalog SKCs with all sizes, firstShelfTime filtering, and regular-size stockouts", () => {
     expect(normalizeSheinFirstShelfTime("")).toBeNull();
     expect(normalizeSheinFirstShelfTime("1970-01-01 08:00:01")).toBeNull();

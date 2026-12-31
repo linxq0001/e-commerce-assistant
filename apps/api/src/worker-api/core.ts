@@ -23,6 +23,7 @@ import type { MediaStorage } from "../media/storage.js";
 import { AppError } from "../middleware/errors.js";
 import { getBrowserHeadless } from "../modules/store/stores.js";
 import {
+  type DomainSyncSummary,
   dispatchWorkerJobCompletion,
   dispatchWorkerJobFailure,
 } from "./result-handlers.js";
@@ -79,7 +80,7 @@ export function createWorkerCoreRoutes(
         const body = c.req.valid("json");
         const timestamp = now();
         const ownedJob = await getActiveOwnedJobRecord(dbCtx.db, jobId, body.workerId);
-        let domainSync: Awaited<ReturnType<typeof dispatchWorkerJobCompletion>>;
+        let domainSync: DomainSyncSummary;
         try {
           domainSync = await dispatchWorkerJobCompletion(
             options,
@@ -110,6 +111,16 @@ export function createWorkerCoreRoutes(
             ).catch(() => undefined);
           }
           throw error;
+        }
+        // A successful traffic job suppresses later scheduling; reject mismatched payloads
+        // with 422 before marking the job complete without failing it so it can be retried.
+        if (ownedJob.type === "store.product_analytics" && !domainSync.handled) {
+          throw new AppError({
+            status: 422,
+            code: "invalid_product_traffic",
+            title: "Invalid product traffic",
+            detail: "流量结果与店铺、目标日期或采集窗口不匹配。",
+          });
         }
         const job = await completeJob(dbCtx.db, jobId, body, timestamp);
         return c.json({ job, domainSync }, 200);

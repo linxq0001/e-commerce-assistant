@@ -4,7 +4,9 @@ import {
   diffUsDateKeys,
   formatUsPacificDateKey,
   getUsPacificTMinusOneCutoff,
+  latestProductCatalogSyncSlot,
   shiftUsDateKey,
+  usPacificDayStart,
 } from "./order-sync-schedule.js";
 import {
   isUnshippedCancelledOrderLine,
@@ -13,12 +15,14 @@ import {
 } from "./order-summary-report.js";
 import type { SelectionPricing } from "./ports.js";
 import {
+  completeTrafficWindow,
   diagnoseProductDailySop,
   type ProductDailySopDiagnosis,
   type ProductDailySopTag,
 } from "./product-daily-sop.js";
 import type {
   DailyProductMetricRow,
+  ProductCatalogSyncStatus,
   DailyProductOpenApiMetricInput,
   StoreOnlineProductRow,
 } from "./product-daily-store.js";
@@ -26,6 +30,8 @@ import type { ForwarderReceiptRow, OfficialOrderLineRow } from "./store.js";
 
 export type ProductDailyView =
   | "all"
+  | "pending"
+  | "t14_watch"
   | "t7_rescue"
   | "t14_delist"
   | "potential"
@@ -47,20 +53,20 @@ export interface ProductDailyReportItem {
   firstShelfDateUs: string | null;
   daysOnline: number | null;
   minCostUsd: number | null;
-  orders1d: number;
-  units1d: number;
-  orders7d: number;
-  units7d: number;
-  orders14d: number;
-  units14d: number;
-  consecutiveSaleDays: number;
-  netIncomeUsd14d: number;
-  returnCount14d: number;
-  afterSaleRatePct: number;
+  orders1d: number | null;
+  units1d: number | null;
+  orders7d: number | null;
+  units7d: number | null;
+  orders14d: number | null;
+  units14d: number | null;
+  consecutiveSaleDays: number | null;
+  netIncomeUsd14d: number | null;
+  returnCount14d: number | null;
+  afterSaleRatePct: number | null;
   estimatedNetProfitCny14d: number | null;
-  totalInventory: number;
-  regularSizeCount: number;
-  inStockRegularSizeCount: number;
+  totalInventory: number | null;
+  regularSizeCount: number | null;
+  inStockRegularSizeCount: number | null;
   outOfStockSizes: string[];
   impressions1d: number | null;
   clicks1d: number | null;
@@ -72,6 +78,8 @@ export interface ProductDailyReportItem {
   ctr7dPct: number | null;
   addToCart7d: number | null;
   visitors7d: number | null;
+  inventorySyncedAt: string;
+  restockAdvice: string | null;
   trafficSyncedAt: string | null;
   trafficDateUs: string | null;
   diagnosis: ProductDailySopDiagnosis;
@@ -79,13 +87,14 @@ export interface ProductDailyReportItem {
 
 export interface ProductDailySummary {
   totalOnlineSkcs: number;
-  activeSellingSkcs: number;
-  sellThroughRatePct: number;
+  activeSellingSkcs: number | null;
+  sellThroughRatePct: number | null;
   t7RescueCount: number;
   t14DelistCount: number;
   t14WatchCount: number;
   potentialCount: number;
   sizeStockoutCount: number;
+  pendingCount: number;
   trafficCoveredSkcs: number;
 }
 
@@ -356,7 +365,7 @@ export function computeDailyProductOpenApiMetrics(input: {
     const returnCount14d = agg?.returnCount14d ?? 0;
     const afterSaleRatePct = units14d > 0 ? round1((returnCount14d / units14d) * 100) : 0;
     const estimatedNetProfitCny14d =
-      units14d > 0 && agg && agg.profitKnownCount > 0
+      units14d > 0 && agg && agg.profitKnownCount === units14d
         ? roundMoney(agg.profitCnySum)
         : null;
 
@@ -388,6 +397,7 @@ export function computeDailyProductOpenApiMetrics(input: {
 }
 
 const SOP_SORT_PRIORITY: Record<ProductDailySopTag, number> = {
+  pending: 6,
   t14_delist: 0,
   t7_rescue: 1,
   t14_watch: 2,
@@ -402,7 +412,9 @@ export function buildProductDailyReport(input: {
   stores: Array<{ storeId: string; storeName: string; openApiReady: boolean; hasZiniaoBinding: boolean }>;
   onlineProducts: StoreOnlineProductRow[];
   exactDateMetrics: DailyProductMetricRow[];
-  latestTrafficMetrics: DailyProductMetricRow[];
+  orderCoverage: Array<{ storeId: string; windowFrom: string; windowTo: string }>;
+  catalogSyncStatuses: ProductCatalogSyncStatus[];
+  exportAll?: boolean;
   officialLines: OfficialOrderLineRow[];
   returnCases: ReturnCaseWithItems[];
   receipts: ForwarderReceiptRow[];
@@ -420,7 +432,7 @@ export function buildProductDailyReport(input: {
   const dateUs =
     input.dateUs && /^\d{4}-\d{2}-\d{2}$/.test(input.dateUs)
       ? input.dateUs
-      : (input.availableDates[0] ?? defaultDateUs);
+      : defaultDateUs;
 
   const availableDates = [...new Set([dateUs, defaultDateUs, ...input.availableDates])].sort((a, b) =>
     b.localeCompare(a),
@@ -444,18 +456,25 @@ export function buildProductDailyReport(input: {
   const exactByKey = new Map(
     input.exactDateMetrics.map((m) => [`${m.storeId}|${normalizeKey(m.skc)}`, m]),
   );
-  const latestTrafficByKey = new Map(
-    input.latestTrafficMetrics.map((m) => [`${m.storeId}|${normalizeKey(m.skc)}`, m]),
-  );
-
+  const start = usPacificDayStart(shiftUsDateKey(dateUs, -13));
+  const end = usPacificDayStart(shiftUsDateKey(dateUs, 1)) - 1;
+  const coveredStores = new Set(input.orderCoverage
+    .filter((run) => Date.parse(run.windowFrom) <= start && Date.parse(run.windowTo) >= end)
+    .map((run) => run.storeId));
+  const catalogSlot = latestProductCatalogSyncSlot(input.now);
+  const syncedStores = new Set(input.catalogSyncStatuses
+    .filter((run) => run.status === "completed" && !run.failedSpuCount && run.lastSuccessAt
+      && Date.parse(run.lastSuccessAt) >= catalogSlot)
+    .map((run) => run.storeId));
   const allItems: ProductDailyReportItem[] = storeScopedProducts.map((product) => {
     const key = `${product.storeId}|${normalizeKey(product.skc)}`;
     const fresh = freshByKey.get(key)!;
     const exact = exactByKey.get(key);
-    const trafficRow =
-      exact?.trafficSyncedAt
-        ? exact
-        : latestTrafficByKey.get(key);
+    const trafficRow = exact?.dateUs === dateUs && exact.trafficSyncedAt ? exact : undefined;
+    const salesReady = coveredStores.has(product.storeId);
+    const stockReady = syncedStores.has(product.storeId) && Date.parse(product.syncedAt) >= catalogSlot
+      && product.regularSizeCount > 0 && product.skus.every((sku) => Number.isFinite(sku.inventory))
+      && product.inStockRegularSizeCount + product.outOfStockSizes.length === product.regularSizeCount;
 
     const impressions1d = trafficRow?.impressions1d ?? null;
     const clicks1d = trafficRow?.clicks1d ?? null;
@@ -468,24 +487,21 @@ export function buildProductDailyReport(input: {
     const addToCart7d = trafficRow?.addToCart7d ?? null;
     const visitors7d = trafficRow?.visitors7d ?? null;
 
+    const pendingReason = dateUs !== defaultDateUs ? "非最新美西完整日，仅供回看"
+      : !stockReady ? "在架或库存快照缺失、过期或不完整"
+      : !salesReady ? "订单同步未覆盖完整14天"
+      : !trafficRow?.trafficSyncedAt || !(Date.parse(trafficRow.trafficSyncedAt) > end) ? "缺少已结算当日流量"
+      : "";
     const diagnosis = diagnoseProductDailySop({
-      daysOnline: fresh.daysOnline,
-      units14d: fresh.units14d,
-      consecutiveSaleDays: fresh.consecutiveSaleDays,
-      returnCount14d: fresh.returnCount14d,
-      afterSaleRatePct: fresh.afterSaleRatePct,
-      estimatedNetProfitCny14d: fresh.estimatedNetProfitCny14d,
-      regularSizeCount: product.regularSizeCount,
-      outOfStockSizes: product.outOfStockSizes,
-      impressions1d,
-      clicks1d,
-      ctr1dPct,
-      addToCart1d,
-      impressions7d,
-      clicks7d,
-      ctr7dPct,
-      addToCart7d,
+      ...fresh,
+      pendingReason,
+      outOfStockSizes: stockReady && dateUs === defaultDateUs ? product.outOfStockSizes : [],
+      impressions1d, clicks1d, ctr1dPct, addToCart1d,
+      impressions7d, clicks7d, ctr7dPct, addToCart7d,
     });
+    const restockAdvice = !diagnosis.sizeStockout ? null
+      : diagnosis.tag === "t14_delist" ? "与待下架重叠，先复核是否保留，暂缓补货"
+      : "复核可售库存，按需求补齐 " + product.outOfStockSizes.join("/");
 
     const firstShelfDateUs = product.firstShelfTime
       ? formatUsPacificDateKey(product.firstShelfTime) || null
@@ -507,21 +523,23 @@ export function buildProductDailyReport(input: {
       firstShelfDateUs,
       daysOnline: fresh.daysOnline,
       minCostUsd: product.minCostUsd,
-      orders1d: fresh.orders1d,
-      units1d: fresh.units1d,
-      orders7d: fresh.orders7d,
-      units7d: fresh.units7d,
-      orders14d: fresh.orders14d,
-      units14d: fresh.units14d,
-      consecutiveSaleDays: fresh.consecutiveSaleDays,
-      netIncomeUsd14d: fresh.netIncomeUsd14d,
-      returnCount14d: fresh.returnCount14d,
-      afterSaleRatePct: fresh.afterSaleRatePct,
-      estimatedNetProfitCny14d: fresh.estimatedNetProfitCny14d,
-      totalInventory: product.totalInventory,
-      regularSizeCount: product.regularSizeCount,
-      inStockRegularSizeCount: product.inStockRegularSizeCount,
-      outOfStockSizes: product.outOfStockSizes,
+      orders1d: salesReady ? fresh.orders1d : null,
+      units1d: salesReady ? fresh.units1d : null,
+      orders7d: salesReady ? fresh.orders7d : null,
+      units7d: salesReady ? fresh.units7d : null,
+      orders14d: salesReady ? fresh.orders14d : null,
+      units14d: salesReady ? fresh.units14d : null,
+      consecutiveSaleDays: salesReady ? fresh.consecutiveSaleDays : null,
+      netIncomeUsd14d: salesReady ? fresh.netIncomeUsd14d : null,
+      returnCount14d: salesReady ? fresh.returnCount14d : null,
+      afterSaleRatePct: salesReady ? fresh.afterSaleRatePct : null,
+      estimatedNetProfitCny14d: salesReady ? fresh.estimatedNetProfitCny14d : null,
+      totalInventory: stockReady ? product.totalInventory : null,
+      regularSizeCount: stockReady ? product.regularSizeCount : null,
+      inStockRegularSizeCount: stockReady ? product.inStockRegularSizeCount : null,
+      outOfStockSizes: stockReady ? product.outOfStockSizes : [],
+      inventorySyncedAt: product.syncedAt,
+      restockAdvice,
       impressions1d,
       clicks1d,
       ctr1dPct,
@@ -539,33 +557,29 @@ export function buildProductDailyReport(input: {
   });
 
   const totalOnlineSkcs = allItems.length;
-  const activeSellingSkcs = allItems.filter((item) => item.units14d > 0).length;
+  const activeSellingSkcs = allItems.some((item) => item.units14d === null)
+    ? null : allItems.filter((item) => item.units14d! > 0).length;
   const summary: ProductDailySummary = {
     totalOnlineSkcs,
     activeSellingSkcs,
-    sellThroughRatePct: totalOnlineSkcs > 0 ? round1((activeSellingSkcs / totalOnlineSkcs) * 100) : 0,
+    sellThroughRatePct: activeSellingSkcs !== null && totalOnlineSkcs > 0 ? round1((activeSellingSkcs / totalOnlineSkcs) * 100) : null,
     t7RescueCount: allItems.filter((item) => item.diagnosis.tag === "t7_rescue").length,
     t14DelistCount: allItems.filter((item) => item.diagnosis.tag === "t14_delist").length,
     t14WatchCount: allItems.filter((item) => item.diagnosis.tag === "t14_watch").length,
     potentialCount: allItems.filter((item) => item.diagnosis.tag === "potential").length,
     sizeStockoutCount: allItems.filter((item) => item.diagnosis.sizeStockout).length,
-    trafficCoveredSkcs: allItems.filter((item) => Boolean(item.trafficSyncedAt)).length,
+    pendingCount: allItems.filter((item) => item.diagnosis.tag === "pending").length,
+    trafficCoveredSkcs: allItems.filter((item) => item.trafficSyncedAt && Date.parse(item.trafficSyncedAt) > end
+      && completeTrafficWindow(item.impressions1d, item.clicks1d, item.ctr1dPct, item.addToCart1d)
+      && completeTrafficWindow(item.impressions7d, item.clicks7d, item.ctr7dPct, item.addToCart7d)).length,
   };
 
   const view = (input.filter.view ?? "all") as ProductDailyView;
   const keyword = (input.filter.q ?? "").trim().toLowerCase();
 
   const filtered = allItems.filter((item) => {
-    if (view === "t7_rescue" && item.diagnosis.tag !== "t7_rescue") return false;
-    if (
-      view === "t14_delist"
-      && item.diagnosis.tag !== "t14_delist"
-      && item.diagnosis.tag !== "t14_watch"
-    ) {
-      return false;
-    }
-    if (view === "potential" && item.diagnosis.tag !== "potential") return false;
     if (view === "size_stockout" && !item.diagnosis.sizeStockout) return false;
+    if (view !== "all" && view !== "size_stockout" && item.diagnosis.tag !== view) return false;
 
     if (!keyword) return true;
     return [item.storeName, item.productCode, item.skc, item.spu, item.title, item.color].some((field) =>
@@ -576,7 +590,7 @@ export function buildProductDailyReport(input: {
   filtered.sort((left, right) => {
     const pDiff = SOP_SORT_PRIORITY[left.diagnosis.tag] - SOP_SORT_PRIORITY[right.diagnosis.tag];
     if (pDiff !== 0) return pDiff;
-    if (right.units14d !== left.units14d) return right.units14d - left.units14d;
+    if (right.units14d !== left.units14d) return (right.units14d ?? -1) - (left.units14d ?? -1);
     const leftDays = left.daysOnline ?? -1;
     const rightDays = right.daysOnline ?? -1;
     if (rightDays !== leftDays) return rightDays - leftDays;
@@ -592,7 +606,7 @@ export function buildProductDailyReport(input: {
   const maxPage = Math.max(1, Math.ceil(total / pageSize));
   const rawPage = Math.floor(Number(input.filter.page));
   const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.min(rawPage, maxPage) : 1;
-  const items = filtered.slice((page - 1) * pageSize, page * pageSize);
+  const items = input.exportAll ? filtered : filtered.slice((page - 1) * pageSize, page * pageSize);
 
   return {
     dateUs,
@@ -607,7 +621,7 @@ export function buildProductDailyReport(input: {
 }
 
 function csvCell(value: unknown): string {
-  const raw = value === null || value === undefined ? "" : String(value);
+  const raw = typeof value === "string" && /^\s*[=+@-]/.test(value) ? "'" + value : String(value ?? "");
   if (/[",\n\r]/.test(raw)) {
     return `"${raw.replaceAll('"', '""')}"`;
   }
@@ -625,10 +639,10 @@ export function serializeProductDailyCsv(rows: ProductDailyReportItem[]): string
     "标题",
     "首次上架日期",
     "在架天数(T+N)",
-    "昨日曝光",
-    "昨日点击",
-    "昨日CTR(%)",
-    "昨日加购",
+    "当日曝光",
+    "当日点击",
+    "当日CTR(%)",
+    "当日加购",
     "近7天曝光",
     "近7天点击",
     "近7天CTR(%)",
@@ -647,7 +661,10 @@ export function serializeProductDailyCsv(rows: ProductDailyReportItem[]): string
     "SOP诊断标签",
     "诊断说明",
     "动作建议",
-    "流量同步时间",
+    "流量日期(美西)",
+    "流量同步时间(UTC)",
+    "库存同步时间(UTC)",
+    "补货建议",
   ];
   const lines = [header.map(csvCell).join(",")];
   for (const row of rows) {
@@ -679,12 +696,15 @@ export function serializeProductDailyCsv(rows: ProductDailyReportItem[]): string
         row.afterSaleRatePct,
         row.estimatedNetProfitCny14d ?? "",
         row.totalInventory,
-        `${row.inStockRegularSizeCount}/${row.regularSizeCount}`,
+        row.regularSizeCount === null ? "" : `${row.inStockRegularSizeCount}/${row.regularSizeCount}`,
         row.outOfStockSizes.join("/"),
         row.diagnosis.label,
         row.diagnosis.subReason,
         row.diagnosis.actionAdvice,
-        row.trafficSyncedAt ?? "",
+        row.trafficDateUs,
+        row.trafficSyncedAt,
+        row.inventorySyncedAt,
+        row.restockAdvice,
       ]
         .map(csvCell)
         .join(","),

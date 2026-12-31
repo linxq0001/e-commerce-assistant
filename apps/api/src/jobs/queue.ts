@@ -486,8 +486,10 @@ export async function completeJob(
   jobId: string,
   input: JobCompleteRequest,
   now = new Date(),
+  beforeSuccess?: (job: JobRecord) => Promise<void>,
 ): Promise<JobRecord> {
-  await assertActiveOwnedJob(db, jobId, input.workerId);
+  const current = await assertActiveOwnedJob(db, jobId, input.workerId);
+  if (beforeSuccess) await beforeSuccess(mapDrizzleJob(current));
   const [updated] = await db
     .update(platformJobs)
     .set({

@@ -213,7 +213,7 @@ export function LogisticsSyncPanel({
             <CardDescription>
               每 1 小时自动刷新全部任务记录中的采购物流并同步更新 Excel；已导入 ShopMell 的订单在物流更新后会自动回写对应入库单。
               {state.latestRefreshRun?.completedAt ? ` 上次刷新：${formatLogisticsTime(state.latestRefreshRun.completedAt)}` : ""}
-              {nextRefreshAt ? ` · 下次自动刷新：${formatLogisticsTime(nextRefreshAt)}` : ""}
+              {nextRefreshAt && !state.refreshPause ? ` · 下次自动刷新：${formatLogisticsTime(nextRefreshAt)}` : ""}
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -243,9 +243,9 @@ export function LogisticsSyncPanel({
               type="button"
               variant="outline"
               onClick={() => void state.refreshInboundLogistics()}
-              disabled={state.busy !== undefined || state.hasActiveRefresh || state.mergedExports.length === 0}
+              disabled={state.busy !== undefined || state.hasActiveRefresh || Boolean(state.refreshPause) || state.mergedExports.length === 0}
             >
-              {state.hasActiveRefresh ? "刷新物流中…" : "立即刷新物流"}
+              {state.refreshPause ? "等待验证" : state.hasActiveRefresh ? "刷新物流中…" : "立即刷新物流"}
             </Button>
           </div>
         </CardHeader>
@@ -256,6 +256,9 @@ export function LogisticsSyncPanel({
               onCancel={() => state.setManualMode(undefined)}
               onCreated={state.handleManualCreated}
             />
+          ) : null}
+          {state.refreshPause ? (
+            <AlertBanner tone="warning">物流刷新已暂停。{state.refreshPause} 登录后请在顶部「待人工验证」中恢复该任务。</AlertBanner>
           ) : null}
           {state.hasActiveRefresh ? (
             <AlertBanner tone="info">正在通过妙手接口核查全部入库单任务记录的采购物流并同步 ShopMell…</AlertBanner>
@@ -293,8 +296,8 @@ export function LogisticsSyncPanel({
             <p className="text-sm text-[var(--text-muted)]">暂无待建入库单任务记录；点击右上角「立即同步」读取妙手物流清单后会自动生成。</p>
           ) : (
             pagedExports.map((record) => {
-              const latestExportBindRun = bindRuns.find((run) => run.exportId === record.exportId);
-              const originSyncRun = runs.find((run) => run.runId === record.runId);
+              const latestExportBindRun = state.liveBindRuns.find((run) => run.exportId === record.exportId);
+              const originSyncRun = state.liveRuns.find((run) => run.runId === record.runId);
               const originFailedNode = record.importStatus !== "imported"
                 ? originSyncRun?.nodes?.find((node) => node.status === "failed")
                 : undefined;

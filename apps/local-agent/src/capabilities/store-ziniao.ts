@@ -45,6 +45,7 @@ const storeProductAnalyticsPayloadSchema = z.object({
   storeName: z.string().optional(),
   externalStoreId: z.string().optional(),
   externalStoreName: z.string().optional(),
+  dateUs: z.iso.date().optional(),
   maxPages: z.number().int().min(1).max(40).optional(),
 });
 
@@ -261,6 +262,7 @@ export function createStoreHandlers(): JobHandlerDefinition[] {
         const analytics = await ctx.ziniao.runProductAnalytics({
           externalStoreId,
           storeId: payload.storeId,
+          ...(payload.dateUs ? { dateUs: payload.dateUs } : {}),
           ...(payload.maxPages !== undefined ? { maxPages: payload.maxPages } : {}),
         });
         if (analytics.needsLogin) {
@@ -272,6 +274,11 @@ export function createStoreHandlers(): JobHandlerDefinition[] {
               externalStoreId,
             },
           });
+        }
+        if (payload.dateUs && (analytics.dateUs !== payload.dateUs || analytics.period7dEnd !== payload.dateUs
+          || analytics.siteUsed !== "shein-us" || !analytics.items.length
+          || Date.parse(payload.dateUs) - Date.parse(analytics.period7dStart) !== 6 * 86400000)) {
+          throw new FatalJobError("traffic_incomplete", "美西目标日流量未就绪或窗口不完整，请稍后重试。");
         }
         return {
           storeId: payload.storeId,

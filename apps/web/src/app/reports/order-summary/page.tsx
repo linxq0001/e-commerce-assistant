@@ -7,7 +7,7 @@ import {
 } from "@/components/reports/order-summary-shared";
 
 export const metadata: Metadata = {
-  title: "订单明细 · 运营报表",
+  title: "订单汇总 · 运营报表",
 };
 
 export const dynamic = "force-dynamic";

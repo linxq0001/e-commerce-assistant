@@ -1,11 +1,14 @@
 export type ProductDailyView =
   | "all"
+  | "pending"
+  | "t14_watch"
   | "t7_rescue"
   | "t14_delist"
   | "potential"
   | "size_stockout";
 
 export type ProductDailySopTag =
+  | "pending"
   | "cold_start"
   | "t7_rescue"
   | "t14_watch"
@@ -38,20 +41,20 @@ export interface ProductDailyItem {
   firstShelfDateUs: string | null;
   daysOnline: number | null;
   minCostUsd: number | null;
-  orders1d: number;
-  units1d: number;
-  orders7d: number;
-  units7d: number;
-  orders14d: number;
-  units14d: number;
-  consecutiveSaleDays: number;
-  netIncomeUsd14d: number;
-  returnCount14d: number;
-  afterSaleRatePct: number;
+  orders1d: number | null;
+  units1d: number | null;
+  orders7d: number | null;
+  units7d: number | null;
+  orders14d: number | null;
+  units14d: number | null;
+  consecutiveSaleDays: number | null;
+  netIncomeUsd14d: number | null;
+  returnCount14d: number | null;
+  afterSaleRatePct: number | null;
   estimatedNetProfitCny14d: number | null;
-  totalInventory: number;
-  regularSizeCount: number;
-  inStockRegularSizeCount: number;
+  totalInventory: number | null;
+  regularSizeCount: number | null;
+  inStockRegularSizeCount: number | null;
   outOfStockSizes: string[];
   impressions1d: number | null;
   clicks1d: number | null;
@@ -63,6 +66,8 @@ export interface ProductDailyItem {
   ctr7dPct: number | null;
   addToCart7d: number | null;
   visitors7d: number | null;
+  inventorySyncedAt: string;
+  restockAdvice: string | null;
   trafficSyncedAt: string | null;
   trafficDateUs: string | null;
   diagnosis: ProductDailySopDiagnosis;
@@ -70,13 +75,14 @@ export interface ProductDailyItem {
 
 export interface ProductDailySummary {
   totalOnlineSkcs: number;
-  activeSellingSkcs: number;
-  sellThroughRatePct: number;
+  activeSellingSkcs: number | null;
+  sellThroughRatePct: number | null;
   t7RescueCount: number;
   t14DelistCount: number;
   t14WatchCount: number;
   potentialCount: number;
   sizeStockoutCount: number;
+  pendingCount: number;
   trafficCoveredSkcs: number;
 }
 
@@ -130,6 +136,7 @@ export interface ProductDailyResponse {
     statuses: ProductCatalogSyncStatus[];
   };
   trafficSyncMeta: {
+    atBjt: string | null;
     activeCount: number;
     statuses: ProductTrafficJobStatus[];
   };

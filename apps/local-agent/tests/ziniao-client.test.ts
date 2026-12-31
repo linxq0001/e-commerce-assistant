@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import { describe, expect, test } from "vitest";
 import {
   buildSheinAutoLoginScript,
@@ -480,6 +481,39 @@ describe("CliZiniaoBridge", () => {
     expect(script).toContain(".replace(/\\s+/g, \"\")");
   });
 
+  test.each([
+    ["sso.geiwohuo.com", "登录", 1],
+    ["sso.geiwohuo.com", "登录 登录", 1],
+    ["sso.geiwohuo.com", "扫码登录", 0],
+    ["other.example", "登录", 0],
+  ] as const)("SSO %s button %s receives %i clicks", async (host, textContent, expected) => {
+    const origin = `https://${host}`;
+    const location = { origin, href: `${origin}/#/login/GMPSSO/test` };
+    let clicks = 0;
+    const visible = { getBoundingClientRect: () => ({ width: 100, height: 30 }) };
+    const input = { ...visible, value: "fixture", closest: () => null };
+    const button = {
+      ...visible,
+      textContent,
+      getAttribute: () => null,
+      click() {
+        clicks++;
+        location.href = `${origin}/#/sbn/merchandise/details`;
+      },
+    };
+    const result = await runInNewContext(buildSheinAutoLoginScript(), {
+      location,
+      window: {},
+      document: {
+        querySelector: () => null,
+        querySelectorAll: (selector: string) => selector.startsWith("button") ? [button] : [{ ...input }],
+      },
+      setTimeout: (resolve: () => void) => resolve(),
+    });
+    expect(clicks).toBe(expected);
+    expect(result.loggedIn).toBe(expected === 1);
+  });
+
   test("openStore auto-submits SHEIN SSO login when autofilled credentials succeed", async () => {
     const ssoOrigin = ["https:", "", "sso.geiwohuo.com"].join("/");
     const loginUrl = `${ssoOrigin}/#/login/GMPSSO/abc`;
@@ -530,21 +564,46 @@ describe("CliZiniaoBridge", () => {
     expect(calls.some((c) => c[0] === "page" && c[1] === "exec" && c.includes("--base64"))).toBe(true);
   });
 
+  test("stops without navigating or closing an active tab when no independent target is returned", async () => {
+    const calls: string[][] = [];
+    const bridge = new CliZiniaoBridge({
+      bin: "ziniao-cli",
+      execCommand: async (_bin, args) => {
+        calls.push(args);
+        const data = args[1] === "list" ? { pages: [{ targetId: "USER", selected: true }] } : { targetId: "USER" };
+        return { stdout: JSON.stringify({ ok: true, data }), stderr: "" };
+      },
+    });
+    await expect(bridge.runProductAnalytics({ storeId: "a", externalStoreId: "a" })).rejects.toThrow("独立采集页");
+    expect(calls.map((args) => args[1])).toEqual(["list", "visit"]);
+    expect(calls[1]).toContain("--new-page");
+  });
+
   test("runProductAnalytics auto-clicks SHEIN login on needs_login and retries analytics extraction", async () => {
     const ssoOrigin = ["https:", "", "sso.geiwohuo.com"].join("/");
     const loginUrl = `${ssoOrigin}/#/login/GMPSSO/xyz`;
     const detailsUrl = `${ssoOrigin}/#/sbn/merchandise/details`;
     let execCount = 0;
+    let visited = false;
+    let closed = false;
     const bridge = new CliZiniaoBridge({
       bin: "ziniao-cli",
       execCommand: async (_bin, args) => {
+        if (args[1] === "visit") {
+          expect(args).toContain("--new-page");
+          visited = true;
+          return { stdout: JSON.stringify({ data: { targetId: "NEW" } }), stderr: "" };
+        }
+        if (args[1] === "close") {
+          closed = args.includes("NEW") && !args.includes("TAB-ANALYTICS");
+        }
         if (args[0] === "page" && args[1] === "list") {
           return {
             stdout: JSON.stringify({
               ok: true,
               data: {
                 data: {
-                  pages: [{ targetId: "TAB-ANALYTICS", selected: true, url: detailsUrl }],
+                  pages: [{ targetId: "TAB-ANALYTICS", selected: true, url: detailsUrl }, ...(visited ? [{ targetId: "NEW", url: detailsUrl }] : [])],
                 },
               },
             }),
@@ -552,6 +611,7 @@ describe("CliZiniaoBridge", () => {
           };
         }
         if (args[0] === "page" && args[1] === "exec") {
+          expect(args).toContain("NEW");
           execCount += 1;
           if (execCount === 1) {
             return {
@@ -628,5 +688,6 @@ describe("CliZiniaoBridge", () => {
     expect(analytics.totalSkcs).toBe(1);
     expect(analytics.items[0]?.skc).toBe("skc-1");
     expect(execCount).toBe(3);
+    expect(closed).toBe(true);
   });
 });

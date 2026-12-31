@@ -158,7 +158,7 @@ export function buildSheinAutoLoginScript(): string {
         if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
         const raw = el.tagName === "INPUT" ? el.value : el.textContent;
         const label = String(raw || "").replace(/\\s+/g, "").trim();
-        return /^(登录|signin|login)$/i.test(label);
+        return /^(登录(?:登录)?|signin|login)$/i.test(label);
       };
       const scope = (passwordInput && (passwordInput.closest("form") || passwordInput.closest("[class*='login' i]"))) || document;
       const scoped = Array.from(scope.querySelectorAll("button, [role='button'], input[type='submit']")).find(matchBtn);
@@ -166,6 +166,9 @@ export function buildSheinAutoLoginScript(): string {
       return Array.from(document.querySelectorAll("button, [role='button'], input[type='submit']")).find(matchBtn) || null;
     };
 
+    if (location.origin !== "https://sso.geiwohuo.com") {
+      return { attempted: false, loggedIn: false, reason: "unexpected_origin" };
+    }
     if (!isStillLoginPage()) {
       return { attempted: false, loggedIn: true, reason: "already_logged_in", href: location.href, title: document.title };
     }
@@ -898,100 +901,53 @@ export class CliZiniaoBridge implements ZiniaoBridge {
     externalStoreId: string;
     storeId: string;
     maxPages?: number;
+    dateUs?: string;
   }): Promise<SheinProductAnalyticsResult> {
-    const url = sheinProductAnalyticsUrl;
-    const script = sheinProductAnalyticsScript({
-      ...(options.maxPages !== undefined ? { maxPages: options.maxPages } : {}),
-    });
-
-    let pages: ZiniaoPageEntry[] = [];
-    try {
-      pages = await this.listPages(options.externalStoreId);
-    } catch {
-      pages = [];
-    }
-
-    let targetPage: ZiniaoPageEntry | undefined;
-    if (pages.length === 0) {
+    const { externalStoreId } = options;
+    const pages = await this.listPages(externalStoreId).catch(() => []);
+    if (!pages.length) {
       await this.runCli(
-        [
-          "store",
-          "open",
-          "--id",
-          options.externalStoreId,
-          "--url",
-          url,
-          "--request-timeout",
-          "120s",
-        ],
+        ["store", "open", "--id", externalStoreId, "--request-timeout", "120s"],
         Math.max(this.timeoutMs, 135_000),
       );
-      pages = await this.listPages(options.externalStoreId).catch(() => []);
-      targetPage = pickPreferredPage(pages, url);
-    } else {
-      targetPage = pickPreferredPage(pages, url);
-      if (!targetPage?.url || !targetPage.url.includes("#/sbn/merchandise/details")) {
-        await this.runCli([
-          "page",
-          "visit",
-          "--store-id",
-          options.externalStoreId,
-          ...(targetPage?.targetId ? ["--target-id", targetPage.targetId] : []),
-          "--url",
-          url,
-          "--wait-until",
-          "domcontentloaded",
-          "--timeout",
-          "30000",
-        ]);
-      }
     }
-
-    const scriptBase64 = Buffer.from(script, "utf8").toString("base64");
-    const execTimeoutMs = Math.max(this.timeoutMs, 210_000);
-    const runAnalyticsScript = async () => {
-      const { stdout } = await this.runCli(
-        [
-          "page",
-          "exec",
-          "--store-id",
-          options.externalStoreId,
-          ...(targetPage?.targetId ? ["--target-id", targetPage.targetId] : []),
-          "--base64",
-          scriptBase64,
-          "--timeout",
-          "180000",
-          "--request-timeout",
-          "195s",
-        ],
-        execTimeoutMs,
-      );
-      return parsePageExecResult(stdout);
-    };
-
-    let parsed = await runAnalyticsScript();
-    if (parsed?.ok === false && parsed?.code === "needs_login") {
-      const autoLogin = await this.tryAutoSubmitLogin(options.externalStoreId, targetPage?.targetId);
-      if (autoLogin.loggedIn) {
-        if (!autoLogin.href || !autoLogin.href.includes("#/sbn/merchandise/details")) {
-          await this.runCli([
-            "page",
-            "visit",
-            "--store-id",
-            options.externalStoreId,
-            ...(targetPage?.targetId ? ["--target-id", targetPage.targetId] : []),
-            "--url",
-            url,
-            "--wait-until",
-            "domcontentloaded",
-            "--timeout",
-            "30000",
-          ]);
+    const url = sheinProductAnalyticsUrl;
+    const { stdout } = await this.runCli([
+      "page", "visit", "--store-id", externalStoreId, "--new-page", "--url", url,
+      "--wait-until", "domcontentloaded", "--timeout", "30000",
+    ]);
+    const targetId = findStringProperty(tryParseJson(stdout), "targetId");
+    if (!targetId || pages.some((page) => page.targetId === targetId)) {
+      throw new Error("紫鸟未返回独立采集页，已停止以保护现有标签页。");
+    }
+    const target = ["--store-id", externalStoreId, "--target-id", targetId];
+    const script = sheinProductAnalyticsScript(options);
+    const collect = () => this.execPageScript({ externalStoreId, script, targetId, timeoutMs: 180_000 });
+    try {
+      let parsed = await collect();
+      if (parsed?.ok === false && parsed.code === "needs_login") {
+        const login = await this.tryAutoSubmitLogin(externalStoreId, targetId);
+        if (login.loggedIn) {
+          if (login.href && !login.href.startsWith(url)) {
+            if (!login.href.startsWith(DEFAULT_ZINIAO_SSO_URL)) return parseSheinProductAnalyticsPayload(parsed);
+            await this.runCli([
+              "page", "visit", ...target, "--url", url, "--wait-until", "domcontentloaded", "--timeout", "30000",
+            ]);
+          }
+          parsed = await collect();
         }
-        parsed = await runAnalyticsScript();
+      }
+      return parseSheinProductAnalyticsPayload(parsed);
+    } catch (error) {
+      if (isAuthErrorMessage(error)) return parseSheinProductAnalyticsPayload({ ok: false, code: "needs_login" });
+      throw error;
+    } finally {
+      // Leave login challenges and pages repurposed by the operator untouched.
+      const current = await this.listPages(externalStoreId).catch(() => []);
+      if (current.some((page) => page.targetId === targetId && page.url === url)) {
+        await this.runCli(["page", "close", ...target]).catch(() => undefined);
       }
     }
-    return parseSheinProductAnalyticsPayload(parsed);
   }
 
   createPageDriver(externalStoreId: string): ZiniaoPageDriver {

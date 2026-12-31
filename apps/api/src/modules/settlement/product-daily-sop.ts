@@ -1,4 +1,5 @@
 export type ProductDailySopTag =
+  | "pending"
   | "cold_start"
   | "t7_rescue"
   | "t14_watch"
@@ -7,6 +8,7 @@ export type ProductDailySopTag =
   | "active";
 
 export interface ProductDailySopInput {
+  pendingReason?: string;
   daysOnline: number | null;
   units14d: number;
   consecutiveSaleDays: number;
@@ -34,15 +36,12 @@ export interface ProductDailySopDiagnosis {
   sizeStockout: boolean;
 }
 
-function hasAnyTraffic(input: ProductDailySopInput): boolean {
-  return (
-    input.impressions7d !== null
-    || input.clicks7d !== null
-    || input.addToCart7d !== null
-    || input.impressions1d !== null
-    || input.clicks1d !== null
-    || input.addToCart1d !== null
-  );
+export function completeTrafficWindow(
+  impressions: number | null, clicks: number | null, ctr: number | null, cart: number | null,
+): boolean {
+  return impressions !== null && clicks !== null && cart !== null && ctr !== null
+    && [impressions, clicks, ctr, cart].every((value) => Number.isFinite(value) && value >= 0)
+    && (impressions === 0 ? clicks === 0 && ctr === 0 : Math.abs(100 * clicks / impressions - ctr) <= 0.05);
 }
 
 /**
@@ -51,6 +50,22 @@ function hasAnyTraffic(input: ProductDailySopInput): boolean {
 export function diagnoseProductDailySop(input: ProductDailySopInput): ProductDailySopDiagnosis {
   const sizeStockout = input.regularSizeCount > 0 && input.outOfStockSizes.length > 0;
   const triggeredRedLines: string[] = [];
+
+  const { impressions7d: impressions, clicks7d: clicks, ctr7dPct: ctrPct, addToCart7d: addToCart } = input;
+  const reason = input.pendingReason || (input.daysOnline === null ? "缺少首次上架时间"
+    : !completeTrafficWindow(input.impressions1d, input.clicks1d, input.ctr1dPct, input.addToCart1d)
+      ? "当日流量缺失或异常" : "");
+  if (reason || input.daysOnline === null || impressions === null || clicks === null
+    || addToCart === null || !completeTrafficWindow(impressions, clicks, ctrPct, addToCart)) {
+    return {
+      tag: "pending",
+      label: "待核实",
+      subReason: reason || "近7天流量缺失或异常",
+      actionAdvice: "补齐并核对同日数据后重新判断",
+      triggeredRedLines,
+      sizeStockout,
+    };
+  }
 
   if (
     input.afterSaleRatePct > 25
@@ -103,7 +118,7 @@ export function diagnoseProductDailySop(input: ProductDailySopInput): ProductDai
     };
   }
 
-  if (input.daysOnline !== null && input.daysOnline >= 14) {
+  if (input.daysOnline >= 14) {
     const meetsWatchException =
       input.daysOnline < 21
       && input.ctr7dPct !== null
@@ -123,39 +138,19 @@ export function diagnoseProductDailySop(input: ProductDailySopInput): ProductDai
     return {
       tag: "t14_delist",
       label: "T+14 建议淘汰",
-      subReason: input.daysOnline >= 21 ? "在架满21天仍0单" : "在架满14天0单",
-      actionAdvice: "建议淘汰下架，释放店铺动销权重与额度",
+      subReason: input.daysOnline >= 21 ? "在架满21天，近14天0单" : "在架满14天，近14天0单",
+      actionAdvice: "人工复核近14天销量及断码影响后决定是否下架",
       triggeredRedLines,
       sizeStockout,
     };
   }
 
-  if (input.daysOnline !== null && input.daysOnline >= 7 && input.daysOnline <= 13) {
-    if (!hasAnyTraffic(input)) {
-      return {
-        tag: "t7_rescue",
-        label: "T+7 待抢救",
-        subReason: "7天0单·待采集流量诊断",
-        actionAdvice: "点击「紫鸟一键采集流量」补齐曝光/点击后定位抢救方向",
-        triggeredRedLines,
-        sizeStockout,
-      };
-    }
-
-    const use7d =
-      input.impressions7d !== null
-      || input.clicks7d !== null
-      || input.addToCart7d !== null;
-    const impressions = use7d ? (input.impressions7d ?? 0) : (input.impressions1d ?? 0);
-    const clicks = use7d ? (input.clicks7d ?? 0) : (input.clicks1d ?? 0);
-    const ctrPct = use7d ? input.ctr7dPct : input.ctr1dPct;
-    const addToCart = use7d ? (input.addToCart7d ?? 0) : (input.addToCart1d ?? 0);
-
+  if (input.daysOnline >= 7) {
     if (impressions < 100) {
       return {
         tag: "t7_rescue",
         label: "T+7 待抢救",
-        subReason: "无流量·改词/查类目",
+        subReason: "曝光不足100·改词/查类目",
         actionAdvice: "优化标题核心词与长尾词，复核类目与属性完整度",
         triggeredRedLines,
         sizeStockout,
@@ -194,7 +189,7 @@ export function diagnoseProductDailySop(input: ProductDailySopInput): ProductDai
   return {
     tag: "cold_start",
     label: "冷启动期",
-    subReason: input.daysOnline === null ? "未获取首次上架时间" : "上架未满7天",
+    subReason: "上架未满7天",
     actionAdvice: sizeStockout
       ? "冷启动观察期，尽快补齐断码主力尺码"
       : "冷启动观察期，保持主力尺码有货",
