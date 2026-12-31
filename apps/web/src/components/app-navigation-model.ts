@@ -4,6 +4,7 @@ export type NavigationIconName =
   | "collect"
   | "pool"
   | "publishing"
+  | "marketing"
   | "orders"
   | "reports"
   | "orderDetails"
@@ -121,6 +122,14 @@ export const navigationGroups: NavigationGroup[] = [
           pathname === "/publishing" ||
           pathname.startsWith("/publishing/") ||
           isPlatformProductEditPage(pathname, search),
+      },
+      {
+        href: "/marketing",
+        label: "营销活动",
+        shortLabel: "营",
+        icon: "marketing",
+        keywords: "营销活动 限时折扣 SHEIN 巡检 续期 优惠券 提案 审批",
+        matches: (pathname) => pathname === "/marketing" || pathname.startsWith("/marketing/"),
       },
       {
         href: "/orders",

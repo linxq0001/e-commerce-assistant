@@ -4,3 +4,4 @@ export * from "./jobs.js";
 export * from "./publishing.js";
 export * from "./package-parameters.js";
 export * from "./standard-categories.js";
+export * from "./marketing.js";

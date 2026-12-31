@@ -12,6 +12,7 @@ import type {
   OnlineCatalogSnapshot,
   OnlineProductList,
   OnlineProductSnapshot,
+  OnlineSkcSnapshotList,
   PlatformPublicationObservation,
   SheinCategorySuggestion,
   StoreCategoryCatalog,
@@ -223,6 +224,9 @@ export interface SheinOpenApiClient {
   readOnlineProductCatalog(
     credentials: SheinOpenApiStoreCredentials,
   ): Promise<OnlineCatalogSnapshot>;
+  readOnlineSkcSnapshots?(
+    credentials: SheinOpenApiStoreCredentials,
+  ): Promise<OnlineSkcSnapshotList>;
   submitCn46Backfill(
     credentials: SheinOpenApiStoreCredentials,
     plan: Cn46BackfillPlan,

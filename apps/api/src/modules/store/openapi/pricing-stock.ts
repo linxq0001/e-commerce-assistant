@@ -502,8 +502,10 @@ export function buildFirstListingObservationFromOpenApi(input: {
             ? recolorCheck.reason
             : undefined;
 
+  const skcNames = [...new Set(inspected.skcs.map((skc) => skc.skcName).filter(Boolean))];
   return {
     spu: inspected.spu,
+    ...(skcNames.length > 0 ? { skcNames } : {}),
     ...(input.target.requiresQuote === false
       ? {}
       : observeDiscussQuote(input.target, inspected.spu, input.discussRecords)),
@@ -832,8 +834,10 @@ export function createOpenApiPricingStockOps(
       const records = tickets?.filter((record) => record.spuName === spu);
       if (records?.length || (target.requiresQuote && target.spu)) {
         if (records?.some((record) => !record.skcName || record.supplierCode !== target.productCode)) return null;
+        const skcNames = [...new Set((records ?? []).map((record) => record.skcName).filter(Boolean))];
         return {
           spu,
+          ...(skcNames.length > 0 ? { skcNames } : {}),
           ...observeDiscussQuote(resolvedTarget, spu, records ?? []),
           pendingListing: false,
           canRecolor: false,

@@ -32,13 +32,77 @@ export interface FirstListingPlan extends FirstListingQuote {
   skus: FirstListingSku[];
 }
 
+export interface FirstListingListedEvent {
+  storeId: string;
+  attemptId: string;
+  spu: string;
+  skcNames: string[];
+  listedAt: Date;
+}
+
 export type ReviewBatch = { id: string; spus: string[]; manual?: boolean };
 export interface FirstListingBrowser {
   now?: () => Date;
   review?: (attemptId: string, batch: ReviewBatch, checkedAt: Date) => Promise<void>;
+  onListed?: (event: FirstListingListedEvent) => Promise<void> | void;
   observeFirstListing(storeId: string, target: FirstListingTarget): Promise<FirstListingObservation | null>;
   applyFirstListing(storeId: string, target: FirstListingTarget, action: FirstListingAction, observedQuote?: number):
     Promise<"submitted" | "not_applied" | "unknown">;
+}
+
+export function mergeSkcNamesJson(
+  existingJson: string | null | undefined,
+  incoming: readonly string[] | undefined,
+): string | null {
+  const merged = new Set<string>();
+  if (existingJson) {
+    try {
+      const parsed = JSON.parse(existingJson) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed) {
+          if (typeof entry === "string" && entry.trim()) merged.add(entry.trim());
+        }
+      }
+    } catch {
+      // Ignore malformed legacy JSON and rebuild from incoming SKCs.
+    }
+  }
+  for (const name of incoming ?? []) {
+    if (typeof name === "string" && name.trim()) merged.add(name.trim());
+  }
+  return merged.size > 0 ? JSON.stringify([...merged]) : null;
+}
+
+function parseSkcNamesList(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function recordFirstListingSkcNames(
+  database: SchemaQueryable,
+  attemptId: string,
+  skcNames: readonly string[],
+): Promise<void> {
+  const cleaned = [...new Set(skcNames.map((n) => n.trim()).filter(Boolean))];
+  if (!cleaned.length) return;
+  const row = await database.queryOne<{ skcNamesJson: string | null }>(
+    `SELECT skc_names AS "skcNamesJson" FROM first_listing_runs WHERE attempt_id = $1`,
+    [attemptId],
+  );
+  if (!row) return;
+  const mergedJson = mergeSkcNamesJson(row.skcNamesJson, cleaned);
+  if (!mergedJson || mergedJson === row.skcNamesJson) return;
+  await database.execute(
+    `UPDATE first_listing_runs SET skc_names = $1 WHERE attempt_id = $2`,
+    [mergedJson, attemptId],
+  );
 }
 
 export type FirstListingDecision = { stage: FirstListingStage; reason?: string; action?: FirstListingAction };
@@ -142,6 +206,7 @@ export async function migrateFirstListing(database: SchemaDatabase): Promise<voi
   await addColumnIfMissing(database, "first_listing_runs", "pending_quote_ticket", "TEXT");
   await addColumnIfMissing(database, "first_listing_runs", "can_list", "INTEGER NOT NULL DEFAULT 0");
   await addColumnIfMissing(database, "first_listing_runs", "immediate_listing", "INTEGER NOT NULL DEFAULT 1");
+  await addColumnIfMissing(database, "first_listing_runs", "skc_names", "TEXT");
   for (const column of ["stage_entered_at", "next_check_at", "alerted_at"]) {
     await addColumnIfMissing(database, "first_listing_runs", column, "TEXT");
   }
@@ -279,6 +344,7 @@ type RunRow = {
   pendingQuoteTicket: string | null;
   immediateListing: number;
   spu: string | null;
+  skcNamesJson: string | null;
   productCode: string;
   submittedAt: string;
   mediaEvidence: string | null;
@@ -287,6 +353,7 @@ type RunRow = {
 
 const runColumns = `a.status, r.failures, r.stage_entered_at AS "stageEnteredAt", a.platform_reason AS "platformReason", r.quote_cents AS "quoteCents", r.attempt_id AS "attemptId", r.plan_json AS "planJson", r.stage,
   r.pending_action AS "pendingAction", r.pending_quote_ticket AS "pendingQuoteTicket", COALESCE(r.immediate_listing, 1) AS "immediateListing", COALESCE(r.spu, a.platform_product_id) AS spu,
+  r.skc_names AS "skcNamesJson",
   a.product_code AS "productCode", COALESCE(a.submitted_at, a.created_at) AS "submittedAt",
   CASE WHEN a.binding_external_store_id = 'openapi' THEN COALESCE(a.binding_target_id, '') END AS "openApiTarget",
   (SELECT evidence_json FROM publication_step_evidence e
@@ -740,22 +807,44 @@ async function processFirstListing(
   }
   await writeFirstListingRun(database, row.attemptId, now, { spu: view.spu,
     quoteCents: row.stage === "awaiting_quote" && (tickets.length > 0 || row.status === "published") ? view.quoteCents : undefined,
-    reason: null, canList: false });
+    reason: null, canList: false,
+    ...(view.skcNames?.length ? { skcNames: view.skcNames } : {}) });
+  if (view.skcNames?.length) {
+    row.skcNamesJson = mergeSkcNamesJson(row.skcNamesJson, view.skcNames);
+  }
   const immediateListing = row.immediateListing !== 0;
   const advance = async (next: FirstListingStage, observed: FirstListingObservation, action?: FirstListingAction, reason?: string) => {
     const stage = row.status !== "published" && next === "checking_recolor" ? "awaiting_review" : next;
     const isManualStockHold = stage === "stock" && !immediateListing
       && observed.recolorVerified && observed.pricesVerified && !observed.listed;
+    const mergedSkcNamesJson = mergeSkcNamesJson(row.skcNamesJson, observed.skcNames);
     await database.transaction(async (tx) => {
       await writeFirstListingRun(tx, row.attemptId, now, {
         stage, pendingAction: null, pendingQuoteTicket: null, reason: reason ?? null,
         canList: (stage === "ready_to_list" && !observed.automaticShelf && observed.canList && hasVerifiedListingChanges(observed))
           || isManualStockHold,
+        ...(observed.skcNames?.length ? { skcNames: observed.skcNames } : {}),
       });
       if (!action && stage === row.stage) return;
       await recordPublishingOperation(tx, action ? `first_listing_${action}_confirmed` : "first_listing_advanced",
         "publication_attempt", row.attemptId, { storeId, step: row.mode, spu: observed.spu, stage, ticket: row.pendingQuoteTicket, reason: reason ?? null }, now);
     });
+    if (mergedSkcNamesJson) {
+      row.skcNamesJson = mergedSkcNamesJson;
+    }
+    if (!reason && row.stage !== "listed" && stage === "listed" && browser.onListed) {
+      try {
+        await browser.onListed({
+          storeId,
+          attemptId: row.attemptId,
+          spu: observed.spu,
+          skcNames: parseSkcNamesList(mergedSkcNamesJson),
+          listedAt: now,
+        });
+      } catch {
+        // Read-only post-listing marketing inspection hook must never fail listing confirmation.
+      }
+    }
     if (!reason && (isManualStockHold || (stage === "ready_to_list" && !observed.automaticShelf && observed.canList && !observed.listed))) {
       await database.execute("UPDATE first_listing_runs SET next_check_at = NULL, manual_required = 1 WHERE attempt_id = $1", [row.attemptId]);
       return;
@@ -993,7 +1082,7 @@ function reconciledStage(
 async function writeFirstListingRun(
   database: SchemaQueryable, attemptId: string, now: Date,
   updates: { stage?: FirstListingStage; reason?: string | null; pendingAction?: FirstListingAction | null; spu?: string;
-    quoteCents?: number | undefined; canList?: boolean; pendingQuoteTicket?: string | null },
+    quoteCents?: number | undefined; canList?: boolean; pendingQuoteTicket?: string | null; skcNames?: string[] },
 ) {
   await database.execute(`
     UPDATE first_listing_runs SET checked_at = $1,
@@ -1009,6 +1098,9 @@ async function writeFirstListingRun(
     Number("reason" in updates), updates.reason ?? null, Number("pendingAction" in updates), updates.pendingAction ?? null,
     updates.canList === undefined ? null : Number(updates.canList),
     Number("pendingQuoteTicket" in updates), updates.pendingQuoteTicket ?? null, attemptId]);
+  if (updates.skcNames?.length) {
+    await recordFirstListingSkcNames(database, attemptId, updates.skcNames);
+  }
   if (updates.stage === "rejected") {
     const reason = updates.reason ?? "首次上架核价未通过，已拒绝报价。";
     const closed = await database.execute(`

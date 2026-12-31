@@ -1,6 +1,6 @@
 "use client";
 
-import { ChartNoAxesCombined, FileSpreadsheet, PackageSearch } from "lucide-react";
+import { ChartNoAxesCombined, FileSpreadsheet, PackageSearch, Tag } from "lucide-react";
 import type { NavigationIconName } from "@/components/app-navigation-model";
 
 export function SearchIcon({ className }: { className?: string }) {
@@ -69,6 +69,8 @@ export function NavIcon({ name, className }: { name: NavigationIconName; classNa
           <path d="M2.5 8l11-5-3.5 10.5-2.5-4-5-1.5z" />
         </svg>
       );
+    case "marketing":
+      return <Tag className={className} strokeWidth={1.85} aria-hidden="true" />;
     case "orders":
       return (
         <svg {...props}>

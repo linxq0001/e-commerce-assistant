@@ -320,7 +320,7 @@ export async function claimNextJob(
   return claimed ? mapRawJob(claimed) : null;
 }
 
-async function assertActiveOwnedJob(
+export async function assertActiveOwnedJob(
   db: AppDatabase,
   jobId: string,
   workerId: string,
@@ -472,6 +472,15 @@ export async function resumePausedJob(
   return record;
 }
 
+export async function getActiveOwnedJobRecord(
+  db: AppDatabase,
+  jobId: string,
+  workerId: string,
+): Promise<JobRecord> {
+  const row = await assertActiveOwnedJob(db, jobId, workerId);
+  return mapDrizzleJob(row);
+}
+
 export async function completeJob(
   db: AppDatabase,
   jobId: string,
@@ -529,8 +538,11 @@ export async function failJob(
 export async function reclaimExpiredLeases(
   pool: pg.Pool,
   now = new Date(),
-): Promise<{ requeued: number; failed: number }> {
+  options?: { onJobFailed?: (job: JobRecord) => Promise<void> | void },
+): Promise<{ requeued: number; failed: number; failedJobs: JobRecord[] }> {
   const client = await pool.connect();
+  let requeued = 0;
+  let failedJobs: JobRecord[] = [];
   try {
     await client.query("BEGIN");
     const requeueRes = await client.query(
@@ -548,7 +560,7 @@ export async function reclaimExpiredLeases(
       `,
       [now],
     );
-    const failRes = await client.query(
+    const failRes = await client.query<RawJobRow>(
       `
         UPDATE "platform"."jobs"
         SET
@@ -561,18 +573,33 @@ export async function reclaimExpiredLeases(
           AND "lease_expires_at" IS NOT NULL
           AND "lease_expires_at" < $1
           AND "attempts" >= "max_attempts"
+        RETURNING *
       `,
       [now],
     );
     await client.query("COMMIT");
-    return {
-      requeued: requeueRes.rowCount ?? 0,
-      failed: failRes.rowCount ?? 0,
-    };
+    requeued = requeueRes.rowCount ?? 0;
+    failedJobs = failRes.rows.map(mapRawJob);
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
   } finally {
     client.release();
   }
+
+  if (options?.onJobFailed && failedJobs.length > 0) {
+    for (const job of failedJobs) {
+      try {
+        await options.onJobFailed(job);
+      } catch (error) {
+        console.error(`Failed to handle expired-lease failure for job ${job.id}:`, error);
+      }
+    }
+  }
+
+  return {
+    requeued,
+    failed: failedJobs.length,
+    failedJobs,
+  };
 }

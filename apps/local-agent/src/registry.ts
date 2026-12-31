@@ -7,6 +7,7 @@ import {
   createLogisticsHandlers,
   type LogisticsCapabilityHooks,
 } from "./capabilities/logistics.js";
+import { createMarketingHandlers } from "./capabilities/marketing.js";
 import {
   createPublishingHandlers,
   type PublishingStepExecutor,
@@ -26,6 +27,8 @@ export const ALL_SUPPORTED_JOB_TYPES = [
   "store.confirm_authorization",
   "store.market_analysis",
   "store.product_analytics",
+  "marketing.shein.inspect",
+  "marketing.shein.execute_discount",
   "publishing.batch.publish",
   "logistics.connect_system",
   "logistics.sync_run",
@@ -75,6 +78,7 @@ export function createDefaultJobRegistry(
     ...createStoreHandlers(),
     ...createPublishingHandlers(options.publishingExecutor),
     ...createLogisticsHandlers(options.logisticsHooks),
+    ...createMarketingHandlers(),
     ...createRadarHandlers(options.radarExecutor),
   ]);
 

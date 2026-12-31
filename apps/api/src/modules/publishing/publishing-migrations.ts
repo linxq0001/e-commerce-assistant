@@ -107,7 +107,7 @@ export async function migratePublishingWorkflow(database: SchemaDatabase): Promi
   }
 }
 
-async function migratePlatformProducts(database: SchemaDatabase): Promise<void> {
+export async function migratePlatformProducts(database: SchemaDatabase): Promise<void> {
   await database.exec(`
     CREATE TABLE IF NOT EXISTS platform_products (
       platform_product_id TEXT PRIMARY KEY,

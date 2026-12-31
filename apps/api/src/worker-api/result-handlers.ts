@@ -27,6 +27,12 @@ import {
   type DailyProductTrafficItemInput,
 } from "../modules/settlement/product-daily-store.js";
 import {
+  ingestMarketingExecutionFailure,
+  ingestMarketingExecutionResult,
+  ingestMarketingInspectionResult,
+} from "../modules/marketing/ingestion.js";
+import type { SheinOpenApiClient } from "../modules/store/openapi/types.js";
+import {
   applyStoreConnectionCheck,
   type ConnectionCheckOutcome,
 } from "../modules/store/recovery.js";
@@ -38,11 +44,14 @@ export interface WorkerDomainDatabases {
   logisticsDb?: SchemaDatabase;
   publishingDb?: SchemaDatabase;
   settlementDb?: SchemaDatabase;
+  selectionDb?: SchemaDatabase;
+  marketingDb?: SchemaDatabase;
+  sheinOpenApi?: SheinOpenApiClient;
 }
 
 export interface DomainSyncSummary {
   handled: boolean;
-  domain?: "collection" | "store" | "logistics" | "publishing" | "selection" | "settlement";
+  domain?: "collection" | "store" | "logistics" | "publishing" | "selection" | "settlement" | "marketing";
   action?: string;
 }
 
@@ -394,6 +403,33 @@ export async function dispatchWorkerJobCompletion(
       return { handled: true, domain: "settlement", action: "product_analytics_synced" };
     }
 
+    case "marketing.shein.inspect": {
+      if (!dbs.marketingDb) return { handled: false };
+      await ingestMarketingInspectionResult({
+        marketingDb: dbs.marketingDb,
+        ...(dbs.storeDb ? { storeDb: dbs.storeDb } : {}),
+        ...(dbs.publishingDb ? { publishingDb: dbs.publishingDb } : {}),
+        ...(dbs.selectionDb ? { selectionDb: dbs.selectionDb } : {}),
+        ...(dbs.sheinOpenApi ? { sheinOpenApi: dbs.sheinOpenApi } : {}),
+        jobPayload: payload,
+        result,
+        now,
+      });
+      return { handled: true, domain: "marketing", action: "inspection_ingested" };
+    }
+
+    case "marketing.shein.execute_discount": {
+      if (!dbs.marketingDb) return { handled: false };
+      await ingestMarketingExecutionResult({
+        marketingDb: dbs.marketingDb,
+        jobId: job.id,
+        jobPayload: payload,
+        result,
+        now,
+      });
+      return { handled: true, domain: "marketing", action: "discount_execution_ingested" };
+    }
+
     default:
       return { handled: false };
   }
@@ -501,6 +537,19 @@ export async function dispatchWorkerJobFailure(
         now,
       );
       return { handled: true, domain: "publishing", action: "batch_publish_failed" };
+    }
+
+    case "marketing.shein.execute_discount": {
+      if (!dbs.marketingDb) return { handled: false };
+      await ingestMarketingExecutionFailure({
+        marketingDb: dbs.marketingDb,
+        jobId: job.id,
+        jobPayload: payload,
+        errorCode,
+        errorDetail,
+        now,
+      });
+      return { handled: true, domain: "marketing", action: "discount_execution_failed" };
     }
 
     default:

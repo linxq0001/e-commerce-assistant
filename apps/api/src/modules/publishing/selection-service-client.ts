@@ -29,7 +29,14 @@ interface SelectionListingSource {
   input?: { category?: string; productCode?: string };
   collection?: { sourceProductId?: string };
   forwarder?: { forwarderId?: string };
-  pricingPlans?: Array<{ planId?: string; forwarderId?: string; quoteUsd?: number; isCurrent?: boolean }>;
+  pricingPlans?: Array<{
+    planId?: string;
+    forwarderId?: string;
+    name?: string;
+    quoteUsd?: number;
+    discountRate?: number;
+    isCurrent?: boolean;
+  }>;
   publishing?: { draftId?: string; sourceProductId?: string; platform?: string };
 }
 
@@ -70,7 +77,22 @@ export async function readFirstListingQuote(
         "first_listing_quote_invalid", "入选商品实际使用的货代需要一套有效当前定价方案，美元报价须大于 0.01。", 409,
       );
     }
-    return { selectionId: selected.selectionId, forwarderId, planId: plan.planId, quoteCents };
+    const discountRate =
+      typeof plan.discountRate === "number"
+      && Number.isFinite(plan.discountRate)
+      && plan.discountRate > 0
+      && plan.discountRate <= 1
+        ? plan.discountRate
+        : undefined;
+    const planName = typeof plan.name === "string" && plan.name.trim() ? plan.name.trim() : undefined;
+    return {
+      selectionId: selected.selectionId,
+      forwarderId,
+      planId: plan.planId,
+      quoteCents,
+      ...(discountRate !== undefined ? { discountRate } : {}),
+      ...(planName !== undefined ? { planName } : {}),
+    };
   };
 
   const draftLookup = await lookup({ publishingDraftId: draftId });

@@ -14,6 +14,7 @@ import {
   claimNextJob,
   completeJob,
   failJob,
+  getActiveOwnedJobRecord,
   heartbeatWorker,
   reportJobProgress,
   waitForQueuedJob,
@@ -77,13 +78,40 @@ export function createWorkerCoreRoutes(
         const jobId = c.req.param("jobId");
         const body = c.req.valid("json");
         const timestamp = now();
+        const ownedJob = await getActiveOwnedJobRecord(dbCtx.db, jobId, body.workerId);
+        let domainSync: Awaited<ReturnType<typeof dispatchWorkerJobCompletion>>;
+        try {
+          domainSync = await dispatchWorkerJobCompletion(
+            options,
+            ownedJob,
+            body.result,
+            timestamp,
+          );
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          const failedJob = await failJob(
+            dbCtx.db,
+            jobId,
+            {
+              workerId: body.workerId,
+              errorCode: "domain_sync_failed",
+              errorDetail: detail,
+              retryable: false,
+            },
+            timestamp,
+          ).catch(() => null);
+          if (failedJob) {
+            await dispatchWorkerJobFailure(
+              options,
+              failedJob,
+              "domain_sync_failed",
+              detail,
+              timestamp,
+            ).catch(() => undefined);
+          }
+          throw error;
+        }
         const job = await completeJob(dbCtx.db, jobId, body, timestamp);
-        const domainSync = await dispatchWorkerJobCompletion(
-          options,
-          job,
-          body.result,
-          timestamp,
-        );
         return c.json({ job, domainSync }, 200);
       },
     )

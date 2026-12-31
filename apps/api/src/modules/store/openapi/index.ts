@@ -23,6 +23,7 @@ export {
 } from "./media.js";
 export {
   buildSheinPublishPayload,
+  extractSkcMainAndPpPricing,
   flattenSheinCategoryTree,
   isRegularFootwearSize,
   mapSheinAttributeTemplateToRuleSet,
@@ -89,6 +90,7 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
     listOnlineProducts: productsOps.listOnlineProducts,
     readOnlineProduct: productsOps.readOnlineProduct,
     readOnlineProductCatalog: productsOps.readOnlineProductCatalog,
+    readOnlineSkcSnapshots: productsOps.readOnlineSkcSnapshots,
     submitCn46Backfill: productsOps.submitCn46Backfill,
     readOrders: ordersOps.readOrders,
     readReturns: ordersOps.readReturns,

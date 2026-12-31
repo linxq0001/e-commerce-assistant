@@ -8,6 +8,9 @@ export interface FirstListingQuote {
   forwarderId: string;
   planId: string;
   quoteCents: number;
+  /** Retention multiplier (0 < rate <= 1, e.g. 0.65 => 35% drop). Optional for legacy rows. */
+  discountRate?: number;
+  planName?: string;
 }
 
 export interface FirstListingSku {

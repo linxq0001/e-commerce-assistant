@@ -8,7 +8,17 @@ import { migrateCollectionConnections } from "../modules/collection/connections.
 import { migrateCollectionStore } from "../modules/collection/store.js";
 import { migrateLogistics } from "../modules/logistics/store.js";
 import { migrateMaintenance } from "../modules/maintenance/store.js";
-import { migratePublishing } from "../modules/publishing/publishing-migrations.js";
+import { migrateMarketing } from "../modules/marketing/store.js";
+import { migrateFirstListing } from "../modules/publishing/first-listing-workflow.js";
+import { migratePublicationLifecycle } from "../modules/publishing/publication-lifecycle.js";
+import { migratePublishingAi } from "../modules/publishing/publishing-ai.js";
+import {
+  migratePlatformProducts,
+  migratePublishing,
+  migratePublishingWorkflow,
+} from "../modules/publishing/publishing-migrations.js";
+import { migratePublishingOperationLog } from "../modules/publishing/publishing-operation-log.js";
+import { migrateTargetStores } from "../modules/publishing/target-store.js";
 import { migrateProductSelections } from "../modules/selection/product-selection.js";
 import { migrateSettlement } from "../modules/settlement/store.js";
 import { migrateStore } from "../modules/store/migrate.js";
@@ -90,7 +100,7 @@ export async function runPlatformMigrations(pool: pg.Pool): Promise<void> {
   }
 }
 
-function computeMigrationChecksum(domain: string, fnRefs: readonly unknown[]): string {
+export function computeMigrationChecksum(domain: string, fnRefs: readonly unknown[]): string {
   const hash = createHash("sha256");
   hash.update(domain);
   for (const fn of fnRefs) {
@@ -152,7 +162,16 @@ export async function runAllMigrations(pool: pg.Pool): Promise<void> {
     },
     {
       domain: "publishing",
-      checksum: computeMigrationChecksum("publishing", [migratePublishing]),
+      checksum: computeMigrationChecksum("publishing", [
+        migratePublishing,
+        migrateTargetStores,
+        migratePublishingWorkflow,
+        migratePlatformProducts,
+        migratePublicationLifecycle,
+        migrateFirstListing,
+        migratePublishingAi,
+        migratePublishingOperationLog,
+      ]),
       run: async () => migratePublishing(createSchemaDatabase(pool, "publishing")),
     },
     {
@@ -174,6 +193,11 @@ export async function runAllMigrations(pool: pg.Pool): Promise<void> {
       domain: "logistics",
       checksum: computeMigrationChecksum("logistics", [migrateLogistics]),
       run: async () => migrateLogistics(createSchemaDatabase(pool, "logistics")),
+    },
+    {
+      domain: "marketing",
+      checksum: computeMigrationChecksum("marketing", [migrateMarketing]),
+      run: async () => migrateMarketing(createSchemaDatabase(pool, "marketing")),
     },
   ];
 
