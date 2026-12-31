@@ -22,6 +22,7 @@ import {
 import { MarketingCampaignsTab } from "./marketing-campaigns-tab";
 import { MarketingProposalsTab } from "./marketing-proposals-tab";
 import { MarketingSkcsTab } from "./marketing-skcs-tab";
+import { executeMarketingWorkspaceLoad } from "./marketing-workspace-loader";
 
 type WorkspaceTab = "proposals" | "campaigns" | "skcs";
 
@@ -52,41 +53,34 @@ export function MarketingWorkspace() {
 
     if (!silent) setLoading(true);
     setError(null);
-    try {
-      const ov = await fetchMarketingOverview(requestedStoreId || undefined, controller.signal);
-      if (controller.signal.aborted || seq !== requestSeqRef.current) return;
-      setOverview(ov);
-      const effectiveStoreId = requestedStoreId || ov.selectedStoreId || "";
-      if (effectiveStoreId && effectiveStoreId !== requestedStoreId) {
-        skipNextEffectStoreIdRef.current = effectiveStoreId;
-        setSelectedStoreId(effectiveStoreId);
-      }
-      if (!effectiveStoreId) {
-        setProposals([]);
-        setDiscountCampaigns([]);
-        setPlatformCampaigns([]);
-        setSkcs([]);
-        return;
-      }
-      const [propRes, campRes, skcRes] = await Promise.all([
-        fetchMarketingProposals(effectiveStoreId, undefined, controller.signal),
-        fetchMarketingStoreCampaigns(effectiveStoreId, controller.signal),
-        fetchMarketingStoreSkcs(effectiveStoreId, {}, controller.signal),
-      ]);
-      if (controller.signal.aborted || seq !== requestSeqRef.current) return;
-      setProposals(propRes.items);
-      setDiscountCampaigns(campRes.discountCampaigns);
-      setPlatformCampaigns(campRes.platformCampaigns);
-      setSkcs(skcRes.items);
-    } catch (err) {
-      if (controller.signal.aborted || seq !== requestSeqRef.current) return;
-      setError(err instanceof Error ? err.message : "加载营销活动数据失败");
-    } finally {
-      if (!silent && !controller.signal.aborted && seq === requestSeqRef.current) {
-        setLoading(false);
-      }
-    }
-  }, []);
+    await executeMarketingWorkspaceLoad({
+      requestedStoreId,
+      currentSelectedStoreId: selectedStoreId,
+      signal: controller.signal,
+      seq,
+      getCurrentSeq: () => requestSeqRef.current,
+      silent,
+      fetchers: {
+        fetchOverview: fetchMarketingOverview,
+        fetchProposals: fetchMarketingProposals,
+        fetchCampaigns: fetchMarketingStoreCampaigns,
+        fetchSkcs: fetchMarketingStoreSkcs,
+      },
+      setters: {
+        setOverview,
+        setProposals,
+        setDiscountCampaigns,
+        setPlatformCampaigns,
+        setSkcs,
+        setLoading,
+        setError,
+        onResolveInitialStoreId: (effectiveStoreId) => {
+          skipNextEffectStoreIdRef.current = effectiveStoreId;
+          setSelectedStoreId(effectiveStoreId);
+        },
+      },
+    });
+  }, [selectedStoreId]);
 
   useEffect(() => {
     if (skipNextEffectStoreIdRef.current !== null && skipNextEffectStoreIdRef.current === selectedStoreId) {
@@ -97,45 +91,33 @@ export function MarketingWorkspace() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
     const seq = ++requestSeqRef.current;
-    const requestedStoreId = selectedStoreId || undefined;
-    void (async () => {
-      try {
-        const ov = await fetchMarketingOverview(requestedStoreId, controller.signal);
-        if (controller.signal.aborted || seq !== requestSeqRef.current) return;
-        setOverview(ov);
-        const effectiveStoreId = requestedStoreId || ov.selectedStoreId || "";
-        if (effectiveStoreId && effectiveStoreId !== requestedStoreId) {
+    void executeMarketingWorkspaceLoad({
+      requestedStoreId: selectedStoreId || undefined,
+      currentSelectedStoreId: selectedStoreId,
+      signal: controller.signal,
+      seq,
+      getCurrentSeq: () => requestSeqRef.current,
+      silent: false,
+      fetchers: {
+        fetchOverview: fetchMarketingOverview,
+        fetchProposals: fetchMarketingProposals,
+        fetchCampaigns: fetchMarketingStoreCampaigns,
+        fetchSkcs: fetchMarketingStoreSkcs,
+      },
+      setters: {
+        setOverview,
+        setProposals,
+        setDiscountCampaigns,
+        setPlatformCampaigns,
+        setSkcs,
+        setLoading,
+        setError,
+        onResolveInitialStoreId: (effectiveStoreId) => {
           skipNextEffectStoreIdRef.current = effectiveStoreId;
           setSelectedStoreId(effectiveStoreId);
-        }
-        if (!effectiveStoreId) {
-          setProposals([]);
-          setDiscountCampaigns([]);
-          setPlatformCampaigns([]);
-          setSkcs([]);
-          setError(null);
-          return;
-        }
-        const [propRes, campRes, skcRes] = await Promise.all([
-          fetchMarketingProposals(effectiveStoreId, undefined, controller.signal),
-          fetchMarketingStoreCampaigns(effectiveStoreId, controller.signal),
-          fetchMarketingStoreSkcs(effectiveStoreId, {}, controller.signal),
-        ]);
-        if (controller.signal.aborted || seq !== requestSeqRef.current) return;
-        setProposals(propRes.items);
-        setDiscountCampaigns(campRes.discountCampaigns);
-        setPlatformCampaigns(campRes.platformCampaigns);
-        setSkcs(skcRes.items);
-        setError(null);
-      } catch (err) {
-        if (controller.signal.aborted || seq !== requestSeqRef.current) return;
-        setError(err instanceof Error ? err.message : "加载营销活动数据失败");
-      } finally {
-        if (!controller.signal.aborted && seq === requestSeqRef.current) {
-          setLoading(false);
-        }
-      }
-    })();
+        },
+      },
+    });
     return () => {
       controller.abort();
     };
@@ -262,7 +244,10 @@ export function MarketingWorkspace() {
           <select
             aria-label="选择店铺"
             value={selectedStoreId}
-            onChange={(e) => setSelectedStoreId(e.target.value)}
+            onChange={(e) => {
+              setLoading(true);
+              setSelectedStoreId(e.target.value);
+            }}
             className="h-9 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)]"
           >
             {stores.length === 0 ? (

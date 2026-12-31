@@ -10,6 +10,7 @@ import { MarketingCampaignsTab } from "../../src/components/marketing/marketing-
 import { MarketingProposalsTab } from "../../src/components/marketing/marketing-proposals-tab.js";
 import { MarketingSkcsTab } from "../../src/components/marketing/marketing-skcs-tab.js";
 import { formatDateTimeLa } from "../../src/components/marketing/marketing-helpers.js";
+import { executeMarketingWorkspaceLoad } from "../../src/components/marketing/marketing-workspace-loader.js";
 import { MarketingWorkspace } from "../../src/components/marketing/marketing-workspace.js";
 import {
   approveMarketingProposal,
@@ -347,5 +348,211 @@ describe("marketing dashboard components & client", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  test("P0-R1: initial mount settles to loading=false with data even when setSelectedStoreId flushes cleanup synchronously (incl. StrictMode & store switch)", async () => {
+    const makeOverview = (storeId: string) => ({
+      stores: [
+        {
+          storeId: "store-a",
+          name: "Store A",
+          platformStoreId: "GS1",
+          openApiReady: true,
+          ziniaoReady: true,
+          ziniaoExternalStoreId: "ext-a",
+          ziniaoExternalStoreName: "A",
+        },
+        {
+          storeId: "store-b",
+          name: "Store B",
+          platformStoreId: "GS2",
+          openApiReady: true,
+          ziniaoReady: true,
+          ziniaoExternalStoreId: "ext-b",
+          ziniaoExternalStoreName: "B",
+        },
+      ],
+      selectedStoreId: storeId,
+      kpis: {
+        storeCount: 2,
+        onlineSkcCount: 1,
+        inStockSkcCount: 1,
+        coveredSkcCount: 0,
+        uncoveredInStockCount: 1,
+        coveragePct: 0,
+        expiringSoonCampaignCount: 0,
+        pendingProposalCount: 1,
+        approvedProposalCount: 0,
+        executedProposalCount: 0,
+        lossRiskItemCount: 0,
+        hostedPlatformCampaignCount: 0,
+        skipRecommendedCampaignCount: 0,
+      },
+      recentJobs: [],
+    });
+
+    // Harness mirroring React useEffect cleanup/re-run & skipNextEffectStoreIdRef synchronously
+    let state = {
+      selectedStoreId: "",
+      loading: true,
+      error: null as string | null,
+      proposals: [] as MarketingProposalView[],
+      overviewSelected: null as string | null,
+    };
+    let skipNextEffectStoreId: string | null = null;
+    let requestSeq = 0;
+    let activeController: AbortController | null = null;
+    let effectFetchCount = 0;
+
+    const runEffect = async (
+      fetchers: Parameters<typeof executeMarketingWorkspaceLoad>[0]["fetchers"],
+    ): Promise<() => void> => {
+      if (skipNextEffectStoreId !== null && skipNextEffectStoreId === state.selectedStoreId) {
+        skipNextEffectStoreId = null;
+        return () => undefined;
+      }
+      effectFetchCount += 1;
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      const seq = ++requestSeq;
+      const requestedStoreId = state.selectedStoreId || undefined;
+      const currentSelected = state.selectedStoreId;
+
+      await executeMarketingWorkspaceLoad({
+        requestedStoreId,
+        currentSelectedStoreId: currentSelected,
+        signal: controller.signal,
+        seq,
+        getCurrentSeq: () => requestSeq,
+        silent: false,
+        fetchers,
+        setters: {
+          setOverview: (ov) => {
+            state = { ...state, overviewSelected: ov.selectedStoreId };
+          },
+          setProposals: (items) => {
+            state = { ...state, proposals: items };
+          },
+          setDiscountCampaigns: () => undefined,
+          setPlatformCampaigns: () => undefined,
+          setSkcs: () => undefined,
+          setLoading: (loading) => {
+            state = { ...state, loading };
+          },
+          setError: (error) => {
+            state = { ...state, error };
+          },
+          onResolveInitialStoreId: (effectiveStoreId) => {
+            // Simulate React synchronously flushing setSelectedStoreId -> cleanup abort -> re-run effect
+            skipNextEffectStoreId = effectiveStoreId;
+            state = { ...state, selectedStoreId: effectiveStoreId };
+            controller.abort();
+            void runEffect(fetchers);
+          },
+        },
+      });
+      return () => {
+        controller.abort();
+      };
+    };
+
+    const baseFetchers = {
+      fetchOverview: async (storeId?: string) => makeOverview(storeId ?? "store-a"),
+      fetchProposals: async (storeId: string) => ({
+        total: 1,
+        items: [{ ...sampleProposal, storeId, proposalId: `prop-${storeId}` }],
+      }),
+      fetchCampaigns: async (storeId: string) => ({
+        storeId,
+        discountCampaigns: [],
+        platformCampaigns: [],
+      }),
+      fetchSkcs: async (storeId: string) => ({
+        storeId,
+        total: 0,
+        items: [],
+      }),
+    };
+
+    // 1. Initial mount settles cleanly to loading=false with proposals populated in 1 fetch cycle
+    await runEffect(baseFetchers);
+    expect(effectFetchCount).toBe(1);
+    expect(state.loading).toBe(false);
+    expect(state.selectedStoreId).toBe("store-a");
+    expect(state.proposals.map((p) => p.proposalId)).toEqual(["prop-store-a"]);
+    expect(state.error).toBeNull();
+
+    // 2. StrictMode double-mount: first aborted mount never strands loading=true or triggers skip
+    state = { selectedStoreId: "", loading: true, error: null, proposals: [], overviewSelected: null };
+    skipNextEffectStoreId = null;
+    effectFetchCount = 0;
+    const strictController1 = new AbortController();
+    let resolveSlowOv!: (ov: ReturnType<typeof makeOverview>) => void;
+    const strictMount1 = executeMarketingWorkspaceLoad({
+      requestedStoreId: undefined,
+      currentSelectedStoreId: "",
+      signal: strictController1.signal,
+      seq: ++requestSeq,
+      getCurrentSeq: () => requestSeq,
+      silent: false,
+      fetchers: {
+        ...baseFetchers,
+        fetchOverview: () => new Promise((r) => { resolveSlowOv = r; }),
+      },
+      setters: {
+        setOverview: (ov) => { state = { ...state, overviewSelected: ov.selectedStoreId }; },
+        setProposals: (items) => { state = { ...state, proposals: items }; },
+        setDiscountCampaigns: () => undefined,
+        setPlatformCampaigns: () => undefined,
+        setSkcs: () => undefined,
+        setLoading: (loading) => { state = { ...state, loading }; },
+        setError: (error) => { state = { ...state, error }; },
+        onResolveInitialStoreId: (id) => { state = { ...state, selectedStoreId: id }; },
+      },
+    });
+    strictController1.abort();
+    await runEffect(baseFetchers);
+    resolveSlowOv(makeOverview("store-a"));
+    await strictMount1;
+    expect(state.loading).toBe(false);
+    expect(state.proposals.map((p) => p.proposalId)).toEqual(["prop-store-a"]);
+
+    // 3. Cross-store switch race: slow response from store-a discarded when store-b wins
+    let resolveStoreA!: (res: { total: number; items: MarketingProposalView[] }) => void;
+    const ctrlA = new AbortController();
+    const seqA = ++requestSeq;
+    const loadA = executeMarketingWorkspaceLoad({
+      requestedStoreId: "store-a",
+      currentSelectedStoreId: "store-a",
+      signal: ctrlA.signal,
+      seq: seqA,
+      getCurrentSeq: () => requestSeq,
+      silent: false,
+      fetchers: {
+        ...baseFetchers,
+        fetchProposals: () => new Promise((r) => { resolveStoreA = r; }),
+      },
+      setters: {
+        setOverview: (ov) => { state = { ...state, overviewSelected: ov.selectedStoreId }; },
+        setProposals: (items) => { state = { ...state, proposals: items }; },
+        setDiscountCampaigns: () => undefined,
+        setPlatformCampaigns: () => undefined,
+        setSkcs: () => undefined,
+        setLoading: (loading) => { state = { ...state, loading }; },
+        setError: (error) => { state = { ...state, error }; },
+        onResolveInitialStoreId: () => undefined,
+      },
+    });
+    // Yield so fetchProposals("store-a") starts before store-b cancels it
+    await Promise.resolve();
+    ctrlA.abort();
+    state = { ...state, selectedStoreId: "store-b", loading: true };
+    await runEffect(baseFetchers);
+    resolveStoreA({ total: 1, items: [{ ...sampleProposal, proposalId: "prop-stale-a" }] });
+    await loadA;
+    expect(state.loading).toBe(false);
+    expect(state.selectedStoreId).toBe("store-b");
+    expect(state.proposals.map((p) => p.proposalId)).toEqual(["prop-store-b"]);
   });
 });
