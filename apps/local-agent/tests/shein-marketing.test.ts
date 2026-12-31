@@ -35,6 +35,7 @@ function createMockDriver(overrides: {
   modalSelectedCount?: number;
   modalDisabledRowCount?: number;
   modalFoundSkcs?: string[];
+  modalPages?: string[][];
   modalClosedOk?: boolean;
   nowIso?: string;
 } = {}) {
@@ -44,6 +45,7 @@ function createMockDriver(overrides: {
   const execCalls: string[] = [];
   let submitClicks = 0;
   let pickerNavCalls = 0;
+  let modalPageIdx = 0;
   let pickerYear = "2027";
   let pickerMonth = "01";
   let pickerDay = "01";
@@ -63,6 +65,9 @@ function createMockDriver(overrides: {
     clickViewportCss: async (x, y) => {
       clicks.push({ x, y });
       if (x === 900 && y === 900) submitClicks += 1;
+      if (x === 460 && y === 290 && overrides.modalPages && modalPageIdx < overrides.modalPages.length - 1) {
+        modalPageIdx += 1;
+      }
     },
     inputBySelector: async (selector, text, opts) => {
       inputs.push({ selector, text, ...(opts?.clear !== undefined ? { clear: opts.clear } : {}) });
@@ -190,32 +195,41 @@ function createMockDriver(overrides: {
         return { ok: true, x: 350, y: 240 };
       }
       if (script.includes("disabledRowCount")) {
-        const expected = overrides.modalFoundSkcs ?? ["skc-1"];
+        const pageSkcs = overrides.modalPages
+          ? (overrides.modalPages[modalPageIdx] ?? [])
+          : (overrides.modalFoundSkcs ?? ["skc-1"]);
+        const hasNextPage = Boolean(
+          overrides.modalPages && modalPageIdx < overrides.modalPages.length - 1,
+        );
         return {
           ok: true,
-          rowCount: expected.length,
-          foundSkcs: expected,
-          missingSkcs: [],
+          rowCount: pageSkcs.length,
+          foundSkcs: pageSkcs,
           extraSkcs: [],
           disabledRowCount: overrides.modalDisabledRowCount ?? 0,
+          rowSignature: `${pageSkcs.length}|${pageSkcs.join(",")}`,
+          selectAllRect: { x: 180, y: 280 },
+          hasNextPage,
+          nextPageRect: hasNextPage ? { x: 460, y: 290 } : null,
         };
       }
-      if (script.includes("modal_select_all_not_found")) {
-        return { ok: true, x: 180, y: 280 };
-      }
       if (script.includes("selectedCount")) {
+        const totalExpected = overrides.modalPages
+          ? overrides.modalPages.reduce((sum, page) => sum + page.length, 0)
+          : (overrides.modalFoundSkcs?.length ?? 1);
         return {
           ok: true,
-          selectedCount: overrides.modalSelectedCount ?? (overrides.modalFoundSkcs?.length ?? 1),
+          selectedCount: overrides.modalSelectedCount ?? totalExpected,
           confirmRect: { x: 420, y: 520 },
         };
       }
       if (script.includes("openModalCount")) {
+        const totalModal = overrides.modalPages
+          ? overrides.modalPages.reduce((sum, page) => sum + page.length, 0)
+          : (overrides.modalFoundSkcs?.length ?? 1);
         return {
           ok: overrides.modalClosedOk ?? true,
-          addedCount:
-            (overrides.existingDetailSkcs?.length ?? 0)
-            + (overrides.modalFoundSkcs?.length ?? 1),
+          addedCount: (overrides.existingDetailSkcs?.length ?? 0) + totalModal,
         };
       }
       if (script.includes("confirm_fill_button_not_found")) {
@@ -889,5 +903,55 @@ describe("SHEIN marketing Ziniao executors", () => {
         detailCode: "blocked_captcha",
       });
     }
+  });
+
+  test("P1-R1: create_new rolls stale queued plannedStartAt forward to now+15m and updates LA date in activityName", async () => {
+    const fixedNow = new Date("2027-01-01T10:00:00.000Z"); // LA: 2027-01-01 02:00:00
+    const staleStart = new Date(fixedNow.getTime() - 30 * 60_000).toISOString();
+    const staleEnd = new Date(fixedNow.getTime() - 30 * 60_000 + 29 * 86_400_000).toISOString();
+    const mock = createMockDriver({
+      detailRows: [{ skc: "skc-1", origUsd: 42.54, activityUsd: 29.77, dropPct: 30.02 }],
+    });
+    const res = await runSheinDiscountExecution(
+      mock.driver,
+      makePayload({
+        actionMode: "create_new",
+        activityName: "#GS1466983#限时折扣#2026-12-30#降30%",
+        plannedStartAt: staleStart,
+        plannedEndAt: staleEnd,
+        durationDays: 29,
+      }),
+      { now: () => fixedNow },
+    );
+    expect(res.status).toBe("verified");
+    expect(res.plannedStartAt).toBe("2027-01-01T10:15:00.000Z");
+    expect(res.plannedEndAt).toBe("2027-01-30T10:15:00.000Z");
+    expect(res.activityName).toBe("#GS1466983#限时折扣#2027-01-01#降30%");
+    expect(mock.inputs[0]?.text).toBe("#GS1466983#限时折扣#2027-01-01#降30%");
+  });
+
+  test("Polish #2: .soui-modal iterates multiple pagination pages and selects all SKCs across pages", async () => {
+    const mock = createMockDriver({
+      modalPages: [["skc-1"], ["skc-2"]],
+      preSubmitRows: [
+        { skc: "skc-1", origUsd: 42.54, activityUsd: 29.77, dropPct: 30.02 },
+        { skc: "skc-2", origUsd: 40.0, activityUsd: 28.0, dropPct: 30.0 },
+      ],
+      detailRows: [
+        { skc: "skc-1", origUsd: 42.54, activityUsd: 29.77, dropPct: 30.02 },
+        { skc: "skc-2", origUsd: 40.0, activityUsd: 28.0, dropPct: 30.0 },
+      ],
+    });
+    const res = await runSheinDiscountExecution(
+      mock.driver,
+      makePayload({ skcs: ["skc-1", "skc-2"] }),
+    );
+    expect(res.status).toBe("verified");
+    expect(res.stepsOrder).toContain("click_modal_search");
+    expect(res.stepsOrder).toContain("click_modal_select_all");
+    expect(res.stepsOrder).toContain("click_modal_next_page");
+    expect(res.stepsOrder).toContain("click_modal_select_all_page_2");
+    expect(res.stepsOrder).toContain("confirm_add_products");
+    expect(res.detailVerification?.skcNames).toEqual(["skc-1", "skc-2"]);
   });
 });

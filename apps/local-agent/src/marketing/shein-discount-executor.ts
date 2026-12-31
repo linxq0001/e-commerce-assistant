@@ -407,11 +407,21 @@ function buildInputMarkerScript(kind: "activity_name" | "skc_search" | "drop_rat
   })()`;
 }
 
+const GENERATED_CAMPAIGN_NAME_DATE_RE =
+  /^(#[^#]+#限时折扣#)\d{4}-\d{2}-\d{2}(#降\d+%(?:#\d+)?)$/;
+
+function rollForwardLaCampaignNameDate(activityName: string, start: Date): string {
+  const match = GENERATED_CAMPAIGN_NAME_DATE_RE.exec(activityName);
+  if (!match) return activityName;
+  const parts = formatLaDateTime(start);
+  return `${match[1]}${parts.year}-${parts.month}-${parts.day}${match[2]}`;
+}
+
 function resolveScheduleWindow(
   payload: MarketingExecuteDiscountJobPayload,
   now: Date,
 ):
-  | { ok: true; start: Date; end: Date; startLa: string; endLa: string }
+  | { ok: true; start: Date; end: Date; startLa: string; endLa: string; activityName: string }
   | { ok: false; errorCode: string; errorDetail: string } {
   if (!Number.isFinite(payload.durationDays) || payload.durationDays < 1 || payload.durationDays > 30) {
     return {
@@ -444,26 +454,32 @@ function resolveScheduleWindow(
   } else {
     start = new Date(now.getTime() + FIFTEEN_MIN_MS);
   }
-  const end =
+  let end =
     payload.plannedEndAt && Number.isFinite(Date.parse(payload.plannedEndAt))
       && payload.actionMode !== "seamless_renewal"
       ? new Date(Date.parse(payload.plannedEndAt))
       : new Date(start.getTime() + durationMs);
 
+  let activityName = payload.activityName;
   if (payload.actionMode !== "append_existing") {
-    if (start.getTime() <= now.getTime()) {
+    const originalSpanMs = end.getTime() - start.getTime();
+    if (originalSpanMs <= 0 || originalSpanMs < DAY_MS - 1_000 || originalSpanMs > 30 * DAY_MS + 1_000) {
+      return {
+        ok: false,
+        errorCode: "invalid_schedule_window",
+        errorDetail: `活动持续时长必须在 1 到 30 天之间（当前：${(originalSpanMs / DAY_MS).toFixed(2)} 天）。`,
+      };
+    }
+    if (payload.actionMode === "create_new" && start.getTime() <= now.getTime()) {
+      // Queue delay pushed a create_new start time into the past: roll forward to now + 15 min.
+      start = new Date(now.getTime() + FIFTEEN_MIN_MS);
+      end = new Date(start.getTime() + originalSpanMs);
+      activityName = rollForwardLaCampaignNameDate(payload.activityName, start);
+    } else if (start.getTime() <= now.getTime()) {
       return {
         ok: false,
         errorCode: "invalid_schedule_window",
         errorDetail: `活动开始时间 (${start.toISOString()}) 必须晚于当前时间 (${now.toISOString()})。`,
-      };
-    }
-    const spanMs = end.getTime() - start.getTime();
-    if (spanMs <= 0 || spanMs < DAY_MS - 1_000 || spanMs > 30 * DAY_MS + 1_000) {
-      return {
-        ok: false,
-        errorCode: "invalid_schedule_window",
-        errorDetail: `活动持续时长必须在 1 到 30 天之间（当前：${(spanMs / DAY_MS).toFixed(2)} 天）。`,
       };
     }
   }
@@ -474,6 +490,7 @@ function resolveScheduleWindow(
     end,
     startLa: formatLaDateTime(start).formatted,
     endLa: formatLaDateTime(end).formatted,
+    activityName,
   };
 }
 
@@ -690,7 +707,7 @@ export async function runSheinDiscountExecution(
     const nameRes = await markAndInput(
       driver,
       buildInputMarkerScript("activity_name", "data-eca-name"),
-      payload.activityName,
+      windowTimes.activityName,
       "data-eca-name",
     );
     if (!nameRes.ok) {
@@ -895,127 +912,238 @@ export async function runSheinDiscountExecution(
   await driver.clickViewportCss(searchBtnRes.x, searchBtnRes.y);
   stepsOrder.push("click_modal_search");
 
-  // Step 3 in .soui-modal: Wait for filtered rows, assert 0 disabled rows & exact SKC set.
-  const filteredRes = await driver.exec(
-    `(async () => {
-      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-      const isVisible = (el) => {
-        if (!el || !el.getBoundingClientRect) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      };
-      const expected = new Set(${JSON.stringify(payload.skcs)});
-      const deadline = Date.now() + 8000;
-      let rows = [];
-      let foundSkcs = [];
-      let disabledRowCount = 0;
-      while (Date.now() < deadline) {
-        const modals = Array.from(document.querySelectorAll(".soui-modal, [role='dialog'], .modal")).filter(isVisible);
-        const scope = modals[modals.length - 1];
-        if (!scope) return { ok: false, reason: "modal_not_found" };
-        rows = Array.from(scope.querySelectorAll("table tbody tr"));
-        const skcSet = new Set();
-        disabledRowCount = 0;
-        for (const tr of rows) {
-          const text = String(tr.innerText || "");
-          for (const skc of expected) {
-            if (text.includes(skc)) skcSet.add(skc);
-          }
-          const m = /(s[a-z]\\d{12,25})/i.exec(text);
-          if (m) skcSet.add(m[1]);
-          const checkbox = tr.querySelector("input[type='checkbox']");
-          if (
-            (checkbox && checkbox.disabled)
-            || /disabled/i.test(String(tr.className || ""))
-            || /已参加|不可选|时间重叠/.test(text)
-          ) {
-            disabledRowCount += 1;
+  // Step 3 & 4 in .soui-modal: Paginated inspection & select-all across .soui-pagination (up to 50 pages).
+  const expectedSkcSet = new Set(payload.skcs);
+  const accumulatedFoundSkcs = new Set<string>();
+  const maxModalPages = 50;
+  let lastRowSignature = "";
+
+  for (let modalPage = 1; modalPage <= maxModalPages; modalPage += 1) {
+    const pageInspectRes = await driver.exec(
+      `(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const isVisible = (el) => {
+          if (!el || !el.getBoundingClientRect) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const getModal = () => {
+          const modals = Array.from(document.querySelectorAll(".soui-modal, [role='dialog'], .modal")).filter(isVisible);
+          return modals[modals.length - 1] || null;
+        };
+        const rowSignature = (scope) => {
+          const rows = Array.from(scope.querySelectorAll("table tbody tr"));
+          if (rows.length === 0) return "";
+          const first = String(rows[0].innerText || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+          const last = String(rows[rows.length - 1].innerText || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+          return rows.length + "|" + first + "|" + last;
+        };
+        if (${modalPage} === 1) {
+          const initialScope = getModal();
+          if (!initialScope) return { ok: false, reason: "modal_not_found" };
+          const sizeSelect = Array.from(
+            initialScope.querySelectorAll(".soui-pagination-size-list .soui-select, .soui-select"),
+          ).find((el) => isVisible(el) && /\\d+\\s*(?:条|items?)?\\s*\\/\\s*(?:页|page)/i.test(String(el.textContent || "")));
+          if (sizeSelect) {
+            const curMatch = /(\\d+)\\s*(?:条|items?)?\\s*\\/\\s*(?:页|page)/i.exec(String(sizeSelect.textContent || ""));
+            const currentSize = curMatch ? Number(curMatch[1]) : 10;
+            if (currentSize < 100) {
+              const beforeSig = rowSignature(initialScope);
+              sizeSelect.click();
+              await sleep(250);
+              const options = Array.from(document.querySelectorAll(".soui-select-option, [role='option'], li"))
+                .map((el) => {
+                  if (!isVisible(el)) return null;
+                  const m = /^(\\d+)(?:\\s*(?:条|items?)?\\s*\\/\\s*(?:页|page))?$/i.exec(String(el.textContent || "").trim());
+                  const size = m ? Number(m[1]) : 0;
+                  return size >= 10 && size <= 200 ? { el, size } : null;
+                })
+                .filter(Boolean)
+                .sort((a, b) => b.size - a.size);
+              const best = options[0];
+              if (best && best.size > currentSize) {
+                best.el.click();
+                const bumpDeadline = Date.now() + 3000;
+                while (Date.now() < bumpDeadline) {
+                  await sleep(200);
+                  if (rowSignature(initialScope) !== beforeSig) break;
+                }
+              } else if (document.body) {
+                document.body.click();
+              }
+            }
           }
         }
-        foundSkcs = Array.from(skcSet);
-        if (foundSkcs.length >= expected.size || rows.length > 0) {
-          const allMatch = foundSkcs.length === expected.size && foundSkcs.every((s) => expected.has(s));
-          if (allMatch) break;
+        const expected = new Set(${JSON.stringify(payload.skcs)});
+        const prevSig = ${JSON.stringify(lastRowSignature)};
+        const deadline = Date.now() + 8000;
+        let rows = [];
+        let foundSkcs = [];
+        let extraSkcs = [];
+        let disabledRowCount = 0;
+        let sig = "";
+        let scope = null;
+        while (Date.now() < deadline) {
+          scope = getModal();
+          if (!scope) return { ok: false, reason: "modal_not_found" };
+          sig = rowSignature(scope);
+          if (prevSig && sig === prevSig) {
+            await sleep(200);
+            continue;
+          }
+          rows = Array.from(scope.querySelectorAll("table tbody tr"));
+          const skcSet = new Set();
+          disabledRowCount = 0;
+          for (const tr of rows) {
+            const text = String(tr.innerText || "");
+            for (const skc of expected) {
+              if (text.includes(skc)) skcSet.add(skc);
+            }
+            const m = /(s[a-z]\\d{12,25})/i.exec(text);
+            if (m) skcSet.add(m[1]);
+            const checkbox = tr.querySelector("input[type='checkbox']");
+            if (
+              (checkbox && checkbox.disabled)
+              || /disabled/i.test(String(tr.className || ""))
+              || /已参加|不可选|时间重叠/.test(text)
+            ) {
+              disabledRowCount += 1;
+            }
+          }
+          foundSkcs = Array.from(skcSet);
+          extraSkcs = foundSkcs.filter((s) => !expected.has(s));
+          if (rows.length > 0 && foundSkcs.length > 0) break;
+          await sleep(250);
         }
-        await sleep(250);
-      }
-      const missingSkcs = Array.from(expected).filter((s) => !foundSkcs.includes(s));
-      const extraSkcs = foundSkcs.filter((s) => !expected.has(s));
+        const activeScope = scope || getModal();
+        const selectAllEl = activeScope
+          ? activeScope.querySelector("table thead input[type='checkbox'], table thead .soui-checkbox, thead [role='checkbox']")
+          : null;
+        const selectAllRect = selectAllEl
+          ? (() => { const r = selectAllEl.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()
+          : null;
+        const pager = activeScope ? activeScope.querySelector(".soui-pagination") : null;
+        let nextBtn = null;
+        if (pager) {
+          nextBtn = Array.from(pager.querySelectorAll(".soui-pagination-next, button[aria-label*='next' i], a[aria-label*='next' i]")).find(isVisible) || null;
+          if (!nextBtn) {
+            const items = Array.from(pager.querySelectorAll(".soui-pagination-item, .soui-pagination-button-item, button, a")).filter(isVisible);
+            const currentIdx = items.findIndex((el) => /current|active|checked/i.test(String(el.className || "")) || el.getAttribute("aria-current") === "page");
+            if (currentIdx >= 0 && items[currentIdx + 1]) nextBtn = items[currentIdx + 1];
+          }
+        }
+        const nextDisabled = !nextBtn
+          || Boolean(nextBtn.disabled)
+          || nextBtn.getAttribute("aria-disabled") === "true"
+          || /disabled/i.test(String(nextBtn.className || ""))
+          || (nextBtn.closest && Boolean(nextBtn.closest(".soui-pagination-disabled, [aria-disabled='true']")));
+        const nextPageRect = !nextDisabled && nextBtn
+          ? (() => { const r = nextBtn.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()
+          : null;
+        return {
+          ok: true,
+          rowCount: rows.length,
+          foundSkcs,
+          extraSkcs,
+          disabledRowCount,
+          rowSignature: sig,
+          selectAllRect,
+          hasNextPage: Boolean(!nextDisabled && nextPageRect),
+          nextPageRect,
+        };
+      })()`,
+      15_000,
+    );
+
+    if (pageInspectRes?.ok !== true) {
       return {
-        ok: true,
-        rowCount: rows.length,
-        foundSkcs,
-        missingSkcs,
-        extraSkcs,
-        disabledRowCount,
+        proposalId: payload.proposalId,
+        storeId: payload.storeId,
+        actionMode: payload.actionMode,
+        status: "failed",
+        dryRun: payload.dryRun,
+        needsHuman: false,
+        submitClickCount: 0,
+        stepsOrder,
+        errorCode: "modal_filtered_skc_mismatch",
+        errorDetail: `弹窗筛选结果不可用：${asString(pageInspectRes?.reason)}`,
       };
-    })()`,
-    15_000,
-  );
-  if (filteredRes?.ok !== true) {
-    return {
-      proposalId: payload.proposalId,
-      storeId: payload.storeId,
-      actionMode: payload.actionMode,
-      status: "failed",
-      dryRun: payload.dryRun,
-      needsHuman: false,
-      submitClickCount: 0,
-      stepsOrder,
-      errorCode: "modal_filtered_skc_mismatch",
-      errorDetail: `弹窗筛选结果不可用：${asString(filteredRes?.reason)}`,
-    };
-  }
-  if (Number(filteredRes.disabledRowCount ?? 0) > 0) {
-    return {
-      proposalId: payload.proposalId,
-      storeId: payload.storeId,
-      actionMode: payload.actionMode,
-      status: "failed",
-      dryRun: payload.dryRun,
-      needsHuman: false,
-      submitClickCount: 0,
-      stepsOrder,
-      errorCode: "modal_disabled_skc_rows",
-      errorDetail: `添加商品弹窗存在 ${filteredRes.disabledRowCount} 行不可选/冲突 SKC，已中止。`,
-    };
-  }
-  const modalMissing = Array.isArray(filteredRes.missingSkcs) ? filteredRes.missingSkcs.map(String) : [];
-  const modalExtra = Array.isArray(filteredRes.extraSkcs) ? filteredRes.extraSkcs.map(String) : [];
-  if (modalMissing.length > 0 || modalExtra.length > 0) {
-    return {
-      proposalId: payload.proposalId,
-      storeId: payload.storeId,
-      actionMode: payload.actionMode,
-      status: "failed",
-      dryRun: payload.dryRun,
-      needsHuman: false,
-      submitClickCount: 0,
-      stepsOrder,
-      errorCode: "modal_filtered_skc_mismatch",
-      errorDetail: `弹窗筛选 SKC 集合不一致：missing=${modalMissing.join(",")}, extra=${modalExtra.join(",")}`,
-    };
+    }
+    if (Number(pageInspectRes.disabledRowCount ?? 0) > 0) {
+      return {
+        proposalId: payload.proposalId,
+        storeId: payload.storeId,
+        actionMode: payload.actionMode,
+        status: "failed",
+        dryRun: payload.dryRun,
+        needsHuman: false,
+        submitClickCount: 0,
+        stepsOrder,
+        errorCode: "modal_disabled_skc_rows",
+        errorDetail: `添加商品弹窗存在 ${pageInspectRes.disabledRowCount} 行不可选/冲突 SKC，已中止。`,
+      };
+    }
+    const pageExtra = Array.isArray(pageInspectRes.extraSkcs)
+      ? pageInspectRes.extraSkcs.map(String)
+      : [];
+    if (pageExtra.length > 0) {
+      return {
+        proposalId: payload.proposalId,
+        storeId: payload.storeId,
+        actionMode: payload.actionMode,
+        status: "failed",
+        dryRun: payload.dryRun,
+        needsHuman: false,
+        submitClickCount: 0,
+        stepsOrder,
+        errorCode: "modal_filtered_skc_mismatch",
+        errorDetail: `弹窗筛选 SKC 集合包含非预期项：extra=${pageExtra.join(",")}`,
+      };
+    }
+    const pageFound = Array.isArray(pageInspectRes.foundSkcs)
+      ? pageInspectRes.foundSkcs.map(String)
+      : [];
+    for (const skc of pageFound) {
+      if (expectedSkcSet.has(skc)) accumulatedFoundSkcs.add(skc);
+    }
+
+    const selectAllRect = asRecord(pageInspectRes.selectAllRect);
+    if (typeof selectAllRect.x !== "number" || typeof selectAllRect.y !== "number") {
+      return {
+        proposalId: payload.proposalId,
+        storeId: payload.storeId,
+        actionMode: payload.actionMode,
+        status: "failed",
+        dryRun: payload.dryRun,
+        needsHuman: false,
+        submitClickCount: 0,
+        stepsOrder,
+        errorCode: "modal_select_all_not_found",
+        errorDetail: `添加商品弹窗第 ${modalPage} 页未找到表头全选框。`,
+      };
+    }
+    await driver.clickViewportCss(selectAllRect.x, selectAllRect.y);
+    stepsOrder.push(
+      modalPage === 1 ? "click_modal_select_all" : `click_modal_select_all_page_${modalPage}`,
+    );
+
+    const hasNextPage = pageInspectRes.hasNextPage === true;
+    const nextPageRect = asRecord(pageInspectRes.nextPageRect);
+    if (
+      accumulatedFoundSkcs.size >= payload.skcs.length
+      || !hasNextPage
+      || typeof nextPageRect.x !== "number"
+      || typeof nextPageRect.y !== "number"
+    ) {
+      break;
+    }
+    lastRowSignature = asString(pageInspectRes.rowSignature);
+    await driver.clickViewportCss(nextPageRect.x, nextPageRect.y);
+    stepsOrder.push("click_modal_next_page");
   }
 
-  // Step 4 in .soui-modal: Click thead select-all checkbox.
-  const selectAllRes = await driver.exec(
-    `(() => {
-      const isVisible = (el) => {
-        if (!el || !el.getBoundingClientRect) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      };
-      const modals = Array.from(document.querySelectorAll(".soui-modal, [role='dialog'], .modal")).filter(isVisible);
-      const scope = modals[modals.length - 1];
-      if (!scope) return { ok: false, reason: "modal_not_found" };
-      const checkbox = scope.querySelector("table thead input[type='checkbox'], table thead .soui-checkbox, thead [role='checkbox']");
-      if (!checkbox) return { ok: false, reason: "modal_select_all_not_found" };
-      const rect = checkbox.getBoundingClientRect();
-      return { ok: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-    })()`,
-    15_000,
-  );
-  if (!selectAllRes?.ok || typeof selectAllRes.x !== "number" || typeof selectAllRes.y !== "number") {
+  const modalMissing = payload.skcs.filter((s) => !accumulatedFoundSkcs.has(s));
+  if (modalMissing.length > 0) {
     return {
       proposalId: payload.proposalId,
       storeId: payload.storeId,
@@ -1025,12 +1153,10 @@ export async function runSheinDiscountExecution(
       needsHuman: false,
       submitClickCount: 0,
       stepsOrder,
-      errorCode: "modal_select_all_not_found",
-      errorDetail: "添加商品弹窗未找到表头全选框。",
+      errorCode: "modal_filtered_skc_mismatch",
+      errorDetail: `弹窗筛选 SKC 集合不一致：missing=${modalMissing.join(",")}`,
     };
   }
-  await driver.clickViewportCss(selectAllRes.x, selectAllRes.y);
-  stepsOrder.push("click_modal_select_all");
 
   // Step 5 in .soui-modal: Assert 已选 N 个商品 / 500 matches payload.skcs.length.
   const selectedCheckRes = await driver.exec(
@@ -1290,7 +1416,7 @@ export async function runSheinDiscountExecution(
       status: "failed",
       dryRun: payload.dryRun,
       needsHuman: false,
-      activityName: payload.activityName,
+      activityName: windowTimes.activityName,
       plannedStartAt: windowTimes.start.toISOString(),
       plannedEndAt: windowTimes.end.toISOString(),
       startLa: windowTimes.startLa,
@@ -1314,7 +1440,7 @@ export async function runSheinDiscountExecution(
       dryRun: true,
       needsHuman: false,
       activityId: payload.targetActivityId ?? null,
-      activityName: payload.activityName,
+      activityName: windowTimes.activityName,
       plannedStartAt: windowTimes.start.toISOString(),
       plannedEndAt: windowTimes.end.toISOString(),
       startLa: windowTimes.startLa,
@@ -1343,7 +1469,7 @@ export async function runSheinDiscountExecution(
       status: "failed",
       dryRun: false,
       needsHuman: false,
-      activityName: payload.activityName,
+      activityName: windowTimes.activityName,
       submitClickCount: 0,
       stepsOrder,
       preSubmitAudit,
@@ -1475,7 +1601,7 @@ export async function runSheinDiscountExecution(
         status: "failed",
         dryRun: false,
         needsHuman: false,
-        activityName: payload.activityName,
+        activityName: windowTimes.activityName,
         submitClickCount,
         stepsOrder,
         preSubmitAudit,
@@ -1528,7 +1654,11 @@ export async function runSheinDiscountExecution(
     }
     const listLookup = await driver.exec(buildDiscountListScrapeScript(), 60_000);
     const match = (Array.isArray(listLookup?.items) ? listLookup.items.map(asRecord) : []).find(
-      (item) => asString(item.name) === payload.activityName || asString(item.name).includes(payload.activityName),
+      (item) =>
+        asString(item.name) === windowTimes.activityName
+        || asString(item.name).includes(windowTimes.activityName)
+        || asString(item.name) === payload.activityName
+        || asString(item.name).includes(payload.activityName),
     );
     resolvedActivityId = match ? asString(match.activityId) : null;
   }
@@ -1542,7 +1672,7 @@ export async function runSheinDiscountExecution(
       dryRun: false,
       needsHuman: true,
       activityId: null,
-      activityName: payload.activityName,
+      activityName: windowTimes.activityName,
       submitClickCount,
       stepsOrder,
       preSubmitAudit,
@@ -1611,7 +1741,7 @@ export async function runSheinDiscountExecution(
     dryRun: false,
     needsHuman: !readback.verified,
     activityId: resolvedActivityId,
-    activityName: payload.activityName,
+    activityName: windowTimes.activityName,
     plannedStartAt: windowTimes.start.toISOString(),
     plannedEndAt: windowTimes.end.toISOString(),
     startLa: windowTimes.startLa,
