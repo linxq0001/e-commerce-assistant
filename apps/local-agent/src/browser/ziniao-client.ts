@@ -1037,6 +1037,17 @@ export class CliZiniaoBridge implements ZiniaoBridge {
         if (probe?.needsLogin === true) {
           const autoLogin = await this.tryAutoSubmitLogin(externalStoreId, activeTargetId);
           if (!autoLogin.loggedIn) {
+            if (
+              autoLogin.reason === "captcha_or_challenge"
+              || autoLogin.reason === "challenge_after_click"
+            ) {
+              return {
+                connected: false,
+                blockedCaptcha: true,
+                ...(autoLogin.href ? { href: autoLogin.href } : {}),
+                detailCode: "blocked_captcha",
+              };
+            }
             return {
               connected: false,
               ...(autoLogin.href ? { href: autoLogin.href } : {}),

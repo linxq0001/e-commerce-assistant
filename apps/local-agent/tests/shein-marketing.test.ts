@@ -6,9 +6,15 @@ import { KeyedMutex } from "../src/locks.js";
 import { runSheinDiscountExecution } from "../src/marketing/shein-discount-executor.js";
 import {
   buildSouiTimeColumnTargetScript,
+  formatLaDateTime,
+  parseLaDateTimeToIso,
   resolveSellerHubOrigin,
 } from "../src/marketing/shein-marketing-common.js";
-import { runSheinMarketingInspect } from "../src/marketing/shein-marketing-inspect.js";
+import {
+  buildDiscountDetailScrapeScript,
+  buildDiscountListScrapeScript,
+  runSheinMarketingInspect,
+} from "../src/marketing/shein-marketing-inspect.js";
 import { createDefaultJobRegistry } from "../src/registry.js";
 import type { BrowserSessionProvider, JobExecutionContext, WorkerApiPort, ZiniaoBridge, ZiniaoPageDriver } from "../src/types.js";
 
@@ -22,12 +28,28 @@ function createMockDriver(overrides: {
   detailRows?: Array<{ skc: string; origUsd: number; activityUsd: number; dropPct: number }>;
   listLookupItems?: Array<Record<string, unknown>>;
   captchaOnPostSubmit?: boolean;
+  radioChecked?: boolean;
+  pickerHeaderSequence?: Array<{ curYear: number; curMonth: number; matched: boolean }>;
+  pickerReadBackValue?: string;
+  timeColumnFail?: { reason: string; hitText: string };
+  modalSelectedCount?: number;
+  modalDisabledRowCount?: number;
+  modalFoundSkcs?: string[];
+  modalClosedOk?: boolean;
+  nowIso?: string;
 } = {}) {
   const visits: string[] = [];
   const clicks: Array<{ x: number; y: number }> = [];
   const inputs: Array<{ selector: string; text: string; clear?: boolean }> = [];
   const execCalls: string[] = [];
   let submitClicks = 0;
+  let pickerNavCalls = 0;
+  let pickerYear = "2027";
+  let pickerMonth = "01";
+  let pickerDay = "01";
+  const pickerTime = ["00", "00", "00"];
+  const currentPickerFormatted = () =>
+    `${pickerYear}/${pickerMonth}/${pickerDay} ${pickerTime[0]}:${pickerTime[1]}:${pickerTime[2]}`;
 
   const driver: ZiniaoPageDriver = {
     ensureStoreReady: async () => ({
@@ -47,6 +69,9 @@ function createMockDriver(overrides: {
     },
     exec: async (script) => {
       execCalls.push(script);
+      if (script.includes("isReady()")) {
+        return { ready: true, href: overrides.href ?? "https://sellerhub.shein.com/#/home" };
+      }
       if (script.includes("location.reload()")) {
         return { reloaded: true, href: overrides.href ?? "https://sellerhub.shein.com/#/mars/tools/list/1/0" };
       }
@@ -54,6 +79,14 @@ function createMockDriver(overrides: {
         return { blockedCaptcha: false, needsLogin: false, href: overrides.href ?? "https://sellerhub.shein.com/#/mars/tools/list/1/0" };
       }
       if (script.includes("const skcDetails = [];")) {
+        const rows =
+          overrides.detailRows
+          ?? (overrides.existingDetailSkcs ?? []).map((skc) => ({
+            skc,
+            origUsd: 55.55,
+            activityUsd: 27.77,
+            dropPct: 50.01,
+          }));
         return {
           ok: true,
           status: "待生效",
@@ -61,14 +94,8 @@ function createMockDriver(overrides: {
           purchaseLimitMode: "unlimited",
           startText: "2027/01/01 04:56:00",
           endText: "2027/01/30 04:56:00",
-          skcDetails:
-            overrides.detailRows
-            ?? (overrides.existingDetailSkcs ?? []).map((skc) => ({
-              skc,
-              origUsd: 55.55,
-              activityUsd: 27.77,
-              dropPct: 50.01,
-            })),
+          skcNames: [...new Set(rows.map((r) => r.skc))],
+          skcDetails: rows,
         };
       }
       if (script.includes("detailUrl") && script.includes("activityId")) {
@@ -105,13 +132,91 @@ function createMockDriver(overrides: {
         };
       }
       if (script.includes("scrollBehavior = \"auto\"")) {
-        return { ok: true, expected: "04", hitText: "04", x: 120, y: 220 };
+        const colMatch = /lists\[(\d)\]/.exec(script);
+        const valMatch = /const target = "(\d{2})"/.exec(script);
+        if (colMatch && valMatch) {
+          pickerTime[Number(colMatch[1])] = valMatch[1]!;
+        }
+        if (overrides.timeColumnFail) {
+          return {
+            ok: false,
+            expected: "04",
+            hitText: overrides.timeColumnFail.hitText,
+            reason: overrides.timeColumnFail.reason,
+          };
+        }
+        return { ok: true, expected: valMatch?.[1] ?? "04", hitText: valMatch?.[1] ?? "04", x: 120, y: 220 };
+      }
+      if (script.includes("picker_input_not_found") && script.includes("el.value")) {
+        return { ok: true, value: overrides.pickerReadBackValue ?? currentPickerFormatted() };
       }
       if (script.includes("picker_input_not_found")) {
         return { ok: true, x: 100, y: 100 };
       }
+      if (script.includes("day_picker_popover_not_found") && script.includes("header_info_unreadable")) {
+        const diffMatch = /const diff = \((\d+) - curYear\) \* 12 \+ \((\d+) - curMonth\)/.exec(script);
+        if (diffMatch) {
+          pickerYear = diffMatch[1]!.padStart(4, "0");
+          pickerMonth = diffMatch[2]!.padStart(2, "0");
+        }
+        if (overrides.pickerHeaderSequence && pickerNavCalls < overrides.pickerHeaderSequence.length) {
+          const step = overrides.pickerHeaderSequence[pickerNavCalls++]!;
+          return {
+            ok: true,
+            matched: step.matched,
+            curYear: step.curYear,
+            curMonth: step.curMonth,
+            x: 240,
+            y: 120,
+          };
+        }
+        return { ok: true, matched: true, curYear: Number(pickerYear), curMonth: Number(pickerMonth) };
+      }
       if (script.includes("calendar_day_not_found")) {
+        const dayMatch = /const targetDay = String\((\d+)\)/.exec(script);
+        if (dayMatch) pickerDay = dayMatch[1]!.padStart(2, "0");
         return { ok: true, x: 110, y: 150 };
+      }
+      if (script.includes("soui-datePicker-picker-footer-time")) {
+        return { ok: true, alreadyOpen: false, x: 160, y: 310 };
+      }
+      if (script.includes("soui-radio-wrapper-checked") && script.includes("checked: false")) {
+        return { checked: overrides.radioChecked ?? true };
+      }
+      if (script.includes("radio_not_found")) {
+        return { ok: true, x: 140, y: 200 };
+      }
+      if (script.includes("modal_search_button_not_found")) {
+        return { ok: true, x: 350, y: 240 };
+      }
+      if (script.includes("disabledRowCount")) {
+        const expected = overrides.modalFoundSkcs ?? ["skc-1"];
+        return {
+          ok: true,
+          rowCount: expected.length,
+          foundSkcs: expected,
+          missingSkcs: [],
+          extraSkcs: [],
+          disabledRowCount: overrides.modalDisabledRowCount ?? 0,
+        };
+      }
+      if (script.includes("modal_select_all_not_found")) {
+        return { ok: true, x: 180, y: 280 };
+      }
+      if (script.includes("selectedCount")) {
+        return {
+          ok: true,
+          selectedCount: overrides.modalSelectedCount ?? (overrides.modalFoundSkcs?.length ?? 1),
+          confirmRect: { x: 420, y: 520 },
+        };
+      }
+      if (script.includes("openModalCount")) {
+        return {
+          ok: overrides.modalClosedOk ?? true,
+          addedCount:
+            (overrides.existingDetailSkcs?.length ?? 0)
+            + (overrides.modalFoundSkcs?.length ?? 1),
+        };
       }
       if (script.includes("confirm_fill_button_not_found")) {
         return { ok: true, x: 300, y: 420 };
@@ -136,7 +241,7 @@ function createMockDriver(overrides: {
           }
         );
       }
-      if (script.includes("stockMode") && script.includes("purchaseLimitMode") && script.includes("table tbody tr")) {
+      if (script.includes("readCheckedMode") && script.includes("table tbody tr")) {
         return {
           ok: true,
           stockMode: "unlimited",
@@ -146,10 +251,10 @@ function createMockDriver(overrides: {
           ],
         };
       }
+      // Track latest picker target formatted string from readBackRes if needed
       return { ok: true, x: 150, y: 150 };
     },
   };
-
   return {
     driver,
     visits,
@@ -276,6 +381,7 @@ describe("SHEIN marketing Ziniao executors", () => {
         activityName: "#GS1466983#限时折扣#2027-01-01#降50%",
         targetDropPct: 50,
       }),
+      { now: () => new Date("2026-12-31T04:00:00.000Z") },
     );
 
     expect(res.status).toBe("verified");
@@ -462,6 +568,326 @@ describe("SHEIN marketing Ziniao executors", () => {
     for (const args of cliCalls) {
       const joined = args.join(" ");
       expect(joined).not.toMatch(/page locate|page frames|page exec --stdin|page close --target-id|page reload/);
+    }
+  });
+
+  test("P0-3: navigates 2026/12 -> 2027/01 calendar header and fails loudly when elementFromPoint is occluded/null", async () => {
+    const pickerScript = buildSouiTimeColumnTargetScript(0, "4");
+    expect(pickerScript).not.toContain("|| el.textContent");
+    expect(pickerScript).toContain("element_from_point_null");
+    expect(pickerScript).toContain("element_from_point_mismatch");
+
+    const navMock = createMockDriver({
+      pickerHeaderSequence: [
+        { curYear: 2026, curMonth: 12, matched: false },
+        { curYear: 2027, curMonth: 1, matched: true },
+      ],
+      detailRows: [{ skc: "skc-1", origUsd: 42.54, activityUsd: 29.77, dropPct: 30.02 }],
+    });
+    const navRes = await runSheinDiscountExecution(
+      navMock.driver,
+      makePayload({
+        plannedStartAt: "2027-01-02T12:00:00.000Z",
+        plannedEndAt: "2027-01-31T12:00:00.000Z",
+      }),
+      { now: () => new Date("2026-12-30T12:00:00.000Z") },
+    );
+    expect(navRes.status).toBe("verified");
+    expect(navMock.clicks).toContainEqual({ x: 240, y: 120 });
+
+    const occludedMock = createMockDriver({
+      timeColumnFail: { reason: "element_from_point_mismatch", hitText: "05" },
+    });
+    const occludedRes = await runSheinDiscountExecution(occludedMock.driver, makePayload());
+    expect(occludedRes.status).toBe("failed");
+    expect(occludedRes.errorCode).toBe("time_picker_alignment_failed");
+    expect(occludedRes.errorDetail).toContain("element_from_point_mismatch");
+
+    const mismatchReadbackMock = createMockDriver({
+      pickerReadBackValue: "2026/12/02 04:00:00",
+    });
+    const mismatchRes = await runSheinDiscountExecution(
+      mismatchReadbackMock.driver,
+      makePayload({
+        plannedStartAt: "2027-01-02T12:00:00.000Z",
+        plannedEndAt: "2027-01-31T12:00:00.000Z",
+      }),
+      { now: () => new Date("2026-12-30T12:00:00.000Z") },
+    );
+    expect(mismatchRes.status).toBe("failed");
+    expect(mismatchRes.errorCode).toBe("time_picker_alignment_failed");
+    expect(mismatchRes.errorDetail).toContain("picker_value_mismatch");
+  });
+
+  test("P0-4: refuses unchecked unlimited radio, validates .soui-modal SKC search/select-all, and parses plain-text >=50% modal rows", async () => {
+    const radioFailMock = createMockDriver({ radioChecked: false });
+    const radioFailRes = await runSheinDiscountExecution(radioFailMock.driver, makePayload());
+    expect(radioFailRes.status).toBe("failed");
+    expect(radioFailRes.errorCode).toBe("unlimited_radio_not_checked");
+
+    const modalDisabledMock = createMockDriver({ modalDisabledRowCount: 1 });
+    const modalDisabledRes = await runSheinDiscountExecution(modalDisabledMock.driver, makePayload());
+    expect(modalDisabledRes.status).toBe("failed");
+    expect(modalDisabledRes.errorCode).toBe("modal_disabled_skc_rows");
+
+    const modalCountMock = createMockDriver({ modalSelectedCount: 0 });
+    const modalCountRes = await runSheinDiscountExecution(modalCountMock.driver, makePayload());
+    expect(modalCountRes.status).toBe("failed");
+    expect(modalCountRes.errorCode).toBe("modal_selection_count_mismatch");
+
+    const okModal = createMockDriver({
+      detailRows: [{ skc: "skc-1", origUsd: 42.54, activityUsd: 29.77, dropPct: 30.02 }],
+    });
+    const okRes = await runSheinDiscountExecution(okModal.driver, makePayload());
+    expect(okRes.stepsOrder).toContain("click_modal_search");
+    expect(okRes.stepsOrder).toContain("click_modal_select_all");
+    expect(okRes.stepsOrder).toContain("confirm_add_products");
+    expect(okRes.detailVerification?.skcNames).toEqual(["skc-1"]);
+
+    // Verify generated scripts never contain old store-code/body.innerText bugs
+    const listScript = buildDiscountListScrapeScript();
+    expect(listScript).toContain("activity_id=");
+    expect(listScript).toContain("#GS\\d+#");
+    expect(listScript).toContain("ecaClickNextPage");
+
+    const detailScript = buildDiscountDetailScrapeScript();
+    expect(detailScript).toContain("readLabeledValue");
+    expect(detailScript).toContain("ecaClickNextPage");
+    expect(detailScript).not.toContain("/不限量/.test(bodyText)");
+
+    // Verify plain-text >=50% modal rows (without origUsd/activityUsd) pass within ±0.5% and fail at 52.5%
+    const plainModalOk = createMockDriver({
+      preSubmitRows: [{ skc: "skc-1", origUsd: 55.55, activityUsd: 27.77, dropPct: 50.01 }],
+      detailRows: [{ skc: "skc-1", origUsd: 55.55, activityUsd: 27.77, dropPct: 50.01 }],
+      postSubmit: {
+        ok: true,
+        blockedCaptcha: false,
+        hasHighDropModal: true,
+        modalRows: [{ skc: "skc-1", sku: "I1234567890", dropPct: 50.01 }],
+        confirmRect: { x: 500, y: 600 },
+        cancelRect: { x: 400, y: 600 },
+        activityId: "110602990",
+      },
+    });
+    const plainOkRes = await runSheinDiscountExecution(plainModalOk.driver, makePayload({ targetDropPct: 50 }));
+    expect(plainOkRes.status).toBe("verified");
+    expect(plainOkRes.modalAudit).toMatchObject({ triggered: true, approved: true, listedCount: 1 });
+
+    const plainModalBad = createMockDriver({
+      preSubmitRows: [{ skc: "skc-1", origUsd: 55.55, activityUsd: 27.77, dropPct: 50.01 }],
+      postSubmit: {
+        ok: true,
+        blockedCaptcha: false,
+        hasHighDropModal: true,
+        modalRows: [{ skc: "skc-1", sku: "I1234567890", dropPct: 52.5 }],
+        confirmRect: { x: 500, y: 600 },
+        cancelRect: { x: 400, y: 600 },
+        activityId: null,
+      },
+    });
+    const plainBadRes = await runSheinDiscountExecution(plainModalBad.driver, makePayload({ targetDropPct: 50 }));
+    expect(plainBadRes.status).toBe("failed");
+    expect(plainBadRes.errorCode).toBe("high_drop_modal_mismatch");
+  });
+
+  test("P0-3/P0-4/P1-4: executes generated DOM scripts directly for strict elementFromPoint, #GS store-code isolation, and multi-page .soui-pagination", async () => {
+    // 1. P0-3: strict elementFromPoint returning null -> ok: false (no el.textContent fallback)
+    const timeEl = {
+      textContent: "04",
+      offsetTop: 80,
+      getBoundingClientRect: () => ({ left: 10, top: 100, width: 40, height: 24 }),
+    };
+    const fakeTimeList = {
+      style: { scrollBehavior: "" },
+      scrollTop: 0,
+      getBoundingClientRect: () => ({ left: 0, top: 80, width: 60, height: 120 }),
+      querySelectorAll: () => [timeEl],
+    };
+    const fakeDocNullHit = {
+      querySelectorAll: (sel: string) =>
+        sel.includes("soui-datePicker-time-list") ? [fakeTimeList] : [],
+      elementFromPoint: () => null,
+    };
+    const nullHitResult = new Function("document", `return ${buildSouiTimeColumnTargetScript(0, "04")}`)(fakeDocNullHit) as {
+      ok: boolean;
+      reason?: string;
+      hitText?: string;
+    };
+    expect(nullHitResult).toMatchObject({
+      ok: false,
+      reason: "element_from_point_null",
+      hitText: "",
+    });
+
+    // 2. P0-4: #GS1466983# in name must NEVER be captured as activityId
+    const fakeRow = {
+      innerText: "#GS1466983#限时折扣#2027-01-01#降50% 开启 50% 不限量 不限购 2027/01/01 04:56:00 2027/01/30 04:56:00",
+      querySelector: (sel: string) =>
+        sel.includes("activity_id")
+          ? { href: "https://sellerhub.shein.com/#/mars/tools/activity/detail?tool_id=30&activity_id=110602990", getAttribute: () => "#/mars/tools/activity/detail?tool_id=30&activity_id=110602990" }
+          : null,
+      querySelectorAll: () => [{ innerText: "#GS1466983#限时折扣#2027-01-01#降50%" }],
+    };
+    const listDoc = {
+      body: { innerText: "", click: () => undefined },
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel.includes("table tbody tr") ? [fakeRow] : []),
+    };
+    const listResult = (await new Function("document", "location", `return ${buildDiscountListScrapeScript()}`)(
+      listDoc,
+      { href: "https://sellerhub.shein.com/#/mars/tools/list/1/0" },
+    )) as { items: Array<{ activityId: string; name: string }> };
+    expect(listResult.items).toHaveLength(1);
+    expect(listResult.items[0]?.activityId).toBe("110602990");
+
+    // 3. P1-4: multi-page .soui-pagination walks pages 1..3 and deduplicates SKCs
+    let currentPage = 1;
+    const pages = [
+      [{ innerText: "sx26010100000000000001 Isku1 $40.00 $20.00 50%" }],
+      [{ innerText: "sx26010100000000000002 Isku2 $40.00 $20.00 50%" }],
+      [{ innerText: "sx26010100000000000003 Isku3 $40.00 $20.00 50%" }],
+    ];
+    const nextBtn = {
+      className: "soui-pagination-next",
+      disabled: false,
+      getAttribute: () => null,
+      closest: () => null,
+      getBoundingClientRect: () => ({ width: 24, height: 24 }),
+      click: () => {
+        if (currentPage < pages.length) currentPage += 1;
+      },
+    };
+    const pager = {
+      querySelectorAll: (sel: string) => (sel.includes("soui-pagination-next") ? [nextBtn] : []),
+    };
+    const detailDoc = {
+      body: { innerText: "活动状态：待生效\n活动库存：不限量\n每人限购：不限购\n2027/01/01 04:56:00 2027/01/30 04:56:00", click: () => undefined },
+      querySelector: (sel: string) => (sel === ".soui-pagination" ? pager : null),
+      querySelectorAll: (sel: string) => {
+        if (sel.includes("table tbody tr")) return pages[currentPage - 1] ?? [];
+        if (sel.includes("soui-descriptions-item")) {
+          return [
+            { innerText: "活动库存：不限量" },
+            { innerText: "每人限购：不限购" },
+          ];
+        }
+        return [];
+      },
+    };
+    Object.defineProperty(nextBtn, "disabled", {
+      get: () => currentPage >= pages.length,
+      configurable: true,
+    });
+    const detailResult = (await new Function("document", "location", `return ${buildDiscountDetailScrapeScript()}`)(
+      detailDoc,
+      { href: "https://sellerhub.shein.com/#/mars/tools/activity/detail?tool_id=30&activity_id=110602990" },
+    )) as { stockMode: string; purchaseLimitMode: string; skcNames: string[]; skcDetails: Array<{ skc: string }> };
+    expect(detailResult.stockMode).toBe("unlimited");
+    expect(detailResult.purchaseLimitMode).toBe("unlimited");
+    expect(detailResult.skcNames).toEqual([
+      "sx26010100000000000001",
+      "sx26010100000000000002",
+      "sx26010100000000000003",
+    ]);
+    expect(detailResult.skcDetails).toHaveLength(3);
+  });
+
+  test("P1-2: executor enforces 1..30 day window and rejects expired seamless_renewal sourceEndAt", async () => {
+    const fixedNow = () => new Date("2026-12-31T04:00:00.000Z");
+    const expiredMock = createMockDriver();
+    const expiredRes = await runSheinDiscountExecution(
+      expiredMock.driver,
+      makePayload({
+        actionMode: "seamless_renewal",
+        sourceActivityId: "105063510",
+        sourceEndAt: "2026-12-30T00:00:00.000Z",
+      }),
+      { now: fixedNow },
+    );
+    expect(expiredRes.status).toBe("failed");
+    expect(expiredRes.errorCode).toBe("seamless_renewal_source_expired");
+
+    const over30Mock = createMockDriver();
+    const over30Res = await runSheinDiscountExecution(
+      over30Mock.driver,
+      makePayload({
+        plannedStartAt: "2027-01-01T00:00:00.000Z",
+        plannedEndAt: "2027-02-05T00:00:00.000Z",
+      }),
+      { now: fixedNow },
+    );
+    expect(over30Res.status).toBe("failed");
+    expect(over30Res.errorCode).toBe("invalid_schedule_window");
+  });
+
+  test("P1-5: parseLaDateTimeToIso and formatLaDateTime round-trip cleanly across PST winter and PDT summer", () => {
+    const winter = "2027/01/01 04:56:00";
+    const winterIso = parseLaDateTimeToIso(winter);
+    expect(winterIso).toBe("2027-01-01T12:56:00.000Z");
+    expect(formatLaDateTime(new Date(winterIso!)).formatted).toBe(winter);
+
+    const summer = "2027/07/01 04:56:00";
+    const summerIso = parseLaDateTimeToIso(summer);
+    expect(summerIso).toBe("2027-07-01T11:56:00.000Z");
+    expect(formatLaDateTime(new Date(summerIso!)).formatted).toBe(summer);
+  });
+
+  test("P1-7: CliZiniaoBridge.createPageDriver().ensureStoreReady maps auto-login CAPTCHA reasons to blocked_captcha", async () => {
+    for (const reason of ["captcha_or_challenge", "challenge_after_click"] as const) {
+      const bridge = new CliZiniaoBridge({
+        bin: "ziniao-cli",
+        execCommand: async (_bin, args) => {
+          if (args[0] === "page" && args[1] === "list") {
+            return {
+              stdout: JSON.stringify({
+                data: { pages: [{ targetId: "t1", url: "https://sso.geiwohuo.com/login", selected: true }] },
+              }),
+              stderr: "",
+            };
+          }
+          const b64Idx = args.indexOf("--base64");
+          const decoded = b64Idx >= 0 ? Buffer.from(args[b64Idx + 1]!, "base64").toString("utf8") : "";
+          if (decoded.includes("captchaPattern")) {
+            return {
+              stdout: JSON.stringify({
+                ok: true,
+                data: {
+                  result: JSON.stringify({
+                    blockedCaptcha: false,
+                    needsLogin: true,
+                    href: "https://sso.geiwohuo.com/login",
+                  }),
+                },
+              }),
+              stderr: "",
+            };
+          }
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                result: JSON.stringify({
+                  attempted: reason === "challenge_after_click",
+                  loggedIn: false,
+                  reason,
+                  href: "https://sso.geiwohuo.com/login",
+                }),
+              },
+            }),
+            stderr: "",
+          };
+        },
+      });
+      const driver = bridge.createPageDriver("27876245102674");
+      const ready = await driver.ensureStoreReady({
+        externalStoreId: "27876245102674",
+        storeId: "store-shoe-01",
+      });
+      expect(ready).toMatchObject({
+        connected: false,
+        blockedCaptcha: true,
+        detailCode: "blocked_captcha",
+      });
     }
   });
 });

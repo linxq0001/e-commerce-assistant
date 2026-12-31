@@ -10,6 +10,7 @@ import {
   buildDiscountDetailUrl,
   buildDiscountEditUrl,
   buildDiscountListUrl,
+  buildDomReadyWaitScript,
   buildListReloadIfSpinnerScript,
   buildSouiTimeColumnTargetScript,
   formatLaDateTime,
@@ -18,8 +19,9 @@ import {
   normalizeCampaignStatus,
   normalizeStockMode,
   resolveSellerHubOrigin,
-  validateHighDropModalRows,
+  validateModalDropRows,
   verifyDetailReadbackRows,
+  type ModalDropAuditRow,
 } from "./shein-marketing-common.js";
 import {
   buildDiscountDetailScrapeScript,
@@ -79,6 +81,31 @@ function parseSkuAuditRows(rawRows: unknown): DiscountSkuAuditRow[] {
   return rows;
 }
 
+function parseModalDropRows(rawRows: unknown): ModalDropAuditRow[] {
+  if (!Array.isArray(rawRows)) return [];
+  const rows: ModalDropAuditRow[] = [];
+  for (const raw of rawRows) {
+    const r = asRecord(raw);
+    const skc = asString(r.skc);
+    let dropPct = asNumber(r.dropPct);
+    if (dropPct === null) {
+      const origUsd = asNumber(r.origUsd);
+      const activityUsd = asNumber(r.activityUsd);
+      if (origUsd !== null && origUsd > 0 && activityUsd !== null && activityUsd >= 0) {
+        dropPct = Math.round((((origUsd - activityUsd) / origUsd) * 100) * 100) / 100;
+      }
+    }
+    if (!skc || dropPct === null) continue;
+    const sku = asString(r.sku);
+    rows.push({
+      skc,
+      ...(sku ? { sku } : {}),
+      dropPct,
+    });
+  }
+  return rows;
+}
+
 async function setSouiDateTimePicker(
   driver: ZiniaoPageDriver,
   pickerLabel: "start" | "end",
@@ -86,10 +113,15 @@ async function setSouiDateTimePicker(
   stepsOrder: string[],
 ): Promise<{ ok: boolean; formatted: string; error?: string }> {
   const parts = formatLaDateTime(targetDate);
+  const targetYear = Number(parts.year);
+  const targetMonth = Number(parts.month);
+  const targetDay = Number(parts.day);
+  const pickerIdx = pickerLabel === "start" ? 0 : 1;
+
   const openRes = await driver.exec(
     `(() => {
-      const inputs = Array.from(document.querySelectorAll("input[placeholder*='开始'], input[placeholder*='结束'], input[placeholder*='时间'], input[class*='date']"));
-      const el = inputs[${pickerLabel === "start" ? 0 : 1}];
+      const inputs = Array.from(document.querySelectorAll("input[placeholder*='开始'], input[placeholder*='结束'], input[placeholder*='时间'], input[class*='date'], .soui-datePicker input"));
+      const el = inputs[${pickerIdx}];
       if (!el) return { ok: false, reason: "picker_input_not_found" };
       const rect = el.getBoundingClientRect();
       return { ok: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -101,11 +133,94 @@ async function setSouiDateTimePicker(
   }
   await driver.clickViewportCss(openRes.x, openRes.y);
 
-  // Select calendar day cell.
+  // Navigate year/month strictly inside the active visible .soui-datePicker-day-picker popover.
+  let navMatched = false;
+  for (let step = 0; step < 36; step += 1) {
+    const navRes = await driver.exec(
+      `(() => {
+        const isVisible = (el) => {
+          if (!el || !el.getBoundingClientRect) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const popovers = Array.from(document.querySelectorAll(".soui-datePicker-day-picker")).filter(isVisible);
+        const popover = popovers[popovers.length - 1];
+        if (!popover) return { ok: false, reason: "day_picker_popover_not_found" };
+        const infoEl = popover.querySelector(".soui-datePicker-picker-header-info");
+        const infoText = String((infoEl && infoEl.textContent) || "").replace(/\\s+/g, " ").trim();
+        const ymMatch = /(\\d{4})\\D+(\\d{1,2})/.exec(infoText);
+        if (!ymMatch) return { ok: false, reason: "header_info_unreadable", infoText };
+        const curYear = Number(ymMatch[1]);
+        const curMonth = Number(ymMatch[2]);
+        const diff = (${targetYear} - curYear) * 12 + (${targetMonth} - curMonth);
+        if (diff === 0) return { ok: true, matched: true, curYear, curMonth };
+        const icons = Array.from(popover.querySelectorAll(".soui-datePicker-picker-header-icon")).filter(isVisible);
+        icons.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+        if (icons.length < 2) return { ok: false, reason: "header_icons_missing", count: icons.length };
+        let btn;
+        if (icons.length >= 4) {
+          btn = diff >= 12 ? icons[3] : diff <= -12 ? icons[0] : diff > 0 ? icons[2] : icons[1];
+        } else {
+          btn = diff > 0 ? icons[icons.length - 1] : icons[0];
+        }
+        const rect = btn.getBoundingClientRect();
+        return {
+          ok: true,
+          matched: false,
+          curYear,
+          curMonth,
+          x: rect.left + rect.width / 2,
+          y: rect.top + rect.height / 2,
+        };
+      })()`,
+      15_000,
+    );
+    if (!navRes?.ok) {
+      return {
+        ok: false,
+        formatted: parts.formatted,
+        error: `picker_month_navigation_failed:${pickerLabel}:${asString(navRes?.reason)}`,
+      };
+    }
+    if (navRes.matched === true) {
+      navMatched = true;
+      break;
+    }
+    if (typeof navRes.x !== "number" || typeof navRes.y !== "number") {
+      return {
+        ok: false,
+        formatted: parts.formatted,
+        error: `picker_month_navigation_failed:${pickerLabel}:missing_icon_coords`,
+      };
+    }
+    await driver.clickViewportCss(navRes.x, navRes.y);
+  }
+  if (!navMatched) {
+    return {
+      ok: false,
+      formatted: parts.formatted,
+      error: `picker_month_navigation_failed:${pickerLabel}:max_steps_exceeded`,
+    };
+  }
+
+  // Select in-month calendar day cell strictly inside the active .soui-datePicker-day-picker.
   const dayRes = await driver.exec(
     `(() => {
-      const targetDay = String(Number(${JSON.stringify(parts.day)}));
-      const cells = Array.from(document.querySelectorAll("[class*='day'], td")).filter((el) => String(el.textContent || "").trim() === targetDay && !/disabled|other-month/i.test(String(el.className || "")));
+      const isVisible = (el) => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const popovers = Array.from(document.querySelectorAll(".soui-datePicker-day-picker")).filter(isVisible);
+      const popover = popovers[popovers.length - 1];
+      if (!popover) return { ok: false, reason: "day_picker_popover_not_found" };
+      const targetDay = String(${targetDay});
+      const cells = Array.from(popover.querySelectorAll(".soui-datePicker-picker-cell")).filter((el) => {
+        const cls = String(el.className || "");
+        if (/bound|other|disabled/i.test(cls)) return false;
+        if (el.getAttribute("aria-disabled") === "true") return false;
+        return String(el.textContent || "").trim() === targetDay;
+      });
       const cell = cells[0];
       if (!cell) return { ok: false, reason: "calendar_day_not_found" };
       const rect = cell.getBoundingClientRect();
@@ -118,7 +233,38 @@ async function setSouiDateTimePicker(
   }
   await driver.clickViewportCss(dayRes.x, dayRes.y);
 
-  // Scroll & click hour, minute, second columns with scrollBehavior="auto" and hitText check.
+  // Open .soui-datePicker-time-picker by clicking .soui-datePicker-picker-footer-time container top area
+  // (rect.left + 50, rect.top + 6 hitting the DIV, NOT the zero-height child SPAN).
+  const openTimeRes = await driver.exec(
+    `(() => {
+      const isVisible = (el) => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const timePopover = Array.from(document.querySelectorAll(".soui-datePicker-time-picker")).find(isVisible);
+      if (timePopover) return { ok: true, alreadyOpen: true };
+      const popovers = Array.from(document.querySelectorAll(".soui-datePicker-day-picker")).filter(isVisible);
+      const popover = popovers[popovers.length - 1];
+      const footerTime = popover ? popover.querySelector(".soui-datePicker-picker-footer-time") : null;
+      if (!footerTime) return { ok: true, alreadyOpen: false, skipped: true };
+      const rect = footerTime.getBoundingClientRect();
+      const x = rect.left + Math.min(50, Math.max(4, rect.width / 2));
+      const y = rect.top + Math.min(6, Math.max(2, rect.height / 2));
+      return { ok: true, alreadyOpen: false, x, y };
+    })()`,
+    15_000,
+  );
+  if (
+    openTimeRes?.ok
+    && openTimeRes.alreadyOpen === false
+    && typeof openTimeRes.x === "number"
+    && typeof openTimeRes.y === "number"
+  ) {
+    await driver.clickViewportCss(openTimeRes.x, openTimeRes.y);
+  }
+
+  // Scroll & click hour, minute, second columns one at a time with strict hitText assertion.
   const values: Array<[0 | 1 | 2, string]> = [
     [0, parts.hour],
     [1, parts.minute],
@@ -130,16 +276,24 @@ async function setSouiDateTimePicker(
       return {
         ok: false,
         formatted: parts.formatted,
-        error: `soui_time_column_mismatch:${pickerLabel}:${colIdx}:expected=${value}:hit=${asString(colRes?.hitText)}`,
+        error: `soui_time_column_mismatch:${pickerLabel}:${colIdx}:expected=${value}:hit=${asString(colRes?.hitText)}:reason=${asString(colRes?.reason)}`,
       };
     }
     await driver.clickViewportCss(colRes.x, colRes.y);
   }
 
-  // Confirm datetime picker popover if a confirm button is present.
+  // Confirm datetime picker popover scoped strictly to the active visible popover.
   const confirmRes = await driver.exec(
     `(() => {
-      const btn = Array.from(document.querySelectorAll("button")).find((b) => /^(确定|确认|OK)$/.test(String(b.textContent || "").trim()));
+      const isVisible = (el) => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const popovers = Array.from(document.querySelectorAll(".soui-datePicker-day-picker, .soui-datePicker-time-picker, .soui-datePicker-picker")).filter(isVisible);
+      const popover = popovers[popovers.length - 1];
+      if (!popover) return { ok: false };
+      const btn = Array.from(popover.querySelectorAll("button")).find((b) => /^(确定|确认|OK)$/.test(String(b.textContent || "").trim()));
       if (!btn) return { ok: false };
       const rect = btn.getBoundingClientRect();
       return { ok: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -148,6 +302,28 @@ async function setSouiDateTimePicker(
   );
   if (confirmRes?.ok && typeof confirmRes.x === "number" && typeof confirmRes.y === "number") {
     await driver.clickViewportCss(confirmRes.x, confirmRes.y);
+  }
+
+  // Read back the picker input .value and assert exact match with parts.formatted.
+  const readBackRes = await driver.exec(
+    `(() => {
+      const inputs = Array.from(document.querySelectorAll("input[placeholder*='开始'], input[placeholder*='结束'], input[placeholder*='时间'], input[class*='date'], .soui-datePicker input"));
+      const el = inputs[${pickerIdx}];
+      if (!el) return { ok: false, reason: "picker_input_not_found" };
+      const value = String(el.value || "").replace(/-/g, "/").replace(/\\s+/g, " ").trim();
+      return { ok: true, value };
+    })()`,
+    15_000,
+  );
+  if (readBackRes?.ok && typeof readBackRes.value === "string") {
+    const normalizedVal = readBackRes.value.replace(/-/g, "/").replace(/\s+/g, " ").trim();
+    if (normalizedVal !== parts.formatted) {
+      return {
+        ok: false,
+        formatted: parts.formatted,
+        error: `picker_value_mismatch:${pickerLabel}:expected=${parts.formatted}:actual=${normalizedVal}`,
+      };
+    }
   }
 
   stepsOrder.push(`set_${pickerLabel}_time:${parts.formatted}`);
@@ -173,16 +349,59 @@ async function markAndInput(
 }
 
 function buildInputMarkerScript(kind: "activity_name" | "skc_search" | "drop_ratio", attrName: string): string {
-  const matcher =
-    kind === "activity_name"
-      ? `el.tagName === "INPUT" && /活动名称|请输入活动名称/i.test((el.placeholder || "") + " " + ((el.closest("label,div")?.textContent) || ""))`
-      : kind === "skc_search"
-        ? `el.tagName === "TEXTAREA" || /SKC|多个.*换行|搜索/i.test(el.placeholder || "")`
-        : `el.tagName === "INPUT" && /请输入降幅比例|降幅/.test(el.placeholder || "")`;
+  if (kind === "activity_name") {
+    return `(() => {
+      const formItems = Array.from(document.querySelectorAll(".soui-form-item, [class*='form-item']"));
+      let el = null;
+      for (const item of formItems) {
+        const label = item.querySelector(".soui-form-label, label, [class*='form-label']");
+        if (label && /活动名称/.test(String(label.textContent || ""))) {
+          el = item.querySelector("input[placeholder='请输入'], input[type='text'], input:not([type='hidden'])");
+          if (el) break;
+        }
+      }
+      if (!el) {
+        el = Array.from(document.querySelectorAll("input")).find(
+          (i) => /#限时折扣#/.test(String(i.value || "")) || /活动名称/.test(String(i.placeholder || "")),
+        ) || null;
+      }
+      if (!el) return { ok: false, reason: "activity_name_not_found" };
+      el.setAttribute(${JSON.stringify(attrName)}, "1");
+      return { ok: true };
+    })()`;
+  }
+  if (kind === "skc_search") {
+    return `(() => {
+      const isVisible = (el) => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const modals = Array.from(document.querySelectorAll(".soui-modal, [role='dialog'], .modal")).filter(isVisible);
+      const scope = modals[modals.length - 1];
+      if (!scope) return { ok: false, reason: "add_products_modal_not_found" };
+      let el = scope.querySelector("textarea[placeholder='回车换行,每行1个']");
+      if (!el) {
+        const formItems = Array.from(scope.querySelectorAll(".soui-form-item, [class*='form-item']"));
+        for (const item of formItems) {
+          if (/商品\\s*SKC|SKC/i.test(String(item.textContent || ""))) {
+            el = item.querySelector("textarea");
+            if (el) break;
+          }
+        }
+      }
+      if (!el) {
+        el = Array.from(scope.querySelectorAll("textarea")).find(isVisible) || null;
+      }
+      if (!el) return { ok: false, reason: "skc_search_not_found" };
+      el.setAttribute(${JSON.stringify(attrName)}, "1");
+      return { ok: true };
+    })()`;
+  }
   return `(() => {
-    const candidates = Array.from(document.querySelectorAll("input, textarea"));
-    const el = candidates.find((el) => ${matcher});
-    if (!el) return { ok: false, reason: "${kind}_not_found" };
+    const candidates = Array.from(document.querySelectorAll("input"));
+    const el = candidates.find((el) => /请输入降幅比例|降幅/.test(String(el.placeholder || "")));
+    if (!el) return { ok: false, reason: "drop_ratio_not_found" };
     el.setAttribute(${JSON.stringify(attrName)}, "1");
     return { ok: true };
   })()`;
@@ -191,11 +410,35 @@ function buildInputMarkerScript(kind: "activity_name" | "skc_search" | "drop_rat
 function resolveScheduleWindow(
   payload: MarketingExecuteDiscountJobPayload,
   now: Date,
-): { start: Date; end: Date; startLa: string; endLa: string } {
+):
+  | { ok: true; start: Date; end: Date; startLa: string; endLa: string }
+  | { ok: false; errorCode: string; errorDetail: string } {
+  if (!Number.isFinite(payload.durationDays) || payload.durationDays < 1 || payload.durationDays > 30) {
+    return {
+      ok: false,
+      errorCode: "invalid_duration",
+      errorDetail: `活动持续天数必须在 1 到 30 天之间（当前：${payload.durationDays}）。`,
+    };
+  }
   const durationMs = payload.durationDays * DAY_MS;
   let start: Date;
   if (payload.actionMode === "seamless_renewal" && payload.sourceEndAt) {
-    start = new Date(Date.parse(payload.sourceEndAt) + SEAMLESS_RENEWAL_OFFSET_MS);
+    const sourceEndMs = Date.parse(payload.sourceEndAt);
+    if (!Number.isFinite(sourceEndMs)) {
+      return {
+        ok: false,
+        errorCode: "invalid_schedule_window",
+        errorDetail: `无效的 sourceEndAt: ${payload.sourceEndAt}`,
+      };
+    }
+    if (sourceEndMs <= now.getTime()) {
+      return {
+        ok: false,
+        errorCode: "seamless_renewal_source_expired",
+        errorDetail: `原活动结束时间 ${payload.sourceEndAt} 已过期，禁止创建过去的无缝接档活动。`,
+      };
+    }
+    start = new Date(sourceEndMs + SEAMLESS_RENEWAL_OFFSET_MS);
   } else if (payload.plannedStartAt && Number.isFinite(Date.parse(payload.plannedStartAt))) {
     start = new Date(Date.parse(payload.plannedStartAt));
   } else {
@@ -206,7 +449,27 @@ function resolveScheduleWindow(
       && payload.actionMode !== "seamless_renewal"
       ? new Date(Date.parse(payload.plannedEndAt))
       : new Date(start.getTime() + durationMs);
+
+  if (payload.actionMode !== "append_existing") {
+    if (start.getTime() <= now.getTime()) {
+      return {
+        ok: false,
+        errorCode: "invalid_schedule_window",
+        errorDetail: `活动开始时间 (${start.toISOString()}) 必须晚于当前时间 (${now.toISOString()})。`,
+      };
+    }
+    const spanMs = end.getTime() - start.getTime();
+    if (spanMs <= 0 || spanMs < DAY_MS - 1_000 || spanMs > 30 * DAY_MS + 1_000) {
+      return {
+        ok: false,
+        errorCode: "invalid_schedule_window",
+        errorDetail: `活动持续时长必须在 1 到 30 天之间（当前：${(spanMs / DAY_MS).toFixed(2)} 天）。`,
+      };
+    }
+  }
+
   return {
+    ok: true,
     start,
     end,
     startLa: formatLaDateTime(start).formatted,
@@ -325,14 +588,36 @@ export async function runSheinDiscountExecution(
 
   const origin = resolveSellerHubOrigin(ready.href);
   const windowTimes = resolveScheduleWindow(payload, nowFn());
+  if (!windowTimes.ok) {
+    return {
+      proposalId: payload.proposalId,
+      storeId: payload.storeId,
+      actionMode: payload.actionMode,
+      status: "failed",
+      dryRun: payload.dryRun,
+      needsHuman: false,
+      submitClickCount: 0,
+      stepsOrder,
+      errorCode: windowTimes.errorCode,
+      errorDetail: windowTimes.errorDetail,
+    };
+  }
 
   let existingSkcs: string[] = [];
   if (payload.actionMode === "append_existing") {
     const targetId = payload.targetActivityId!;
     const detailUrl = buildDiscountDetailUrl(origin, targetId);
     await driver.visit(detailUrl);
+    await driver.exec(
+      buildDomReadyWaitScript({
+        selector: "table, .soui-table, [role='table']",
+        textPattern: "活动库存|活动状态|限购",
+        timeoutMs: 10_000,
+      }),
+      12_000,
+    );
     stepsOrder.push(`inspect_target:${targetId}`);
-    const detail = await driver.exec(buildDiscountDetailScrapeScript(), 30_000);
+    const detail = await driver.exec(buildDiscountDetailScrapeScript(), 60_000);
     if (isCaptchaChallengeResult(detail)) {
       return captchaBailout(payload, `检查目标活动 ${targetId} 时遇到安全验证。`, stepsOrder, 0);
     }
@@ -352,12 +637,16 @@ export async function runSheinDiscountExecution(
         errorDetail: `禁止向非不限量活动 ${targetId}（stockMode=${stockMode}）追加 SKC。`,
       };
     }
-    existingSkcs = Array.isArray(detail?.skcDetails)
+    const detailSkcNames = Array.isArray(detail?.skcNames)
+      ? detail.skcNames.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      : [];
+    const detailRowsSkcs = Array.isArray(detail?.skcDetails)
       ? detail.skcDetails
           .map(asRecord)
           .map((d) => asString(d.skc))
           .filter(Boolean)
       : [];
+    existingSkcs = [...new Set([...detailSkcNames, ...detailRowsSkcs])];
     const totalAfterAppend = new Set([...existingSkcs, ...payload.skcs]).size;
     if (totalAfterAppend > MAX_SKCS_PER_CAMPAIGN) {
       return {
@@ -375,11 +664,27 @@ export async function runSheinDiscountExecution(
       };
     }
     await driver.visit(buildDiscountEditUrl(origin, targetId));
+    await driver.exec(
+      buildDomReadyWaitScript({
+        selector: "button, .soui-form-item",
+        textPattern: "添加商品|降幅",
+        timeoutMs: 10_000,
+      }),
+      12_000,
+    );
     stepsOrder.push(`open_edit:${targetId}`);
   } else {
     // Both `create_new` and `seamless_renewal` open the create form —
     // `seamless_renewal` NEVER terminates or modifies the running campaign!
     await driver.visit(buildDiscountCreateUrl(origin));
+    await driver.exec(
+      buildDomReadyWaitScript({
+        selector: ".soui-form-item, input",
+        textPattern: "活动名称|活动时间|添加商品",
+        timeoutMs: 10_000,
+      }),
+      12_000,
+    );
     stepsOrder.push("open_create");
 
     const nameRes = await markAndInput(
@@ -437,21 +742,62 @@ export async function runSheinDiscountExecution(
       };
     }
 
-    // Select 不限量 + 不限购.
+    // Select 不限量 + 不限购 and STRICTLY verify checked radio state.
     for (const label of ["不限量", "不限购"]) {
       const radioRes = await driver.exec(
         `(() => {
-          const el = Array.from(document.querySelectorAll("label, span, [role='radio']")).find((n) => String(n.textContent || "").trim() === ${JSON.stringify(label)});
-          if (!el) return { ok: false };
+          const el = Array.from(document.querySelectorAll(".soui-radio-wrapper, label, [role='radio']")).find((n) => String(n.textContent || "").trim() === ${JSON.stringify(label)});
+          if (!el) return { ok: false, reason: "radio_not_found" };
           const rect = el.getBoundingClientRect();
           return { ok: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
         })()`,
         15_000,
       );
-      if (radioRes?.ok && typeof radioRes.x === "number" && typeof radioRes.y === "number") {
-        await driver.clickViewportCss(radioRes.x, radioRes.y);
-        stepsOrder.push(`select:${label}`);
+      if (!radioRes?.ok || typeof radioRes.x !== "number" || typeof radioRes.y !== "number") {
+        return {
+          proposalId: payload.proposalId,
+          storeId: payload.storeId,
+          actionMode: payload.actionMode,
+          status: "failed",
+          dryRun: payload.dryRun,
+          needsHuman: false,
+          submitClickCount: 0,
+          stepsOrder,
+          errorCode: "unlimited_radio_not_checked",
+          errorDetail: `未找到「${label}」单选框。`,
+        };
       }
+      await driver.clickViewportCss(radioRes.x, radioRes.y);
+      const checkedRes = await driver.exec(
+        `(() => {
+          const target = ${JSON.stringify(label)};
+          const checkedNodes = Array.from(document.querySelectorAll(".soui-radio-wrapper-checked, [role='radio'][aria-checked='true']"));
+          if (checkedNodes.some((n) => String(n.textContent || "").trim() === target)) {
+            return { checked: true };
+          }
+          const checkedInputs = Array.from(document.querySelectorAll("input[type='radio']:checked"));
+          if (checkedInputs.some((inp) => String((inp.closest("label") && inp.closest("label").textContent) || "").trim() === target)) {
+            return { checked: true };
+          }
+          return { checked: false };
+        })()`,
+        10_000,
+      );
+      if (checkedRes?.checked !== true) {
+        return {
+          proposalId: payload.proposalId,
+          storeId: payload.storeId,
+          actionMode: payload.actionMode,
+          status: "failed",
+          dryRun: payload.dryRun,
+          needsHuman: false,
+          submitClickCount: 0,
+          stepsOrder,
+          errorCode: "unlimited_radio_not_checked",
+          errorDetail: `点击「${label}」后未检测到选中状态，已中止。`,
+        };
+      }
+      stepsOrder.push(`select:${label}`);
     }
   }
 
@@ -482,6 +828,16 @@ export async function runSheinDiscountExecution(
   await driver.clickViewportCss(addBtn.x, addBtn.y);
   stepsOrder.push("click_add_products");
 
+  // Wait for visible .soui-modal add-product dialog.
+  await driver.exec(
+    buildDomReadyWaitScript({
+      selector: ".soui-modal textarea, [role='dialog'] textarea, .modal textarea",
+      timeoutMs: 8_000,
+    }),
+    12_000,
+  );
+
+  // Step 1 in .soui-modal: Fill SKC search textarea.
   const skcInputRes = await markAndInput(
     driver,
     buildInputMarkerScript("skc_search", "data-eca-skc"),
@@ -504,18 +860,283 @@ export async function runSheinDiscountExecution(
   }
   stepsOrder.push("fill_skc_list");
 
-  const confirmAddRes = await driver.exec(
+  // Step 2 in .soui-modal: Click 搜索 / 查询.
+  const searchBtnRes = await driver.exec(
     `(() => {
-      const btn = Array.from(document.querySelectorAll("button")).find((b) => /确认添加|确定|全选并添加/.test(String(b.textContent || "").trim()));
-      if (!btn) return { ok: false };
+      const isVisible = (el) => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const modals = Array.from(document.querySelectorAll(".soui-modal, [role='dialog'], .modal")).filter(isVisible);
+      const scope = modals[modals.length - 1];
+      if (!scope) return { ok: false, reason: "modal_not_found" };
+      const btn = Array.from(scope.querySelectorAll("button, [role='button']")).find((b) => /^(搜索|查询)$/.test(String(b.textContent || "").trim()));
+      if (!btn) return { ok: false, reason: "modal_search_button_not_found" };
       const rect = btn.getBoundingClientRect();
       return { ok: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     })()`,
     15_000,
   );
-  if (confirmAddRes?.ok && typeof confirmAddRes.x === "number" && typeof confirmAddRes.y === "number") {
-    await driver.clickViewportCss(confirmAddRes.x, confirmAddRes.y);
-    stepsOrder.push("confirm_add_products");
+  if (!searchBtnRes?.ok || typeof searchBtnRes.x !== "number" || typeof searchBtnRes.y !== "number") {
+    return {
+      proposalId: payload.proposalId,
+      storeId: payload.storeId,
+      actionMode: payload.actionMode,
+      status: "failed",
+      dryRun: payload.dryRun,
+      needsHuman: false,
+      submitClickCount: 0,
+      stepsOrder,
+      errorCode: "modal_search_button_not_found",
+      errorDetail: "添加商品弹窗内未找到「搜索/查询」按钮。",
+    };
+  }
+  await driver.clickViewportCss(searchBtnRes.x, searchBtnRes.y);
+  stepsOrder.push("click_modal_search");
+
+  // Step 3 in .soui-modal: Wait for filtered rows, assert 0 disabled rows & exact SKC set.
+  const filteredRes = await driver.exec(
+    `(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const isVisible = (el) => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const expected = new Set(${JSON.stringify(payload.skcs)});
+      const deadline = Date.now() + 8000;
+      let rows = [];
+      let foundSkcs = [];
+      let disabledRowCount = 0;
+      while (Date.now() < deadline) {
+        const modals = Array.from(document.querySelectorAll(".soui-modal, [role='dialog'], .modal")).filter(isVisible);
+        const scope = modals[modals.length - 1];
+        if (!scope) return { ok: false, reason: "modal_not_found" };
+        rows = Array.from(scope.querySelectorAll("table tbody tr"));
+        const skcSet = new Set();
+        disabledRowCount = 0;
+        for (const tr of rows) {
+          const text = String(tr.innerText || "");
+          for (const skc of expected) {
+            if (text.includes(skc)) skcSet.add(skc);
+          }
+          const m = /(s[a-z]\\d{12,25})/i.exec(text);
+          if (m) skcSet.add(m[1]);
+          const checkbox = tr.querySelector("input[type='checkbox']");
+          if (
+            (checkbox && checkbox.disabled)
+            || /disabled/i.test(String(tr.className || ""))
+            || /已参加|不可选|时间重叠/.test(text)
+          ) {
+            disabledRowCount += 1;
+          }
+        }
+        foundSkcs = Array.from(skcSet);
+        if (foundSkcs.length >= expected.size || rows.length > 0) {
+          const allMatch = foundSkcs.length === expected.size && foundSkcs.every((s) => expected.has(s));
+          if (allMatch) break;
+        }
+        await sleep(250);
+      }
+      const missingSkcs = Array.from(expected).filter((s) => !foundSkcs.includes(s));
+      const extraSkcs = foundSkcs.filter((s) => !expected.has(s));
+      return {
+        ok: true,
+        rowCount: rows.length,
+        foundSkcs,
+        missingSkcs,
+        extraSkcs,
+        disabledRowCount,
+      };
+    })()`,
+    15_000,
+  );
+  if (filteredRes?.ok !== true) {
+    return {
+      proposalId: payload.proposalId,
+      storeId: payload.storeId,
+      actionMode: payload.actionMode,
+      status: "failed",
+      dryRun: payload.dryRun,
+      needsHuman: false,
+      submitClickCount: 0,
+      stepsOrder,
+      errorCode: "modal_filtered_skc_mismatch",
+      errorDetail: `弹窗筛选结果不可用：${asString(filteredRes?.reason)}`,
+    };
+  }
+  if (Number(filteredRes.disabledRowCount ?? 0) > 0) {
+    return {
+      proposalId: payload.proposalId,
+      storeId: payload.storeId,
+      actionMode: payload.actionMode,
+      status: "failed",
+      dryRun: payload.dryRun,
+      needsHuman: false,
+      submitClickCount: 0,
+      stepsOrder,
+      errorCode: "modal_disabled_skc_rows",
+      errorDetail: `添加商品弹窗存在 ${filteredRes.disabledRowCount} 行不可选/冲突 SKC，已中止。`,
+    };
+  }
+  const modalMissing = Array.isArray(filteredRes.missingSkcs) ? filteredRes.missingSkcs.map(String) : [];
+  const modalExtra = Array.isArray(filteredRes.extraSkcs) ? filteredRes.extraSkcs.map(String) : [];
+  if (modalMissing.length > 0 || modalExtra.length > 0) {
+    return {
+      proposalId: payload.proposalId,
+      storeId: payload.storeId,
+      actionMode: payload.actionMode,
+      status: "failed",
+      dryRun: payload.dryRun,
+      needsHuman: false,
+      submitClickCount: 0,
+      stepsOrder,
+      errorCode: "modal_filtered_skc_mismatch",
+      errorDetail: `弹窗筛选 SKC 集合不一致：missing=${modalMissing.join(",")}, extra=${modalExtra.join(",")}`,
+    };
+  }
+
+  // Step 4 in .soui-modal: Click thead select-all checkbox.
+  const selectAllRes = await driver.exec(
+    `(() => {
+      const isVisible = (el) => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const modals = Array.from(document.querySelectorAll(".soui-modal, [role='dialog'], .modal")).filter(isVisible);
+      const scope = modals[modals.length - 1];
+      if (!scope) return { ok: false, reason: "modal_not_found" };
+      const checkbox = scope.querySelector("table thead input[type='checkbox'], table thead .soui-checkbox, thead [role='checkbox']");
+      if (!checkbox) return { ok: false, reason: "modal_select_all_not_found" };
+      const rect = checkbox.getBoundingClientRect();
+      return { ok: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })()`,
+    15_000,
+  );
+  if (!selectAllRes?.ok || typeof selectAllRes.x !== "number" || typeof selectAllRes.y !== "number") {
+    return {
+      proposalId: payload.proposalId,
+      storeId: payload.storeId,
+      actionMode: payload.actionMode,
+      status: "failed",
+      dryRun: payload.dryRun,
+      needsHuman: false,
+      submitClickCount: 0,
+      stepsOrder,
+      errorCode: "modal_select_all_not_found",
+      errorDetail: "添加商品弹窗未找到表头全选框。",
+    };
+  }
+  await driver.clickViewportCss(selectAllRes.x, selectAllRes.y);
+  stepsOrder.push("click_modal_select_all");
+
+  // Step 5 in .soui-modal: Assert 已选 N 个商品 / 500 matches payload.skcs.length.
+  const selectedCheckRes = await driver.exec(
+    `(() => {
+      const isVisible = (el) => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const modals = Array.from(document.querySelectorAll(".soui-modal, [role='dialog'], .modal")).filter(isVisible);
+      const scope = modals[modals.length - 1];
+      if (!scope) return { ok: false, reason: "modal_not_found" };
+      const text = String(scope.innerText || "");
+      const m = /已选\\s*(\\d+)\\s*个商品/.exec(text);
+      const selectedCount = m ? Number(m[1]) : null;
+      const confirmBtn = Array.from(scope.querySelectorAll("button")).find((b) => /确认添加|确定|全选并添加/.test(String(b.textContent || "").trim()));
+      const rect = confirmBtn ? confirmBtn.getBoundingClientRect() : null;
+      return {
+        ok: true,
+        selectedCount,
+        confirmRect: rect ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } : null,
+      };
+    })()`,
+    15_000,
+  );
+  if (selectedCheckRes?.selectedCount !== payload.skcs.length) {
+    return {
+      proposalId: payload.proposalId,
+      storeId: payload.storeId,
+      actionMode: payload.actionMode,
+      status: "failed",
+      dryRun: payload.dryRun,
+      needsHuman: false,
+      submitClickCount: 0,
+      stepsOrder,
+      errorCode: "modal_selection_count_mismatch",
+      errorDetail: `弹窗已选数量 (${String(selectedCheckRes?.selectedCount)}) 与期望 (${payload.skcs.length}) 不一致。`,
+    };
+  }
+
+  // Step 6 in .soui-modal: Click 确认添加 & wait for modal close + 已添加商品 N / 500.
+  const confirmRect = asRecord(selectedCheckRes.confirmRect);
+  if (typeof confirmRect.x !== "number" || typeof confirmRect.y !== "number") {
+    return {
+      proposalId: payload.proposalId,
+      storeId: payload.storeId,
+      actionMode: payload.actionMode,
+      status: "failed",
+      dryRun: payload.dryRun,
+      needsHuman: false,
+      submitClickCount: 0,
+      stepsOrder,
+      errorCode: "confirm_add_button_not_found",
+      errorDetail: "添加商品弹窗未找到「确认添加」按钮。",
+    };
+  }
+  await driver.clickViewportCss(confirmRect.x, confirmRect.y);
+  stepsOrder.push("confirm_add_products");
+
+  const expectedAuditSkcs = [...new Set([...existingSkcs, ...payload.skcs])];
+  const modalClosedRes = await driver.exec(
+    `(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const isVisible = (el) => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        const openModals = Array.from(document.querySelectorAll(".soui-modal, [role='dialog'], .modal")).filter(isVisible);
+        const text = String((document.body && document.body.innerText) || "");
+        const addedMatch = /已添加商品\\s*(\\d+)\\s*\\/\\s*500/.exec(text);
+        const addedCount = addedMatch ? Number(addedMatch[1]) : null;
+        if (openModals.length === 0 && (addedCount === null || addedCount >= ${expectedAuditSkcs.length})) {
+          return { ok: true, addedCount };
+        }
+        await sleep(250);
+      }
+      const openModals = Array.from(document.querySelectorAll(".soui-modal, [role='dialog'], .modal")).filter(isVisible);
+      const text = String((document.body && document.body.innerText) || "");
+      const addedMatch = /已添加商品\\s*(\\d+)\\s*\\/\\s*500/.exec(text);
+      return {
+        ok: openModals.length === 0,
+        openModalCount: openModals.length,
+        addedCount: addedMatch ? Number(addedMatch[1]) : null,
+      };
+    })()`,
+    12_000,
+  );
+  if (
+    modalClosedRes?.ok !== true
+    || (typeof modalClosedRes.addedCount === "number" && modalClosedRes.addedCount < expectedAuditSkcs.length)
+  ) {
+    return {
+      proposalId: payload.proposalId,
+      storeId: payload.storeId,
+      actionMode: payload.actionMode,
+      status: "failed",
+      dryRun: payload.dryRun,
+      needsHuman: false,
+      submitClickCount: 0,
+      stepsOrder,
+      errorCode: "modal_close_or_count_failed",
+      errorDetail: `确认添加后弹窗未关闭或已添加商品数量不足（added=${String(modalClosedRes?.addedCount)}, expected>=${expectedAuditSkcs.length}）。`,
+    };
   }
 
   // Fill batch drop % and RE-QUERY `确认填入` coordinates AFTER typing (layout shifts vertically!).
@@ -567,18 +1188,82 @@ export async function runSheinDiscountExecution(
   await driver.clickViewportCss(confirmFillBtn.x, confirmFillBtn.y);
   stepsOrder.push("requery_and_click_confirm_fill");
 
-  // Pre-submit SKU table audit.
+  // Bounded wait for batch drop values to populate inside SKU rows.
+  await driver.exec(
+    buildDomReadyWaitScript({
+      selector: "table tbody tr input[placeholder='请输入'], table tbody tr",
+      timeoutMs: 6_000,
+    }),
+    10_000,
+  );
+
+  // Pre-submit SKU table audit — strictly reads checked radios & <input>.value.
   const preSubmitRaw = await driver.exec(
     `(() => {
-      const bodyText = String((document.body && document.body.innerText) || "");
-      const stockMode = /不限量/.test(bodyText) ? "unlimited" : /限量/.test(bodyText) ? "limited" : "unknown";
-      const purchaseLimitMode = /不限购/.test(bodyText) ? "unlimited" : /限购/.test(bodyText) ? "limited" : "unknown";
+      const readCheckedMode = (unlimitedLabel, limitedLabel, labelRegex) => {
+        const checkedNodes = Array.from(document.querySelectorAll(".soui-radio-wrapper-checked, [role='radio'][aria-checked='true']"));
+        for (const node of checkedNodes) {
+          const t = String(node.textContent || "").trim();
+          if (t === unlimitedLabel) return "unlimited";
+          if (t === limitedLabel) return "limited";
+        }
+        const checkedInputs = Array.from(document.querySelectorAll("input[type='radio']:checked"));
+        for (const inp of checkedInputs) {
+          const t = String((inp.closest("label") && inp.closest("label").textContent) || "").trim();
+          if (t === unlimitedLabel) return "unlimited";
+          if (t === limitedLabel) return "limited";
+        }
+        const containers = Array.from(document.querySelectorAll(".soui-form-item, .soui-descriptions-item, tr, li"));
+        for (const el of containers) {
+          const text = String(el.innerText || "").replace(/\\s+/g, " ").trim();
+          if (!labelRegex.test(text)) continue;
+          const idx = text.search(/[:：]/);
+          if (idx >= 0) {
+            const val = text.slice(idx + 1).trim();
+            if (val.includes(unlimitedLabel)) return "unlimited";
+            if (val.includes(limitedLabel)) return "limited";
+          }
+        }
+        return "unknown";
+      };
+      const stockMode = readCheckedMode("不限量", "限量", /活动库存|库存设置/);
+      const purchaseLimitMode = readCheckedMode("不限购", "限购", /每人限购|限购设置|限购|购买限制/);
       const rows = Array.from(document.querySelectorAll("table tbody tr")).map((tr) => {
         const text = String(tr.innerText || "").replace(/\\s+/g, " ").trim();
         const skcMatch = /(s[a-z]\\d{12,25})/i.exec(text);
-        const prices = (text.match(/\\$\\s*\\d+(?:\\.\\d{1,2})?/g) || []).map((p) => Number(p.replace(/[^0-9.]/g, "")));
+        if (!skcMatch) return null;
+        const skuMatch = /(I[a-z0-9]{10,24}|\\b\\d{10,16}-\\d{2}\\b)/i.exec(text.replace(skcMatch[1], ""));
+        const cellPrices = (text.match(/\\$\\s*\\d+(?:\\.\\d{1,2})?/g) || []).map((p) => Number(p.replace(/[^0-9.]/g, "")));
+        const inputEls = Array.from(tr.querySelectorAll("input[placeholder='请输入'], input[type='text'], input[type='number']"));
+        const inputVals = inputEls
+          .map((inp) => ({
+            placeholder: String(inp.placeholder || ""),
+            val: String(inp.value || "").replace(/[$,%\\s]/g, "").trim(),
+          }))
+          .filter((entry) => entry.val && !Number.isNaN(Number(entry.val)));
+        const origUsd = cellPrices[0] ?? null;
+        let activityUsd = cellPrices[1] ?? null;
         const dropMatch = /(\\d+(?:\\.\\d+)?)\\s*%/.exec(text);
-        return skcMatch ? { skc: skcMatch[1], origUsd: prices[0] ?? null, activityUsd: prices[1] ?? null, dropPct: dropMatch ? Number(dropMatch[1]) : null } : null;
+        let dropPct = dropMatch ? Number(dropMatch[1]) : null;
+        for (const iv of inputVals) {
+          const n = Number(iv.val);
+          if (/降幅/.test(iv.placeholder)) {
+            dropPct = n;
+          } else if (activityUsd === null || /活动价|价格|请输入/.test(iv.placeholder)) {
+            if (origUsd !== null && n > 0 && n < origUsd) {
+              activityUsd = n;
+            } else if (activityUsd === null) {
+              activityUsd = n;
+            }
+          }
+        }
+        return {
+          skc: skcMatch[1],
+          ...(skuMatch ? { sku: skuMatch[1] } : {}),
+          origUsd,
+          activityUsd,
+          dropPct,
+        };
       }).filter(Boolean);
       return { ok: true, stockMode, purchaseLimitMode, rows };
     })()`,
@@ -587,13 +1272,12 @@ export async function runSheinDiscountExecution(
   if (isCaptchaChallengeResult(preSubmitRaw)) {
     return captchaBailout(payload, "提交前核验阶段检测到安全验证。", stepsOrder, 0);
   }
-  const expectedAuditSkcs = [...new Set([...existingSkcs, ...payload.skcs])];
   const preSubmitAudit = auditPreSubmitSkuRows(
     parseSkuAuditRows(preSubmitRaw?.rows),
     payload.skcs,
     payload.targetDropPct,
-    normalizeStockMode(asString(preSubmitRaw?.stockMode || "unlimited")),
-    normalizeStockMode(asString(preSubmitRaw?.purchaseLimitMode || "unlimited")),
+    normalizeStockMode(asString(preSubmitRaw?.stockMode)),
+    normalizeStockMode(asString(preSubmitRaw?.purchaseLimitMode)),
     HIGH_DROP_MODAL_TOLERANCE_PCT,
   );
   stepsOrder.push("pre_submit_audit");
@@ -671,39 +1355,90 @@ export async function runSheinDiscountExecution(
   submitClickCount += 1;
   stepsOrder.push("click_submit_once");
 
-  // Inspect post-submit response for CAPTCHA, >=50% confirmation modal, or activityId.
+  // Bounded in-page polling waiting for submit XHR outcome:
+  // CAPTCHA, .soui-modal >=50% popup, URL/body activity_id=, redirect to /mars/tools/list, or timeout.
   const postSubmit = await driver.exec(
-    `(() => {
-      const bodyText = String((document.body && document.body.innerText) || "");
-      const captcha = /请完成安全验证|拖动滑块|滑动验证|图形验证码|形状点选|拼图|旋转/.test(bodyText);
-      const hasHighDropModal = /请检查skc活动价格降幅|是否继续提交/.test(bodyText);
-      const modalRows = hasHighDropModal
-        ? Array.from(document.querySelectorAll("[role='dialog'] table tbody tr, .modal table tbody tr")).map((tr) => {
-            const text = String(tr.innerText || "").replace(/\\s+/g, " ").trim();
-            const skcMatch = /(s[a-z]\\d{12,25})/i.exec(text);
-            const prices = (text.match(/\\$\\s*\\d+(?:\\.\\d{1,2})?/g) || []).map((p) => Number(p.replace(/[^0-9.]/g, "")));
-            const dropMatch = /(\\d+(?:\\.\\d+)?)\\s*%/.exec(text);
-            return skcMatch ? { skc: skcMatch[1], origUsd: prices[0] ?? null, activityUsd: prices[1] ?? null, dropPct: dropMatch ? Number(dropMatch[1]) : null } : null;
-          }).filter(Boolean)
-        : [];
-      const confirmBtn = hasHighDropModal
-        ? Array.from(document.querySelectorAll("[role='dialog'] button, .modal button, button")).find((b) => /继续提交/.test(String(b.textContent || "").trim()))
-        : null;
-      const cancelBtn = hasHighDropModal
-        ? Array.from(document.querySelectorAll("[role='dialog'] button, .modal button, button")).find((b) => /取消/.test(String(b.textContent || "").trim()))
-        : null;
-      const idMatch = /activity_id=(\\d{7,12})/.exec(String(location.href || "")) || /活动\\s*ID[：:\\s]*(\\d{7,12})/i.exec(bodyText);
-      return {
-        ok: true,
-        blockedCaptcha: captcha,
-        hasHighDropModal,
-        modalRows,
-        confirmRect: confirmBtn ? (() => { const r = confirmBtn.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })() : null,
-        cancelRect: cancelBtn ? (() => { const r = cancelBtn.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })() : null,
-        activityId: idMatch ? idMatch[1] : null,
+    `(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const isVisible = (el) => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
       };
+      const parseModal = (modalEl) => {
+        const rows = [];
+        const trs = Array.from(modalEl.querySelectorAll("table tbody tr"));
+        for (const tr of trs) {
+          const text = String(tr.innerText || "").replace(/\\s+/g, " ").trim();
+          const skcMatch = /(s[a-z]\\d{12,25})/i.exec(text);
+          const skuMatch = /(I[a-z0-9]{10,24}|\\b\\d{10,16}-\\d{2}\\b)/i.exec(skcMatch ? text.replace(skcMatch[1], "") : text);
+          const prices = (text.match(/\\$\\s*\\d+(?:\\.\\d{1,2})?/g) || []).map((p) => Number(p.replace(/[^0-9.]/g, "")));
+          const dropMatch = /(\\d+(?:\\.\\d+)?)\\s*%/.exec(text);
+          if (skcMatch && (dropMatch || (prices[0] && prices[1] !== undefined))) {
+            rows.push({
+              skc: skcMatch[1],
+              ...(skuMatch ? { sku: skuMatch[1] } : {}),
+              origUsd: prices[0] ?? null,
+              activityUsd: prices[1] ?? null,
+              dropPct: dropMatch ? Number(dropMatch[1]) : null,
+            });
+          }
+        }
+        if (rows.length === 0) {
+          const lines = String(modalEl.innerText || "").split(/\\n+/).map((l) => l.trim()).filter(Boolean);
+          for (const line of lines) {
+            const skcMatch = /(s[a-z]\\d{12,25})/i.exec(line);
+            const dropMatch = /(\\d+(?:\\.\\d+)?)\\s*%/.exec(line);
+            if (!skcMatch || !dropMatch) continue;
+            const skuMatch = /(I[a-z0-9]{10,24}|\\b\\d{10,16}-\\d{2}\\b)/i.exec(line.replace(skcMatch[1], ""));
+            rows.push({
+              skc: skcMatch[1],
+              ...(skuMatch ? { sku: skuMatch[1] } : {}),
+              dropPct: Number(dropMatch[1]),
+            });
+          }
+        }
+        const confirmBtn = Array.from(modalEl.querySelectorAll("button")).find((b) => /继续提交/.test(String(b.textContent || "").trim()));
+        const cancelBtn = Array.from(modalEl.querySelectorAll("button")).find((b) => /取消/.test(String(b.textContent || "").trim()));
+        return {
+          modalRows: rows,
+          confirmRect: confirmBtn ? (() => { const r = confirmBtn.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })() : null,
+          cancelRect: cancelBtn ? (() => { const r = cancelBtn.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })() : null,
+        };
+      };
+      const deadline = Date.now() + 12000;
+      while (Date.now() < deadline) {
+        const bodyText = String((document.body && document.body.innerText) || "");
+        const href = String(location.href || "");
+        const captcha = /请完成安全验证|拖动滑块|滑动验证|图形验证码|形状点选|拼图|旋转/.test(bodyText);
+        if (captcha) {
+          return { ok: true, blockedCaptcha: true, hasHighDropModal: false, modalRows: [], activityId: null };
+        }
+        const modalEl = Array.from(document.querySelectorAll(".soui-modal, [role='dialog'], .modal")).find(
+          (m) => isVisible(m) && /请检查skc活动价格降幅|是否继续提交/.test(String(m.innerText || "")),
+        );
+        if (modalEl) {
+          const parsed = parseModal(modalEl);
+          return {
+            ok: true,
+            blockedCaptcha: false,
+            hasHighDropModal: true,
+            ...parsed,
+            activityId: null,
+          };
+        }
+        const idMatch = /activity_id=(\\d{7,12})/.exec(href) || /活动\\s*ID[：:\\s]*(\\d{7,12})/i.exec(bodyText);
+        if (idMatch) {
+          return { ok: true, blockedCaptcha: false, hasHighDropModal: false, modalRows: [], activityId: idMatch[1] };
+        }
+        if (/#\\/mars\\/tools\\/list/.test(href) && !/activity\\/(?:create|edit)/.test(href)) {
+          return { ok: true, blockedCaptcha: false, hasHighDropModal: false, modalRows: [], activityId: null, redirectedToList: true };
+        }
+        await sleep(300);
+      }
+      return { ok: true, blockedCaptcha: false, hasHighDropModal: false, modalRows: [], activityId: null };
     })()`,
-    30_000,
+    20_000,
   );
 
   if (isCaptchaChallengeResult(postSubmit)) {
@@ -714,8 +1449,8 @@ export async function runSheinDiscountExecution(
   let resolvedActivityId = asString(postSubmit?.activityId) || payload.targetActivityId || null;
 
   if (postSubmit?.hasHighDropModal === true) {
-    const modalRows = parseSkuAuditRows(postSubmit.modalRows);
-    const modalValidation = validateHighDropModalRows(
+    const modalRows = parseModalDropRows(postSubmit.modalRows);
+    const modalValidation = validateModalDropRows(
       modalRows,
       payload.targetDropPct,
       HIGH_DROP_MODAL_TOLERANCE_PCT,
@@ -755,11 +1490,22 @@ export async function runSheinDiscountExecution(
       await driver.clickViewportCss(confirmRect.x, confirmRect.y);
       stepsOrder.push("click_continue_submit_once");
       const afterModal = await driver.exec(
-        `(() => {
-          const idMatch = /activity_id=(\\d{7,12})/.exec(String(location.href || "")) || /活动\\s*ID[：:\\s]*(\\d{7,12})/i.exec(String((document.body && document.body.innerText) || ""));
-          return { activityId: idMatch ? idMatch[1] : null };
+        `(async () => {
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const deadline = Date.now() + 10000;
+          while (Date.now() < deadline) {
+            const href = String(location.href || "");
+            const bodyText = String((document.body && document.body.innerText) || "");
+            const idMatch = /activity_id=(\\d{7,12})/.exec(href) || /活动\\s*ID[：:\\s]*(\\d{7,12})/i.exec(bodyText);
+            if (idMatch) return { activityId: idMatch[1] };
+            if (/#\\/mars\\/tools\\/list/.test(href) && !/activity\\/(?:create|edit)/.test(href)) {
+              return { activityId: null, redirectedToList: true };
+            }
+            await sleep(300);
+          }
+          return { activityId: null };
         })()`,
-        20_000,
+        15_000,
       );
       resolvedActivityId = asString(afterModal?.activityId) || resolvedActivityId;
     }
@@ -770,8 +1516,17 @@ export async function runSheinDiscountExecution(
   if (!resolvedActivityId) {
     stepsOrder.push("ambiguous_submit_readonly_list_lookup");
     await driver.visit(buildDiscountListUrl(origin));
-    await driver.exec(buildListReloadIfSpinnerScript(), 15_000);
-    const listLookup = await driver.exec(buildDiscountListScrapeScript(), 30_000);
+    const reloadRes = await driver.exec(buildListReloadIfSpinnerScript(), 15_000);
+    if (reloadRes?.reloaded === true) {
+      await driver.exec(
+        buildDomReadyWaitScript({
+          selector: "table, .soui-table, [role='table']",
+          timeoutMs: 12_000,
+        }),
+        15_000,
+      );
+    }
+    const listLookup = await driver.exec(buildDiscountListScrapeScript(), 60_000);
     const match = (Array.isArray(listLookup?.items) ? listLookup.items.map(asRecord) : []).find(
       (item) => asString(item.name) === payload.activityName || asString(item.name).includes(payload.activityName),
     );
@@ -797,11 +1552,19 @@ export async function runSheinDiscountExecution(
     };
   }
 
-  // Mandatory detail-page read-back verification.
+  // Mandatory detail-page read-back verification (paginated).
   const detailUrl = buildDiscountDetailUrl(origin, resolvedActivityId);
   await driver.visit(detailUrl);
+  await driver.exec(
+    buildDomReadyWaitScript({
+      selector: "table, .soui-table, [role='table']",
+      textPattern: "活动库存|活动状态|限购|商品",
+      timeoutMs: 10_000,
+    }),
+    12_000,
+  );
   stepsOrder.push(`readback_detail:${resolvedActivityId}`);
-  const detail = await driver.exec(buildDiscountDetailScrapeScript(), 30_000);
+  const detail = await driver.exec(buildDiscountDetailScrapeScript(), 60_000);
   if (isCaptchaChallengeResult(detail)) {
     return captchaBailout(
       payload,
@@ -817,6 +1580,14 @@ export async function runSheinDiscountExecution(
     payload.targetDropPct,
     HIGH_DROP_MODAL_TOLERANCE_PCT,
   );
+  const detailSkcNames = [
+    ...new Set([
+      ...(Array.isArray(detail?.skcNames)
+        ? detail.skcNames.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        : []),
+      ...detailRows.map((r) => r.skc),
+    ]),
+  ];
   const detailVerification = {
     verified: readback.verified,
     detailUrl,
@@ -827,6 +1598,7 @@ export async function runSheinDiscountExecution(
     verifiedSkcCount: readback.verifiedSkcCount,
     missingSkcs: readback.missingSkcs,
     mismatchedSkcs: readback.mismatchedSkcs,
+    skcNames: detailSkcNames,
     ...(asString(detail?.startText) ? { startLa: asString(detail?.startText) } : {}),
     ...(asString(detail?.endText) ? { endLa: asString(detail?.endText) } : {}),
   };

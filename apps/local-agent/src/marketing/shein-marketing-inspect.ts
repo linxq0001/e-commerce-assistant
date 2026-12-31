@@ -9,6 +9,7 @@ import {
   buildCaptchaProbeScript,
   buildDiscountDetailUrl,
   buildDiscountListUrl,
+  buildDomReadyWaitScript,
   buildListReloadIfSpinnerScript,
   buildPlatformCampaignHostingUrl,
   buildPlatformCampaignListUrl,
@@ -17,6 +18,7 @@ import {
   normalizeStockMode,
   parseLaDateTimeToIso,
   resolveSellerHubOrigin,
+  SOUI_PAGINATION_HELPER_JS,
 } from "./shein-marketing-common.js";
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -41,61 +43,147 @@ function asFiniteNumber(value: unknown): number | null {
 }
 
 export function buildDiscountListScrapeScript(): string {
-  return `(() => {
-    const rows = Array.from(document.querySelectorAll("table tbody tr, [class*='table-row']"));
-    const items = [];
-    for (const row of rows) {
-      const text = String(row.innerText || "").replace(/\\s+/g, " ").trim();
-      if (!text) continue;
-      const idMatch = /(\\d{7,12})/.exec(text);
-      if (!idMatch) continue;
-      const statusMatch = /(开启|进行中|待生效|未开始|已结束|已终止)/.exec(text);
-      const dropMatch = /(\\d+(?:\\.\\d+)?)\\s*%/.exec(text);
-      const stockMode = /不限量/.test(text) ? "unlimited" : /限量/.test(text) ? "limited" : "unknown";
-      const purchaseLimitMode = /不限购/.test(text) ? "unlimited" : /限购/.test(text) ? "limited" : "unknown";
-      const dateMatches = text.match(/\\d{4}[-/]\\d{2}[-/]\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}/g) || [];
+  return `(async () => {
+    ${SOUI_PAGINATION_HELPER_JS}
+    const rowSelector = "table tbody tr, [class*='table-row']";
+    await ecaTryBumpPageSize(rowSelector);
+    const byId = new Map();
+    const maxPages = 50;
+    const extractActivityId = (row, text) => {
       const linkEl = row.querySelector("a[href*='activity_id']");
-      const nameCell = row.querySelector("td");
-      items.push({
-        activityId: idMatch[1],
-        name: String((nameCell && nameCell.innerText) || text.slice(0, 80)).replace(/\\s+/g, " ").trim(),
-        status: statusMatch ? statusMatch[1] : "unknown",
-        toolId: "30",
-        dropPct: dropMatch ? Number(dropMatch[1]) : null,
-        stockMode,
-        purchaseLimitMode,
-        startText: dateMatches[0] || "",
-        endText: dateMatches[1] || "",
-        detailUrl: linkEl ? String(linkEl.href || "") : "",
-      });
+      if (linkEl) {
+        const href = String(linkEl.getAttribute("href") || linkEl.href || "");
+        const hrefMatch = /activity_id=(\\d+)/.exec(href);
+        if (hrefMatch) return { id: hrefMatch[1], linkEl };
+      }
+      const labelMatch = /活动\\s*ID\\s*[:：]\\s*(\\d{7,12})/i.exec(text);
+      if (labelMatch) return { id: labelMatch[1], linkEl };
+      const cells = Array.from(row.querySelectorAll("td"));
+      for (const cell of cells) {
+        const cleaned = String(cell.innerText || "").replace(/#GS\\d+#/gi, " ").replace(/\\s+/g, " ").trim();
+        if (/^\\d{7,12}$/.test(cleaned)) {
+          return { id: cleaned, linkEl };
+        }
+      }
+      const stripped = text.replace(/#GS\\d+#/gi, " ").replace(/GS\\d+/gi, " ");
+      const fallbackMatch = /(?:^|[^A-Za-z0-9#])(\\d{7,12})(?:$|[^A-Za-z0-9])/.exec(stripped);
+      return fallbackMatch ? { id: fallbackMatch[1], linkEl } : { id: "", linkEl };
+    };
+    const extractName = (row, fallbackText) => {
+      const cells = Array.from(row.querySelectorAll("td"));
+      const tagged = cells.find((c) => /#限时折扣#|#GS\\d+#/i.test(String(c.innerText || "")));
+      if (tagged) return String(tagged.innerText || "").replace(/\\s+/g, " ").trim();
+      const firstCell = cells[0];
+      return String((firstCell && firstCell.innerText) || fallbackText.slice(0, 80)).replace(/\\s+/g, " ").trim();
+    };
+    const readCurrentPage = () => {
+      const rows = Array.from(document.querySelectorAll(rowSelector));
+      for (const row of rows) {
+        const text = String(row.innerText || "").replace(/\\s+/g, " ").trim();
+        if (!text) continue;
+        const { id: activityId, linkEl } = extractActivityId(row, text);
+        if (!activityId) continue;
+        const statusMatch = /(开启|进行中|待生效|未开始|已结束|已终止)/.exec(text);
+        const dropMatch = /(\\d+(?:\\.\\d+)?)\\s*%/.exec(text);
+        const stockMode = /不限量/.test(text) ? "unlimited" : /限量/.test(text) ? "limited" : "unknown";
+        const purchaseLimitMode = /不限购/.test(text) ? "unlimited" : /限购/.test(text) ? "limited" : "unknown";
+        const dateMatches = text.match(/\\d{4}[-/]\\d{2}[-/]\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}/g) || [];
+        byId.set(activityId, {
+          activityId,
+          name: extractName(row, text),
+          status: statusMatch ? statusMatch[1] : "unknown",
+          toolId: "30",
+          dropPct: dropMatch ? Number(dropMatch[1]) : null,
+          stockMode,
+          purchaseLimitMode,
+          startText: dateMatches[0] || "",
+          endText: dateMatches[1] || "",
+          detailUrl: linkEl ? String(linkEl.href || linkEl.getAttribute("href") || "") : "",
+        });
+      }
+    };
+    for (let page = 1; page <= maxPages; page += 1) {
+      readCurrentPage();
+      const moved = await ecaClickNextPage(rowSelector);
+      if (!moved) break;
     }
-    return { ok: true, href: location.href, items };
+    return { ok: true, href: location.href, items: Array.from(byId.values()) };
   })()`;
 }
 
 export function buildDiscountDetailScrapeScript(): string {
-  return `(() => {
+  return `(async () => {
+    ${SOUI_PAGINATION_HELPER_JS}
+    const readLabeledValue = (labelPattern) => {
+      const containers = Array.from(
+        document.querySelectorAll(".soui-form-item, .soui-descriptions-item, tr, li, [class*='detail-item'], [class*='info-item']"),
+      );
+      for (const el of containers) {
+        const text = String(el.innerText || "").replace(/\\s+/g, " ").trim();
+        if (!text || !labelPattern.test(text)) continue;
+        const idx = text.search(/[:：]/);
+        if (idx >= 0) {
+          const val = text.slice(idx + 1).trim();
+          if (val) return val;
+        }
+        const labelEl = el.querySelector(".soui-form-label, .soui-descriptions-item-label, th, label");
+        if (labelEl) {
+          const after = text.replace(String(labelEl.innerText || "").replace(/\\s+/g, " ").trim(), "").trim();
+          if (after) return after;
+        }
+      }
+      return "";
+    };
     const bodyText = String((document.body && document.body.innerText) || "");
-    const statusMatch = /(开启|进行中|待生效|未开始|已结束|已终止)/.exec(bodyText);
-    const stockMode = /不限量/.test(bodyText) ? "unlimited" : /限量/.test(bodyText) ? "limited" : "unknown";
-    const purchaseLimitMode = /不限购/.test(bodyText) ? "unlimited" : /限购/.test(bodyText) ? "limited" : "unknown";
+    const statusLabelVal = readLabeledValue(/活动状态/) || bodyText;
+    const statusMatch = /(开启|进行中|待生效|未开始|已结束|已终止)/.exec(statusLabelVal);
+    const stockRaw =
+      readLabeledValue(/活动库存|库存设置/)
+      || (/(?:活动库存|库存设置)\\s*[:：]\\s*(不限量|限量)/.exec(bodyText) || [])[1]
+      || "";
+    const limitRaw =
+      readLabeledValue(/每人限购|限购设置|限购|购买限制/)
+      || (/(?:每人限购|限购设置|限购|购买限制)\\s*[:：]\\s*(不限购|限购)/.exec(bodyText) || [])[1]
+      || "";
+    const stockMode = /不限量/.test(stockRaw) ? "unlimited" : /限量/.test(stockRaw) ? "limited" : "unknown";
+    const purchaseLimitMode = /不限购/.test(limitRaw) ? "unlimited" : /限购/.test(limitRaw) ? "limited" : "unknown";
     const dateMatches = bodyText.match(/\\d{4}[-/]\\d{2}[-/]\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}/g) || [];
-    const rows = Array.from(document.querySelectorAll("table tbody tr, [class*='table-row']"));
+    const rowSelector = "table tbody tr, [class*='table-row']";
+    await ecaTryBumpPageSize(rowSelector);
     const skcDetails = [];
-    for (const row of rows) {
-      const text = String(row.innerText || "").replace(/\\s+/g, " ").trim();
-      const skcMatch = /(s[a-z]\\d{12,25})/i.exec(text);
-      if (!skcMatch) continue;
-      const spuMatch = /([a-z]\\d{12,20})/i.exec(text.replace(skcMatch[1], ""));
-      const prices = (text.match(/\\$\\s*\\d+(?:\\.\\d{1,2})?/g) || []).map((p) => Number(p.replace(/[^0-9.]/g, "")));
-      const dropMatch = /(\\d+(?:\\.\\d+)?)\\s*%/.exec(text);
-      skcDetails.push({
-        skc: skcMatch[1],
-        spu: spuMatch ? spuMatch[1] : undefined,
-        origUsd: prices[0] ?? null,
-        activityUsd: prices[1] ?? null,
-        dropPct: dropMatch ? Number(dropMatch[1]) : null,
-      });
+    const seenRowKeys = new Set();
+    const skcNameSet = new Set();
+    const maxPages = 50;
+    const readPage = () => {
+      const rows = Array.from(document.querySelectorAll(rowSelector));
+      for (const row of rows) {
+        const text = String(row.innerText || "").replace(/\\s+/g, " ").trim();
+        const skcMatch = /(s[a-z]\\d{12,25})/i.exec(text);
+        if (!skcMatch) continue;
+        const skc = skcMatch[1];
+        const skuMatch = /(I[a-z0-9]{10,24}|\\b\\d{10,16}-\\d{2}\\b)/i.exec(text.replace(skc, ""));
+        const sku = skuMatch ? skuMatch[1] : "";
+        const rowKey = skc + "::" + (sku || text.slice(0, 60));
+        if (seenRowKeys.has(rowKey)) continue;
+        seenRowKeys.add(rowKey);
+        skcNameSet.add(skc);
+        const spuMatch = /([a-z]\\d{12,20})/i.exec(text.replace(skc, ""));
+        const prices = (text.match(/\\$\\s*\\d+(?:\\.\\d{1,2})?/g) || []).map((p) => Number(p.replace(/[^0-9.]/g, "")));
+        const dropMatch = /(\\d+(?:\\.\\d+)?)\\s*%/.exec(text);
+        skcDetails.push({
+          skc,
+          ...(sku ? { sku } : {}),
+          spu: spuMatch ? spuMatch[1] : undefined,
+          origUsd: prices[0] ?? null,
+          activityUsd: prices[1] ?? null,
+          dropPct: dropMatch ? Number(dropMatch[1]) : null,
+        });
+      }
+    };
+    for (let page = 1; page <= maxPages; page += 1) {
+      readPage();
+      const moved = await ecaClickNextPage(rowSelector);
+      if (!moved) break;
     }
     return {
       ok: true,
@@ -105,6 +193,7 @@ export function buildDiscountDetailScrapeScript(): string {
       purchaseLimitMode,
       startText: dateMatches[0] || "",
       endText: dateMatches[1] || "",
+      skcNames: Array.from(skcNameSet),
       skcDetails,
     };
   })()`;
@@ -317,10 +406,28 @@ export async function runSheinMarketingInspect(
     };
   }
 
-  // SPA quirk workaround: empty spinner on hash transition -> reload once inside page exec.
-  await driver.exec(buildListReloadIfSpinnerScript(), 15_000);
+  // Wait for SPA table/spinner state after hash navigation.
+  await driver.exec(
+    buildDomReadyWaitScript({
+      selector: "table, .soui-table, [role='table'], [class*='activity-list'], [class*='spin' i]",
+      timeoutMs: 8_000,
+    }),
+    12_000,
+  );
 
-  const listResult = await driver.exec(buildDiscountListScrapeScript(), 30_000);
+  // SPA quirk workaround: empty spinner on hash transition -> reload once inside page exec.
+  const reloadRes = await driver.exec(buildListReloadIfSpinnerScript(), 15_000);
+  if (reloadRes?.reloaded === true) {
+    await driver.exec(
+      buildDomReadyWaitScript({
+        selector: "table, .soui-table, [role='table'], [class*='activity-list']",
+        timeoutMs: 12_000,
+      }),
+      15_000,
+    );
+  }
+
+  const listResult = await driver.exec(buildDiscountListScrapeScript(), 60_000);
   const rawCampaigns = Array.isArray(listResult?.items) ? listResult.items.map(asRecord) : [];
   const discountCampaigns: ScrapedDiscountCampaign[] = [];
 
@@ -330,6 +437,14 @@ export async function runSheinMarketingInspect(
     let detail: Record<string, unknown> | undefined;
     if (activityId && (status === "active" || status === "pending")) {
       await driver.visit(buildDiscountDetailUrl(origin, activityId));
+      await driver.exec(
+        buildDomReadyWaitScript({
+          selector: "table, .soui-table, [role='table']",
+          textPattern: "活动库存|活动状态|限购|商品",
+          timeoutMs: 10_000,
+        }),
+        12_000,
+      );
       const detailProbe = await driver.exec(buildCaptchaProbeScript(), 15_000);
       if (isCaptchaChallengeResult(detailProbe)) {
         return {
@@ -345,7 +460,7 @@ export async function runSheinMarketingInspect(
           errorDetail: `needs_human: 读取活动 ${activityId} 详情时遇到安全验证，已中止。`,
         };
       }
-      detail = await driver.exec(buildDiscountDetailScrapeScript(), 30_000);
+      detail = await driver.exec(buildDiscountDetailScrapeScript(), 60_000);
     }
     const normalized = normalizeScrapedCampaign(rawCampaign, detail, origin);
     if (normalized) {
@@ -356,6 +471,13 @@ export async function runSheinMarketingInspect(
   // Read platform campaigns (available + hosted).
   const platformById = new Map<string, ScrapedPlatformCampaign>();
   await driver.visit(buildPlatformCampaignListUrl(origin));
+  await driver.exec(
+    buildDomReadyWaitScript({
+      selector: "table, [class*='activity-card'], [class*='campaign-card']",
+      timeoutMs: 8_000,
+    }),
+    12_000,
+  );
   const listPlatformRes = await driver.exec(buildPlatformCampaignScrapeScript("available"), 30_000);
   if (isCaptchaChallengeResult(listPlatformRes)) {
     return {
@@ -377,6 +499,13 @@ export async function runSheinMarketingInspect(
   }
 
   await driver.visit(buildPlatformCampaignHostingUrl(origin));
+  await driver.exec(
+    buildDomReadyWaitScript({
+      selector: "table, [class*='activity-card'], [class*='campaign-card']",
+      timeoutMs: 8_000,
+    }),
+    12_000,
+  );
   const hostedPlatformRes = await driver.exec(buildPlatformCampaignScrapeScript("hosted"), 30_000);
   for (const raw of Array.isArray(hostedPlatformRes?.items) ? hostedPlatformRes.items.map(asRecord) : []) {
     const normalized = normalizePlatformCampaign(raw, "hosted");

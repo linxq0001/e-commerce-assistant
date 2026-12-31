@@ -205,6 +205,13 @@ export class LocalAgentRunner {
       const signal = this.abortController.signal;
       const task = this.executeClaimedJob(job, signal)
         .then(() => undefined)
+        .catch((error) => {
+          this.logger.error("claimed job lifecycle error", {
+            jobId: job.id,
+            type: job.type,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        })
         .finally(() => {
           this.activeJobs.delete(job.id);
         });

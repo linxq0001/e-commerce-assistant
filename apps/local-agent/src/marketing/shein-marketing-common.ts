@@ -90,10 +90,36 @@ export function formatLaDateTime(date: Date): LaDateTimeParts {
   };
 }
 
+function getLaOffsetMinutes(utcDate: Date): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: SHEIN_LA_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(utcDate);
+  const pick = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+  const rawHour = pick("hour");
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const asUtcMs = Date.UTC(
+    pick("year"),
+    pick("month") - 1,
+    pick("day"),
+    hour,
+    pick("minute"),
+    pick("second"),
+  );
+  return Math.round((asUtcMs - utcDate.getTime()) / 60_000);
+}
+
 /**
  * Parses a SellerHub `America/Los_Angeles` datetime string (`YYYY/MM/DD HH:mm:ss`
- * or `YYYY-MM-DD HH:mm:ss`) into an ISO UTC timestamp. Uses UTC-8 offset for standard
- * SellerHub display (`UTC-8`) while honoring explicit offsets when present.
+ * or `YYYY-MM-DD HH:mm:ss`) into an ISO UTC timestamp using DST-aware
+ * `America/Los_Angeles` conversion (matches `formatLaDateTime` in both PST UTC-8
+ * and PDT UTC-7), while honoring explicit timezone offsets when present.
  */
 export function parseLaDateTimeToIso(raw: string | null | undefined): string | null {
   const text = (raw ?? "").trim();
@@ -108,10 +134,17 @@ export function parseLaDateTimeToIso(raw: string | null | undefined): string | n
     return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
   }
   const [, y, m, d, hh, mm, ss = "00"] = match;
-  // SellerHub displays America/Los_Angeles standard time (UTC-8).
-  const isoWithOffset = `${y}-${m}-${d}T${hh}:${mm}:${ss}-08:00`;
-  const ms = Date.parse(isoWithOffset);
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  const naiveUtcMs = Date.UTC(
+    Number(y),
+    Number(m) - 1,
+    Number(d),
+    Number(hh),
+    Number(mm),
+    Number(ss),
+  );
+  const pass1 = new Date(naiveUtcMs - getLaOffsetMinutes(new Date(naiveUtcMs)) * 60_000);
+  const resolvedMs = naiveUtcMs - getLaOffsetMinutes(pass1) * 60_000;
+  return Number.isFinite(resolvedMs) ? new Date(resolvedMs).toISOString() : null;
 }
 
 export function normalizeCampaignStatus(raw: string | undefined): MarketingCampaignStatus {
@@ -146,8 +179,14 @@ export interface DropValidationResult {
   mismatches: string[];
 }
 
-export function validateDropRowsWithinTolerance(
-  rows: readonly DiscountSkuAuditRow[],
+export interface ModalDropAuditRow {
+  skc: string;
+  sku?: string | undefined;
+  dropPct: number;
+}
+
+export function validateModalDropRows(
+  rows: readonly ModalDropAuditRow[],
   targetDropPct: number,
   tolerancePct = HIGH_DROP_MODAL_TOLERANCE_PCT,
 ): DropValidationResult {
@@ -183,6 +222,14 @@ export function validateDropRowsWithinTolerance(
     maxDropPct: Number.isFinite(maxDropPct) ? Math.round(maxDropPct * 100) / 100 : null,
     mismatches,
   };
+}
+
+export function validateDropRowsWithinTolerance(
+  rows: readonly DiscountSkuAuditRow[],
+  targetDropPct: number,
+  tolerancePct = HIGH_DROP_MODAL_TOLERANCE_PCT,
+): DropValidationResult {
+  return validateModalDropRows(rows, targetDropPct, tolerancePct);
 }
 
 export function validateHighDropModalRows(
@@ -313,10 +360,136 @@ export function buildListReloadIfSpinnerScript(): string {
   })()`;
 }
 
+export function buildDomReadyWaitScript(options: {
+  selector?: string;
+  textPattern?: string;
+  absentSelector?: string;
+  timeoutMs?: number;
+}): string {
+  const timeoutMs = Math.max(1_000, Math.min(30_000, options.timeoutMs ?? 8_000));
+  return `(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const selector = ${JSON.stringify(options.selector ?? "")};
+    const absentSelector = ${JSON.stringify(options.absentSelector ?? "")};
+    const textPattern = ${JSON.stringify(options.textPattern ?? "")};
+    const regex = textPattern ? new RegExp(textPattern) : null;
+    const isVisible = (el) => {
+      if (!el) return false;
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      return Boolean(rect && rect.width > 0 && rect.height > 0);
+    };
+    const isReady = () => {
+      if (absentSelector && Array.from(document.querySelectorAll(absentSelector)).some(isVisible)) {
+        return false;
+      }
+      if (selector && !Array.from(document.querySelectorAll(selector)).some(isVisible)) {
+        return false;
+      }
+      if (regex && !regex.test(String((document.body && document.body.innerText) || ""))) {
+        return false;
+      }
+      return true;
+    };
+    const deadline = Date.now() + ${timeoutMs};
+    while (Date.now() < deadline) {
+      if (isReady()) {
+        return { ready: true, href: location.href };
+      }
+      await sleep(200);
+    }
+    return { ready: isReady(), href: location.href };
+  })()`;
+}
+
+/**
+ * Shared inline JS helpers for walking Shineout `.soui-pagination` tables
+ * (attempting page-size bump, then clicking next-page until disabled or maxPages).
+ */
+export const SOUI_PAGINATION_HELPER_JS = `
+  const ecaSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const ecaIsVisible = (el) => {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    return Boolean(rect && rect.width > 0 && rect.height > 0);
+  };
+  const ecaRowSignature = (selector) => {
+    const rows = Array.from(document.querySelectorAll(selector));
+    if (rows.length === 0) return "";
+    const first = String(rows[0].innerText || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+    const last = String(rows[rows.length - 1].innerText || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+    return rows.length + "|" + first + "|" + last;
+  };
+  const ecaTryBumpPageSize = async (rowSelector) => {
+    const sizeSelect = Array.from(
+      document.querySelectorAll(".soui-pagination-size-list .soui-select, .soui-select, select"),
+    ).find((el) => ecaIsVisible(el) && /\\d+\\s*(?:条|items?)?\\s*\\/\\s*(?:页|page)/i.test(String(el.textContent || "")));
+    if (!sizeSelect || sizeSelect.tagName === "SELECT") return;
+    const curMatch = /(\\d+)\\s*(?:条|items?)?\\s*\\/\\s*(?:页|page)/i.exec(String(sizeSelect.textContent || ""));
+    const currentSize = curMatch ? Number(curMatch[1]) : 10;
+    if (currentSize >= 100) return;
+    const beforeSig = ecaRowSignature(rowSelector);
+    sizeSelect.click();
+    await ecaSleep(250);
+    const options = Array.from(
+      document.querySelectorAll(".soui-select-option, [role='option'], li"),
+    )
+      .map((el) => {
+        if (!ecaIsVisible(el)) return null;
+        const m = /^(\\d+)(?:\\s*(?:条|items?)?\\s*\\/\\s*(?:页|page))?$/i.exec(String(el.textContent || "").trim());
+        const size = m ? Number(m[1]) : 0;
+        return size >= 10 && size <= 200 ? { el, size } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.size - a.size);
+    const best = options[0];
+    if (best && best.size > currentSize) {
+      best.el.click();
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        await ecaSleep(200);
+        if (ecaRowSignature(rowSelector) !== beforeSig) break;
+      }
+    } else if (document.body) {
+      document.body.click();
+    }
+  };
+  const ecaClickNextPage = async (rowSelector) => {
+    const pager = document.querySelector(".soui-pagination");
+    if (!pager) return false;
+    const beforeSig = ecaRowSignature(rowSelector);
+    let nextBtn = Array.from(pager.querySelectorAll(".soui-pagination-next, button[aria-label*='next' i], a[aria-label*='next' i]")).find(
+      (el) => ecaIsVisible(el),
+    );
+    if (!nextBtn) {
+      const items = Array.from(pager.querySelectorAll(".soui-pagination-item, .soui-pagination-button-item, button, a")).filter(ecaIsVisible);
+      const currentIdx = items.findIndex((el) => /current|active|checked/i.test(String(el.className || "")) || el.getAttribute("aria-current") === "page");
+      if (currentIdx >= 0 && items[currentIdx + 1]) {
+        nextBtn = items[currentIdx + 1];
+      }
+    }
+    if (!nextBtn) return false;
+    const disabled =
+      Boolean(nextBtn.disabled)
+      || nextBtn.getAttribute("aria-disabled") === "true"
+      || /disabled/i.test(String(nextBtn.className || ""))
+      || (nextBtn.closest && Boolean(nextBtn.closest(".soui-pagination-disabled, [aria-disabled='true']")));
+    if (disabled) return false;
+    nextBtn.click();
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      await ecaSleep(200);
+      const afterSig = ecaRowSignature(rowSelector);
+      if (afterSig && afterSig !== beforeSig) return true;
+    }
+    return false;
+  };
+`;
+
 /**
  * Builds a script to scroll an SOUI time-picker column with `scrollBehavior = "auto"`
- * (avoiding smooth-scroll lag), locate the exact target two-digit `SPAN`, verify
- * `hitText`, and return its viewport CSS center coordinates for `page click`.
+ * (avoiding smooth-scroll lag), locate the exact target two-digit `SPAN`, STRICTLY
+ * verify `document.elementFromPoint(cx, cy).textContent.trim() === target` (with no
+ * fallback to `el.textContent`), and return its viewport CSS center coordinates.
  */
 export function buildSouiTimeColumnTargetScript(
   columnIndex: 0 | 1 | 2,
@@ -324,28 +497,47 @@ export function buildSouiTimeColumnTargetScript(
 ): string {
   const safeValue = JSON.stringify(expectedTwoDigit.padStart(2, "0"));
   return `(() => {
-    const lists = Array.from(document.querySelectorAll(".soui-time-list, [class*='time-picker'] ul, [class*='time'] [role='listbox'], [class*='date-picker'] [class*='time'] ul"));
+    const isVisible = (el) => {
+      if (!el || !el.getBoundingClientRect) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const scoped = Array.from(
+      document.querySelectorAll(".soui-datePicker-time-picker .soui-datePicker-time-list, .soui-datePicker-time-list"),
+    ).filter(isVisible);
+    const lists = scoped.length > 0
+      ? scoped
+      : Array.from(
+          document.querySelectorAll(".soui-time-list, [class*='time-picker'] ul, [class*='time'] [role='listbox'], [class*='date-picker'] [class*='time'] ul"),
+        ).filter(isVisible);
     const list = lists[${columnIndex}];
     if (!list) return { ok: false, reason: "time_list_not_found", columnIndex: ${columnIndex} };
     list.style.scrollBehavior = "auto";
     const target = ${safeValue};
-    const items = Array.from(list.querySelectorAll("span, li")).filter((el) => String(el.textContent || "").trim() === target);
+    const items = Array.from(list.querySelectorAll("span, li")).filter(
+      (el) => String(el.textContent || "").trim() === target,
+    );
     const el = items[0];
     if (!el) return { ok: false, reason: "time_value_not_found", expected: target };
     const listRect = list.getBoundingClientRect();
     const elRect = el.getBoundingClientRect();
     if (listRect.height > 0) {
-      list.scrollTop = Math.max(0, el.offsetTop - listRect.height / 2 + elRect.height / 2);
+      list.scrollTop = Math.max(
+        0,
+        list.scrollTop + (elRect.top - listRect.top) - listRect.height / 2 + elRect.height / 2,
+      );
     }
     const afterRect = el.getBoundingClientRect();
     const cx = afterRect.left + afterRect.width / 2;
     const cy = afterRect.top + afterRect.height / 2;
     const hitEl = document.elementFromPoint(cx, cy);
-    const hitText = String((hitEl && hitEl.textContent) || el.textContent || "").trim();
+    const hitText = hitEl ? String(hitEl.textContent || "").trim() : "";
+    const ok = Boolean(hitEl) && hitText === target;
     return {
-      ok: hitText === target,
+      ok,
       expected: target,
       hitText,
+      ...(ok ? {} : { reason: hitEl ? "element_from_point_mismatch" : "element_from_point_null" }),
       x: cx,
       y: cy,
     };
