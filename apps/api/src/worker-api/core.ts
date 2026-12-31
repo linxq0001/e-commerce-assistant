@@ -89,7 +89,7 @@ export function createWorkerCoreRoutes(
           );
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
-          await failJob(
+          const failedJob = await failJob(
             dbCtx.db,
             jobId,
             {
@@ -99,7 +99,16 @@ export function createWorkerCoreRoutes(
               retryable: false,
             },
             timestamp,
-          ).catch(() => undefined);
+          ).catch(() => null);
+          if (failedJob) {
+            await dispatchWorkerJobFailure(
+              options,
+              failedJob,
+              "domain_sync_failed",
+              detail,
+              timestamp,
+            ).catch(() => undefined);
+          }
           throw error;
         }
         const job = await completeJob(dbCtx.db, jobId, body, timestamp);

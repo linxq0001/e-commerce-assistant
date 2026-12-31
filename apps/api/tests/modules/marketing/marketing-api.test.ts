@@ -1067,4 +1067,197 @@ describe("marketing API, 3-tier resolver, ingestion, and semi-auto safety gates"
       planQuoteUsd: 39.0,
     });
   });
+
+  test("P1-R1: stale create_new proposals roll forward on PATCH/approve/execute while explicit past start and expired seamless_renewal still reject", async () => {
+    const mktDb = createSchemaDatabase(dbHandle.ctx.pool, "marketing");
+    const storeDb = createSchemaDatabase(dbHandle.ctx.pool, "store");
+    const pubDb = createSchemaDatabase(dbHandle.ctx.pool, "publishing");
+    const selDb = createSchemaDatabase(dbHandle.ctx.pool, "selection");
+
+    const inspectTime = new Date(now.getTime() - 45 * 60_000);
+    const staleCreate = await ingestMarketingInspectionResult({
+      marketingDb: mktDb,
+      storeDb,
+      publishingDb: pubDb,
+      selectionDb: selDb,
+      jobPayload: { storeId: "store-shoe-01", includeOpenApi: false },
+      now: inspectTime,
+      result: {
+        storeId: "store-shoe-01",
+        status: "ok",
+        inspectedAt: inspectTime.toISOString(),
+        discountCampaigns: [],
+        platformCampaigns: [],
+      },
+    });
+    const stalePropId = staleCreate.proposalIds[0]!;
+    const beforeRow = await mktDb.queryOne<{ plannedStartAt: Date | string }>(
+      `SELECT planned_start_at AS "plannedStartAt" FROM discount_proposals WHERE proposal_id = $1`,
+      [stalePropId],
+    );
+    expect(new Date(beforeRow!.plannedStartAt).getTime()).toBeLessThan(now.getTime());
+
+    // Explicit PATCH with a past plannedStartAt MUST still be rejected with 400 invalid_schedule_window
+    const explicitPastPatch = await app.request(`/api/marketing/proposals/${stalePropId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        plannedStartAt: new Date(now.getTime() - 60_000).toISOString(),
+      }),
+    });
+    expect(explicitPastPatch.status).toBe(400);
+    expect(((await explicitPastPatch.json()) as { code: string }).code).toBe(
+      "invalid_schedule_window",
+    );
+
+    // PATCH drop % (no explicit plannedStartAt) succeeds and rolls plannedStartAt/plannedEndAt forward
+    const patchRolledRes = await app.request(`/api/marketing/proposals/${stalePropId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ targetDropPct: 32 }),
+    });
+    expect(patchRolledRes.status).toBe(200);
+    const patchRolled = ((await patchRolledRes.json()) as {
+      proposal: { targetDropPct: number; plannedStartAt: string; plannedEndAt: string };
+    }).proposal;
+    expect(patchRolled.targetDropPct).toBe(32);
+    expect(Date.parse(patchRolled.plannedStartAt)).toBe(now.getTime() + 15 * 60_000);
+    expect(Date.parse(patchRolled.plannedEndAt)).toBe(
+      now.getTime() + 15 * 60_000 + 29 * 86_400_000,
+    );
+
+    // Make it stale again (simulate >30 min waiting before approve)
+    const olderStart = new Date(now.getTime() - 30 * 60_000).toISOString();
+    const olderEnd = new Date(now.getTime() - 30 * 60_000 + 29 * 86_400_000).toISOString();
+    await mktDb.execute(
+      `UPDATE discount_proposals SET planned_start_at = $2, planned_end_at = $3, activity_name = '#GS1466983#限时折扣#2026-12-30#降32%' WHERE proposal_id = $1`,
+      [stalePropId, olderStart, olderEnd],
+    );
+
+    const approveDryRes = await app.request(`/api/marketing/proposals/${stalePropId}/approve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dryRun: true, enqueueExecution: true }),
+    });
+    expect(approveDryRes.status).toBe(200);
+    const dryBody = (await approveDryRes.json()) as {
+      proposal: { plannedStartAt: string; activityName: string };
+      execution: { jobId: string };
+    };
+    expect(Date.parse(dryBody.proposal.plannedStartAt)).toBe(now.getTime() + 15 * 60_000);
+    expect(dryBody.proposal.activityName).toContain("2026-12-30");
+
+    // Ingest dry_run_verified, push schedule back into the past again, and promote via POST /execute
+    await ingestMarketingExecutionResult({
+      marketingDb: mktDb,
+      jobId: dryBody.execution.jobId,
+      jobPayload: { proposalId: stalePropId, storeId: "store-shoe-01", actionMode: "create_new" },
+      result: {
+        proposalId: stalePropId,
+        storeId: "store-shoe-01",
+        actionMode: "create_new",
+        status: "dry_run_verified",
+        dryRun: true,
+        needsHuman: false,
+        submitClickCount: 0,
+      },
+      now,
+    });
+    await mktDb.execute(
+      `UPDATE discount_proposals SET planned_start_at = $2, planned_end_at = $3 WHERE proposal_id = $1`,
+      [stalePropId, olderStart, olderEnd],
+    );
+    const promoteRes = await app.request(`/api/marketing/proposals/${stalePropId}/execute`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dryRun: false }),
+    });
+    expect(promoteRes.status).toBe(202);
+    const promoted = (await promoteRes.json()) as {
+      proposal: { status: string; plannedStartAt: string; plannedEndAt: string };
+      execution: { jobId: string };
+    };
+    expect(promoted.proposal.status).toBe("executing");
+    expect(Date.parse(promoted.proposal.plannedStartAt)).toBe(now.getTime() + 15 * 60_000);
+    const jobPayloadRow = await dbHandle.ctx.pool.query<{ payload: { plannedStartAt: string; plannedEndAt: string } }>(
+      `SELECT payload FROM "platform"."jobs" WHERE id = $1`,
+      [promoted.execution.jobId],
+    );
+    expect(Date.parse(jobPayloadRow.rows[0]!.payload.plannedStartAt)).toBe(
+      now.getTime() + 15 * 60_000,
+    );
+
+    // Polish Note 1: domain_sync_failed on execute_discount transitions proposal out of executing to failed
+    await dbHandle.ctx.pool.query(
+      `UPDATE "platform"."jobs" SET status = 'running', worker_id = 'w-exec', attempts = 1 WHERE id = $1`,
+      [promoted.execution.jobId],
+    );
+    const badCompleteRes = await app.request(
+      `/api/worker/jobs/${promoted.execution.jobId}/complete`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-internal-token": "test-internal-token",
+        },
+        body: JSON.stringify({
+          workerId: "w-exec",
+          result: {
+            proposalId: stalePropId,
+            storeId: "store-shoe-01",
+            actionMode: "create_new",
+            status: "NOT_A_VALID_STATUS",
+          },
+        }),
+      },
+    );
+    expect(badCompleteRes.status).toBeGreaterThanOrEqual(400);
+    const failedPropRes = await app.request(`/api/marketing/proposals/${stalePropId}`);
+    const failedProp = ((await failedPropRes.json()) as {
+      proposal: { status: string; errorCode: string | null };
+    }).proposal;
+    expect(failedProp.status).toBe("failed");
+    expect(failedProp.errorCode).toBe("domain_sync_failed");
+    const retryAfterFail = await app.request(`/api/marketing/proposals/${stalePropId}/execute`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dryRun: false }),
+    });
+    expect(retryAfterFail.status).toBe(409);
+
+    // Expired seamless_renewal sourceEndAt MUST still be strictly rejected with 409
+    await mktDb.execute(
+      `
+        INSERT INTO discount_campaigns (store_id, activity_id, name, status, stock_mode, purchase_limit_mode, end_at, skc_count, skc_names_json)
+        VALUES ('store-shoe-01', '105063999', '#GS1466983#已过期原活动', 'active', 'unlimited', 'unlimited', $1, 1, '["skc-exp"]'::jsonb)
+        ON CONFLICT (store_id, activity_id) DO UPDATE SET end_at = excluded.end_at
+      `,
+      [new Date(now.getTime() - 60_000).toISOString()],
+    );
+    await mktDb.execute(
+      `
+        INSERT INTO discount_proposals (proposal_id, store_id, action_mode, status, activity_name, source_activity_id, target_drop_pct, duration_days, planned_start_at, planned_end_at)
+        VALUES ('prop-expired-renewal', 'store-shoe-01', 'seamless_renewal', 'pending_approval', 'exp-renewal', '105063999', 50, 29, $1, $2)
+      `,
+      [olderStart, olderEnd],
+    );
+    await mktDb.execute(
+      `
+        INSERT INTO discount_proposal_items (proposal_id, skc, spu, included, target_drop_pct)
+        VALUES ('prop-expired-renewal', 'skc-exp', 'SPU-EXP', TRUE, 50)
+      `,
+    );
+    const expiredRenewalApprove = await app.request(
+      `/api/marketing/proposals/prop-expired-renewal/approve`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ dryRun: false }),
+      },
+    );
+    expect(expiredRenewalApprove.status).toBe(409);
+    expect(((await expiredRenewalApprove.json()) as { code: string }).code).toBe(
+      "seamless_renewal_source_expired",
+    );
+  });
 });

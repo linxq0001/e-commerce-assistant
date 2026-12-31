@@ -32,6 +32,8 @@ import {
   buildProposalItemRiskNotes,
   collectProposalRiskFlags,
   formatSellerHubCampaignName,
+  rollForwardCampaignNameDate,
+  rollForwardStaleCreateNewSchedule,
   summarizeProposalItems,
 } from "./proposal-engine.js";
 import {
@@ -298,18 +300,37 @@ async function enqueueApprovedProposalExecution(input: {
     );
   }
 
-  const includedSkcs = proposal.items.filter((i) => i.included).map((i) => i.skc);
+  const effectiveSchedule = rollForwardStaleCreateNewSchedule({
+    actionMode: proposal.actionMode,
+    plannedStartAt: proposal.plannedStartAt,
+    plannedEndAt: proposal.plannedEndAt,
+    durationDays: proposal.durationDays,
+    activityName: proposal.activityName,
+    now: input.now,
+  });
+  const effectiveProposal: MarketingProposalView = effectiveSchedule.rolled
+    ? {
+        ...proposal,
+        plannedStartAt: effectiveSchedule.plannedStartAt,
+        plannedEndAt: effectiveSchedule.plannedEndAt,
+        activityName: effectiveSchedule.activityName,
+      }
+    : proposal;
+
+  const includedSkcs = effectiveProposal.items.filter((i) => i.included).map((i) => i.skc);
   const { sourceEndAt } = await validateProposalScheduleAndTarget({
     marketingDb: input.marketingDb,
-    proposal,
+    proposal: effectiveProposal,
     includedSkcs,
     now: input.now,
   });
 
-  const store = await getStore(input.storeDb, proposal.storeId).catch(() => null);
-  const binding = await getStoreBrowserBinding(input.storeDb, proposal.storeId, "ziniao").catch(
-    () => null,
-  );
+  const store = await getStore(input.storeDb, effectiveProposal.storeId).catch(() => null);
+  const binding = await getStoreBrowserBinding(
+    input.storeDb,
+    effectiveProposal.storeId,
+    "ziniao",
+  ).catch(() => null);
   if (!binding) {
     throw new MarketingRequestError(
       "ziniao_binding_required",
@@ -322,6 +343,9 @@ async function enqueueApprovedProposalExecution(input: {
   const prevStatus = proposal.status;
   const prevDryRun = proposal.dryRun;
   const prevJobId = proposal.executionJobId;
+  const prevStartAt = proposal.plannedStartAt;
+  const prevEndAt = proposal.plannedEndAt;
+  const prevActivityName = proposal.activityName;
 
   await input.marketingDb.transaction(async (tx) => {
     const claimRes = await tx.execute(
@@ -331,16 +355,27 @@ async function enqueueApprovedProposalExecution(input: {
           status = 'executing',
           dry_run = $2,
           execution_job_id = $3,
+          planned_start_at = $4,
+          planned_end_at = $5,
+          activity_name = $6,
           error_code = NULL,
           error_detail = NULL,
-          updated_at = $4
+          updated_at = $7
         WHERE proposal_id = $1
           AND (
             (status = 'approved' AND execution_job_id IS NULL)
             OR (status = 'dry_run_verified' AND dry_run = TRUE)
           )
       `,
-      [proposal.proposalId, input.dryRun, jobId, input.now.toISOString()],
+      [
+        effectiveProposal.proposalId,
+        input.dryRun,
+        jobId,
+        effectiveProposal.plannedStartAt,
+        effectiveProposal.plannedEndAt,
+        effectiveProposal.activityName,
+        input.now.toISOString(),
+      ],
     );
     if (claimRes.rowCount !== 1) {
       throw new MarketingRequestError(
@@ -358,22 +393,28 @@ async function enqueueApprovedProposalExecution(input: {
       capability: "ziniao",
       maxAttempts: 1,
       payload: {
-        proposalId: proposal.proposalId,
-        storeId: proposal.storeId,
+        proposalId: effectiveProposal.proposalId,
+        storeId: effectiveProposal.storeId,
         ...(store?.name ? { storeName: store.name } : {}),
         externalStoreId: binding.externalStoreId,
         ...(binding.externalStoreName ? { externalStoreName: binding.externalStoreName } : {}),
-        actionMode: proposal.actionMode,
-        activityName: proposal.activityName,
-        ...(proposal.targetActivityId ? { targetActivityId: proposal.targetActivityId } : {}),
-        ...(proposal.sourceActivityId ? { sourceActivityId: proposal.sourceActivityId } : {}),
+        actionMode: effectiveProposal.actionMode,
+        activityName: effectiveProposal.activityName,
+        ...(effectiveProposal.targetActivityId
+          ? { targetActivityId: effectiveProposal.targetActivityId }
+          : {}),
+        ...(effectiveProposal.sourceActivityId
+          ? { sourceActivityId: effectiveProposal.sourceActivityId }
+          : {}),
         ...(sourceEndAt ? { sourceEndAt } : {}),
-        targetDropPct: proposal.targetDropPct,
+        targetDropPct: effectiveProposal.targetDropPct,
         stockMode: "unlimited",
         purchaseLimitMode: "unlimited",
-        durationDays: proposal.durationDays,
-        ...(proposal.plannedStartAt ? { plannedStartAt: proposal.plannedStartAt } : {}),
-        ...(proposal.plannedEndAt ? { plannedEndAt: proposal.plannedEndAt } : {}),
+        durationDays: effectiveProposal.durationDays,
+        ...(effectiveProposal.plannedStartAt
+          ? { plannedStartAt: effectiveProposal.plannedStartAt }
+          : {}),
+        ...(effectiveProposal.plannedEndAt ? { plannedEndAt: effectiveProposal.plannedEndAt } : {}),
         skcs: includedSkcs,
         dryRun: input.dryRun,
       },
@@ -383,10 +424,27 @@ async function enqueueApprovedProposalExecution(input: {
       .execute(
         `
           UPDATE discount_proposals
-          SET status = $2, dry_run = $3, execution_job_id = $4, updated_at = $5
-          WHERE proposal_id = $1 AND execution_job_id = $6
+          SET
+            status = $2,
+            dry_run = $3,
+            execution_job_id = $4,
+            planned_start_at = $5,
+            planned_end_at = $6,
+            activity_name = $7,
+            updated_at = $8
+          WHERE proposal_id = $1 AND execution_job_id = $9
         `,
-        [proposal.proposalId, prevStatus, prevDryRun, prevJobId, new Date().toISOString(), jobId],
+        [
+          proposal.proposalId,
+          prevStatus,
+          prevDryRun,
+          prevJobId,
+          prevStartAt,
+          prevEndAt,
+          prevActivityName,
+          new Date().toISOString(),
+          jobId,
+        ],
       )
       .catch(() => undefined);
     throw error;
@@ -724,13 +782,33 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
         const nextDurationDays = patch.durationDays ?? existing.durationDays;
         const store = await getStore(options.storeDb, existing.storeId).catch(() => null);
         const storeCode = store?.platformStoreId || store?.name || existing.storeId;
-        const nextStartAt = patch.plannedStartAt ?? existing.plannedStartAt;
+
+        const rolledSchedule =
+          patch.plannedStartAt === undefined
+            ? rollForwardStaleCreateNewSchedule({
+                actionMode: existing.actionMode,
+                plannedStartAt: existing.plannedStartAt,
+                plannedEndAt: existing.plannedEndAt,
+                durationDays: nextDurationDays,
+                activityName: existing.activityName,
+                now: current,
+              })
+            : {
+                rolled: false,
+                plannedStartAt: existing.plannedStartAt,
+                plannedEndAt: existing.plannedEndAt,
+                activityName: existing.activityName,
+              };
+
+        const nextStartAt = patch.plannedStartAt ?? rolledSchedule.plannedStartAt;
         const nextEndAt =
           patch.plannedEndAt !== undefined
             ? patch.plannedEndAt
-            : patch.durationDays !== undefined && nextStartAt
-              ? new Date(Date.parse(nextStartAt) + nextDurationDays * DAY_MS).toISOString()
-              : existing.plannedEndAt;
+            : rolledSchedule.rolled
+              ? rolledSchedule.plannedEndAt
+              : patch.durationDays !== undefined && nextStartAt
+                ? new Date(Date.parse(nextStartAt) + nextDurationDays * DAY_MS).toISOString()
+                : existing.plannedEndAt;
 
         if (existing.actionMode !== "append_existing") {
           validateScheduleWindow({
@@ -750,7 +828,9 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
                 nextStartAt ? new Date(nextStartAt) : current,
                 nextDropPct,
               )
-            : existing.activityName);
+            : rolledSchedule.rolled
+              ? rollForwardCampaignNameDate(existing.activityName, new Date(nextStartAt!))
+              : existing.activityName);
 
         const includeMap = new Map<string, boolean>();
         for (const entry of patch.items ?? []) {
@@ -895,9 +975,25 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
         }
         const includedSkcs = existing.items.filter((i) => i.included).map((i) => i.skc);
         const current = now();
+        const rolledSchedule = rollForwardStaleCreateNewSchedule({
+          actionMode: existing.actionMode,
+          plannedStartAt: existing.plannedStartAt,
+          plannedEndAt: existing.plannedEndAt,
+          durationDays: existing.durationDays,
+          activityName: existing.activityName,
+          now: current,
+        });
+        const effectiveProposal: MarketingProposalView = rolledSchedule.rolled
+          ? {
+              ...existing,
+              plannedStartAt: rolledSchedule.plannedStartAt,
+              plannedEndAt: rolledSchedule.plannedEndAt,
+              activityName: rolledSchedule.activityName,
+            }
+          : existing;
         await validateProposalScheduleAndTarget({
           marketingDb: options.marketingDb,
-          proposal: existing,
+          proposal: effectiveProposal,
           includedSkcs,
           now: current,
         });
@@ -922,12 +1018,23 @@ export function createMarketingRoutes(options: MarketingRoutesOptions) {
             SET
               status = 'approved',
               dry_run = $2,
+              planned_start_at = $5,
+              planned_end_at = $6,
+              activity_name = $7,
               approved_at = $3,
               approved_by = $4,
               updated_at = $3
             WHERE proposal_id = $1 AND status = 'pending_approval'
           `,
-          [proposalId, body.dryRun ?? false, current.toISOString(), body.approvedBy ?? "owner"],
+          [
+            proposalId,
+            body.dryRun ?? false,
+            current.toISOString(),
+            body.approvedBy ?? "owner",
+            effectiveProposal.plannedStartAt,
+            effectiveProposal.plannedEndAt,
+            effectiveProposal.activityName,
+          ],
         );
         if (approveRes.rowCount !== 1) {
           throw new MarketingRequestError(

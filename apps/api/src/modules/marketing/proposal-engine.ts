@@ -117,6 +117,65 @@ function formatDateYmdInTz(date: Date, timeZone: string): string {
   return `${pick("year")}-${pick("month")}-${pick("day")}`;
 }
 
+export function formatLaDateYmd(date: Date): string {
+  return formatDateYmdInTz(date, "America/Los_Angeles");
+}
+
+const GENERATED_CAMPAIGN_NAME_DATE_RE =
+  /^(#[^#]+#限时折扣#)\d{4}-\d{2}-\d{2}(#降\d+%(?:#\d+)?)$/;
+
+export function rollForwardCampaignNameDate(activityName: string, nextStartAt: Date): string {
+  const match = GENERATED_CAMPAIGN_NAME_DATE_RE.exec(activityName);
+  if (!match) return activityName;
+  return `${match[1]}${formatLaDateYmd(nextStartAt)}${match[2]}`;
+}
+
+/**
+ * Rolls a stale default `create_new` proposal schedule forward to `now + 15 min`
+ * (preserving `durationDays` and updating the `#YYYY-MM-DD#` LA date token if generated).
+ * Never mutates `append_existing` or `seamless_renewal` schedules.
+ */
+export function rollForwardStaleCreateNewSchedule(input: {
+  actionMode: MarketingActionMode;
+  plannedStartAt: string | null;
+  plannedEndAt: string | null;
+  durationDays: number;
+  activityName: string;
+  now: Date;
+}): {
+  rolled: boolean;
+  plannedStartAt: string | null;
+  plannedEndAt: string | null;
+  activityName: string;
+} {
+  if (input.actionMode !== "create_new") {
+    return {
+      rolled: false,
+      plannedStartAt: input.plannedStartAt,
+      plannedEndAt: input.plannedEndAt,
+      activityName: input.activityName,
+    };
+  }
+  const parsedStartMs = input.plannedStartAt ? Date.parse(input.plannedStartAt) : Number.NaN;
+  const isStale = !Number.isFinite(parsedStartMs) || parsedStartMs <= input.now.getTime();
+  if (!isStale) {
+    return {
+      rolled: false,
+      plannedStartAt: input.plannedStartAt,
+      plannedEndAt: input.plannedEndAt,
+      activityName: input.activityName,
+    };
+  }
+  const nextStart = new Date(input.now.getTime() + FIFTEEN_MIN_MS);
+  const nextEnd = new Date(nextStart.getTime() + input.durationDays * DAY_MS);
+  return {
+    rolled: true,
+    plannedStartAt: nextStart.toISOString(),
+    plannedEndAt: nextEnd.toISOString(),
+    activityName: rollForwardCampaignNameDate(input.activityName, nextStart),
+  };
+}
+
 export function formatSellerHubCampaignName(
   storeCode: string,
   targetStartAt: Date,
