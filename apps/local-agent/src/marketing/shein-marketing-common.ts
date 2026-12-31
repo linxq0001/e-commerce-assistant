@@ -31,7 +31,7 @@ export function buildDiscountListUrl(origin: string): string {
 }
 
 export function buildDiscountCreateUrl(origin: string): string {
-  return `${resolveSellerHubOrigin(origin)}/#/mars/tools/activity/create?tool_id=30`;
+  return `${resolveSellerHubOrigin(origin)}/#/mars/tools/activity/add?tool_id=30&fallbackMenu=%2Fmars%2Ftools%2Flist`;
 }
 
 export function buildDiscountEditUrl(origin: string, activityId: string): string {
@@ -43,11 +43,11 @@ export function buildDiscountDetailUrl(origin: string, activityId: string): stri
 }
 
 export function buildPlatformCampaignListUrl(origin: string): string {
-  return `${resolveSellerHubOrigin(origin)}/#/mbrs/marketing/activity/list`;
+  return `${resolveSellerHubOrigin(origin)}/#/mbrs/marketing/list`;
 }
 
 export function buildPlatformCampaignHostingUrl(origin: string): string {
-  return `${resolveSellerHubOrigin(origin)}/#/mbrs/marketing/activity/hosting`;
+  return `${resolveSellerHubOrigin(origin)}/#/mbrs/marketing/list`;
 }
 
 export interface LaDateTimeParts {

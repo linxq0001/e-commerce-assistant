@@ -5,6 +5,7 @@ import { FatalJobError } from "../src/errors.js";
 import { KeyedMutex } from "../src/locks.js";
 import { runSheinDiscountExecution } from "../src/marketing/shein-discount-executor.js";
 import {
+  buildDiscountCreateUrl,
   buildSouiTimeColumnTargetScript,
   formatLaDateTime,
   parseLaDateTimeToIso,
@@ -13,6 +14,7 @@ import {
 import {
   buildDiscountDetailScrapeScript,
   buildDiscountListScrapeScript,
+  buildPlatformCampaignScrapeScript,
   runSheinMarketingInspect,
 } from "../src/marketing/shein-marketing-inspect.js";
 import { createDefaultJobRegistry } from "../src/registry.js";
@@ -319,8 +321,9 @@ describe("SHEIN marketing Ziniao executors", () => {
     expect(result.status).toBe("ok");
     expect(result.origin).toBe("https://sso.geiwohuo.com");
     expect(mock.visits).toContain("https://sso.geiwohuo.com/#/mars/tools/list/1/0");
-    expect(mock.visits).toContain("https://sso.geiwohuo.com/#/mbrs/marketing/activity/list");
-    expect(mock.visits).toContain("https://sso.geiwohuo.com/#/mbrs/marketing/activity/hosting");
+    expect(mock.visits).toContain("https://sso.geiwohuo.com/#/mbrs/marketing/list");
+    expect(mock.visits).not.toContain("https://sso.geiwohuo.com/#/mbrs/marketing/activity/list");
+    expect(mock.visits).not.toContain("https://sso.geiwohuo.com/#/mbrs/marketing/activity/hosting");
     expect(mock.execCalls.some((s) => s.includes("location.reload()"))).toBe(true);
     expect(result.discountCampaigns).toHaveLength(1);
     expect(result.platformCampaigns[0]?.campaignId).toBe("34810");
@@ -953,5 +956,146 @@ describe("SHEIN marketing Ziniao executors", () => {
     expect(res.stepsOrder).toContain("click_modal_select_all_page_2");
     expect(res.stepsOrder).toContain("confirm_add_products");
     expect(res.detailVerification?.skcNames).toEqual(["skc-1", "skc-2"]);
+  });
+
+  test("live DOM fixes #1-#5: horizontal 2-row header table, stale pageActivityId guard, USD prices, #/mbrs/marketing/list cards, and create datePicker/radio selectors", async () => {
+    // Route fix #4 & #5
+    expect(buildDiscountCreateUrl("https://sso.geiwohuo.com/#/home")).toBe(
+      "https://sso.geiwohuo.com/#/mars/tools/activity/add?tool_id=30&fallbackMenu=%2Fmars%2Ftools%2Flist",
+    );
+
+    // Fix #2 & #3: horizontal 2-row table header + USD42.74/USD23.50 + rowspan child SKUs + computed dropPct
+    const mkCell = (text: string) => ({ innerText: text });
+    const headerRows = [
+      { querySelectorAll: () => [mkCell("活动名称："), mkCell("活动ID："), mkCell("活动类型："), mkCell("活动库存：")] },
+      { querySelectorAll: () => [mkCell("#GS1466983#限时折扣#2026-12-31#降45%"), mkCell("110600580"), mkCell("限时折扣"), mkCell("不限量")] },
+      { querySelectorAll: () => [mkCell("活动状态："), mkCell("活动周期：")] },
+      { querySelectorAll: () => [mkCell("开启"), mkCell("2026/12/30 20:11:27 - 2027/01/28 20:11:27(America/Los_Angeles)")] },
+    ];
+    const bodyRows = [
+      { innerText: "供方货号：773782418191 SKC: sx260901100391479272605 金色、CN41 SKU: I4mti0wazzfl6t USD42.74 USD23.50 450" },
+      { innerText: "金色、CN36 SKU: I2mti0waygkmos USD42.74 USD23.50" },
+    ];
+    const detailDoc = {
+      body: { innerText: "110600580 不限量 开启", click: () => undefined },
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => {
+        if (sel === "table tr") return headerRows;
+        if (sel.includes("table tbody tr")) return bodyRows;
+        return [];
+      },
+    };
+    const detailRes = (await new Function("document", "location", `return ${buildDiscountDetailScrapeScript()}`)(
+      detailDoc,
+      { href: "https://sso.geiwohuo.com/#/mars/tools/activity/detail?tool_id=30&activity_id=110600580" },
+    )) as {
+      pageActivityId?: string;
+      name?: string;
+      status: string;
+      stockMode: string;
+      startText: string;
+      endText: string;
+      skcNames: string[];
+      skcDetails: Array<{ skc: string; sku?: string; origUsd: number; activityUsd: number; dropPct: number }>;
+    };
+    expect(detailRes.pageActivityId).toBe("110600580");
+    expect(detailRes.name).toBe("#GS1466983#限时折扣#2026-12-31#降45%");
+    expect(detailRes.status).toBe("开启");
+    expect(detailRes.stockMode).toBe("unlimited");
+    expect(detailRes.startText).toBe("2026/12/30 20:11:27");
+    expect(detailRes.endText).toBe("2027/01/28 20:11:27");
+    expect(detailRes.skcNames).toEqual(["sx260901100391479272605"]);
+    expect(detailRes.skcDetails).toHaveLength(2);
+    expect(detailRes.skcDetails[0]).toMatchObject({ origUsd: 42.74, activityUsd: 23.5, dropPct: 45.02 });
+    expect(detailRes.skcDetails[1]).toMatchObject({ skc: "sx260901100391479272605", sku: "I2mti0waygkmos", origUsd: 42.74, activityUsd: 23.5 });
+
+    // Fix #1 & #2: stale detail returning mismatched pageActivityId or "unknown" NEVER corrupts valid list-page status
+    const staleMock = createMockDriver({
+      href: "https://sso.geiwohuo.com/#/home",
+      listLookupItems: [
+        {
+          activityId: "110600580",
+          name: "#GS1466983#限时折扣#2026-12-31#降45%",
+          status: "开启",
+          dropPct: 45,
+          stockMode: "unlimited",
+          purchaseLimitMode: "unlimited",
+          startText: "2026/12/30 20:11:27",
+          endText: "2027/01/28 20:11:27",
+        },
+      ],
+    });
+    const origExec = staleMock.driver.exec;
+    staleMock.driver.exec = async (script, timeoutMs) => {
+      if (script.includes("const skcDetails = [];")) {
+        return {
+          ok: true,
+          pageActivityId: "110602990",
+          status: "unknown",
+          stockMode: "unknown",
+          purchaseLimitMode: "unknown",
+          startText: "2027/01/01 04:56:00",
+          endText: "2027/01/30 04:56:00",
+          skcNames: ["sx-wrong"],
+          skcDetails: [{ skc: "sx-wrong", origUsd: 10, activityUsd: 5, dropPct: 50 }],
+        };
+      }
+      return origExec(script, timeoutMs);
+    };
+    const inspectRes = await runSheinMarketingInspect(staleMock.driver, {
+      storeId: "store-shoe-01",
+      externalStoreId: "27876245102674",
+    });
+    expect(inspectRes.discountCampaigns[0]?.status).toBe("active");
+    expect(inspectRes.discountCampaigns[0]?.stockMode).toBe("unlimited");
+    expect(inspectRes.discountCampaigns[0]?.skcNames).toEqual([]);
+
+    // Fix #4: #/mbrs/marketing/list activityNameAndId cards scrape 65118, 65106, and 34810
+    const mkCard = (anchorText: string, cardText: string) => {
+      const card = {
+        innerText: cardText,
+        querySelectorAll: (sel: string) => (sel.includes("activityNameAndId") ? [{}] : []),
+        parentElement: null,
+      };
+      return { innerText: anchorText, parentElement: card };
+    };
+    const anchors = [
+      mkCard(
+        "超级爆品第5期｜常规活动｜全托/半托（本地） 65118 | 超级爆品",
+        "超级爆品第5期｜常规活动｜全托/半托（本地） 65118 | 超级爆品 活动 2026/12/31 08:00:00 ~ 2027/01/31 07:59:59 报名数：50 / 50",
+      ),
+      mkCard(
+        "新品活动第140期｜常规活动 65106 | 新品",
+        "新品活动第140期｜常规活动 65106 | 新品 活动 2027/01/03 08:00:00 ~ 2027/01/10 07:59:59 报名数：5 / 5",
+      ),
+      mkCard(
+        "平台优惠券招商活动 34810 | 优惠券",
+        "平台优惠券招商活动 34810 | 优惠券 活动 2026/02/28 08:00:00 ~ 长期有效 报名数：0 / 433",
+      ),
+    ];
+    const platDoc = {
+      body: { innerText: "活动托管 New 运行中" },
+      querySelectorAll: (sel: string) => (sel.includes("activityNameAndId") ? anchors : []),
+    };
+    const platRes = (await new Function("document", "location", `return ${buildPlatformCampaignScrapeScript("available")}`)(
+      platDoc,
+      { href: "https://sso.geiwohuo.com/#/mbrs/marketing/list" },
+    )) as { items: Array<{ campaignId: string; status: string; hostedCount: number; eligibleCount: number; campaignType: string; endText?: string }> };
+    expect(platRes.items).toHaveLength(3);
+    expect(platRes.items[0]).toMatchObject({ campaignId: "65118", status: "hosted", hostedCount: 50, eligibleCount: 50, campaignType: "platform_activity" });
+    expect(platRes.items[1]).toMatchObject({ campaignId: "65106", status: "hosted", hostedCount: 5, eligibleCount: 5, campaignType: "platform_activity" });
+    expect(platRes.items[2]).toMatchObject({ campaignId: "34810", status: "available", hostedCount: 0, eligibleCount: 433, campaignType: "platform_coupon" });
+    expect(platRes.items[2]?.endText).toBeUndefined();
+
+    // Fix #5: executor scripts reference .soui-datePicker-wrapper input, -disable cells, prefix radio matcher, and USD prices
+    const execMock = createMockDriver();
+    await runSheinDiscountExecution(execMock.driver, makePayload({ dryRun: true }));
+    expect(execMock.execCalls.some((s) => s.includes(".soui-datePicker-wrapper input"))).toBe(true);
+    expect(execMock.execCalls.some((s) => s.includes("/bound|other|disable/i"))).toBe(true);
+    expect(execMock.execCalls.some((s) => s.includes("matchesRadioLabel"))).toBe(true);
+    expect(execMock.execCalls.some((s) => s.includes("(?:USD|\\$)"))).toBe(true);
+    expect(execMock.visits[0]).toBe(
+      "https://sellerhub.shein.com/#/mars/tools/activity/add?tool_id=30&fallbackMenu=%2Fmars%2Ftools%2Flist",
+    );
   });
 });

@@ -120,7 +120,14 @@ async function setSouiDateTimePicker(
 
   const openRes = await driver.exec(
     `(() => {
-      const inputs = Array.from(document.querySelectorAll("input[placeholder*='开始'], input[placeholder*='结束'], input[placeholder*='时间'], input[class*='date'], .soui-datePicker input"));
+      const selector = ".soui-datePicker-wrapper input, .soui-datePicker input, input[readonly][placeholder='请选择'], input[placeholder*='开始'], input[placeholder*='结束'], input[placeholder*='时间'], input[class*='date']";
+      const all = Array.from(document.querySelectorAll(selector));
+      const visible = all.filter((el) => {
+        if (!el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      const inputs = visible.length > 0 ? visible : all;
       const el = inputs[${pickerIdx}];
       if (!el) return { ok: false, reason: "picker_input_not_found" };
       const rect = el.getBoundingClientRect();
@@ -146,8 +153,10 @@ async function setSouiDateTimePicker(
         const popovers = Array.from(document.querySelectorAll(".soui-datePicker-day-picker")).filter(isVisible);
         const popover = popovers[popovers.length - 1];
         if (!popover) return { ok: false, reason: "day_picker_popover_not_found" };
-        const infoEl = popover.querySelector(".soui-datePicker-picker-header-info");
-        const infoText = String((infoEl && infoEl.textContent) || "").replace(/\\s+/g, " ").trim();
+        const infoEls = Array.from(popover.querySelectorAll(".soui-datePicker-picker-header-info"));
+        const infoParts = infoEls.map((e) => String(e.textContent || "").trim()).filter(Boolean);
+        const headerFallback = popover.querySelector(".soui-datePicker-picker-header");
+        const infoText = (infoParts.length > 0 ? infoParts.join("-") : String((headerFallback && headerFallback.textContent) || "")).replace(/\\s+/g, " ").trim();
         const ymMatch = /(\\d{4})\\D+(\\d{1,2})/.exec(infoText);
         if (!ymMatch) return { ok: false, reason: "header_info_unreadable", infoText };
         const curYear = Number(ymMatch[1]);
@@ -217,7 +226,7 @@ async function setSouiDateTimePicker(
       const targetDay = String(${targetDay});
       const cells = Array.from(popover.querySelectorAll(".soui-datePicker-picker-cell")).filter((el) => {
         const cls = String(el.className || "");
-        if (/bound|other|disabled/i.test(cls)) return false;
+        if (/bound|other|disable/i.test(cls)) return false;
         if (el.getAttribute("aria-disabled") === "true") return false;
         return String(el.textContent || "").trim() === targetDay;
       });
@@ -282,7 +291,8 @@ async function setSouiDateTimePicker(
     await driver.clickViewportCss(colRes.x, colRes.y);
   }
 
-  // Confirm datetime picker popover scoped strictly to the active visible popover.
+  // Confirm datetime picker popover scoped strictly to the active visible popover;
+  // live Shineout datetime pickers may omit an explicit confirm button, so dismiss outside.
   const confirmRes = await driver.exec(
     `(() => {
       const isVisible = (el) => {
@@ -293,21 +303,43 @@ async function setSouiDateTimePicker(
       const popovers = Array.from(document.querySelectorAll(".soui-datePicker-day-picker, .soui-datePicker-time-picker, .soui-datePicker-picker")).filter(isVisible);
       const popover = popovers[popovers.length - 1];
       if (!popover) return { ok: false };
-      const btn = Array.from(popover.querySelectorAll("button")).find((b) => /^(确定|确认|OK)$/.test(String(b.textContent || "").trim()));
-      if (!btn) return { ok: false };
-      const rect = btn.getBoundingClientRect();
-      return { ok: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      const wrapper = popover.closest(".soui-datePicker-picker-wrapper") || popover;
+      const btn = Array.from(wrapper.querySelectorAll("button")).find((b) => isVisible(b) && /^(确定|确认|OK)$/.test(String(b.textContent || "").trim()));
+      if (btn) {
+        const rect = btn.getBoundingClientRect();
+        return { ok: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      }
+      const pRect = wrapper.getBoundingClientRect();
+      const safeX = 260;
+      const safeY = Math.max(80, Math.min(115, pRect.top - 40));
+      return { ok: false, dismissX: safeX, dismissY: safeY };
     })()`,
     15_000,
   );
   if (confirmRes?.ok && typeof confirmRes.x === "number" && typeof confirmRes.y === "number") {
     await driver.clickViewportCss(confirmRes.x, confirmRes.y);
+  } else if (typeof confirmRes?.dismissX === "number" && typeof confirmRes?.dismissY === "number") {
+    await driver.clickViewportCss(confirmRes.dismissX, confirmRes.dismissY);
+    await driver.exec(
+      buildDomReadyWaitScript({
+        absentSelector: ".soui-datePicker-day-picker, .soui-datePicker-time-picker",
+        timeoutMs: 1_500,
+      }),
+      4_000,
+    );
   }
 
   // Read back the picker input .value and assert exact match with parts.formatted.
   const readBackRes = await driver.exec(
     `(() => {
-      const inputs = Array.from(document.querySelectorAll("input[placeholder*='开始'], input[placeholder*='结束'], input[placeholder*='时间'], input[class*='date'], .soui-datePicker input"));
+      const selector = ".soui-datePicker-wrapper input, .soui-datePicker input, input[readonly][placeholder='请选择'], input[placeholder*='开始'], input[placeholder*='结束'], input[placeholder*='时间'], input[class*='date']";
+      const all = Array.from(document.querySelectorAll(selector));
+      const visible = all.filter((el) => {
+        if (!el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      const inputs = visible.length > 0 ? visible : all;
       const el = inputs[${pickerIdx}];
       if (!el) return { ok: false, reason: "picker_input_not_found" };
       const value = String(el.value || "").replace(/-/g, "/").replace(/\\s+/g, " ").trim();
@@ -763,14 +795,34 @@ export async function runSheinDiscountExecution(
     for (const label of ["不限量", "不限购"]) {
       const radioRes = await driver.exec(
         `(() => {
-          const el = Array.from(document.querySelectorAll(".soui-radio-wrapper, label, [role='radio']")).find((n) => String(n.textContent || "").trim() === ${JSON.stringify(label)});
+          const target = ${JSON.stringify(label)};
+          const matchesRadioLabel = (rawText, lbl) => {
+            const t = String(rawText || "").replace(/\\s+/g, " ").trim();
+            if (t === lbl) return true;
+            if (lbl === "不限量") return /^不限量/.test(t);
+            if (lbl === "限量") return /^限量(?!.*不限量)/.test(t);
+            if (lbl === "不限购") return /^不限购/.test(t);
+            if (lbl === "限购") return /^限购(?!.*不限购)/.test(t);
+            return false;
+          };
+          const el = Array.from(document.querySelectorAll(".soui-radio-wrapper, label, [role='radio']")).find((n) => matchesRadioLabel(n.textContent, target));
           if (!el) return { ok: false, reason: "radio_not_found" };
+          const alreadyChecked =
+            el.classList.contains("soui-radio-wrapper-checked")
+            || el.getAttribute("aria-checked") === "true"
+            || Boolean(el.querySelector && el.querySelector("input[type='radio']:checked"));
+          if (alreadyChecked) return { ok: true, alreadyChecked: true };
+          const ind = el.querySelector ? el.querySelector(".soui-radio-indicator-wrapper, .soui-radio-indicator, span") : null;
+          const ir = ind && ind.getBoundingClientRect ? ind.getBoundingClientRect() : null;
+          if (ir && ir.width > 0 && ir.height > 0) {
+            return { ok: true, x: ir.left + ir.width / 2, y: ir.top + ir.height / 2 };
+          }
           const rect = el.getBoundingClientRect();
-          return { ok: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+          return { ok: true, x: rect.left + Math.min(20, rect.width / 2), y: rect.top + rect.height / 2 };
         })()`,
         15_000,
       );
-      if (!radioRes?.ok || typeof radioRes.x !== "number" || typeof radioRes.y !== "number") {
+      if (!radioRes?.ok || (radioRes.alreadyChecked !== true && (typeof radioRes.x !== "number" || typeof radioRes.y !== "number"))) {
         return {
           proposalId: payload.proposalId,
           storeId: payload.storeId,
@@ -784,16 +836,27 @@ export async function runSheinDiscountExecution(
           errorDetail: `未找到「${label}」单选框。`,
         };
       }
-      await driver.clickViewportCss(radioRes.x, radioRes.y);
+      if (radioRes.alreadyChecked !== true && typeof radioRes.x === "number" && typeof radioRes.y === "number") {
+        await driver.clickViewportCss(radioRes.x, radioRes.y);
+      }
       const checkedRes = await driver.exec(
         `(() => {
           const target = ${JSON.stringify(label)};
+          const matchesRadioLabel = (rawText, lbl) => {
+            const t = String(rawText || "").replace(/\\s+/g, " ").trim();
+            if (t === lbl) return true;
+            if (lbl === "不限量") return /^不限量/.test(t);
+            if (lbl === "限量") return /^限量(?!.*不限量)/.test(t);
+            if (lbl === "不限购") return /^不限购/.test(t);
+            if (lbl === "限购") return /^限购(?!.*不限购)/.test(t);
+            return false;
+          };
           const checkedNodes = Array.from(document.querySelectorAll(".soui-radio-wrapper-checked, [role='radio'][aria-checked='true']"));
-          if (checkedNodes.some((n) => String(n.textContent || "").trim() === target)) {
+          if (checkedNodes.some((n) => matchesRadioLabel(n.textContent, target))) {
             return { checked: true };
           }
           const checkedInputs = Array.from(document.querySelectorAll("input[type='radio']:checked"));
-          if (checkedInputs.some((inp) => String((inp.closest("label") && inp.closest("label").textContent) || "").trim() === target)) {
+          if (checkedInputs.some((inp) => matchesRadioLabel(inp.closest("label") && inp.closest("label").textContent, target))) {
             return { checked: true };
           }
           return { checked: false };
@@ -1326,18 +1389,26 @@ export async function runSheinDiscountExecution(
   // Pre-submit SKU table audit — strictly reads checked radios & <input>.value.
   const preSubmitRaw = await driver.exec(
     `(() => {
+      const matchesRadioLabel = (rawText, lbl) => {
+        const t = String(rawText || "").replace(/\\s+/g, " ").trim();
+        if (t === lbl) return true;
+        if (lbl === "不限量") return /^不限量/.test(t);
+        if (lbl === "限量") return /^限量(?!.*不限量)/.test(t);
+        if (lbl === "不限购") return /^不限购/.test(t);
+        if (lbl === "限购") return /^限购(?!.*不限购)/.test(t);
+        return false;
+      };
       const readCheckedMode = (unlimitedLabel, limitedLabel, labelRegex) => {
         const checkedNodes = Array.from(document.querySelectorAll(".soui-radio-wrapper-checked, [role='radio'][aria-checked='true']"));
         for (const node of checkedNodes) {
-          const t = String(node.textContent || "").trim();
-          if (t === unlimitedLabel) return "unlimited";
-          if (t === limitedLabel) return "limited";
+          if (matchesRadioLabel(node.textContent, unlimitedLabel)) return "unlimited";
+          if (matchesRadioLabel(node.textContent, limitedLabel)) return "limited";
         }
         const checkedInputs = Array.from(document.querySelectorAll("input[type='radio']:checked"));
         for (const inp of checkedInputs) {
-          const t = String((inp.closest("label") && inp.closest("label").textContent) || "").trim();
-          if (t === unlimitedLabel) return "unlimited";
-          if (t === limitedLabel) return "limited";
+          const txt = inp.closest("label") && inp.closest("label").textContent;
+          if (matchesRadioLabel(txt, unlimitedLabel)) return "unlimited";
+          if (matchesRadioLabel(txt, limitedLabel)) return "limited";
         }
         const containers = Array.from(document.querySelectorAll(".soui-form-item, .soui-descriptions-item, tr, li"));
         for (const el of containers) {
@@ -1354,19 +1425,24 @@ export async function runSheinDiscountExecution(
       };
       const stockMode = readCheckedMode("不限量", "限量", /活动库存|库存设置/);
       const purchaseLimitMode = readCheckedMode("不限购", "限购", /每人限购|限购设置|限购|购买限制/);
+      let currentSkc = "";
       const rows = Array.from(document.querySelectorAll("table tbody tr")).map((tr) => {
         const text = String(tr.innerText || "").replace(/\\s+/g, " ").trim();
+        if (!text) return null;
         const skcMatch = /(s[a-z]\\d{12,25})/i.exec(text);
-        if (!skcMatch) return null;
-        const skuMatch = /(I[a-z0-9]{10,24}|\\b\\d{10,16}-\\d{2}\\b)/i.exec(text.replace(skcMatch[1], ""));
-        const cellPrices = (text.match(/\\$\\s*\\d+(?:\\.\\d{1,2})?/g) || []).map((p) => Number(p.replace(/[^0-9.]/g, "")));
+        if (skcMatch) currentSkc = skcMatch[1];
+        const skuMatch = /(I[a-z0-9]{10,24}|\\b\\d{10,16}-\\d{2}\\b)/i.exec(text.replace(currentSkc || "", ""));
+        const cellPrices = (text.match(/(?:USD|\\$)\\s*\\d+(?:\\.\\d{1,2})?/gi) || []).map((p) => Number(p.replace(/[^0-9.]/g, "")));
         const inputEls = Array.from(tr.querySelectorAll("input[placeholder='请输入'], input[type='text'], input[type='number']"));
         const inputVals = inputEls
           .map((inp) => ({
             placeholder: String(inp.placeholder || ""),
-            val: String(inp.value || "").replace(/[$,%\\s]/g, "").trim(),
+            val: String(inp.value || "").replace(/(?:USD|[$,%\\s])/gi, "").trim(),
           }))
           .filter((entry) => entry.val && !Number.isNaN(Number(entry.val)));
+        if (!skcMatch && (!skuMatch || (cellPrices.length === 0 && inputVals.length === 0))) return null;
+        const skc = skcMatch ? skcMatch[1] : currentSkc;
+        if (!skc) return null;
         const origUsd = cellPrices[0] ?? null;
         let activityUsd = cellPrices[1] ?? null;
         const dropMatch = /(\\d+(?:\\.\\d+)?)\\s*%/.exec(text);
@@ -1384,7 +1460,7 @@ export async function runSheinDiscountExecution(
           }
         }
         return {
-          skc: skcMatch[1],
+          skc,
           ...(skuMatch ? { sku: skuMatch[1] } : {}),
           origUsd,
           activityUsd,
