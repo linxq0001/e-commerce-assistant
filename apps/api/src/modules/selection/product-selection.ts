@@ -1,3 +1,5 @@
+import { discountedShoePrice } from "@commerce/contracts";
+import { shoeQuote } from "./shoe-supply.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   addColumnIfMissing,
@@ -545,7 +547,9 @@ async function ensurePresetPricingPlans(
         (plan) => plan.name === PRESET_65_10_PLAN_NAME || plan.name === LEGACY_PRESET_65_10_PLAN_NAME,
       )
     ) {
-      const quoteUsd = calculateQuoteUsdForProfitRate(
+      const quoteUsd = evaluation.input.category === "women_shoes"
+        ? shoeQuote(evaluation.calculations.totalCostCny, evaluation.parameters.exchangeRateCnyPerUsd).quoteUsd
+        : calculateQuoteUsdForProfitRate(
         evaluation.calculations.totalCostCny,
         evaluation.parameters.exchangeRateCnyPerUsd,
         PRESET_65_10_DISCOUNT_RATE,
@@ -836,14 +840,16 @@ function evaluateProductSelectionWithForwarder(
   forwarder: ForwarderRecord,
   includeShippingSubsidy = true,
 ): ProductSelectionEvaluation {
+  const shoes = input.category === "women_shoes";
   const parameters: ProductSelectionParameters = {
     ...globalSelectionParameters,
-    shippingSubsidyCny: includeShippingSubsidy ? globalSelectionParameters.shippingSubsidyCny : 0,
+    shippingSubsidyCny: !shoes && includeShippingSubsidy ? globalSelectionParameters.shippingSubsidyCny : 0,
     internationalFreightCnyPerKg: forwarder.internationalFreightCnyPerKg,
     packingFeeCny: forwarder.packingFeeCny,
     operationFeeCny: forwarder.operationFeeCny,
     lastMileFeeCny: forwarder.lastMileFeeCny,
-    discountRate: resolveOriginalDiscountRate(input.category),
+    discountRate: shoes ? PRESET_65_10_DISCOUNT_RATE : resolveOriginalDiscountRate(input.category),
+    ...(shoes ? { marketingDiscountRate: PRESET_65_10_DISCOUNT_RATE, targetGrossMargin: PRESET_65_10_PROFIT_RATE / (1 + PRESET_65_10_PROFIT_RATE), minimumCompetitorMargin: 0 } : {}),
   };
   const purchaseLimitCny =
     input.category === "women_shoes"
@@ -863,17 +869,18 @@ function evaluateProductSelectionWithForwarder(
     + parameters.packingFeeCny
     + parameters.operationFeeCny
     + parameters.lastMileFeeCny;
-  const targetRevenueCny = totalCostCny / (1 - parameters.targetGrossMargin);
+  const pricing = shoes ? shoeQuote(round(totalCostCny), parameters.exchangeRateCnyPerUsd) : null;
+  const targetRevenueCny = pricing?.supplyCny ?? totalCostCny / (1 - parameters.targetGrossMargin);
   const targetShippingSubsidyCny =
     targetRevenueCny < parameters.targetShippingSubsidyThresholdCny ? parameters.shippingSubsidyCny : 0;
   const targetProductRevenueCny = targetRevenueCny - targetShippingSubsidyCny;
   const productOriginalPriceCny =
     targetProductRevenueCny / (parameters.discountRate * parameters.effectiveDiscountRate);
-  const requotedPriceUsd = productOriginalPriceCny / parameters.exchangeRateCnyPerUsd;
-  const suggestedListPriceCny = productOriginalPriceCny;
+  const requotedPriceUsd = pricing?.quoteUsd ?? productOriginalPriceCny / parameters.exchangeRateCnyPerUsd;
+  const suggestedListPriceCny = pricing ? pricing.quoteUsd * parameters.exchangeRateCnyPerUsd : productOriginalPriceCny;
   const suggestedListPriceUsd = requotedPriceUsd;
   const suggestedSalePriceUsd = requotedPriceUsd;
-  const unsubsidizedSuggestedSalePriceUsd =
+  const unsubsidizedSuggestedSalePriceUsd = pricing?.quoteUsd ??
     targetRevenueCny
     / (parameters.discountRate * parameters.effectiveDiscountRate)
     / parameters.exchangeRateCnyPerUsd;
@@ -893,7 +900,7 @@ function evaluateProductSelectionWithForwarder(
       failedChecks.push("weight");
     }
   }
-  if (competitorMargin < parameters.minimumCompetitorMargin) failedChecks.push("competitor_margin");
+  if (!shoes && competitorMargin < parameters.minimumCompetitorMargin) failedChecks.push("competitor_margin");
   return {
     input,
     forwarder: toForwarderSummary(forwarder),
@@ -1378,13 +1385,15 @@ function parseBackupSupplierProductUrls(value: unknown, primarySupplierProductUr
 }
 
 function calculateMarketingPricing(
-  evaluation: Pick<ProductSelectionEvaluation, "parameters" | "calculations">,
+  evaluation: Pick<ProductSelectionEvaluation, "parameters" | "calculations" | "input">,
   quoteUsd: number,
   marketingDiscountRate: number,
 ): ProductSelectionMarketingPricing {
   const parameters = evaluation.parameters;
   const productOriginalPriceCny = quoteUsd * parameters.exchangeRateCnyPerUsd;
-  const productRevenueCny = productOriginalPriceCny * marketingDiscountRate;
+  const productRevenueCny = evaluation.input.category === "women_shoes"
+    ? discountedShoePrice(quoteUsd, marketingDiscountRate, parameters.exchangeRateCnyPerUsd).supplyCny
+    : productOriginalPriceCny * marketingDiscountRate;
   const shippingSubsidyCny = 0;
   const totalRevenueCny = productRevenueCny;
   const grossProfitCny = productRevenueCny - evaluation.calculations.totalCostCny;

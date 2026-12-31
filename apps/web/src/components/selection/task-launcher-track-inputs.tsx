@@ -131,7 +131,7 @@ export function TaskLauncherTrackInputs({
                       onChange={(e) => setBenchmarkPriceUsd(Math.max(1, Number(e.target.value) || 25))}
                       className="h-8 w-20 rounded-md border border-[var(--border)] bg-[var(--bg-card)] px-2 text-sm"
                     />
-                    <span className="text-[var(--text-secondary)]">（后台榜无售价列时用于初算毛利）</span>
+                    <span className="text-[var(--text-secondary)]">（女鞋仅作前台价参考）</span>
                   </label>
                 </div>
               </div>
@@ -139,7 +139,7 @@ export function TaskLauncherTrackInputs({
               <div className="space-y-2 rounded-md border border-[var(--border)] p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="text-[var(--text-secondary)]">
-                    支持外部选品表格 CSV，必填列：`url, title, priceUsd, imageUrl`（可选 `reviews, keyword, productId`）。
+                    支持外部选品表格 CSV，必填列：`url, title, priceUsd, imageUrl`（女鞋可省略 priceUsd，可选 `reviews, keyword, productId`）。
                   </span>
                   <div className="flex items-center gap-2">
                     <input

@@ -43,7 +43,7 @@ export function RapidCandidateComparison({
   const [quickPriceInput, setQuickPriceInput] = useState(String(candidate.competitorPriceUsd));
   const [manual1688Url, setManual1688Url] = useState("");
   const [manualPriceCny, setManualPriceCny] = useState("");
-  const [manualShippingCny, setManualShippingCny] = useState("5");
+  const [manualShippingCny, setManualShippingCny] = useState(candidate.category === "women_shoes" ? "" : "5");
   const [manualWeightKg, setManualWeightKg] = useState("");
 
   return (
@@ -59,7 +59,7 @@ export function RapidCandidateComparison({
                 </span>
               )}
               {isEstimatedCompetitorPrice(candidate) && (
-                <span title="市场分析榜单未返回美区售价，且暂未查到美区实时售价，利润按参考价估算">
+                <span title="市场分析榜单未返回美区售价，且暂未查到美区实时售价，女鞋按成本加价定价">
                   <StatusBadge tone="warning">参考价</StatusBadge>
                 </span>
               )}
@@ -156,7 +156,7 @@ export function RapidCandidateComparison({
               {calc && candidate.currentPricingPlan && (
                 <div className="rounded border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-2 text-[11px] space-y-1">
                   <div className="font-medium text-[var(--text-primary)]">
-                    {candidate.currentPricingPlan.planName} · 报 ${candidate.currentPricingPlan.quoteUsd.toFixed(2)} ({Math.round(candidate.currentPricingPlan.discountRate * 100)}%折 → 实卖 ${candidate.currentPricingPlan.effectivePriceUsd.toFixed(2)})
+                    {candidate.category === "women_shoes" && candidate.currentPricingPlan.source === "default_plan" ? "成本加价10%" : candidate.currentPricingPlan.planName} · 报 ${candidate.currentPricingPlan.quoteUsd.toFixed(2)} ({Math.round(candidate.currentPricingPlan.discountRate * 100)}% → 折后供货 ${candidate.currentPricingPlan.effectivePriceUsd.toFixed(2)})
                   </div>
                   <div className={candidate.currentPricingPlan.priceGapUsd >= 0 ? "text-emerald-700" : "text-rose-700"}>
                     {candidate.currentPricingPlan.priceGapUsd >= 0
@@ -182,7 +182,7 @@ export function RapidCandidateComparison({
               >
                 {candidate.supplierMatches.map((m, idx) => (
                   <option key={m.productId} value={idx}>
-                    #{idx + 1} ¥{m.supplierPriceCny} · 起批{m.moq ?? "?"} · {m.coreSizeCoverage.total > 0 ? `核心码${m.coreSizeCoverage.covered}/${m.coreSizeCoverage.total}` : "非尺码类目"} ({m.title.slice(0, 18)})
+                    #{idx + 1} {m.shoeSales && (m.shoeSales.status === "priority" ? "百双优先" : m.shoeSales.status === "pass" ? "成交达标" : m.shoeSales.status === "reject" ? "不足30双" : "成交待核")} ¥{m.supplierPriceCny} · 起批{m.moq ?? "?"} · {m.coreSizeCoverage.total > 0 ? `核心码${m.coreSizeCoverage.covered}/${m.coreSizeCoverage.total}` : "非尺码类目"} ({m.title.slice(0, 18)})
                   </option>
                 ))}
               </select>
@@ -212,7 +212,7 @@ export function RapidCandidateComparison({
                   )}
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  <StatusBadge tone="neutral">起批 {activeMatch.moq ?? "未知"}</StatusBadge>
+                  <StatusBadge tone="neutral">起批 {candidate.moq ?? activeMatch.moq ?? "未知"}</StatusBadge>
                   {activeMatch.coreSizeCoverage.total > 0 ? (
                     <StatusBadge tone="neutral">
                       核心码 {activeMatch.coreSizeCoverage.covered}/{activeMatch.coreSizeCoverage.total}
@@ -293,7 +293,7 @@ export function RapidCandidateComparison({
                         onBindManualSupplier({
                           supplierProductUrl: manual1688Url.trim(),
                           supplierPriceCny: Number(manualPriceCny),
-                          ...(Number.isFinite(Number(manualShippingCny)) && Number(manualShippingCny) >= 0
+                          ...(manualShippingCny.trim() && Number.isFinite(Number(manualShippingCny)) && Number(manualShippingCny) >= 0
                             ? { shippingCostCny: Number(manualShippingCny) }
                             : {}),
                           ...(Number(manualWeightKg) > 0 ? { weightKg: Number(manualWeightKg) } : {}),

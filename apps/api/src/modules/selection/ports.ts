@@ -59,6 +59,9 @@ export interface AlibabaSupplierMatch {
   weightKg: number | null;
   packageDimensionsCm?: { length: number; width: number; height: number };
   moq: number | null;
+  shoeVerification?: import("./shoe-supply.js").ShoeVerification;
+  shoeSales?: ReturnType<typeof import("./shoe-supply.js").parseShoeSales>;
+  salesRaw?: string;
   salesHint: string | null;
   availableSizes: string[];
   coreSizeCoverage: {

@@ -134,10 +134,17 @@ export function RapidCandidateCard({
 
         <div className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-xs space-y-1">
           <div className="text-[11px] text-[var(--text-secondary)]">
-            按竞品价利润 (${candidate.competitorPriceUsd.toFixed(2)})
+            {candidate.category === "women_shoes" ? "供货利润 · 前台参考" : "按竞品价利润"} (${candidate.competitorPriceUsd.toFixed(2)})
           </div>
           {candidate.currentPricingPlan ? (() => {
             const plan = candidate.currentPricingPlan;
+            if (candidate.category === "women_shoes") return (
+              <div className="text-xs">
+                <div>报价 ${plan.quoteUsd.toFixed(2)} · 折后供货 ${plan.effectivePriceUsd.toFixed(2)}</div>
+                <div>利润 ¥{plan.profitCny.toFixed(2)} · 成本加价 {(plan.profitRate * 100).toFixed(1)}%</div>
+                <div>按任务汇率折合 ¥{plan.supplyPriceCny.toFixed(2)} · 无运补</div>
+              </div>
+            );
             const profitColor = plan.stressedProfitRate10Pct >= 0.1
               ? "text-emerald-700"
               : plan.competitorProfitRate >= 0.1
@@ -179,7 +186,7 @@ export function RapidCandidateCard({
           {activeMatch ? (
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="font-semibold text-[var(--text-primary)]">
-                起批 {activeMatch.moq ?? "未知"} · 核心码 {activeMatch.coreSizeCoverage.covered}/{activeMatch.coreSizeCoverage.total}
+                起批 {candidate.moq ?? activeMatch.moq ?? "未知"} · 核心码 {activeMatch.coreSizeCoverage.covered}/{activeMatch.coreSizeCoverage.total}
               </span>
               {hasEstimatedValues && <StatusBadge tone="warning">含估算值</StatusBadge>}
             </div>

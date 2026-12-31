@@ -108,7 +108,7 @@ export function createAutoSelectionRoutes(deps: SelectionAutoSelectionRouteDeps)
       const body = asObject(await readJsonBody(c));
       const seeds =
         typeof body.csvText === "string"
-          ? parseCompetitorImportCsv(body.csvText)
+          ? parseCompetitorImportCsv(body.csvText, (body.category ?? "women_shoes") === "women_shoes")
           : Array.isArray(body.competitors)
             ? body.competitors.filter(
                 (item): item is Parameters<typeof createSeededAutoSelectionRun>[1]["seeds"][number] =>
@@ -315,6 +315,7 @@ export function createAutoSelectionRoutes(deps: SelectionAutoSelectionRouteDeps)
         candidateId,
         deps.now(),
         {
+          batch: rawBody.batch === true,
           ...(reason ? { reason } : {}),
           ...(cooldownDays !== undefined ? { cooldownDays } : {}),
         },

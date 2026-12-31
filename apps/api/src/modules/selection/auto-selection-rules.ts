@@ -1,3 +1,4 @@
+import { shoeChecks } from "./shoe-supply.js";
 import { normalizeSourceUrl } from "./collection-url.js";
 import type {
   AlibabaSupplierMatch,
@@ -416,8 +417,8 @@ export function filterCompetitorCandidate(
       reason: `review_count_exceeded:${competitor.reviewCount}>${config.maxReviewCount}`,
     };
   }
-  if (competitor.priceUsd <= 0 || (useTractionGates &&
-    (competitor.priceUsd < config.minPriceUsd || competitor.priceUsd > config.maxPriceUsd))) {
+  if (config.category !== "women_shoes" && (competitor.priceUsd <= 0 || (useTractionGates &&
+    (competitor.priceUsd < config.minPriceUsd || competitor.priceUsd > config.maxPriceUsd)))) {
     return {
       passed: false,
       reason: `price_out_of_range:${competitor.priceUsd}`,
@@ -581,13 +582,15 @@ export function rankSupplierMatches(
       index,
       blocked,
       moqPriority,
-      salesScore: supplierSalesScore(match.salesHint),
+      priority: match.shoeSales?.status === "priority" ? 2 : match.shoeSales?.status === "pass" ? 1 : 0,
+      salesScore: match.shoeSales ? 0 : supplierSalesScore(match.salesHint),
       hasExactWeight: match.weightKg !== null && match.weightKg > 0,
       baseCost,
     };
   });
   scored.sort((a, b) => {
     if (a.blocked !== b.blocked) return a.blocked ? 1 : -1;
+    if (a.priority !== b.priority) return b.priority - a.priority;
     if (a.moqPriority !== b.moqPriority) return a.moqPriority - b.moqPriority;
     return a.baseCost - b.baseCost || b.salesScore - a.salesScore || Number(b.hasExactWeight) - Number(a.hasExactWeight);
   });
@@ -620,7 +623,7 @@ export function computeCandidateRankScore(input: {
   const moqOk = input.supplier.moq !== null && input.supplier.moq <= input.maxMoq;
   if (moqOk) score += 200;
   if (input.supplier.weightKg !== null) score += 40;
-  score += Math.round(input.evaluation.calculations.competitorMargin * 300);
+  if (input.evaluation.input.category !== "women_shoes") score += Math.round(input.evaluation.calculations.competitorMargin * 300);
   score += Math.max(0, 50 - input.competitor.reviewCount);
   if (input.keywordRankingType === "fast_growing") score += 30;
   if (input.competitor.isNewArrival) score += 20;
@@ -628,6 +631,8 @@ export function computeCandidateRankScore(input: {
 }
 
 export type HardGateCode =
+  | "GATE_SHOE_REVIEW_REQUIRED"
+  | "GATE_SHOE_SALES"
   | "GATE_MARGIN"
   | "GATE_PRICE_RESILIENCE"
   | "GATE_MOQ"
@@ -801,18 +806,23 @@ export function evaluateCandidateHardGates(input: {
   const failures: HardGateCode[] = [];
   const reasons: string[] = [];
 
-  if (!input.evaluation.recommendation.recommended || input.evaluation.calculations.competitorMargin < 0.2) {
+  const shoes = input.evaluation.input.category === "women_shoes";
+  if (shoes && input.evaluation.recommendation.failedChecks.some(code => code !== "competitor_margin")) {
+    failures.push("GATE_MARGIN");
+    reasons.push("采购价或重量超限");
+  }
+  if (!shoes && (!input.evaluation.recommendation.recommended || input.evaluation.calculations.competitorMargin < 0.2)) {
     failures.push("GATE_MARGIN");
     const pct = (input.evaluation.calculations.competitorMargin * 100).toFixed(1);
     reasons.push(`毛利或采购上限未达标 (${pct}%)`);
   }
-  if (input.stressedMargin10Pct < 0.15) {
+  if (!shoes && input.stressedMargin10Pct < 0.15) {
     failures.push("GATE_PRICE_RESILIENCE");
     reasons.push(`压价10%后抗核价毛利仅 ${(input.stressedMargin10Pct * 100).toFixed(1)}% (<15%)`);
   }
-  if (input.supplier.moq !== null && input.supplier.moq > input.maxMoq) {
+  if (input.supplier.moq !== null && input.supplier.moq > (shoes ? 1 : input.maxMoq)) {
     failures.push("GATE_MOQ");
-    reasons.push(`起批量 ${input.supplier.moq} 高于上限 ${input.maxMoq}`);
+    reasons.push(`起批量 ${input.supplier.moq} 高于上限 ${shoes ? 1 : input.maxMoq}`);
   }
   if (
     input.enableSeasonGate !== false &&
@@ -889,14 +899,31 @@ export function computeWeightedSelectionScore(input: {
     }
   }
 
-  if (input.vlm.status !== "completed" && localGate.passed) {
+  const shoes = input.evaluation.input.category === "women_shoes";
+  const proof = input.supplier.shoeVerification?.productId === input.supplier.productId ? input.supplier.shoeVerification : undefined;
+  const checks1688 = shoeChecks(input.supplier.salesRaw ?? input.supplier.salesHint, proof);
+  if (shoes) {
+    if (checks1688.sales.status === "reject") {
+      gateFailures.push("GATE_SHOE_SALES");
+      deductions.push("本货源近30天成交不足30双");
+    }
+    if (checks1688.missing.length) {
+      gateFailures.push("GATE_SHOE_REVIEW_REQUIRED");
+      deductions.push("待核实：" + checks1688.missing.join("、"));
+    }
+    if (input.vlm.status === "completed" && (input.vlm.matchLevel === "close_variant" || (!input.vlm.matchLevel && proof?.exact !== true))) {
+      gateFailures.push("GATE_VISUAL_REVIEW_REQUIRED");
+      deductions.push("相似款或同款未确认，须独立复核");
+    }
+  }
+  if (input.vlm.status !== "completed" && localGate.passed && !(shoes && proof?.exact === true)) {
     gateFailures.push("GATE_VISUAL_REVIEW_REQUIRED");
     deductions.push("图片比对未完成，需人工复核同款和风险");
   }
-  if (input.profitSandbox === null) {
+  if (!shoes && input.profitSandbox === null) {
     gateFailures.push("GATE_PROFIT_REVIEW_REQUIRED");
     deductions.push("缺少所选货代的净利测算");
-  } else if (input.profitSandbox && (
+  } else if (!shoes && input.profitSandbox && (
     input.profitSandbox.returnAdjustedNetProfitUsd <= 0 || input.profitSandbox.profitableCells3x3 === 0
   )) {
     gateFailures.push("GATE_NET_PROFIT");
@@ -944,7 +971,9 @@ export function computeWeightedSelectionScore(input: {
           : 2;
 
   const band = input.shoeTypePriceBand ?? null;
-  if (isBag) {
+  if (shoes) {
+    price = 18; // 仅评价可按成本反推报价，前台价不参与排序。
+  } else if (isBag) {
     const cells = input.profitSandbox?.profitableCells3x3 ?? 0;
     price += cells >= 7 ? 7 : cells >= 4 ? 4 : cells >= 1 ? 1 : 0;
   } else if (band && band.sampleSize >= 3) {
@@ -962,7 +991,7 @@ export function computeWeightedSelectionScore(input: {
   price = Math.max(0, Math.min(25, price));
 
   // 3. 供应链与扩量潜力 (0..20)
-  let supply = supplierSalesScore(input.supplier.salesHint);
+  let supply = shoes ? (checks1688.sales.status === "priority" ? 10 : checks1688.sales.status === "pass" ? 7 : 0) : supplierSalesScore(input.supplier.salesHint);
   if (input.supplier.moq !== null && input.supplier.moq <= 1) supply += 7;
   else if (input.supplier.moq !== null && input.supplier.moq <= input.maxMoq) supply += 5;
 
@@ -1004,7 +1033,8 @@ export function computeWeightedSelectionScore(input: {
   vlmScore = Math.max(0, Math.min(25, vlmScore));
 
   const totalScore = Math.max(0, Math.min(100, Math.round(market + price + supply + vlmScore)));
-  const decision: TrafficLightDecision = gateFailures.length > 0
+  const reviewOnly = shoes && gateFailures.length > 0 && gateFailures.every(code => code.endsWith("REVIEW_REQUIRED"));
+  const decision: TrafficLightDecision = reviewOnly ? "yellow" : gateFailures.length > 0
     ? "red"
     : totalScore >= 80
       ? "green"

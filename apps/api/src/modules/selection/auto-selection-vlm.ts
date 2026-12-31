@@ -112,7 +112,7 @@ async function callModelOnce(
 
   const prompt = [
     "你是 SHEIN 美国站女鞋、女装、女包和女士胸针选品买手。女包需比对轮廓、开合、五金、背带及可见内部结构，不得从图片断定容量、尺寸或材质成分。请对比图 1（SHEIN 对标竞品）和图 2（1688 候选货源），只输出严格 JSON，不要包含 Markdown 代码块之外的多余文字：",
-    `SHEIN 标题: ${input.competitorTitle}（售价 $${input.competitorPriceUsd.toFixed(2)}）`,
+    input.category === "women_shoes" ? `SHEIN 标题: ${input.competitorTitle}` : `SHEIN 标题: ${input.competitorTitle}（售价 $${input.competitorPriceUsd.toFixed(2)}）`,
     `1688 标题: ${input.supplierTitle}`,
     "",
     "请返回 JSON 对象，字段必须严格为：",

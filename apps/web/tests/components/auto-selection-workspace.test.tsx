@@ -272,6 +272,10 @@ describe("auto selection workspace helpers & rendering", () => {
 
     expect(completedHtml).toContain("抓 30 → 过滤入池 18 → 1688 匹配 15 → 绿灯推荐 3");
     expect(completedHtml).toContain("展开执行详情");
+    expect(completedHtml).toContain("近30天成交判定");
+    expect(completedHtml).toContain("目标色码均有现货");
+    expect(completedHtml).toContain("保存核验并重算");
+    expect(completedHtml).not.toContain("压价10%毛利");
     expect(completedHtml).toContain("删除批次");
     expect(completedHtml).toContain("收起批次栏");
     expect(completedHtml).toContain("清理已审完");

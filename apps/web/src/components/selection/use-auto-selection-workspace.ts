@@ -11,6 +11,7 @@ import type {
 } from "@/lib/auto-selection-types";
 import {
   type AutoSelectionWorkspaceProps,
+  type CandidateDraftEdit,
   type CandidateGradeFilter,
   type DiscoveryTrackMode,
   type KeywordSourceMode,
@@ -143,13 +144,7 @@ export function useAutoSelectionWorkspace({
   const [pinnedRapidCandidateId, setPinnedRapidCandidateId] = useState<string | null>(null);
   const [selectedCandidateIds, setSelectedCandidateIds] = useState<string[]>([]);
   const [batchActing, setBatchActing] = useState(false);
-  const [draftEdits, setDraftEdits] = useState<Record<string, {
-    productCode: string;
-    competitorPriceUsd: string;
-    supplierPriceCny: string;
-    shippingCostCny: string;
-    weightKg: string;
-  }>>({});
+  const [draftEdits, setDraftEdits] = useState<Record<string, CandidateDraftEdit>>({});
 
   const activeRun = useMemo(
     () => runs.find((r) => r.runId === selectedRunId) ?? runs[0] ?? null,
@@ -304,9 +299,15 @@ export function useAutoSelectionWorkspace({
     [gradeFilter, pinnedRapidCandidateId, reviewStatusFilter, runCandidates],
   );
 
+  const canBatchReject = useCallback((item: AutoSelectionCandidateRecord) =>
+    item.reviewStatus === "pending" && (item.category !== "women_shoes" || (
+      runs.some(r => r.runId === item.runId && r.status === "completed") &&
+      !item.sourcingError && !!item.supplierMatches[item.selectedSupplierIndex]?.shoeVerification &&
+      !!item.aiScoreDetail && !item.aiScoreDetail.gateFailures.some(g => g.endsWith("REVIEW_REQUIRED"))
+    )), [runs]);
   const pendingFilteredCandidates = useMemo(
-    () => filteredCandidates.filter((item) => item.reviewStatus === "pending"),
-    [filteredCandidates],
+    () => filteredCandidates.filter(canBatchReject),
+    [filteredCandidates, canBatchReject],
   );
 
   const selectedPendingCandidates = useMemo(
@@ -320,11 +321,11 @@ export function useAutoSelectionWorkspace({
 
   const cleanupPendingCandidates = useMemo(
     () => runCandidates.filter((item) => {
-      if (item.reviewStatus !== "pending") return false;
+      if (!canBatchReject(item)) return false;
       const grade = classifyCandidateGrade(item);
       return grade === "red" || grade === "unmatched";
     }),
-    [runCandidates],
+    [runCandidates, canBatchReject],
   );
 
   const activeStages = useMemo(
@@ -390,9 +391,9 @@ export function useAutoSelectionWorkspace({
     setGradeFilter(next);
   }, []);
 
-  const getDraftForCandidate = useCallback((candidate: AutoSelectionCandidateRecord) => {
+  const getDraftForCandidate = useCallback((candidate: AutoSelectionCandidateRecord): CandidateDraftEdit => {
     const existing = draftEdits[candidate.candidateId];
-    if (existing) return existing;
+    if (existing && (!existing.shoeVerification || existing.shoeVerification.productId === candidate.supplierProductId)) return existing;
     return {
       productCode: candidate.productCode || candidate.supplierProductId || "",
       competitorPriceUsd: String(candidate.competitorPriceUsd),
@@ -559,10 +560,14 @@ export function useAutoSelectionWorkspace({
   }, []);
 
   const promoteCandidate = useCallback(async (candidate: AutoSelectionCandidateRecord) => {
+    const draft = getDraftForCandidate(candidate);
+    if (candidate.category === "women_shoes" && draft.shoeVerification) {
+      setError("请先保存货源核验并重算");
+      return;
+    }
     setActingCandidateId(candidate.candidateId);
     setError("");
     setNotice("");
-    const draft = getDraftForCandidate(candidate);
     try {
       const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(candidate.candidateId)}/promote`, {
         method: "POST",
@@ -616,7 +621,7 @@ export function useAutoSelectionWorkspace({
       setCandidates((prev) => prev.map((c) => {
         if (c.candidateId === body.item!.candidateId) return body.item!;
         if (
-          body.item!.productRelationId &&
+          c.category !== "women_shoes" && body.item!.productRelationId &&
           c.runId === body.item!.runId &&
           c.productRelationId === body.item!.productRelationId &&
           c.reviewStatus === "pending"
@@ -641,11 +646,11 @@ export function useAutoSelectionWorkspace({
     targets: AutoSelectionCandidateRecord[],
     reason: RejectionReason = "temporary",
   ) => {
-    const pendingTargets = targets.filter((item) => item.reviewStatus === "pending");
+    const pendingTargets = targets.filter(canBatchReject);
     if (pendingTargets.length === 0) return;
     if (
       typeof window !== "undefined" &&
-      !window.confirm(`确认批量淘汰这 ${pendingTargets.length} 款待审核商品（加入 30 天冷却期，含同组配色去重）？`)
+      !window.confirm(`确认批量淘汰这 ${pendingTargets.length} 款待审核商品（加入 30 天冷却期，女鞋逐款处理）？`)
     ) {
       return;
     }
@@ -661,14 +666,14 @@ export function useAutoSelectionWorkspace({
 
     try {
       for (const item of pendingTargets) {
-        const relationKey = item.productRelationId ? `${item.runId}::${item.productRelationId}` : null;
+        const relationKey = item.category !== "women_shoes" && item.productRelationId ? `${item.runId}::${item.productRelationId}` : null;
         if (relationKey && handledRelationKeys.has(relationKey)) {
           continue;
         }
         const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(item.candidateId)}/reject`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ reason }),
+          body: JSON.stringify({ reason, batch: true }),
         });
         const body = await res.json().catch(() => ({})) as {
           item?: AutoSelectionCandidateRecord;
@@ -679,7 +684,7 @@ export function useAutoSelectionWorkspace({
         }
         rejectedCount += 1;
         updatedItems.set(body.item.candidateId, body.item);
-        if (body.item.productRelationId) {
+        if (body.item.category !== "women_shoes" && body.item.productRelationId) {
           const key = `${body.item.runId}::${body.item.productRelationId}`;
           handledRelationKeys.add(key);
           propagatedRelations.add(key);
@@ -714,7 +719,7 @@ export function useAutoSelectionWorkspace({
     } finally {
       setBatchActing(false);
     }
-  }, []);
+  }, [canBatchReject]);
 
   const enrollWatchlist = useCallback(async (candidate: AutoSelectionCandidateRecord) => {
     setActingCandidateId(candidate.candidateId);

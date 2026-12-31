@@ -1,3 +1,5 @@
+import { discountedShoePrice } from "@commerce/contracts";
+import { readVerification, shoeQuote, shoeChecks } from "./shoe-supply.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -1191,8 +1193,8 @@ export async function ingestCompetitorSeeds(
           item.productRelationId ?? null,
           item.canonicalUrl,
           item.title,
-          item.priceUsd,
-          item.priceEstimated ? 1 : 0,
+          run.category === "women_shoes" && !(item.priceUsd > 0 && Number.isFinite(item.priceUsd)) ? 25 : item.priceUsd,
+          item.priceEstimated || (run.category === "women_shoes" && !(item.priceUsd > 0 && Number.isFinite(item.priceUsd))) ? 1 : 0,
           item.reviewCount,
           typeof item.salesCount === "number" && Number.isFinite(item.salesCount) ? Math.trunc(item.salesCount) : null,
           typeof item.salesText === "string" && item.salesText.trim() ? item.salesText.trim() : null,
@@ -1696,7 +1698,7 @@ async function prepareMarketRankingSeeds(
   const missingPriceIds = selectedEntries
     .filter((entry) => !(entry.priceUsd !== null && entry.priceUsd > 0))
     .map((entry) => entry.productId);
-  const historicalPrices = missingPriceIds.length > 0
+  const historicalPrices = input.category !== "women_shoes" && missingPriceIds.length > 0
     ? await hydrateSkcPricesFromHistory(database, missingPriceIds)
     : new Map();
 
@@ -1728,7 +1730,7 @@ async function prepareMarketRankingSeeds(
   });
 }
 
-export function parseCompetitorImportCsv(csvText: string): ImportedCompetitorSeedInput[] {
+export function parseCompetitorImportCsv(csvText: string, shoes = false): ImportedCompetitorSeedInput[] {
   const lines = csvText
     .replace(/^\uFEFF/, "")
     .split(/\r?\n/)
@@ -1753,7 +1755,7 @@ export function parseCompetitorImportCsv(csvText: string): ImportedCompetitorSee
   const keywordIdx = col("keyword", "sourcekeyword", "source_keyword", "关键词");
   const idIdx = col("productid", "product_id", "goods_id", "competitorproductid", "competitor_product_id", "商品id");
 
-  if (urlIdx < 0 || titleIdx < 0 || priceIdx < 0 || imageIdx < 0) {
+  if (urlIdx < 0 || titleIdx < 0 || (!shoes && priceIdx < 0) || imageIdx < 0) {
     throw new SelectionRequestError(
       "invalid_request",
       "CSV header must include url, title, priceUsd, and imageUrl columns.",
@@ -1769,7 +1771,7 @@ export function parseCompetitorImportCsv(csvText: string): ImportedCompetitorSee
     const rawPrice = (cells[priceIdx] ?? "").replace(/[$,\s]/g, "").trim();
     const priceUsd = Number(rawPrice);
     const mainImageUrl = (cells[imageIdx] ?? "").trim();
-    if (!canonicalUrl || !title || !mainImageUrl || !Number.isFinite(priceUsd) || priceUsd <= 0) {
+    if (!canonicalUrl || !title || !mainImageUrl || (!shoes && (!Number.isFinite(priceUsd) || priceUsd <= 0))) {
       continue;
     }
     const rawId = idIdx >= 0 ? (cells[idIdx] ?? "").trim() : "";
@@ -1796,7 +1798,7 @@ export function parseCompetitorImportCsv(csvText: string): ImportedCompetitorSee
       productId: rawId || inferredId,
       canonicalUrl,
       title,
-      priceUsd,
+      priceUsd: Number.isFinite(priceUsd) && priceUsd > 0 ? priceUsd : 0,
       reviewCount: Number.isFinite(reviewRaw) ? reviewRaw : 0,
       ...(parsedSalesCount !== null && Number.isFinite(parsedSalesCount) ? { salesCount: parsedSalesCount } : {}),
       ...(rawSalesText ? { salesText: rawSalesText } : {}),
@@ -2363,8 +2365,9 @@ export async function updateAutoSelectionCandidate(
   let productCode = candidate.productCode;
   let competitorPriceUsd = candidate.competitorPriceUsd;
   let priceEstimated = candidate.priceEstimated;
-  const priceManuallyVerified =
-    typeof rec.competitorPriceUsd === "number" && rec.competitorPriceUsd > 0;
+  const shoes = candidate.category === "women_shoes";
+  const priceManuallyVerified = typeof rec.competitorPriceUsd === "number" && rec.competitorPriceUsd > 0 &&
+    (!shoes || Math.round(rec.competitorPriceUsd * 100) !== Math.round(candidate.competitorPriceUsd * 100));
   let sourcingError = candidate.sourcingError;
 
   const runRecord = await getAutoSelectionRun(database, candidate.runId);
@@ -2387,7 +2390,7 @@ export async function updateAutoSelectionCandidate(
     const manualProductId = normalized1688.productId ?? supplierProductId ?? candidate.competitorProductId;
     const manualPriceCny = typeof rec.supplierPriceCny === "number" && rec.supplierPriceCny > 0
       ? rec.supplierPriceCny
-      : (supplierPriceCny && supplierPriceCny > 0 ? supplierPriceCny : null);
+      : (!shoes && supplierPriceCny && supplierPriceCny > 0 ? supplierPriceCny : null);
     if (manualPriceCny === null) {
       throw new SelectionRequestError(
         "invalid_request",
@@ -2424,7 +2427,7 @@ export async function updateAutoSelectionCandidate(
           supplierPriceCny: manualPriceCny,
           shippingCostCny: manualShippingCny,
           weightKg: manualWeightKg,
-          moq: 1,
+          moq: shoes ? null : 1,
           salesHint: "手动绑定",
           availableSizes: [],
           coreSizeCoverage: {
@@ -2483,16 +2486,16 @@ export async function updateAutoSelectionCandidate(
   }
   if (typeof rec.shippingCostCny === "number" && rec.shippingCostCny >= 0) {
     shippingCostCny = rec.shippingCostCny;
-    shippingEstimated = false;
+    if (!shoes || rec.shippingCostCny !== candidate.shippingCostCny) shippingEstimated = false;
   }
   if (typeof rec.weightKg === "number" && rec.weightKg > 0) {
     weightKg = rec.weightKg;
-    weightEstimated = false;
+    if (!shoes || rec.weightKg !== candidate.weightKg) weightEstimated = false;
   }
   if (typeof rec.productCode === "string" && rec.productCode.trim()) {
     productCode = rec.productCode.trim();
   }
-  if (typeof rec.competitorPriceUsd === "number" && rec.competitorPriceUsd > 0) {
+  if (priceManuallyVerified && typeof rec.competitorPriceUsd === "number") {
     competitorPriceUsd = rec.competitorPriceUsd;
     priceEstimated = false;
     if (candidate.competitorProductId) {
@@ -2502,7 +2505,32 @@ export async function updateAutoSelectionCandidate(
       );
     }
   }
-  const forwarderId = typeof rec.forwarderId === "string" && rec.forwarderId.trim()
+  const selected = supplierMatches[selectedSupplierIndex];
+  if (shoes && selected && supplierPriceCny !== null && weightKg !== null) {
+    const proof = readVerification(rec.shoeVerification ?? selected.shoeVerification, selected.productId);
+    if (rec.shoeVerification && !proof) {
+      throw new SelectionRequestError("conflict", "核验记录与当前货源不符，请刷新后重试", 409);
+    }
+    if (proof && !rec.shoeVerification && supplierProductId === candidate.supplierProductId) {
+      if (weightKg !== candidate.weightKg) proof.packedWeight = false;
+      if (shippingCostCny !== candidate.shippingCostCny) proof.freight = false;
+      if (supplierPriceCny !== candidate.supplierPriceCny) proof.unitPrice = false;
+    }
+    moq = selected.moq ?? (proof?.singlePair ? 1 : null);
+    if (proof?.packedWeight) weightEstimated = false;
+    if (proof?.freight) shippingEstimated = false;
+    const revised = {
+      ...selected,
+      supplierPriceCny,
+      weightKg: weightEstimated ? null : weightKg,
+      shippingCostCny: shippingEstimated ? null : shippingCostCny,
+    };
+    delete revised.shoeVerification;
+    if (proof) revised.shoeVerification = proof;
+    revised.shoeSales = shoeChecks(selected.salesRaw ?? selected.salesHint, proof).sales;
+    supplierMatches[selectedSupplierIndex] = revised;
+  }
+  const forwarderId = shoes ? runRecord?.config.forwarderId ?? candidate.forwarderId : typeof rec.forwarderId === "string" && rec.forwarderId.trim()
     ? rec.forwarderId.trim()
     : candidate.forwarderId;
   const forwarder = await requestForwarder(database, forwarderId ? { forwarderId } : {});
@@ -2642,13 +2670,23 @@ export async function rejectAutoSelectionCandidate(
   database: SchemaDatabase,
   candidateId: string,
   now: Date,
-  options?: { reason?: RejectionReason; cooldownDays?: number } | number,
+  options?: { reason?: RejectionReason; cooldownDays?: number; batch?: boolean } | number,
 ): Promise<AutoSelectionCandidateRecord> {
   const row = await database.queryOne<AutoSelectionCandidateRow>(
     `SELECT ${candidateSelectColumns} FROM auto_selection_candidates WHERE candidate_id = $1`,
     [candidateId],
   );
   if (!row) throw new SelectionRequestError("not_found", "The auto selection candidate does not exist.", 404);
+  const shoeBatch = row.category === "women_shoes" && typeof options === "object" && options.batch;
+  if (shoeBatch) {
+    const item = mapCandidateRow(row);
+    const run = await getAutoSelectionRun(database, item.runId);
+    if (run?.status !== "completed" || item.reviewStatus !== "pending" || item.sourcingError ||
+      !item.aiScoreDetail || item.aiScoreDetail.gateFailures.some(g => g.endsWith("REVIEW_REQUIRED")) ||
+      !item.supplierMatches[item.selectedSupplierIndex]?.shoeVerification) {
+      throw new SelectionRequestError("shoe_review_required", "待核或处理中女鞋不可批量淘汰", 409);
+    }
+  }
   const reason: RejectionReason =
     typeof options === "object" && options?.reason
       ? options.reason
@@ -2657,16 +2695,20 @@ export async function rejectAutoSelectionCandidate(
   const cooldownDays = explicitDays ?? resolveRejectionCooldownDays(reason, defaultAutoSelectionConfig.rejectionCooldownDays);
   const cooldownUntil = new Date(now.getTime() + cooldownDays * 24 * 60 * 60 * 1000).toISOString();
   const ts = now.toISOString();
-  await database.execute(
+  const rejected = await database.execute(
     `
       UPDATE auto_selection_candidates
       SET review_status = 'rejected', rejection_reason = $1, cooldown_until = $2, updated_at = $3
       WHERE candidate_id = $4
+        AND ($5::boolean = false OR (review_status = 'pending' AND updated_at = $6 AND EXISTS (
+          SELECT 1 FROM auto_selection_runs r WHERE r.run_id = auto_selection_candidates.run_id AND r.status = 'completed'
+        )))
     `,
-    [reason, cooldownUntil, ts, candidateId],
+    [reason, cooldownUntil, ts, candidateId, !!shoeBatch, row.updatedAt],
   );
+  if (!rejected.rowCount) throw new SelectionRequestError("conflict", "候选状态已变化，请刷新", 409);
   supplierRiskCache.delete(database);
-  if (row.productRelationId) {
+  if (row.category !== "women_shoes" && row.productRelationId) {
     await database.execute(
       `
         UPDATE auto_selection_candidates
@@ -2697,10 +2739,8 @@ export async function promoteAutoSelectionCandidate(
   const explicitForwarderId = typeof rawBody.forwarderId === "string" && rawBody.forwarderId.trim()
     ? rawBody.forwarderId.trim()
     : null;
-  const primaryForwarderId = explicitForwarderId
-    ? null
-    : (resolveEffectiveForwarder(await readForwarderDirectory(database), null)?.forwarderId ?? null);
-  const effectiveForwarderId = explicitForwarderId ?? primaryForwarderId;
+  const effectiveForwarderId = explicitForwarderId ??
+    resolveEffectiveForwarder(await readForwarderDirectory(database), null)?.forwarderId;
   let candidate = await updateAutoSelectionCandidate(
     database,
     candidateId,
@@ -2721,6 +2761,12 @@ export async function promoteAutoSelectionCandidate(
     );
   }
 
+  if (candidate.category === "women_shoes" && (candidate.reviewStatus !== "pending" ||
+    !candidate.aiScoreDetail || candidate.aiScoreDetail.gateFailures.length || candidate.weightEstimated ||
+    candidate.shippingEstimated || !candidate.supplierMatches[candidate.selectedSupplierIndex]?.shoeVerification ||
+    candidate.sourcingError)) {
+    throw new SelectionRequestError("shoe_review_required", candidate.aiScoreDetail?.deductions.join("；") || "请先核实女鞋货源与成本", 409);
+  }
   const saved = await saveSelectedProduct(
     database,
     {
@@ -3022,7 +3068,7 @@ function parseAutoSelectionConfig(
     maxCompetitors: Math.trunc(bounded(rec.maxCompetitors, defaultAutoSelectionConfig.maxCompetitors, 1, 100)),
     perKeywordLimit: Math.trunc(bounded(rec.perKeywordLimit, defaultAutoSelectionConfig.perKeywordLimit, 1, 100)),
     imageSearchLimit: Math.trunc(bounded(rec.imageSearchLimit, defaultAutoSelectionConfig.imageSearchLimit, 1, 20)),
-    maxMoq: Math.trunc(bounded(rec.maxMoq, defaultAutoSelectionConfig.maxMoq, 1, 50)),
+    maxMoq: category === "women_shoes" ? 1 : Math.trunc(bounded(rec.maxMoq, defaultAutoSelectionConfig.maxMoq, 1, 50)),
     dhashMaxDistance: Math.trunc(bounded(rec.dhashMaxDistance, defaultAutoSelectionConfig.dhashMaxDistance, 0, 32)),
     rejectionCooldownDays: Math.trunc(bounded(rec.rejectionCooldownDays, defaultAutoSelectionConfig.rejectionCooldownDays, 1, 365)),
     ...(typeof rec.forwarderId === "string" && rec.forwarderId.trim() ? { forwarderId: rec.forwarderId.trim() } : {}),
@@ -3352,7 +3398,7 @@ export async function evaluateCandidateFunnel(
     loadShoeTypePriceBand(database, input.shoeType, input.category),
     computeCandidateProfitSandbox(database, {
       category: input.category,
-      competitorPriceUsd: input.competitor.priceUsd,
+      competitorPriceUsd: input.category === "women_shoes" ? shoeQuote(input.evaluation.calculations.totalCostCny, input.evaluation.parameters.exchangeRateCnyPerUsd).saleUsd : input.competitor.priceUsd,
       supplierPriceCny: input.supplierPriceCny,
       shippingCostCny: input.shippingCostCny,
       weightKg: input.weightKg,
@@ -3418,13 +3464,17 @@ export async function evaluateCandidateFunnel(
     breakdown.deductions.push("存在相似女包图片，需核对包型、规格或容量是否重复");
     breakdown.decision = "red";
   }
-  if (input.priceEstimated) {
+  if (input.category === "women_shoes") {
+    if (input.priceEstimated) breakdown.deductions.push("前台价为估值，仅供参考");
+    else if (input.priceSuspect || isSuspiciouslyHighCompetitorPrice(input.competitor.priceUsd, shoeTypePriceBand))
+      breakdown.deductions.push("前台价异常，仅供参考");
+  } else if (input.priceEstimated) {
     breakdown.gateFailures.push("GATE_PRICE_REVIEW_REQUIRED");
     breakdown.deductions.push("竞品售价为估算值，需复核后再推荐");
     breakdown.decision = "red";
   }
   if (
-    !input.priceEstimated &&
+    input.category !== "women_shoes" && !input.priceEstimated &&
     !input.priceManuallyVerified &&
     (input.priceSuspect || isSuspiciouslyHighCompetitorPrice(input.competitor.priceUsd, shoeTypePriceBand))
   ) {
@@ -3858,14 +3908,16 @@ export function buildCandidateCurrentPricingPlan(
     : "default_plan";
   const planName = activeSelectionPlan?.name ?? PRESET_65_10_PLAN_NAME;
   const discountRate = activeSelectionPlan?.discountRate ?? PRESET_65_10_DISCOUNT_RATE;
+  const shoes = evaluation.input.category === "women_shoes";
   const quoteUsd = activeSelectionPlan
     ? round2(activeSelectionPlan.quoteUsd)
-    : calculateQuoteUsdForProfitRate(totalCostCny, exchangeRate, discountRate, PRESET_65_10_PROFIT_RATE);
+    : shoes ? shoeQuote(totalCostCny, exchangeRate).quoteUsd : calculateQuoteUsdForProfitRate(totalCostCny, exchangeRate, discountRate, PRESET_65_10_PROFIT_RATE);
 
-  const supplyPriceCny = round2(quoteUsd * exchangeRate * discountRate);
-  const effectivePriceUsd = round2(quoteUsd * discountRate);
+  const converted = shoes ? discountedShoePrice(quoteUsd, discountRate, exchangeRate) : null;
+  const effectivePriceUsd = converted?.saleUsd ?? round2(quoteUsd * discountRate);
+  const supplyPriceCny = converted?.supplyCny ?? round2(quoteUsd * exchangeRate * discountRate);
   const profitCny = round2(supplyPriceCny - totalCostCny);
-  const profitRate = totalCostCny > 0 ? Number((profitCny / totalCostCny).toFixed(4)) : 0;
+  const profitRate = totalCostCny > 0 ? Number(((shoes ? supplyPriceCny - totalCostCny : profitCny) / totalCostCny).toFixed(4)) : 0;
   const ppCodePriceUsd = Math.max(
     0.01,
     Math.ceil((ppCodeTotalCostCny / exchangeRate / discountRate - 1e-9) * 100) / 100,
@@ -3952,6 +4004,15 @@ export function mapCandidateRow(row: AutoSelectionCandidateRow): AutoSelectionCa
       nicheMeta = null;
     }
   }
+  const supplierMatches: AlibabaSupplierMatch[] = row.supplierMatchesJson ? JSON.parse(row.supplierMatchesJson) : [];
+  const aiScoreDetail: CandidateScoreBreakdown | null = row.aiScoreDetailJson ? JSON.parse(row.aiScoreDetailJson) : null;
+  const unverified = row.category === "women_shoes" && row.reviewStatus === "pending" &&
+    !supplierMatches[row.selectedSupplierIndex]?.shoeVerification;
+  if (unverified && aiScoreDetail && !aiScoreDetail.gateFailures.includes("GATE_SHOE_REVIEW_REQUIRED")) {
+    aiScoreDetail.gateFailures.push("GATE_SHOE_REVIEW_REQUIRED");
+    aiScoreDetail.deductions.push("历史货源未核验，请核实后重算");
+    aiScoreDetail.decision = aiScoreDetail.gateFailures.every(g => g.endsWith("REVIEW_REQUIRED")) ? "yellow" : "red";
+  }
   return {
     candidateId: row.candidateId,
     runId: row.runId,
@@ -3979,9 +4040,7 @@ export function mapCandidateRow(row: AutoSelectionCandidateRow): AutoSelectionCa
     shoeType: row.shoeType,
     filterStatus: row.filterStatus,
     filterReason: row.filterReason,
-    supplierMatches: row.supplierMatchesJson
-      ? JSON.parse(row.supplierMatchesJson) as AlibabaSupplierMatch[]
-      : [],
+    supplierMatches,
     selectedSupplierIndex: row.selectedSupplierIndex,
     supplierProductId: row.supplierProductId,
     supplierProductUrl: row.supplierProductUrl,
@@ -3998,12 +4057,10 @@ export function mapCandidateRow(row: AutoSelectionCandidateRow): AutoSelectionCa
     forwarderId: row.forwarderId,
     evaluation,
     currentPricingPlan: evaluation ? buildCandidateCurrentPricingPlan(evaluation) : null,
-    recommended: Boolean(row.recommended),
+    recommended: !unverified && Boolean(row.recommended),
     rankScore: row.rankScore,
     aiScore: row.aiScore,
-    aiScoreDetail: row.aiScoreDetailJson
-      ? JSON.parse(row.aiScoreDetailJson) as CandidateScoreBreakdown
-      : null,
+    aiScoreDetail,
     reviewStatus: row.reviewStatus,
     rejectionReason: row.rejectionReason ?? null,
     cooldownUntil: row.cooldownUntil,

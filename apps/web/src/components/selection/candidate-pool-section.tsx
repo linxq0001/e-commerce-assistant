@@ -178,6 +178,7 @@ export function CandidatePoolSection({ state }: { state: AutoSelectionWorkspaceS
             }
             onRecalculate={(draft) =>
               void updateCandidateField(currentRapidCandidate, {
+                shoeVerification: draft.shoeVerification,
                 productCode: draft.productCode.trim() || undefined,
                 competitorPriceUsd: Number(draft.competitorPriceUsd) || undefined,
                 supplierPriceCny: Number(draft.supplierPriceCny) || undefined,

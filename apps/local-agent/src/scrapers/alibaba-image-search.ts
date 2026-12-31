@@ -54,6 +54,7 @@ export interface AlibabaSupplierCandidate {
   weightKg: number | null;
   packageDimensionsCm?: NonNullable<PackageParameters["dimensionsCm"]>;
   moq: number | null;
+  salesRaw?: string;
   salesHint: string | null;
   availableSizes: string[];
   coreSizeCoverage: CoreSizeCoverage;
@@ -70,6 +71,7 @@ export interface SearchCardHint {
   freeShipping?: boolean;
   shippingCostCny?: number | null;
   moq?: number | null;
+  salesRaw?: string;
   salesHint?: string | null;
   priceCny?: number | null;
 }
@@ -160,6 +162,7 @@ export function parse1688SearchCandidateLinks(
         ? { shippingCostCny: rawShipping }
         : {}),
       moq: Number.isFinite(moqNum) && moqNum >= 1 ? Math.trunc(moqNum) : null,
+      ...(typeof rec.cardText === "string" ? { salesRaw: rec.cardText } : {}),
       salesHint: typeof rec.salesHint === "string" && rec.salesHint.trim() ? rec.salesHint.trim() : extractSalesHint(String(rec.cardText ?? "")),
       priceCny: Number.isFinite(priceNum) && priceNum > 0 ? priceNum : null,
     });
@@ -196,6 +199,7 @@ export function build1688CandidateFromSearchCard(
     shippingCostCny,
     weightKg: null,
     moq: hint.moq ?? null,
+    ...(hint?.salesRaw ? { salesRaw: hint.salesRaw } : {}),
     salesHint: hint.salesHint ?? null,
     availableSizes: [],
     coreSizeCoverage: extractCoreSizeCoverage([], targetSizes),
@@ -256,6 +260,7 @@ export function extract1688SupplierDetailsFromProduct(
     weightKg,
     ...(packageDimensionsCm ? { packageDimensionsCm } : {}),
     moq,
+    ...(hint?.salesRaw ? { salesRaw: hint.salesRaw } : {}),
     salesHint: hint?.salesHint ?? null,
     availableSizes,
     coreSizeCoverage,

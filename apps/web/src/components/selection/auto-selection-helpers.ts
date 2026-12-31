@@ -15,6 +15,7 @@ import type { ForwarderDirectory } from "@/lib/product-selection-types";
 import type { ManagedStore } from "@/lib/store-service-client";
 
 export type CandidateDraftEdit = {
+  shoeVerification?: import("@/lib/auto-selection-types").ShoeVerification;
   productCode: string;
   competitorPriceUsd: string;
   supplierPriceCny: string;
@@ -90,7 +91,9 @@ export type CandidatePrimaryGrade = "green" | "yellow" | "red" | "unmatched";
 export type ReviewViewMode = "rapid" | "table";
 
 export const HARD_GATE_LABELS: Record<HardGateCode, string> = {
-  GATE_MARGIN: "毛利/采价不达标",
+  GATE_SHOE_REVIEW_REQUIRED: "货源待核实",
+  GATE_SHOE_SALES: "近30天成交不足30双",
+  GATE_MARGIN: "成本或重量超限",
   GATE_VISUAL_REVIEW_REQUIRED: "图片待核",
   GATE_NET_PROFIT: "净利待复核",
   GATE_PROFIT_REVIEW_REQUIRED: "缺少净利测算",
@@ -214,15 +217,17 @@ export function buildCandidateGateChecklist(candidate: AutoSelectionCandidateRec
       if (weightFailed) failedSummaries.push(EVALUATION_GATE_LABELS.weight);
     }
 
-    const marginFailed = failedBasic.has("competitor_margin");
-    items.push({
-      key: "competitor_margin",
-      status: marginFailed ? "fail" : "pass",
-      label: marginFailed
-        ? `竞品毛利率 ${(calc.competitorMargin * 100).toFixed(1)}%（低于 ${(params.minimumCompetitorMargin * 100).toFixed(0)}%）`
-        : `竞品毛利率 ${(calc.competitorMargin * 100).toFixed(1)}%（≥ ${(params.minimumCompetitorMargin * 100).toFixed(0)}%）`,
-    });
-    if (marginFailed) failedSummaries.push(EVALUATION_GATE_LABELS.competitor_margin);
+    if (candidate.category !== "women_shoes") {
+      const marginFailed = failedBasic.has("competitor_margin");
+      items.push({
+        key: "competitor_margin",
+        status: marginFailed ? "fail" : "pass",
+        label: marginFailed
+          ? `竞品毛利率 ${(calc.competitorMargin * 100).toFixed(1)}%（低于 ${(params.minimumCompetitorMargin * 100).toFixed(0)}%）`
+          : `竞品毛利率 ${(calc.competitorMargin * 100).toFixed(1)}%（≥ ${(params.minimumCompetitorMargin * 100).toFixed(0)}%）`,
+      });
+      if (marginFailed) failedSummaries.push(EVALUATION_GATE_LABELS.competitor_margin);
+    }
   }
 
   const scoreDetail = candidate.aiScoreDetail;
@@ -235,23 +240,30 @@ export function buildCandidateGateChecklist(candidate: AutoSelectionCandidateRec
       failedSummaries.push(HARD_GATE_LABELS.GATE_MARGIN);
     }
 
-    const resilienceFailed = failedHard.has("GATE_PRICE_RESILIENCE");
-    const stressedPct = (scoreDetail.stressedMargin10Pct * 100).toFixed(1);
-    items.push({
-      key: "GATE_PRICE_RESILIENCE",
-      status: resilienceFailed ? "fail" : "pass",
-      label: resilienceFailed
-        ? `压价10%毛利 ${stressedPct}%（< 15%）`
-        : `压价10%毛利 ${stressedPct}%（≥ 15%）`,
-    });
-    if (resilienceFailed) failedSummaries.push(HARD_GATE_LABELS.GATE_PRICE_RESILIENCE);
+    if (candidate.category !== "women_shoes") {
+      const resilienceFailed = failedHard.has("GATE_PRICE_RESILIENCE");
+      const stressedPct = (scoreDetail.stressedMargin10Pct * 100).toFixed(1);
+      items.push({
+        key: "GATE_PRICE_RESILIENCE",
+        status: resilienceFailed ? "fail" : "pass",
+        label: resilienceFailed
+          ? `压价10%毛利 ${stressedPct}%（< 15%）`
+          : `压价10%毛利 ${stressedPct}%（≥ 15%）`,
+      });
+      if (resilienceFailed) failedSummaries.push(HARD_GATE_LABELS.GATE_PRICE_RESILIENCE);
 
+    }
     const activeMatch = candidate.supplierMatches[candidate.selectedSupplierIndex];
+    for (const key of ["GATE_SHOE_SALES", "GATE_SHOE_REVIEW_REQUIRED"] as const) {
+      if (!failedHard.has(key)) continue;
+      items.push({ key, status: key === "GATE_SHOE_SALES" ? "fail" : "skip", label: HARD_GATE_LABELS[key] });
+      failedSummaries.push(HARD_GATE_LABELS[key]);
+    }
     const moq = candidate.moq ?? activeMatch?.moq ?? null;
     const moqFailed = failedHard.has("GATE_MOQ");
     items.push({
       key: "GATE_MOQ",
-      status: moqFailed ? "fail" : "pass",
+      status: moqFailed ? "fail" : candidate.category === "women_shoes" && !activeMatch?.shoeVerification?.singlePair ? "skip" : "pass",
       label: moqFailed
         ? `起批量超限（${moq ?? "未知"}）`
         : `起批量 ${moq ?? "未知"}`,
@@ -267,11 +279,12 @@ export function buildCandidateGateChecklist(candidate: AutoSelectionCandidateRec
     if (seasonFailed) failedSummaries.push(HARD_GATE_LABELS.GATE_OFF_SEASON);
 
     const vlmCompleted = scoreDetail.vlm.status === "completed";
+    const similar = candidate.category === "women_shoes" && scoreDetail.vlm.matchLevel === "close_variant";
     const mismatchFailed = failedHard.has("GATE_VISUAL_MISMATCH");
     items.push({
       key: "GATE_VISUAL_MISMATCH",
-      status: !vlmCompleted ? "skip" : mismatchFailed ? "fail" : "pass",
-      label: !vlmCompleted
+      status: !vlmCompleted || similar ? "skip" : mismatchFailed ? "fail" : "pass",
+      label: similar ? "视觉相似款，独立核验" : !vlmCompleted
         ? "视觉同款：待复核"
         : mismatchFailed
           ? "视觉同款：非同款/差异过大"
@@ -312,6 +325,9 @@ export function formatDecisionBadge(detail?: CandidateScoreBreakdown | null): {
   tone: "success" | "warning" | "danger";
 } | null {
   if (!detail) return null;
+  if (detail.gateFailures.includes("GATE_SHOE_REVIEW_REQUIRED") && detail.gateFailures.every(g => g.endsWith("REVIEW_REQUIRED"))) {
+    return { label: "货源待核", tone: "warning" };
+  }
   const pendingVerification = detail.gateFailures.every((code) =>
     code === "GATE_VISUAL_REVIEW_REQUIRED" || code === "GATE_NET_PROFIT" ||
     code === "GATE_PROFIT_REVIEW_REQUIRED" || code === "GATE_BAG_SPEC_REVIEW_REQUIRED" ||
@@ -375,8 +391,7 @@ export function formatRankSignal(signal?: string | null): { label: string; tone:
 export function isEstimatedCompetitorPrice(
   item: Pick<AutoSelectionCandidateRecord, "priceEstimated" | "sourceKeyword" | "competitorProductUrl">,
 ): boolean {
-  return (
-    Boolean(item.priceEstimated) ||
+  return item.priceEstimated ?? (
     (item.sourceKeyword === "channel:market_ranking" && item.competitorProductUrl.includes("/pdsearch/"))
   );
 }
@@ -650,6 +665,7 @@ export function formatReviewStatus(status: AutoSelectionCandidateRecord["reviewS
 
 export function classifyCandidateGrade(item: AutoSelectionCandidateRecord): CandidatePrimaryGrade {
   if (!item.supplierProductUrl) return "unmatched";
+  if (item.category === "women_shoes" && item.aiScoreDetail?.gateFailures.length && item.aiScoreDetail.gateFailures.every(g => g.endsWith("REVIEW_REQUIRED"))) return "yellow";
   if (item.aiScoreDetail?.decision === "green" || (!item.aiScoreDetail && item.recommended)) {
     return "green";
   }
