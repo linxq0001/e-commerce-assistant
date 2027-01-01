@@ -265,3 +265,83 @@ test("seven stores share one ranked queue, independent sources and a new compara
     await db.cleanup();
   }
 });
+
+test("shoe decisions persist independently of candidates, protect held items and count only choices", async () => {
+  const db = await createIsolatedTestDatabase("shoe_review");
+  try {
+    const app = createApiApp({ dbCtx: db.ctx, mediaDir: "/tmp", now: () => now });
+    const post = (path: string, body: object) =>
+      app.request("/api/selection/auto/" + path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    await post("runs/import-competitors", { category: "women_shoes", market: bundle });
+    const today = async () => (await app.request("/api/selection/auto/shoe-day")).json();
+    expect(await today()).toMatchObject({ target: 10, selected: 0, remaining: 10 });
+    const ids = await db.ctx.pool.query(
+      "SELECT candidate_id FROM selection.auto_selection_candidates ORDER BY competitor_product_id",
+    );
+    const path = (i: number) => "candidates/" + ids.rows[i].candidate_id;
+    expect((await post(path(0) + "/reject", { reason: "craft_unsupported" })).status).toBe(400);
+    const blocked = await post(path(0) + "/reject", { reason: "infringement", confirmed: true });
+    expect(await blocked.json()).toMatchObject({ item: { shoeBlocked: true, rejectionReason: "infringement" } });
+    expect(
+      (
+        await db.ctx.pool.query(
+          "SELECT count(*)::int AS n FROM selection.auto_selection_candidates WHERE rejection_reason='infringement'",
+        )
+      ).rows[0].n,
+    ).toBe(0);
+    expect((await post(path(1) + "/reject", { reason: "temporary" })).status).toBe(200);
+    expect(await (await post(path(2) + "/hold", { note: "需核对尺码" })).json()).toMatchObject({
+      item: { shoeReviewNote: "需核对尺码", reviewStatus: "pending" },
+    });
+    expect((await post(path(2) + "/reject", { batch: true })).status).toBe(409);
+    await db.ctx.pool.query("DELETE FROM selection.auto_selection_candidates");
+    const result = await post("runs/import-competitors", {
+      category: "women_shoes",
+      csvText:
+        "url,title,imageUrl,reviews\n" +
+        [0, 1]
+          .map(
+            (i) =>
+              "https://us.shein.com/shoe-p-9000000" +
+              i +
+              ".html,Women Ballet Flats,https://example.com/" +
+              i +
+              ".png,20",
+          )
+          .join("\n"),
+    });
+    expect(await result.json()).toMatchObject({ item: { progress: { passedCompetitors: 1 } } });
+  } finally {
+    await db.cleanup();
+  }
+});
+
+test("Beijing daily target deduplicates promoted styles and survives clearing linked runs", async () => {
+  const db = await createIsolatedTestDatabase("shoe_choices");
+  try {
+    const app = createApiApp({ dbCtx: db.ctx, mediaDir: "/tmp", now: () => now });
+    const response = await app.request("/api/selection/auto/runs/import-competitors", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ category: "women_shoes", market: bundle }),
+    });
+    expect(response.status).toBe(201);
+    const selection = createSchemaDatabase(db.ctx.pool, "selection");
+    const { migrateShoeReview, shoeDay } = await import("../../../src/modules/selection/shoe-review.js");
+    await selection.execute(`UPDATE auto_selection_candidates SET review_status='promoted', promoted_selection_id=candidate_id,
+      product_relation_id='same-style', updated_at='2026-12-28T15:59:59.000Z'`);
+    await migrateShoeReview(selection);
+    await selection.execute("DELETE FROM auto_selection_candidates");
+    expect(await shoeDay(selection, now)).toMatchObject({ selected: 1, remaining: 9 });
+    expect(await shoeDay(selection, new Date("2026-12-28T16:00:00Z"))).toMatchObject({
+      selected: 0,
+      target: null,
+    });
+  } finally {
+    await db.cleanup();
+  }
+});

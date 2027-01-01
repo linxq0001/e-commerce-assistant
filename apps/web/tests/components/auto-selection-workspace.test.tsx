@@ -479,3 +479,15 @@ test("shoe opportunity shows coverage, source and the first-stage warning", asyn
   expect(html).toContain("鞋01、鞋07");
   expect(html).toContain("仍需人工核实货源");
 });
+
+test("shoe operators can compare exact, similar and unknown offers separately", async () => {
+  const { ShoeComparison } = await import("../../src/components/selection/shoe-review.js");
+  const base = makeCandidate().supplierMatches[0]!;
+  const candidate = makeCandidate({supplierMatches:[
+    {...base,supplierName:"示例鞋厂",shoeVlm:{status:"completed",matchLevel:"exact"}},
+    {...base,productId:"2",supplierPriceCny:40,shoeVlm:{status:"completed",matchLevel:"close_variant"}},
+    {...base,productId:"3",weightKg:null},
+  ]});
+  const html = renderToStaticMarkup(<ShoeComparison candidate={candidate} busy={false} onSwitch={()=>{}}/>);
+  for (const label of ["示例鞋厂","相似款","待比对","重量待核","+5.00"]) expect(html).toContain(label);
+});

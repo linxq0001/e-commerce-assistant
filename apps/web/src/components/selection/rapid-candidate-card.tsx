@@ -1,5 +1,6 @@
 "use client";
 
+import { ShoeComparison } from "./shoe-review";
 import { ShoeEvidence } from "./shoe-market";
 import { StatusBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -30,6 +31,7 @@ export function RapidCandidateCard({
   onSwitchSupplier,
   onRecalculate,
   onPromote,
+  onHold,
   onReject,
   onWatchlist,
   onReSource,
@@ -48,6 +50,7 @@ export function RapidCandidateCard({
   onSwitchSupplier: (supplierIndex: number) => void;
   onRecalculate: (draft: CandidateDraftEdit) => void;
   onPromote: () => void;
+  onHold: () => void;
   onReject: (reason?: RejectionReason) => void;
   onWatchlist: () => void;
   onReSource: () => void;
@@ -73,7 +76,7 @@ export function RapidCandidateCard({
     candidate.weightEstimated || candidate.shippingEstimated || isEstimatedCompetitorPrice(candidate);
 
   return (
-    <div className="space-y-4 rounded-lg border border-[var(--border)] p-4">
+    <div className="min-w-0 space-y-3 rounded-lg border border-[var(--border)] p-2 sm:p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
           <span className="font-semibold text-[var(--text-primary)]">
@@ -104,6 +107,10 @@ export function RapidCandidateCard({
       </div>
 
       <ShoeEvidence signal={candidate.rankSignal} />
+      {candidate.category === "women_shoes" && <>
+        {candidate.shoeReviewNote && <p className="rounded bg-amber-50 p-2 text-sm text-amber-900">待复核 · {candidate.shoeReviewNote}</p>}
+        <ShoeComparison candidate={candidate} busy={busy} onSwitch={onSwitchSupplier}/>
+      </>}
       {/* 3 个核心快速决策结论 */}
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
         <div className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-xs space-y-1">
@@ -245,7 +252,8 @@ export function RapidCandidateCard({
             )}
             {rejectionLabel && (
               <div className="text-[11px] font-medium text-rose-700">
-                人工淘汰原因：{rejectionLabel}
+                {candidate.shoeBlocked ? "长期拉黑 · 七店共享" : "人工淘汰"} · {rejectionLabel}
+                {candidate.category==="women_shoes" && candidate.cooldownUntil && " · 截止 "+candidate.cooldownUntil.slice(0,10)+" UTC"}
               </div>
             )}
           </div>
@@ -279,6 +287,7 @@ export function RapidCandidateCard({
         onDraftChange={onDraftChange}
         onRecalculate={onRecalculate}
         onPromote={onPromote}
+        onHold={onHold}
         onReject={onReject}
         onWatchlist={onWatchlist}
       />

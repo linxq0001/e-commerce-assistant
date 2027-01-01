@@ -50,6 +50,7 @@ export interface SheinSearchCompetitorItem {
 }
 
 export interface AlibabaSupplierMatch {
+  supplierName?: string;
   productId: string;
   canonicalUrl: string;
   title: string;

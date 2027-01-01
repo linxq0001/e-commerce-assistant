@@ -160,6 +160,7 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
                                     <StatusBadge tone="warning">参考价</StatusBadge>
                                   </span>
                                 )}
+                                {item.shoeReviewNote && <span className="text-amber-800">待复核 · {item.shoeReviewNote}</span>}
                                 <ShoeEvidence signal={item.rankSignal} />
                                 {item.nicheMeta && (
                                   <StatusBadge tone="info">雷达：{item.nicheMeta.displayName}</StatusBadge>
@@ -318,7 +319,7 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
                                   <StatusBadge key={code} tone="danger">{HARD_GATE_LABELS[code] ?? code}</StatusBadge>
                                 ))}
                                 {rejectLabel && (
-                                  <StatusBadge tone="neutral">淘汰：{rejectLabel}</StatusBadge>
+                                  <StatusBadge tone="neutral">{item.shoeBlocked ? "长期拉黑" : "淘汰"} · {rejectLabel}</StatusBadge>
                                 )}
                               </div>
                             );
@@ -362,7 +363,7 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
                                 <Button
                                   type="button"
                                   size="sm"
-                                  disabled={actingCandidateId === item.candidateId || (item.category === "women_shoes" && (!item.supplierMatches[item.selectedSupplierIndex]?.shoeVerification || !!item.aiScoreDetail?.gateFailures.length))}
+                                  disabled={actingCandidateId === item.candidateId || (item.category === "women_shoes" && (!!item.shoeReviewNote || !item.supplierMatches[item.selectedSupplierIndex]?.shoeVerification || !!item.aiScoreDetail?.gateFailures.length))}
                                   onClick={() => void promoteCandidate(item)}
                                 >
                                   入选

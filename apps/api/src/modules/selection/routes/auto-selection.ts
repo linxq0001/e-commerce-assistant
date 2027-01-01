@@ -1,3 +1,4 @@
+import { shoeDay } from "../shoe-review.js";
 import { createShoeMarketRun, storeBoards } from "../radar/shoe-market-run.js";
 import { schedulerWakeBus } from "../../../schedulers.js";
 import { Hono } from "hono";
@@ -13,6 +14,7 @@ import {
   deleteAutoSelectionRun,
   getAutoSelectionRun,
   getKeywordsOverview,
+  holdShoe,
   listAutoSelectionCandidates,
   listAutoSelectionRuns,
   parseCompetitorImportCsv,
@@ -45,6 +47,12 @@ export interface SelectionAutoSelectionRouteDeps {
 
 export function createAutoSelectionRoutes(deps: SelectionAutoSelectionRouteDeps) {
   return new Hono()
+    .get("/shoe-day", async c => c.json(await shoeDay(deps.database,deps.now())))
+    .post("/candidates/:candidateId/hold", async c => {
+      const body = asObject(await readJsonBody(c));
+      const item = await holdShoe(deps.database,c.req.param("candidateId"),body.note,deps.now());
+      return c.json({ item });
+    })
     .get("/image-proxy", async (c) => {
       const rawUrl = c.req.query("url")?.trim() ?? "";
       if (!rawUrl) {
@@ -329,6 +337,7 @@ export function createAutoSelectionRoutes(deps: SelectionAutoSelectionRouteDeps)
         deps.now(),
         {
           batch: rawBody.batch === true,
+          confirmed: rawBody.confirmed === true,
           ...(reason ? { reason } : {}),
           ...(cooldownDays !== undefined ? { cooldownDays } : {}),
         },

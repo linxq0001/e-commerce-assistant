@@ -629,6 +629,8 @@ export interface AutoSelectionCandidateRecord {
   aiScore: number | null;
   aiScoreDetail: CandidateScoreBreakdown | null;
   reviewStatus: "pending" | "promoted" | "rejected";
+  shoeBlocked: boolean;
+  shoeReviewNote: string | null;
   rejectionReason: string | null;
   cooldownUntil: string | null;
   promotedSelectionId: string | null;
@@ -1109,6 +1111,10 @@ export async function ingestCompetitorSeeds(
     let inRunDuplicateCount = 0;
     const filterBreakdown: Record<string, number> = {};
 
+    const blocked = new Set(run.category === "women_shoes" ? (await tx.query<{id:string}>(
+      "SELECT product_id AS id FROM shoe_product_blocks WHERE expires_at > $1 AND product_id = ANY($2::text[])",
+      [timestamp, items.map(i => i.productId.toLowerCase())],
+    )).map(row => row.id) : []);
     const typeCounts = new Map<string, number>();
     for (const item of items) {
       const type = run.category === "women_shoes" && item.rankSignal?.startsWith("shoe:")
@@ -1148,8 +1154,9 @@ export async function ingestCompetitorSeeds(
           hammingDistanceHex64(item.imageDhash!, hash) <= run.config.dhashMaxDistance)),
       );
       const imageBlocked = sameImage && run.category !== "women_bags";
-      const passed = filterResult.passed && !imageBlocked;
-      const filterReason = filterResult.passed
+      const blacklisted = blocked.has(item.productId.toLowerCase());
+      const passed = filterResult.passed && !imageBlocked && !blacklisted;
+      const filterReason = blacklisted ? "shoe_blocked" : filterResult.passed
         ? (imageBlocked ? "duplicate_image_url" : null)
         : filterResult.reason;
 
@@ -2687,11 +2694,23 @@ export async function updateAutoSelectionCandidate(
   return enriched!;
 }
 
+export async function holdShoe(database: SchemaDatabase, candidateId: string, note: unknown, now: Date) {
+  if (typeof note !== "string" || note.length > 200 || (note && !note.trim())) {
+    throw new SelectionRequestError("invalid_request", "复核说明需为 1–200 字", 400);
+  }
+  const row = await database.queryOne<AutoSelectionCandidateRow>(
+    `UPDATE auto_selection_candidates SET shoe_review_note=$2, updated_at=$3
+     WHERE candidate_id=$1 AND category='women_shoes' AND review_status='pending'
+     RETURNING ${candidateSelectColumns}`, [candidateId,note.trim() || null,now.toISOString()]);
+  if (!row) throw new SelectionRequestError("conflict", "只能标记待审核女鞋", 409);
+  return (await attachActiveSelectionPricingPlans(database, [mapCandidateRow(row)]))[0]!;
+}
+
 export async function rejectAutoSelectionCandidate(
   database: SchemaDatabase,
   candidateId: string,
   now: Date,
-  options?: { reason?: RejectionReason; cooldownDays?: number; batch?: boolean } | number,
+  options?: { reason?: RejectionReason; cooldownDays?: number; batch?: boolean; confirmed?: boolean } | number,
 ): Promise<AutoSelectionCandidateRecord> {
   const row = await database.queryOne<AutoSelectionCandidateRow>(
     `SELECT ${candidateSelectColumns} FROM auto_selection_candidates WHERE candidate_id = $1`,
@@ -2702,7 +2721,7 @@ export async function rejectAutoSelectionCandidate(
   if (shoeBatch) {
     const item = mapCandidateRow(row);
     const run = await getAutoSelectionRun(database, item.runId);
-    if (run?.status !== "completed" || item.reviewStatus !== "pending" || item.sourcingError ||
+    if (item.shoeReviewNote || run?.status !== "completed" || item.reviewStatus !== "pending" || item.sourcingError ||
       !item.aiScoreDetail || item.aiScoreDetail.gateFailures.some(g => g.endsWith("REVIEW_REQUIRED")) ||
       !item.supplierMatches[item.selectedSupplierIndex]?.shoeVerification) {
       throw new SelectionRequestError("shoe_review_required", "待核或处理中女鞋不可批量淘汰", 409);
@@ -2713,21 +2732,33 @@ export async function rejectAutoSelectionCandidate(
       ? options.reason
       : "temporary";
   const explicitDays = typeof options === "number" ? options : options?.cooldownDays;
-  const cooldownDays = explicitDays ?? resolveRejectionCooldownDays(reason, defaultAutoSelectionConfig.rejectionCooldownDays);
+  const block = row.category === "women_shoes" && reason !== "temporary";
+  if (block && (typeof options !== "object" || !options.confirmed || shoeBatch)) {
+    throw new SelectionRequestError("invalid_request", "长期拉黑需单独确认原因", 400);
+  }
+  const cooldownDays = block ? 180 : explicitDays ?? resolveRejectionCooldownDays(reason, defaultAutoSelectionConfig.rejectionCooldownDays);
   const cooldownUntil = new Date(now.getTime() + cooldownDays * 24 * 60 * 60 * 1000).toISOString();
   const ts = now.toISOString();
-  const rejected = await database.execute(
-    `
-      UPDATE auto_selection_candidates
-      SET review_status = 'rejected', rejection_reason = $1, cooldown_until = $2, updated_at = $3
-      WHERE candidate_id = $4
-        AND ($5::boolean = false OR (review_status = 'pending' AND updated_at = $6 AND EXISTS (
-          SELECT 1 FROM auto_selection_runs r WHERE r.run_id = auto_selection_candidates.run_id AND r.status = 'completed'
-        )))
-    `,
-    [reason, cooldownUntil, ts, candidateId, !!shoeBatch, row.updatedAt],
-  );
-  if (!rejected.rowCount) throw new SelectionRequestError("conflict", "候选状态已变化，请刷新", 409);
+  await database.transaction(async tx => {
+    const rejected = await tx.execute(
+      `
+        UPDATE auto_selection_candidates
+        SET review_status = 'rejected', rejection_reason = $1, cooldown_until = $2, updated_at = $3, shoe_review_note = NULL
+        WHERE candidate_id = $4 AND (category <> 'women_shoes' OR review_status='pending')
+          AND (NOT $5::boolean OR shoe_review_note IS NULL)
+          AND ($5::boolean = false OR (review_status = 'pending' AND updated_at = $6 AND EXISTS (
+            SELECT 1 FROM auto_selection_runs r WHERE r.run_id = auto_selection_candidates.run_id AND r.status = 'completed'
+          )))
+      `,
+      [block ? "shoe_block:"+reason : reason, cooldownUntil, ts, candidateId, !!shoeBatch, row.updatedAt],
+    );
+    if (!rejected.rowCount) throw new SelectionRequestError("conflict", "候选状态已变化，请刷新", 409);
+    if (block) {
+      await tx.execute(`INSERT INTO shoe_product_blocks (product_id,reason,expires_at) VALUES ($1,$2,$3)
+        ON CONFLICT (product_id) DO UPDATE SET reason=excluded.reason, expires_at=excluded.expires_at`,
+        [row.competitorProductId.toLowerCase(),reason,cooldownUntil]);
+    }
+  });
   supplierRiskCache.delete(database);
   if (row.category !== "women_shoes" && row.productRelationId) {
     await database.execute(
@@ -2788,6 +2819,10 @@ export async function promoteAutoSelectionCandidate(
     candidate.sourcingError)) {
     throw new SelectionRequestError("shoe_review_required", candidate.aiScoreDetail?.deductions.join("；") || "请先核实女鞋货源与成本", 409);
   }
+  if (candidate.category === "women_shoes" && (candidate.shoeReviewNote || await database.queryOne(
+    "SELECT 1 FROM shoe_product_blocks WHERE product_id=$1 AND expires_at>$2",
+    [candidate.competitorProductId.toLowerCase(), now.toISOString()],
+  ))) throw new SelectionRequestError("shoe_review_required", "该款仍待复核或在拉黑期内", 409);
   const saved = await saveSelectedProduct(
     database,
     {
@@ -2815,9 +2850,15 @@ export async function promoteAutoSelectionCandidate(
 
   await database.execute(
     `
+      WITH chosen AS (
       UPDATE auto_selection_candidates
       SET review_status = 'promoted', promoted_selection_id = $1, updated_at = $2
       WHERE candidate_id = $3
+      RETURNING run_id, product_relation_id, competitor_product_id, updated_at, category, rank_signal
+    )
+    INSERT INTO shoe_daily_choices (run_id,style_key,chosen_at)
+    SELECT run_id, COALESCE(NULLIF(product_relation_id,''), lower(competitor_product_id)), updated_at
+    FROM chosen WHERE category='women_shoes' AND rank_signal LIKE 'shoe:%' ON CONFLICT DO NOTHING
     `,
     [saved.item.selectionId, now.toISOString(), candidate.candidateId],
   );
@@ -2875,7 +2916,7 @@ export async function loadCompetitorDedupState(
            competitor_image_url AS "imageUrl"
     FROM auto_selection_candidates
     WHERE review_status = 'promoted'
-       OR (review_status = 'rejected' AND cooldown_until > $1)
+       OR (review_status = 'rejected' AND cooldown_until > $1 AND COALESCE(rejection_reason,'') NOT LIKE 'shoe_block:%')
        OR (review_status = 'pending' AND filter_status = 'passed' AND sourcing_error IS NULL
            AND created_at >= $2 AND ($3::text IS NULL OR run_id <> $3))
   `, [nowIso, lookbackIso, currentRunId ?? null]);
@@ -3868,6 +3909,7 @@ export type AutoSelectionCandidateRow = {
   aiScore: number | null;
   aiScoreDetailJson: string | null;
   reviewStatus: "pending" | "promoted" | "rejected";
+  shoeReviewNote: string | null;
   rejectionReason: string | null;
   cooldownUntil: string | null;
   promotedSelectionId: string | null;
@@ -3908,7 +3950,7 @@ export const candidateSelectColumns = `
   evaluation_json AS "evaluationJson", recommended,
   rank_score AS "rankScore", ai_score AS "aiScore",
   ai_score_detail_json AS "aiScoreDetailJson",
-  review_status AS "reviewStatus", rejection_reason AS "rejectionReason", cooldown_until AS "cooldownUntil",
+  shoe_review_note AS "shoeReviewNote", review_status AS "reviewStatus", rejection_reason AS "rejectionReason", cooldown_until AS "cooldownUntil",
   promoted_selection_id AS "promotedSelectionId",
   sourcing_error AS "sourcingError",
   created_at AS "createdAt", updated_at AS "updatedAt"
@@ -4083,7 +4125,9 @@ export function mapCandidateRow(row: AutoSelectionCandidateRow): AutoSelectionCa
     aiScore: row.aiScore,
     aiScoreDetail,
     reviewStatus: row.reviewStatus,
-    rejectionReason: row.rejectionReason ?? null,
+    shoeReviewNote: row.shoeReviewNote ?? null,
+    shoeBlocked: row.rejectionReason?.startsWith("shoe_block:") ?? false,
+    rejectionReason: row.rejectionReason?.replace(/^shoe_block:/, "") ?? null,
     cooldownUntil: row.cooldownUntil,
     promotedSelectionId: row.promotedSelectionId,
     sourcingError: row.sourcingError,

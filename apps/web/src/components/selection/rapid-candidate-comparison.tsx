@@ -49,10 +49,10 @@ export function RapidCandidateComparison({
   return (
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {/* 左侧：SHEIN 对标竞品 */}
-        <div className="rounded-md border border-[var(--border)] p-3 space-y-2">
-          <div className="flex items-center justify-between">
+        <div className="min-w-0 rounded-md border border-[var(--border)] p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between">
             <span className="text-xs font-semibold text-[var(--text-secondary)]">SHEIN US 对标竞品</span>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {candidate.aiScoreDetail?.gateFailures?.includes("GATE_PRICE_ANOMALY_REVIEW_REQUIRED") && (
                 <span title="抓回的售价远高于同鞋型主流价格带或存在页面风控波动迹象，建议点击重新抓价或手动修正实际美区售价">
                   <StatusBadge tone="danger">疑似异常价</StatusBadge>
@@ -73,11 +73,11 @@ export function RapidCandidateComparison({
             </div>
           </div>
           <div className="flex gap-3">
-            <SelectionProductImage
+            {candidate.category !== "women_shoes" && <SelectionProductImage
               src={candidate.competitorImageUrl}
               alt={candidate.competitorTitle}
               className="h-52 w-44 shrink-0 rounded-md object-cover border border-[var(--border)]"
-            />
+            />}
             <div className="min-w-0 flex-1 space-y-2 text-xs">
               <a
                 href={candidate.competitorProductUrl}
@@ -153,10 +153,10 @@ export function RapidCandidateComparison({
                   )}
                 </div>
               )}
-              {calc && candidate.currentPricingPlan && (
+              {candidate.category !== "women_shoes" && calc && candidate.currentPricingPlan && (
                 <div className="rounded border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-2 text-[11px] space-y-1">
                   <div className="font-medium text-[var(--text-primary)]">
-                    {candidate.category === "women_shoes" && candidate.currentPricingPlan.source === "default_plan" ? "成本加价10%" : candidate.currentPricingPlan.planName} · 报 ${candidate.currentPricingPlan.quoteUsd.toFixed(2)} ({Math.round(candidate.currentPricingPlan.discountRate * 100)}% → 折后供货 ${candidate.currentPricingPlan.effectivePriceUsd.toFixed(2)})
+                    {candidate.currentPricingPlan.planName} · 报 ${candidate.currentPricingPlan.quoteUsd.toFixed(2)} ({Math.round(candidate.currentPricingPlan.discountRate * 100)}% → 折后供货 ${candidate.currentPricingPlan.effectivePriceUsd.toFixed(2)})
                   </div>
                   <div className={candidate.currentPricingPlan.priceGapUsd >= 0 ? "text-emerald-700" : "text-rose-700"}>
                     {candidate.currentPricingPlan.priceGapUsd >= 0
@@ -170,15 +170,15 @@ export function RapidCandidateComparison({
         </div>
 
         {/* 右侧：1688 匹配货源 */}
-        <div className="rounded-md border border-[var(--border)] p-3 space-y-2">
-          <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0 rounded-md border border-[var(--border)] p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-[var(--text-secondary)]">1688 匹配货源</span>
             {candidate.supplierMatches.length > 0 && (
               <select
                 value={candidate.selectedSupplierIndex}
                 onChange={(e) => onSwitchSupplier(Number(e.target.value))}
                 disabled={busy || candidate.reviewStatus === "promoted"}
-                className="h-7 max-w-xs rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 text-xs"
+                className="h-7 max-w-full sm:max-w-xs rounded border border-[var(--border)] bg-[var(--bg-card)] px-2 text-xs"
               >
                 {candidate.supplierMatches.map((m, idx) => (
                   <option key={m.productId} value={idx}>
@@ -191,11 +191,11 @@ export function RapidCandidateComparison({
 
           {activeMatch ? (
             <div className="flex gap-3">
-              <SelectionProductImage
+              {candidate.category !== "women_shoes" && <SelectionProductImage
                 src={activeMatch.mainImageUrl}
                 alt={activeMatch.title}
                 className="h-52 w-44 shrink-0 rounded-md object-cover border border-[var(--border)]"
-              />
+              />}
               <div className="min-w-0 flex-1 space-y-2 text-xs">
                 <a
                   href={activeMatch.canonicalUrl}

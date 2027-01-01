@@ -189,6 +189,8 @@ export type ShoeVerification = {
 };
 
 export interface AlibabaSupplierMatch {
+  supplierName?: string;
+  shoeVlm?: VlmComparisonResult;
   shoeVerification?: ShoeVerification;
   productId: string;
   canonicalUrl: string;
@@ -357,6 +359,8 @@ export interface AutoSelectionCandidateRecord {
   aiScore?: number | null;
   aiScoreDetail?: CandidateScoreBreakdown | null;
   reviewStatus: "pending" | "promoted" | "rejected";
+  shoeBlocked?: boolean;
+  shoeReviewNote?: string | null;
   rejectionReason?: string | null;
   cooldownUntil: string | null;
   promotedSelectionId: string | null;

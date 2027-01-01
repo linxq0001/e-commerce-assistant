@@ -588,6 +588,7 @@ export async function processAutoSelectionRuns(
       FROM auto_selection_candidates
       WHERE run_id = $1
         AND filter_status = 'passed'
+        AND (category <> 'women_shoes' OR review_status = 'pending')
         AND supplier_matches_json IS NULL
         AND sourcing_error IS NULL
       ORDER BY CASE WHEN rank_signal LIKE 'shoe:%' THEN left(rank_signal, 10) END ASC NULLS LAST, created_at ASC, candidate_id ASC

@@ -20,6 +20,7 @@ import {
 import { migratePublishingOperationLog } from "../modules/publishing/publishing-operation-log.js";
 import { migrateTargetStores } from "../modules/publishing/target-store.js";
 import { migrateProductSelections } from "../modules/selection/product-selection.js";
+import { migrateShoeReview } from "../modules/selection/shoe-review.js";
 import { migrateSettlement } from "../modules/settlement/store.js";
 import { migrateStore } from "../modules/store/migrate.js";
 
@@ -178,6 +179,11 @@ export async function runAllMigrations(pool: pg.Pool): Promise<void> {
       domain: "selection",
       checksum: computeMigrationChecksum("selection", [migrateProductSelections]),
       run: async () => migrateProductSelections(createSchemaDatabase(pool, "selection")),
+    },
+    {
+      domain: "selection.shoe-review-v1",
+      checksum: computeMigrationChecksum("selection.shoe-review-v1", [migrateShoeReview]),
+      run: async () => migrateShoeReview(createSchemaDatabase(pool, "selection")),
     },
     {
       domain: "settlement",

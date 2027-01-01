@@ -28,6 +28,7 @@ export function RapidCandidateDetails({
   onDraftChange,
   onRecalculate,
   onPromote,
+  onHold,
   onReject,
   onWatchlist,
 }: {
@@ -43,6 +44,7 @@ export function RapidCandidateDetails({
   onDraftChange: (next: CandidateDraftEdit) => void;
   onRecalculate: (draft: CandidateDraftEdit) => void;
   onPromote: () => void;
+  onHold: () => void;
   onReject: (reason?: RejectionReason) => void;
   onWatchlist: () => void;
 }) {
@@ -55,15 +57,15 @@ export function RapidCandidateDetails({
   return (
     <>
       {candidate.category === "women_shoes" && activeMatch && (
-        <fieldset disabled={busy || candidate.reviewStatus !== "pending"} className="space-y-2 rounded border p-3 text-xs">
+        <fieldset className="min-w-0 space-y-2 rounded border p-3 text-xs" disabled={busy || candidate.reviewStatus !== "pending"}>
           <legend>逐货源核实 · #{activeMatch.productId} · 资质仅供参考</legend>
           <p>原始记录 {activeMatch.salesRaw ?? activeMatch.salesHint ?? "暂无"} · 前台价仅供参考</p>
           <p>近30天成交判定 · {activeMatch.shoeSales?.status === "priority" ? "至少100双，优先" :
             activeMatch.shoeSales?.status === "pass" ? "至少30双，合格" :
             activeMatch.shoeSales?.status === "reject" ? "不足30双，淘汰此货源" : "待复核"}</p>
-          <label>成交原文 <input className="border p-1" placeholder="近30天成交100双" value={proof.sales ?? ""}
+          <label>成交原文 <input className="max-w-full border p-1" placeholder="近30天成交100双" value={proof.sales ?? ""}
             onChange={e => confirm({ sales: e.target.value })} /></label>
-          <label> 目标色码 <input className="border p-1" placeholder="黑色 35–39" value={proof.target ?? ""}
+          <label> 目标色码 <input className="max-w-full border p-1" placeholder="黑色 35–39" value={proof.target ?? ""}
             onChange={e => confirm({ target: e.target.value, inStock: false })} /></label>
           <div className="flex flex-wrap gap-3">
             {([["exact","同款"],["onePairPerItem","已证实一件一双"],["dropship","一件代发"],["singlePair","一双起批"],
@@ -301,11 +303,15 @@ export function RapidCandidateDetails({
               <Button
                 type="button"
                 variant="outline"
-                disabled={busy || !activeMatch}
+                disabled={busy || !activeMatch || (candidate.category === "women_shoes" && candidate.reviewStatus !== "pending")}
                 onClick={() => onRecalculate(draft)}
               >
                 保存核验并重算
               </Button>
+              {candidate.category === "women_shoes" && candidate.reviewStatus === "pending" &&
+                <Button type="button" variant="outline" disabled={busy} onClick={onHold}>
+                  {candidate.shoeReviewNote ? "解除待复核" : "待复核"}
+                </Button>}
               <Button
                 type="button"
                 variant="outline"
@@ -325,7 +331,7 @@ export function RapidCandidateDetails({
               </Button>
               <Button
                 type="button"
-                disabled={busy || !activeMatch || (candidate.category === "women_shoes" && (!!draft.shoeVerification || !activeMatch.shoeVerification || !!scoreDetail?.gateFailures.length))}
+                disabled={busy || !activeMatch || (candidate.category === "women_shoes" && (!!candidate.shoeReviewNote || candidate.reviewStatus !== "pending" || !!draft.shoeVerification || !activeMatch.shoeVerification || !!scoreDetail?.gateFailures.length))}
                 onClick={onPromote}
               >
                 确认入选并采集 (A)
