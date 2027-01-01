@@ -29,7 +29,7 @@ export function dollarsToCents(value: unknown): number | undefined {
   return Number.isSafeInteger(cents) ? cents : undefined;
 }
 
-export function firstListingSkuTargets(content: DraftContent, quoteCents: number): FirstListingSku[] {
+export function firstListingSkuTargets(content: DraftContent, quoteCents: number, keepVerifiedQuote = false): FirstListingSku[] {
   const axes = content.variantAxes ?? [];
   const enabled = (content.skus ?? []).filter((sku) => sku.enabled === true);
   const items = enabled.map((sku) => {
@@ -64,7 +64,7 @@ export function firstListingSkuTargets(content: DraftContent, quoteCents: number
   const ppPriceCents = Math.round(quoteCents / 2);
   return items.map(({ storeSku, size, color }) => ({
     storeSku, size, color,
-    priceCents: size === smallest ? ppPriceCents : quoteCents,
+    priceCents: !keepVerifiedQuote && size === smallest ? ppPriceCents : quoteCents,
     inventory: size === 32 || size === 48 ? 0 : size === smallest ? 1 : 100,
   }));
 }

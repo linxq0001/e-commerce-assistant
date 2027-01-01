@@ -30,6 +30,9 @@ export type AiGeneratedMediaCandidate = {
 };
 
 export type PlatformProduct = {
+  shoeSelectionId?: string;
+  shoeStoreId?: string;
+  shoeOverrides?: string[];
   platformProductId: string;
   revisionId?: string;
   validationIssues?: string[];

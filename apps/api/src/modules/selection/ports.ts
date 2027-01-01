@@ -162,7 +162,13 @@ export interface SelectionPublishingPort {
     sourceProductId: string,
     platform: string,
     idempotencyKey: string,
+    scope?: import("./shoe-publishing.js").ShoeScope,
   ): Promise<PublishingClaimResult>;
+  prepareShoeTemplate?(source:string,scope:import("./shoe-publishing.js").ShoeScope):Promise<string>;
+  reviewShoeDraft?(draftId:string,storeId:string,revisionId?:string):Promise<{ok:boolean;detail:string;revisionId?:string;attemptId?:string}>;
+  findShoeAttempt?(draftId:string,storeId:string,revisionId:string):Promise<string|undefined>;
+  retryShoeUpload?(attemptId:string):Promise<void>;
+  shoeAttempt?(attemptId:string,storeId:string):Promise<{status:string;detail:string}|undefined>;
 }
 
 export interface SelectionStoreSummary {

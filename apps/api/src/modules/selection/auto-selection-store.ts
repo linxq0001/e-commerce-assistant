@@ -1,3 +1,4 @@
+import { collectVerifiedShoe, shoeFlow } from "./shoe-publishing.js";
 import { discountedShoePrice } from "@commerce/contracts";
 import { readVerification, shoeQuote, shoeChecks } from "./shoe-supply.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -42,6 +43,7 @@ import {
   requestForwarder,
   saveSelectedProduct,
   startProductSelectionCollection,
+  getProductSelection,
   type ProductSelectionCategory,
   type ProductSelectionEvaluation,
 } from "./product-selection.js";
@@ -2841,7 +2843,9 @@ export async function promoteAutoSelectionCandidate(
     { uniqueSupplier: true },
   );
 
-  const collectedItem = await startProductSelectionCollection(
+  const shoe = candidate.category === "women_shoes" &&
+    (candidate.rankSignal?.startsWith("shoe:") || /^https?:\/\/us\.shein\.com\//i.test(candidate.competitorProductUrl));
+  const collectedItem = shoe ? undefined : await startProductSelectionCollection(
     database,
     saved.item.selectionId,
     now,
@@ -2850,7 +2854,11 @@ export async function promoteAutoSelectionCandidate(
 
   await database.execute(
     `
-      WITH chosen AS (
+      WITH workflow AS (
+        UPDATE product_selections SET publishing_result_json=$4, publish_status='collecting',
+          publishing_platform='shein-us-marketplace'
+        WHERE selection_id=$1 AND category='women_shoes' AND publish_status='not_started' AND $4::text IS NOT NULL
+      ), chosen AS (
       UPDATE auto_selection_candidates
       SET review_status = 'promoted', promoted_selection_id = $1, updated_at = $2
       WHERE candidate_id = $3
@@ -2860,8 +2868,10 @@ export async function promoteAutoSelectionCandidate(
     SELECT run_id, COALESCE(NULLIF(product_relation_id,''), lower(competitor_product_id)), updated_at
     FROM chosen WHERE category='women_shoes' AND rank_signal LIKE 'shoe:%' ON CONFLICT DO NOTHING
     `,
-    [saved.item.selectionId, now.toISOString(), candidate.candidateId],
+    [saved.item.selectionId, now.toISOString(), candidate.candidateId, shoe ? JSON.stringify(shoeFlow(saved.item,
+      candidate.supplierMatches[candidate.selectedSupplierIndex]!.shoeVerification!.target)) : null],
   );
+  if (shoe) await collectVerifiedShoe(database, saved.item.selectionId, collectionService);
   const refreshed = await database.queryOne<AutoSelectionCandidateRow>(
     `SELECT ${candidateSelectColumns} FROM auto_selection_candidates WHERE candidate_id = $1`,
     [candidate.candidateId],
@@ -2870,7 +2880,7 @@ export async function promoteAutoSelectionCandidate(
   candidate = enriched!;
   return {
     candidate,
-    selection: collectedItem,
+    selection: shoe ? await getProductSelection(database,saved.item.selectionId,collectionService) : collectedItem,
   };
 }
 

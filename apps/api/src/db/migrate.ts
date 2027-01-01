@@ -16,6 +16,7 @@ import {
   migratePlatformProducts,
   migratePublishing,
   migratePublishingWorkflow,
+  migrateShoeDraftScope,
 } from "../modules/publishing/publishing-migrations.js";
 import { migratePublishingOperationLog } from "../modules/publishing/publishing-operation-log.js";
 import { migrateTargetStores } from "../modules/publishing/target-store.js";
@@ -174,6 +175,11 @@ export async function runAllMigrations(pool: pg.Pool): Promise<void> {
         migratePublishingOperationLog,
       ]),
       run: async () => migratePublishing(createSchemaDatabase(pool, "publishing")),
+    },
+    {
+      domain: "publishing.shoe-store-v1",
+      checksum: computeMigrationChecksum("publishing.shoe-store-v1", [migrateShoeDraftScope]),
+      run: async () => migrateShoeDraftScope(createSchemaDatabase(pool, "publishing")),
     },
     {
       domain: "selection",

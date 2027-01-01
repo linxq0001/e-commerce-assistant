@@ -117,6 +117,13 @@ function resolveExistingMediaPath(assetRef: string, allowedDirs: string[]): stri
   return undefined;
 }
 
+async function sharedMediaDirs(database: SchemaDatabase, dataDir:string, id:string, ai:boolean) {
+  const base=await database.queryOne<{id:string}>(`SELECT base.platform_product_id AS id FROM platform_products child
+    JOIN platform_products base ON base.shoe_selection_id=child.shoe_selection_id AND base.shoe_store_id=''
+    WHERE child.platform_product_id=$1 AND child.shoe_store_id<>''`,[id]);
+  return base ? [resolve((ai ? aiGeneratedMediaDirectory : platformDraftMediaDirectory)(dataDir,base.id))] : [];
+}
+
 export async function readPlatformDraftMediaFile(
   database: SchemaDatabase,
   dataDir: string,
@@ -134,7 +141,7 @@ export async function readPlatformDraftMediaFile(
   const allowedDir = media.sourceResourceId.startsWith(AI_GENERATED_MEDIA_PREFIX)
     ? resolve(aiGeneratedMediaDirectory(dataDir, platformProductId))
     : resolve(platformDraftMediaDirectory(dataDir, platformProductId));
-  const resolvedPath = resolveExistingMediaPath(media.assetRef, [allowedDir]);
+  const resolvedPath = resolveExistingMediaPath(media.assetRef, [allowedDir,...await sharedMediaDirs(database,dataDir,platformProductId,media.sourceResourceId.startsWith(AI_GENERATED_MEDIA_PREFIX))]);
   if (!resolvedPath) {
     throw new PublishingRequestError("not_found", "The draft media file could not be read.", 404);
   }
@@ -170,6 +177,7 @@ export async function readPlatformDraftGeneratedMediaFile(
   const generatedDir = resolve(generatedSkcMediaDirectory(dataDir, product.sourceProductId));
   const allowedDirs = [
     generatedDir,
+    ...await sharedMediaDirs(database,dataDir,platformProductId,true),
     resolve(aiGeneratedMediaDirectory(dataDir, platformProductId)),
   ];
   const resolvedPath = resolveExistingMediaPath(target.assetRef, allowedDirs);

@@ -1,3 +1,4 @@
+import { runShoePublishing } from "./shoe-publishing.js";
 import { discountedShoePrice } from "@commerce/contracts";
 import { shoeQuote } from "./shoe-supply.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -1612,6 +1613,8 @@ export async function startProductSelectionCollection(
   if (!selection) {
     throw new SelectionRequestError("not_found", "The product selection does not exist.", 404);
   }
+  if (selection.collectionBatchId && selection.publishingResultJson && JSON.parse(selection.publishingResultJson)?.kind === "shoe-us-v1")
+    return getProductSelection(database, selectionId, collectionPort);
   const force = options?.force === true;
   if (selection.collectionBatchId) {
     const existing = await getProductSelection(database, selectionId, collectionPort);
@@ -1645,6 +1648,8 @@ export async function startProductSelectionPublishing(
   if (!selection) {
     throw new SelectionRequestError("not_found", "The product selection does not exist.", 404);
   }
+  if (selection.publishingResultJson && JSON.parse(selection.publishingResultJson)?.kind === "shoe-us-v1")
+    throw new SelectionRequestError("shoe_publishing","请在七店工作台逐店预检和确认",409);
   const targetPlatform = validatePublishingPlatform(platform);
   if (selection.publishStatus === "draft_created" && selection.publishingPlatform === targetPlatform) {
     return await getProductSelection(database, selectionId, collectionPort);
@@ -1674,7 +1679,10 @@ export async function processProductSelectionPublishing(
   now: Date,
   collectionPort: SelectionCollectionPort,
   publishingPort: SelectionPublishingPort,
+  shoesOnly = false,
 ): Promise<boolean> {
+  if (await runShoePublishing(database, now, collectionPort, publishingPort)) return true;
+  if (shoesOnly) return false;
   const row = await database.queryOne<{
     selectionId: string;
     collectionBatchId: string;
@@ -1685,7 +1693,7 @@ export async function processProductSelectionPublishing(
       publishing_platform AS "publishingPlatform",
       publish_status AS "publishStatus"
     FROM product_selections
-    WHERE collection_batch_id IS NOT NULL AND publish_status IN ('collecting', 'publishing')
+    WHERE collection_batch_id IS NOT NULL AND publishing_result_json::jsonb->>'kind' IS DISTINCT FROM 'shoe-us-v1' AND publish_status IN ('collecting', 'publishing')
     ORDER BY updated_at, selection_id LIMIT 1
   `);
   if (!row) return false;

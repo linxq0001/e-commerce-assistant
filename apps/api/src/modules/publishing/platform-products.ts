@@ -1,3 +1,5 @@
+import { saveShoeContent } from "./shoe-content.js";
+import type { ShoeScope } from "../selection/shoe-publishing.js";
 import { libraryPad } from "./pad-library.js";
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
@@ -222,6 +224,7 @@ export async function claimPlatformProducts(
   dataDir: string,
   collectionService: CollectionServiceConnection | undefined,
   selectionService?: SelectionServiceConnection,
+  scope?: ShoeScope,
 ) {
   const input = body as { sourceProductIds?: unknown; platform?: unknown };
   if (!Array.isArray(input.sourceProductIds) || !input.sourceProductIds.length || input.sourceProductIds.length > 1_000 ||
@@ -233,7 +236,7 @@ export async function claimPlatformProducts(
   if (sourceProductIds.some((id) => typeof id !== "string" || !id || id.includes("/"))) {
     throw new PublishingRequestError("invalid_request", "Every source product ID is required.", 400);
   }
-  const requestHash = hashJson({ sourceProductIds, platform: input.platform });
+  const requestHash = hashJson({ sourceProductIds, platform: input.platform, ...(scope ? {scope} : {}) });
   const replay = await database.queryOne<{ requestHash: string; responseJson: string }>(
     `SELECT request_hash AS "requestHash", response_json AS "responseJson"
      FROM platform_product_idempotency WHERE idempotency_key = $1`,
@@ -246,7 +249,17 @@ export async function claimPlatformProducts(
   const visionConfig = readVisionClassifierConfig();
   const products = await mapWithConcurrency(sourceProductIds, 6, async (sourceProductId) => {
     const product = await readCollectedProduct(collectionService, sourceProductId);
-    const selectionPrefill = await readSelectionPrefill(selectionService, product);
+    if (scope && (product.source.platform !== "1688" || product.source.productId !== scope.offerId))
+      throw new PublishingRequestError("shoe_source_mismatch", "实际采集货源与核验的1688商品不一致", 409);
+    if (scope) {
+      const axes = [/颜色|色系|colou?r/i, /尺码|鞋码|尺寸|size/i].map(pattern =>
+        product.variants.axes.find(axis => pattern.test(axis.code) || pattern.test(axis.name ?? "")));
+      const enabled = product.variants.skus.filter(s => s.enabled);
+      if (!enabled.length || enabled.some(sku => axes.some(axis => !axis || !sku.selections?.some(
+        sel => sel.axisCode === axis.code && axis.values.some(value => value.valueId === sel.valueId && value.label.trim()),
+      )))) throw new PublishingRequestError("shoe_sku_missing", "缺少可用颜色或尺码，请核对货源规格", 409);
+    }
+    const selectionPrefill = scope ? undefined : await readSelectionPrefill(selectionService, product);
     // 云端模式认领不猜色：写入 pending，由 worker 用视觉模型精修后再派发。
     const mediaClassification = visionConfig
       ? pendingVisionMediaResult(now, visionConfig)
@@ -270,7 +283,7 @@ export async function claimPlatformProducts(
     const items = [];
     for (const { sourceProductId, product, selectionPrefill, mediaClassification, media, generatedSkcMedia } of products) {
       const item = await claimOne(
-        tx, sourceProductId, platform, product, mediaClassification, media, generatedSkcMedia, now, selectionPrefill,
+        tx, sourceProductId, platform, product, mediaClassification, media, generatedSkcMedia, now, selectionPrefill, scope,
       );
       if (!item.existing) libraryPad(dataDir, { ...item, sourceCategory: product.sourceCategory?.name });
       items.push(item);
@@ -841,6 +854,16 @@ export async function writePlatformProductRevision(
   now: Date,
   copyGeneration?: PlatformCopyGeneration,
 ): Promise<string> {
+  const scoped = await database.queryOne<{selection:string;revision:string}>(`
+    SELECT shoe_selection_id AS selection,current_revision_id AS revision FROM platform_products
+    WHERE platform_product_id=$1 AND shoe_selection_id<>''`,[platformProductId]);
+  if (scoped) {
+    const current = await getPlatformProduct(database,platformProductId);
+    if (current.version+1!==version) throw new PublishingRequestError("shoe_draft_locked","草稿已更新，请刷新",409);
+    await saveShoeContent(database,scoped.selection,now,{id:platformProductId,revision:scoped.revision,
+      content,follow:[],...(copyGeneration?{copy:JSON.stringify(copyGeneration)}:{})});
+    return (await getPlatformProduct(database,platformProductId)).revisionId;
+  }
   const revisionId = randomUUID();
   await database.transaction(async (tx) => {
     await tx.execute(`INSERT INTO platform_product_revisions (
@@ -1092,6 +1115,13 @@ export async function savePlatformProductRevision(
     confirmedGeneration = { ...pendingGeneration, status: "manual_confirmed", confirmedAt: now.toISOString() };
     content.copyGeneration = confirmedGeneration;
   }
+  const scope = await database.queryOne<{id:string}>("SELECT shoe_selection_id AS id FROM platform_products WHERE platform_product_id=$1 AND shoe_selection_id<>''",[platformProductId]);
+  if(scope){
+    const input=body as {baseRevisionId?:string;follow?:string[]};
+    const report=await saveShoeContent(database,scope.id,now,{id:platformProductId,revision:input.baseRevisionId??"",
+      content,follow:Array.isArray(input.follow)?input.follow:[],...(confirmedGeneration?{copy:JSON.stringify(confirmedGeneration)}:{})});
+    return {...await getPlatformProduct(database,platformProductId),report};
+  }
   const revisionId = randomUUID();
   await database.transaction(async (tx) => {
     await tx.execute(`INSERT INTO platform_product_revisions (
@@ -1226,6 +1256,8 @@ export async function dispatchPlatformProduct(
       409,
     );
   }
+  if (await database.queryOne("SELECT 1 FROM platform_products WHERE platform_product_id=$1 AND shoe_selection_id<>'' AND shoe_store_id<>$2",
+    [platformProductId,input.storeId])) throw new PublishingRequestError("shoe_store_mismatch","该草稿已绑定其他店铺",409);
   const store = await database.queryOne<{ platform: string }>("SELECT platform FROM target_stores WHERE store_id = $1", [input.storeId]);
   if (!store) throw new PublishingRequestError("not_found", "The target store does not exist.", 404);
   if (store.platform !== platformProduct.platform) {
@@ -1321,20 +1353,29 @@ async function claimOne(
   generatedSkcMedia: GeneratedSkcMedia | undefined,
   now: Date,
   selectionPrefill?: SelectionPrefill,
+  scope?: ShoeScope,
 ) {
   const existing = await database.queryOne<{ platformProductId: string }>(
     `SELECT platform_product_id AS "platformProductId" FROM platform_products
-     WHERE source_product_id = $1 AND platform = $2`,
-    [sourceProductId, platform],
+     WHERE source_product_id = $1 AND platform = $2 AND shoe_selection_id=$3 AND shoe_store_id=$4`,
+    [sourceProductId, platform, scope?.selectionId ?? "", scope?.storeId ?? ""],
   );
   if (existing) return { ...(await getPlatformProduct(database, existing.platformProductId)), existing: true };
   const platformProductId = randomUUID();
   const revisionId = randomUUID();
   const content = initialContent(product, mediaClassification, media, generatedSkcMedia, selectionPrefill);
+  if (scope) {
+    if (!media.length && mediaClassification.classification.status === "ready")
+      throw new PublishingRequestError("shoe_media_missing", "货源缺少可用图片", 409);
+    content.package!.weightGrams = scope.weightGrams;
+    content.defaults.currency = "USD";
+    for (const sku of content.skus) sku.price = { amount: scope.quoteUsd.toFixed(2), confirmed: true };
+  }
   content.dynamicFields = { ...content.dynamicFields, ...merchantDeclarations(platform) };
   await database.execute(`INSERT INTO platform_products (
-    platform_product_id, source_product_id, platform, current_revision_id, created_at
-  ) VALUES ($1, $2, $3, $4, $5)`, [platformProductId, sourceProductId, platform, revisionId, now.toISOString()]);
+    platform_product_id, source_product_id, platform, current_revision_id, created_at, shoe_selection_id, shoe_store_id
+  ) VALUES ($1, $2, $3, $4, $5, $6, $7)`, [platformProductId, sourceProductId, platform, revisionId, now.toISOString(),
+    scope?.selectionId ?? "", scope?.storeId ?? ""]);
   await database.execute(`INSERT INTO platform_product_revisions (
     revision_id, platform_product_id, version, content_hash, content_json, created_at
   ) VALUES ($1, $2, 1, $3, $4, $5)`, [revisionId, platformProductId, hashJson(content), JSON.stringify(content), now.toISOString()]);
@@ -1358,6 +1399,7 @@ async function listPlatformProductsById(
       r.content_hash AS "contentHash", r.content_json AS "contentJson", r.created_at AS "revisionCreatedAt",
       p.copy_generation_json AS "copyGenerationJson",
       p.ai_generated_media_json AS "aiGeneratedMediaJson",
+      p.shoe_selection_id AS "shoeSelectionId", p.shoe_store_id AS "shoeStoreId", p.shoe_overrides AS "shoeOverrides",
       ${platformDraftReadinessRules},
       ${platformDraftHasPublishedAttempts}
     FROM platform_products p JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id

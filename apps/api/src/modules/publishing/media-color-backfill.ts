@@ -327,7 +327,7 @@ async function currentPlatformProducts(
   const rows = await database.query<{ platformProductId: string; contentJson: string }>(`
     SELECT p.platform_product_id AS "platformProductId", r.content_json AS "contentJson"
     FROM platform_products p
-    JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
+    JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id WHERE p.shoe_store_id=''
   `);
   return rows.map((row) => ({
     platformProductId: row.platformProductId,

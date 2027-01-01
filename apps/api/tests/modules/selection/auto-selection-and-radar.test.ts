@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { desc, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import { createApiApp } from "../../../src/app.js";
 import { createSchemaDatabase } from "../../../src/db/schema-db.js";
 import { platformJobs } from "../../../src/db/schema/platform.js";
@@ -207,6 +207,7 @@ describe("auto-selection & radar Hono modules", () => {
         supplierMatches: [expect.anything(), { shoeVerification: { unitPrice: false, freight: false, packedWeight: false } }],
       } });
     await switchSource({ supplierPriceCny: 36, shippingCostCny: 0, weightKg: 0.45, shoeVerification: verifiedShoe("777888999000") });
+    vi.stubEnv("SHEIN_US_SHOE_STORE_IDS", "s1,s2,s3,s4,s5,s6,s7");
     const promoteRes = await app.request(
       `/api/selection/auto-selection/candidates/${firstCand.candidateId}/promote`,
       {
@@ -215,6 +216,7 @@ describe("auto-selection & radar Hono modules", () => {
         body: JSON.stringify({}),
       },
     );
+    vi.unstubAllEnvs();
     expect(promoteRes.status).toBe(201);
     const promoteBody = (await promoteRes.json()) as {
       candidate: { candidateId: string; reviewStatus: string; promotedSelectionId: string };
@@ -236,6 +238,49 @@ describe("auto-selection & radar Hono modules", () => {
         productCode: "AUTO-SHOE-01",
       },
     });
+
+    const db4 = createSchemaDatabase(dbHandle.ctx.pool, "selection");
+    const collection = {
+      createBatch: vi.fn(async () => ({ batchId: "unexpected" })),
+      getBatch: async (batchId: string) => ({ batchId, status: "succeeded", items: [{ status: "succeeded", sourceProductId: "actual" }] }),
+    };
+    const claimed = vi.fn(async (sourceProductId: string, platform: string, key: string) => ({
+      items: [{ sourceProductId, platform, draftId: key, platformProductId: key, existing: false }],
+    }));
+    const { processProductSelectionPublishing } = await import("../../../src/modules/selection/product-selection.js");
+    const tick = () => processProductSelectionPublishing(db4, now, collection, { claimPublishingDraft: claimed });
+    await Promise.all([tick(), tick()]);
+    await tick();
+    expect(collection.createBatch).not.toHaveBeenCalled();
+    expect(claimed).toHaveBeenCalledTimes(7);
+    expect(new Set(claimed.mock.calls.map(c => c[2])).size).toBe(7);
+
+    const reviewShoeDraft = vi.fn(async (_draft:string, store:string, revision?:string) => {
+      if (revision && store==="s2") throw new Error("模拟超时");
+      return revision ? {ok:true,attemptId:"attempt-"+store,detail:"已提交"} : {ok:true,revisionId:"v1",detail:"通过"};
+    });
+    const api = createApiApp({dbCtx:dbHandle.ctx,mediaDir,selectionCollectionPort:collection,
+      selectionPublishingPort:{claimPublishingDraft:claimed,reviewShoeDraft,
+        shoeAttempt:async()=>({status:"published",detail:"已发布"})}});
+    const act = (action:string,storeId:string,confirmed=false,revisionId="v1") =>
+      api.request(`/api/selection/product-selections/${promoteBody.selection.selectionId}/shoe-publishing`,{
+        method:"POST", headers:{"content-type":"application/json"},body:JSON.stringify({action,storeId,confirmed,revisionId}),
+      });
+    expect((await act("publish","s1",true)).status).toBe(409);
+    expect((await act("preflight","s1")).status).toBe(200);
+    expect((await act("publish","s1")).status).toBe(409);
+    expect((await act("publish","s1",true,"old")).status).toBe(409);
+    expect(reviewShoeDraft).toHaveBeenCalledTimes(1);
+    const confirmed=await Promise.all([act("publish","s1",true),act("publish","s1",true)]);
+    expect(confirmed.map(r=>r.status).sort()).toEqual([200,409]);
+    expect(reviewShoeDraft).toHaveBeenCalledTimes(2);
+    expect(await (await act("refresh","s1")).json()).toMatchObject({publishing:{result:{
+      stores:expect.arrayContaining([expect.objectContaining({storeId:"s1",status:"published"})])}}});
+    await act("preflight","s2");
+    expect(await (await act("publish","s2",true)).json()).toMatchObject({publishing:{result:{
+      stores:expect.arrayContaining([expect.objectContaining({storeId:"s2",status:"unknown"})])}}});
+    expect((await act("publish","s2",true)).status).toBe(409);
+    expect(claimed).toHaveBeenCalledTimes(7);
 
     // 6. Reject second candidate
     const rejectRes = await app.request(

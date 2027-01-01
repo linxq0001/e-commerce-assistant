@@ -1,3 +1,7 @@
+import { cloneShoeDraft } from "./shoe-content.js";
+import { retryUpload } from "./publication-tasks.js";
+import { verifiedShoePricing } from "../selection/shoe-publishing.js";
+import { preflightPlatformDraft, confirmPlatformDraftStore, findConfirmedPlatformDraftStore } from "./platform-draft-publication.js";
 import type { FirstListingAction, FirstListingTarget } from "@commerce/contracts";
 import type { AppDatabase } from "../../db/pool.js";
 import type { SchemaDatabase } from "../../db/schema-db.js";
@@ -7,7 +11,7 @@ import {
   getSharedProduct,
   getSharedProductResource,
 } from "../collection/shared-product-store.js";
-import { listProductSelections } from "../selection/product-selection.js";
+import { getProductSelection, listProductSelections } from "../selection/product-selection.js";
 import type { SelectionPublishingPort } from "../selection/ports.js";
 import { StoreRequestError } from "../store/errors.js";
 import {
@@ -149,6 +153,17 @@ export function createInProcessPublishingSelectionPort(deps: {
 
   return {
     async readFirstListingQuote(draftId, sourceProductId, productCode) {
+      const scoped = await deps.selectionDb.queryOne<{id:string; quote:number; forwarder:string}>(`
+        SELECT selection_id AS id, pricing_quote_usd AS quote, forwarder_id AS forwarder
+        FROM product_selections WHERE publishing_result_json::jsonb->>'kind'='shoe-us-v1'
+        AND publishing_result_json::jsonb->'stores' @> jsonb_build_array(jsonb_build_object('draftId',$1::text))
+        AND source_product_id=$2 AND ${verifiedShoePricing}`,[draftId,sourceProductId]);
+      if (scoped) {
+        const selected = await getProductSelection(deps.selectionDb,scoped.id);
+        const quote = selected && extractQuote(selected);
+        if (!quote || quote.forwarderId!==scoped.forwarder || quote.quoteCents!==Math.round(scoped.quote*100)) throw unavailable();
+        return quote;
+      }
       const draftLookup = await listProductSelections(deps.selectionDb, {
         publishingDraftId: draftId,
         limit: 2,
@@ -784,10 +799,58 @@ export function createInProcessSelectionPublishingPort(deps: {
   dataDir: string;
   collectionPort: PublishingCollectionPort;
   selectionPort: PublishingSelectionPort;
+  adapters?: PublishingAdapters;
+  storePort?: StoreServiceClient;
   now: () => Date;
 }): SelectionPublishingPort {
   return {
-    async claimPublishingDraft(sourceProductId, platform, idempotencyKey) {
+    async findShoeAttempt(draftId, storeId, revisionId) {
+      return findConfirmedPlatformDraftStore(deps.publishingDb,draftId,storeId,`shoe-confirm:${draftId}:${revisionId}`);
+    },
+    async retryShoeUpload(attemptId) {
+      await retryUpload(deps.publishingDb,attemptId);
+    },
+    async shoeAttempt(attemptId,storeId) {
+      return deps.publishingDb.queryOne<{status:string;detail:string}>(
+        `SELECT CASE WHEN status='failed' AND current_step='media_upload' AND submitted_at IS NULL
+           AND binding_external_store_id='openapi' THEN 'upload_failed' ELSE status END AS status,
+           COALESCE(platform_reason,status) AS detail FROM publication_attempts WHERE attempt_id=$1 AND store_id=$2`,
+        [attemptId,storeId]);
+    },
+    async reviewShoeDraft(draftId,storeId,revisionId) {
+      if (!deps.adapters || !deps.storePort) throw new Error("尚未配置发布服务");
+      if (!revisionId) {
+        const check = await preflightPlatformDraft(deps.publishingDb,deps.dataDir,deps.adapters,draftId,
+          {storeIds:[storeId]},deps.now(),deps.collectionPort,{selectionService:deps.selectionPort,storeService:deps.storePort});
+        const item = check.items[0]!;
+        return {ok:item.ok,revisionId:check.revisionId,detail:item.ok?"预检通过，请核对版本后确认":item.issues.join("、") || item.detail || "预检失败"};
+      }
+      const key = `shoe-confirm:${draftId}:${revisionId}`;
+      const item = await confirmPlatformDraftStore(deps.publishingDb, deps.dataDir, deps.collectionPort,
+        draftId, revisionId, storeId, key, deps.now(), deps.selectionPort, deps.storePort,
+        {shoeOperatorConfirmed:true}).catch(async (error:unknown) => {
+          const attemptId = await findConfirmedPlatformDraftStore(deps.publishingDb,draftId,storeId,key);
+          if (attemptId) return {ok:true,attemptId,issues:[],detail:"已提交"};
+          if (error instanceof PublishingRequestError) return {ok:false,issues:[],detail:error.message,attemptId:undefined};
+          throw error;
+        });
+      return {ok:item.ok,detail:item.ok?"已提交，等待回写":item.detail || item.issues.join("、") || "提交失败",
+        ...(item.attemptId?{attemptId:item.attemptId}:{})};
+    },
+    async prepareShoeTemplate(sourceProductId,scope){
+      const result=await claimPlatformProducts(deps.publishingDb,{sourceProductIds:[sourceProductId],platform:"shein-us-marketplace"},
+        "shoe-template:"+scope.selectionId,deps.now(),deps.dataDir,deps.collectionPort,deps.selectionPort,{...scope,storeId:""});
+      return String(result.items[0].platformProductId);
+    },
+    async claimPublishingDraft(sourceProductId, platform, idempotencyKey, scope) {
+      if (scope) {
+        const store = await deps.publishingDb.queryOne<{status:string}>(
+          "SELECT connection_status AS status FROM target_stores WHERE store_id=$1 AND platform=$2",[scope.storeId,platform]);
+        if (!store) throw new Error("未配置该美国站目标店铺");
+        if (store.status!=="connected") throw new Error("请先登录并连接目标店铺");
+        await this.prepareShoeTemplate!(sourceProductId,scope);
+        return cloneShoeDraft(deps.publishingDb,scope,sourceProductId,platform,deps.now());
+      }
       const result = (await claimPlatformProducts(
         deps.publishingDb,
         { sourceProductIds: [sourceProductId], platform },
@@ -796,6 +859,7 @@ export function createInProcessSelectionPublishingPort(deps: {
         deps.dataDir,
         deps.collectionPort,
         deps.selectionPort,
+        scope,
       )) as {
         items?: Array<Record<string, unknown>>;
       };
