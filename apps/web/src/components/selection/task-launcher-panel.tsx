@@ -210,14 +210,14 @@ export function TaskLauncherPanel({
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="text-[var(--text-secondary)]">本批数量：</span>
-            {([20, 30, 50] as const).map((count) => (
+            <span className="text-[var(--text-secondary)]">{state.dailyShoes ? "全店每日目标" : "本批数量："}</span>
+            {(state.dailyShoes ? [10, 15, 20] : [20, 30, 50]).map((count) => (
               <Button
                 key={count}
                 type="button"
                 size="sm"
-                variant={maxCompetitors === count ? "default" : "outline"}
-                onClick={() => setMaxCompetitors(count)}
+                variant={(state.dailyShoes ? state.boards.target : maxCompetitors) === count ? "default" : "outline"}
+                onClick={() => state.dailyShoes ? state.setBoards({ ...state.boards, target: count }) : setMaxCompetitors(count)}
               >
                 {count} 款
               </Button>

@@ -470,3 +470,12 @@ test("only the active shoe offer can reuse its draft and unsaved proof blocks pr
   expect(candidateDraft(next, draft)).toEqual(candidateDraft(next));
   expect(needsShoeSave(next, candidateDraft(next))).toBe(false);
 });
+
+test("shoe opportunity shows coverage, source and the first-stage warning", async () => {
+  const { ShoeEvidence } = await import("../../src/components/selection/shoe-market.js");
+  expect(renderToStaticMarkup(<ShoeEvidence signal="new_entry" />)).toBe("");
+  const html = renderToStaticMarkup(<ShoeEvidence signal="shoe:00001|机会 55/100 · 2026-12-20 至 2026-12-26 · 商品#4 · 证据不足 · 覆盖 3/6 · 来源 鞋01、鞋07" />);
+  expect(html).toContain("覆盖 3/6");
+  expect(html).toContain("鞋01、鞋07");
+  expect(html).toContain("仍需人工核实货源");
+});

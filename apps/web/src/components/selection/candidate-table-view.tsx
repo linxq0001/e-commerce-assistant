@@ -1,6 +1,7 @@
 "use client";
 /* eslint-disable @next/next/no-img-element */
 
+import { ShoeEvidence } from "./shoe-market";
 import Link from "next/link";
 import { StatusBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -159,6 +160,7 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
                                     <StatusBadge tone="warning">参考价</StatusBadge>
                                   </span>
                                 )}
+                                <ShoeEvidence signal={item.rankSignal} />
                                 {item.nicheMeta && (
                                   <StatusBadge tone="info">雷达：{item.nicheMeta.displayName}</StatusBadge>
                                 )}

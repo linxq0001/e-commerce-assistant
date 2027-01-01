@@ -1,3 +1,4 @@
+import { createShoeMarketRun, storeBoards } from "../radar/shoe-market-run.js";
 import { schedulerWakeBus } from "../../../schedulers.js";
 import { Hono } from "hono";
 import type { SchemaDatabase } from "../../../db/schema-db.js";
@@ -37,6 +38,7 @@ import { asObject, parseBoundedInteger, readJsonBody } from "./helpers.js";
 export interface SelectionAutoSelectionRouteDeps {
   database: SchemaDatabase;
   collectionPort: SelectionCollectionPort;
+  settlementFeedbackPort?: import("../ports.js").SettlementFeedbackPort;
   storePort?: SelectionStorePort;
   now: () => Date;
 }
@@ -96,16 +98,27 @@ export function createAutoSelectionRoutes(deps: SelectionAutoSelectionRouteDeps)
           409,
         );
       }
+      const body = asObject(await readJsonBody(c));
+      if (body.category === "women_shoes" && body.threeBoards === true) {
+        const now = deps.now();
+        const market = await storeBoards(deps.storePort, body.storeId, body.target, now);
+        const item = await createShoeMarketRun(deps.database, { ...body, market }, now, deps.settlementFeedbackPort);
+        return c.json({ item }, 201);
+      }
       const run = await createTrendingProductsAutoSelectionRun(
         deps.database,
         deps.storePort,
-        await readJsonBody(c),
+        body,
         deps.now(),
       );
       return c.json({ item: run }, 201);
     })
     .post("/runs/import-competitors", async (c) => {
       const body = asObject(await readJsonBody(c));
+      if (body.market !== undefined) {
+        const item = await createShoeMarketRun(deps.database, body, deps.now(), deps.settlementFeedbackPort);
+        return c.json({ item }, 201);
+      }
       const seeds =
         typeof body.csvText === "string"
           ? parseCompetitorImportCsv(body.csvText, (body.category ?? "women_shoes") === "women_shoes")

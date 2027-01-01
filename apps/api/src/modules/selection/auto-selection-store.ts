@@ -26,6 +26,7 @@ import {
   type RejectionReason,
   type ShoeTypePriceBand,
   type VlmComparisonResult,
+  estimateWomenShoeWeight,
 } from "./auto-selection-rules.js";
 import type { SelectionVlmReviewer } from "./auto-selection-vlm.js";
 import type {
@@ -1108,7 +1109,11 @@ export async function ingestCompetitorSeeds(
     let inRunDuplicateCount = 0;
     const filterBreakdown: Record<string, number> = {};
 
+    const typeCounts = new Map<string, number>();
     for (const item of items) {
+      const type = run.category === "women_shoes" && item.rankSignal?.startsWith("shoe:")
+        ? estimateWomenShoeWeight(item.title).shoeType : null;
+      if (type && (typeCounts.get(type) ?? 0) >= 4) continue;
       if (run.progress.passedCompetitors + passedCount >= run.config.maxCompetitors) break;
       if (options?.maxPassedInBatch !== undefined && passedCount >= options.maxPassedInBatch) break;
       const alreadyInRun = await tx.queryOne<{ candidateId: string }>(
@@ -1158,6 +1163,7 @@ export async function ingestCompetitorSeeds(
 
       if (passed) {
         passedCount += 1;
+        if (type) typeCounts.set(type, (typeCounts.get(type) ?? 0) + 1);
         if (item.imageDhash) seenHashes.push(item.imageDhash);
         if (imageKey) seenImages.add(imageKey);
         if (item.productRelationId) seenRelationIds.add(item.productRelationId);
@@ -1620,7 +1626,7 @@ async function prepareMarketRankingSeeds(
     `
       SELECT snapshot_id AS "snapshotId", items_json AS "itemsJson", max_consumed_rank AS "maxConsumedRank"
       FROM auto_selection_market_ranking_snapshots
-      WHERE category = $1
+      WHERE category = $1 AND snapshot_id NOT LIKE 'shoe-us:%'
       ORDER BY created_at DESC
       LIMIT 1
     `,
@@ -2329,7 +2335,7 @@ export async function listAutoSelectionCandidates(
       SELECT ${candidateSelectColumns}
       FROM auto_selection_candidates
       ${whereClause}
-      ORDER BY recommended DESC, COALESCE(ai_score, 0) DESC, rank_score DESC, created_at DESC
+      ORDER BY CASE WHEN rank_signal LIKE 'shoe:%' THEN left(rank_signal, 10) END ASC NULLS LAST, recommended DESC, COALESCE(ai_score, 0) DESC, rank_score DESC, created_at DESC
       LIMIT ${addParam(limit)} OFFSET ${addParam(offset)}
     `,
     params,

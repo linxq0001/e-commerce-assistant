@@ -590,7 +590,7 @@ export async function processAutoSelectionRuns(
         AND filter_status = 'passed'
         AND supplier_matches_json IS NULL
         AND sourcing_error IS NULL
-      ORDER BY created_at ASC, candidate_id ASC
+      ORDER BY CASE WHEN rank_signal LIKE 'shoe:%' THEN left(rank_signal, 10) END ASC NULLS LAST, created_at ASC, candidate_id ASC
       LIMIT $2
     `,
     [run.runId, batchLimit],

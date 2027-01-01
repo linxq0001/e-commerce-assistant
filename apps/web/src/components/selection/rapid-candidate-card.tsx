@@ -1,5 +1,6 @@
 "use client";
 
+import { ShoeEvidence } from "./shoe-market";
 import { StatusBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { AutoSelectionCandidateRecord, RejectionReason } from "@/lib/auto-selection-types";
@@ -102,6 +103,7 @@ export function RapidCandidateCard({
         </div>
       </div>
 
+      <ShoeEvidence signal={candidate.rankSignal} />
       {/* 3 个核心快速决策结论 */}
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
         <div className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-xs space-y-1">

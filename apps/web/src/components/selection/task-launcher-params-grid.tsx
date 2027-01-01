@@ -107,7 +107,8 @@ export function TaskLauncherParamsGrid({
                 <span className="text-[var(--text-secondary)]">单批竞品上限</span>
                 <input
                   type="number"
-                  value={maxCompetitors}
+                  disabled={state.dailyShoes}
+                  value={state.dailyShoes ? state.boards.target : maxCompetitors}
                   onChange={(e) => setMaxCompetitors(Number(e.target.value) || 1)}
                   className="h-9 w-full rounded-md border border-[var(--border)] bg-[var(--bg-card)] px-2 text-sm"
                 />
@@ -216,12 +217,13 @@ export function TaskLauncherParamsGrid({
               <label className="flex items-center gap-2 text-[var(--text-secondary)]">
                 <input
                   type="checkbox"
-                  checked={scheduleEnabled}
+                  disabled={state.dailyShoes}
+                  checked={!state.dailyShoes && scheduleEnabled}
                   onChange={(e) => setScheduleEnabled(e.target.checked)}
                 />
                 <span>启用定时自动跑批</span>
               </label>
-              {scheduleEnabled && (
+              {!state.dailyShoes && scheduleEnabled && (
                 <select
                   aria-label="定时跑批频率"
                   value={scheduleCron}

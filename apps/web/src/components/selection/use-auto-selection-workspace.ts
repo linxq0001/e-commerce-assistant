@@ -69,6 +69,14 @@ export function useAutoSelectionWorkspace({
   const [enableVlmReview, setEnableVlmReview] = useState(true);
   const [trendingFetchLimit, setTrendingFetchLimit] = useState(50);
   const [benchmarkPriceUsd, setBenchmarkPriceUsd] = useState(25);
+  const [storeMarket, setStoreMarket] = useState(false);
+  const [marketMode, setMarketMode] = useState(false);
+  const dailyShoes = activeStrategyPack.categoryCode === "women_shoes" &&
+    ((marketMode && discoveryTrack === "csv_import") || (storeMarket && discoveryTrack === "trending"));
+  const [boards, setBoards] = useState(() => {
+    const blank = { site: "US", category: "women_shoes", start: "", end: "", total: 200, csv: "" };
+    return { store: "", target: 15, products: blank, popular: blank, rising: blank };
+  });
   const [competitorCsvText, setCompetitorCsvText] = useState("");
   const [sourceMode, setSourceMode] = useState<KeywordSourceMode>(
     initialData.keywords.latestSnapshot ? "latest" : "csv",
@@ -868,12 +876,13 @@ export function useAutoSelectionWorkspace({
           body: JSON.stringify({
             ...sharedConfig,
             storeId: selectedStoreId,
+            ...(dailyShoes ? { threeBoards: true, target: boards.target } : {}),
             fetchLimit: trendingFetchLimit,
             benchmarkPriceUsd,
           }),
         });
       } else if (discoveryTrack === "csv_import") {
-        if (!competitorCsvText.trim()) {
+        if (!dailyShoes && !competitorCsvText.trim()) {
           setError("请先上传或粘贴竞品 CSV 数据。");
           return;
         }
@@ -883,6 +892,7 @@ export function useAutoSelectionWorkspace({
           body: JSON.stringify({
             ...sharedConfig,
             csvText: competitorCsvText,
+            ...(dailyShoes ? { market: boards } : {}),
           }),
         });
       } else {
@@ -919,7 +929,8 @@ export function useAutoSelectionWorkspace({
       }
       setPoolScope("run");
       setSelectedRunId(body.item.runId);
-      setRuns((prev) => [body.item!, ...prev]);
+      if (dailyShoes && !runs.some(run => run.runId === body.item!.runId)) setRunsTotal(total => total + 1);
+      setRuns((prev) => [body.item!, ...prev.filter(run => run.runId !== body.item!.runId)]);
       setShowLauncher(false);
       setProgressExpandedOverride(null);
       setSourceDetailsOpen(null);
@@ -927,7 +938,7 @@ export function useAutoSelectionWorkspace({
       setRapidIndex(0);
       await loadCandidatesForScope("run", body.item.runId);
       setNotice(
-        discoveryTrack === "platform_channels"
+        dailyShoes ? `今日全店共用三榜批次，入池 ${body.item.progress.passedCompetitors} 款，需人工确认。` : discoveryTrack === "platform_channels"
           ? "已启动自动选品任务，后台将按所选渠道（新品/促销品/热销排行/平台热销品）抓取并匹配 1688 货源。"
           : discoveryTrack === "keyword_search"
             ? "自动选品任务已入队，后台 Worker 正在执行（48h 缓存命中免抓前台）。"
@@ -1108,6 +1119,7 @@ export function useAutoSelectionWorkspace({
     setTrendingFetchLimit,
     benchmarkPriceUsd,
     setBenchmarkPriceUsd,
+    dailyShoes, boards, setBoards, marketMode, setMarketMode, storeMarket, setStoreMarket,
     competitorCsvText,
     setCompetitorCsvText,
     sourceMode,
