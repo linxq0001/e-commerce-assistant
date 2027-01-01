@@ -20,6 +20,8 @@ import {
   type ReviewViewMode,
   FALLBACK_STRATEGY_PACKS,
   buildPlatformChannelOptions,
+  candidateDraft,
+  needsShoeSave,
   deriveFallbackStages,
   deriveFallbackWarnings,
   classifyCandidateGrade,
@@ -392,15 +394,7 @@ export function useAutoSelectionWorkspace({
   }, []);
 
   const getDraftForCandidate = useCallback((candidate: AutoSelectionCandidateRecord): CandidateDraftEdit => {
-    const existing = draftEdits[candidate.candidateId];
-    if (existing && (!existing.shoeVerification || existing.shoeVerification.productId === candidate.supplierProductId)) return existing;
-    return {
-      productCode: candidate.productCode || candidate.supplierProductId || "",
-      competitorPriceUsd: String(candidate.competitorPriceUsd),
-      supplierPriceCny: candidate.supplierPriceCny !== null ? String(candidate.supplierPriceCny) : "",
-      shippingCostCny: candidate.shippingCostCny !== null ? String(candidate.shippingCostCny) : "0",
-      weightKg: candidate.weightKg !== null ? String(candidate.weightKg) : "",
-    };
+    return candidateDraft(candidate, draftEdits[candidate.candidateId]);
   }, [draftEdits]);
 
   const handleStrategyChange = useCallback(async (nextId: string) => {
@@ -561,7 +555,7 @@ export function useAutoSelectionWorkspace({
 
   const promoteCandidate = useCallback(async (candidate: AutoSelectionCandidateRecord) => {
     const draft = getDraftForCandidate(candidate);
-    if (candidate.category === "women_shoes" && draft.shoeVerification) {
+    if (needsShoeSave(candidate, draft)) {
       setError("请先保存货源核验并重算");
       return;
     }
@@ -1072,10 +1066,10 @@ export function useAutoSelectionWorkspace({
       }
       await loadCandidatesForScope(poolScope, nextRunId || undefined);
       if (deletedIds.length === 0) {
-        setNotice(skippedCount > 0 ? `已跳过 ${skippedCount} 个运行中/排队中批次。` : "没有符合清理条件的历史批次。");
+        setNotice(skippedCount > 0 ? `已跳过 ${skippedCount} 个处理中或含待审女鞋的批次。` : "没有符合清理条件的历史批次。");
       } else {
         setNotice(
-          `已删除 ${deletedIds.length} 个历史批次（清理 ${deletedCandidates} 条候选记录）${skippedCount > 0 ? `，已跳过 ${skippedCount} 个运行中批次` : ""}。`,
+          `已删除 ${deletedIds.length} 个历史批次（清理 ${deletedCandidates} 条候选记录）${skippedCount > 0 ? `，已跳过 ${skippedCount} 个处理中或含待审女鞋的批次` : ""}。`,
         );
       }
     } finally {

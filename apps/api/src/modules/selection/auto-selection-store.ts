@@ -2213,12 +2213,12 @@ export async function batchDeleteAutoSelectionRuns(
       if (uniqueIds.length === 0) {
         return { deletedRunIds: [], skippedRunIds: [], deletedCandidates: 0 };
       }
-      const rows = await tx.query<{ runId: string; status: string }>(
-        `SELECT run_id AS "runId", status FROM auto_selection_runs WHERE run_id = ANY($1::text[]) FOR UPDATE`,
+      const rows = await tx.query<{ runId: string; status: string; category: string }>(
+        `SELECT run_id AS "runId", status, category FROM auto_selection_runs WHERE run_id = ANY($1::text[]) FOR UPDATE`,
         [uniqueIds],
       );
       for (const row of rows) {
-        if (row.status === "queued" || row.status === "running") {
+        if (row.status === "queued" || row.status === "running" || (row.category === "women_shoes" && row.status === "paused_auth")) {
           skippedRunIds.push(row.runId);
         } else {
           deletableIds.push(row.runId);
@@ -2256,6 +2256,16 @@ export async function batchDeleteAutoSelectionRuns(
       );
     }
 
+    if (deletableIds.length > 0) {
+      const pending = await tx.query<{ runId: string }>(
+        `SELECT DISTINCT run_id AS "runId" FROM auto_selection_candidates
+         WHERE run_id = ANY($1::text[]) AND category = 'women_shoes' AND review_status = 'pending'`,
+        [deletableIds],
+      );
+      const protectedIds = new Set(pending.map(row => row.runId));
+      skippedRunIds.push(...protectedIds);
+      deletableIds = deletableIds.filter(id => !protectedIds.has(id));
+    }
     if (deletableIds.length === 0) {
       return { deletedRunIds: [], skippedRunIds, deletedCandidates: 0 };
     }
@@ -2366,6 +2376,10 @@ export async function updateAutoSelectionCandidate(
   let competitorPriceUsd = candidate.competitorPriceUsd;
   let priceEstimated = candidate.priceEstimated;
   const shoes = candidate.category === "women_shoes";
+  const previous = supplierMatches[selectedSupplierIndex];
+  if (shoes && previous && previous.productId === supplierProductId && candidate.aiScoreDetail?.vlm?.status === "completed") {
+    previous.shoeVlm = candidate.aiScoreDetail.vlm;
+  }
   const priceManuallyVerified = typeof rec.competitorPriceUsd === "number" && rec.competitorPriceUsd > 0 &&
     (!shoes || Math.round(rec.competitorPriceUsd * 100) !== Math.round(candidate.competitorPriceUsd * 100));
   let sourcingError = candidate.sourcingError;
@@ -2511,10 +2525,11 @@ export async function updateAutoSelectionCandidate(
     if (rec.shoeVerification && !proof) {
       throw new SelectionRequestError("conflict", "核验记录与当前货源不符，请刷新后重试", 409);
     }
-    if (proof && !rec.shoeVerification && supplierProductId === candidate.supplierProductId) {
-      if (weightKg !== candidate.weightKg) proof.packedWeight = false;
-      if (shippingCostCny !== candidate.shippingCostCny) proof.freight = false;
-      if (supplierPriceCny !== candidate.supplierPriceCny) proof.unitPrice = false;
+    if (proof && !rec.shoeVerification) {
+      const saved = candidate.supplierMatches.find(match => match.productId === selected.productId);
+      if (weightKg !== saved?.weightKg) proof.packedWeight = false;
+      if (shippingCostCny !== saved?.shippingCostCny) proof.freight = false;
+      if (supplierPriceCny !== saved?.supplierPriceCny) proof.unitPrice = false;
     }
     moq = selected.moq ?? (proof?.singlePair ? 1 : null);
     if (proof?.packedWeight) weightEstimated = false;
@@ -2576,7 +2591,7 @@ export async function updateAutoSelectionCandidate(
       });
       const existingVlm = supplierProductId === candidate.supplierProductId
         ? candidate.aiScoreDetail?.vlm
-        : undefined;
+        : shoes ? activeMatch.shoeVlm : undefined;
       const funnel = await evaluateCandidateFunnel(database, {
         category: candidate.category,
         strategyPack,

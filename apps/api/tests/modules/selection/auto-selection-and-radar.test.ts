@@ -170,6 +170,22 @@ describe("auto-selection & radar Hono modules", () => {
       });
       expect(blocked.status).toBe(409);
     }
+    await dbHandle.ctx.pool.query(
+      `UPDATE selection.auto_selection_candidates SET ai_score_detail_json =
+        jsonb_set(ai_score_detail_json::jsonb, '{vlm}', '{"status":"completed","matchLevel":"exact"}')::text
+        WHERE candidate_id = $1`, [firstCand.candidateId],
+    );
+    const switchSource = async (body: object) => {
+      const res = await app.request(`/api/selection/auto-selection/candidates/${firstCand.candidateId}`, {
+        method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(200);
+      return res.json();
+    };
+    expect(await switchSource({ supplierProductUrl: "https://detail.1688.com/offer/777888999001.html", supplierPriceCny: 24 }))
+      .not.toMatchObject({ item: { aiScoreDetail: { vlm: { matchLevel: "exact" } } } });
+    expect(await switchSource({ selectedSupplierIndex: 1 }))
+      .toMatchObject({ item: { aiScoreDetail: { vlm: { matchLevel: "exact" } } } });
     const wrongSource = await app.request(`/api/selection/auto-selection/candidates/${firstCand.candidateId}`, {
       method: "PATCH", headers: { "content-type": "application/json" },
       body: JSON.stringify({ shoeVerification: verifiedShoe("777888999001") }),
@@ -184,6 +200,13 @@ describe("auto-selection & radar Hono modules", () => {
       priceEstimated: true, moq: 1, aiScoreDetail: { gateFailures: [] },
       currentPricingPlan: { discountRate: 0.65 },
     } });
+    await switchSource({ selectedSupplierIndex: 0 });
+    expect(await switchSource({ selectedSupplierIndex: 1, supplierPriceCny: 37, shippingCostCny: 6, weightKg: 0.75 }))
+      .toMatchObject({ item: {
+        aiScoreDetail: { gateFailures: ["GATE_SHOE_REVIEW_REQUIRED"] },
+        supplierMatches: [expect.anything(), { shoeVerification: { unitPrice: false, freight: false, packedWeight: false } }],
+      } });
+    await switchSource({ supplierPriceCny: 36, shippingCostCny: 0, weightKg: 0.45, shoeVerification: verifiedShoe("777888999000") });
     const promoteRes = await app.request(
       `/api/selection/auto-selection/candidates/${firstCand.candidateId}/promote`,
       {
@@ -303,6 +326,24 @@ describe("auto-selection & radar Hono modules", () => {
     await app.request(`/api/selection/auto-selection/runs/${encodeURIComponent(batchRunId)}/cancel`, {
       method: "POST",
     });
+    const protectedBatch = await app.request("/api/selection/auto-selection/runs/batch-delete", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "failed_or_cancelled" }),
+    });
+    expect(await protectedBatch.json()).toMatchObject({ skippedRunIds: [batchRunId], deletedCandidates: 0 });
+    await dbHandle.ctx.pool.query(
+      "UPDATE selection.auto_selection_candidates SET review_status = 'rejected' WHERE run_id = $1", [batchRunId],
+    );
+    const setStatus = (status: string) => dbHandle.ctx.pool.query(
+      "UPDATE selection.auto_selection_runs SET status = $1 WHERE run_id = $2", [status, batchRunId],
+    );
+    await setStatus("paused_auth");
+    const paused = await app.request("/api/selection/auto-selection/runs/batch-delete", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ runIds: [batchRunId] }),
+    });
+    expect(await paused.json()).toMatchObject({ skippedRunIds: [batchRunId], deletedCandidates: 0 });
+    await setStatus("cancelled");
     const batchCleanRes = await app.request("/api/selection/auto-selection/runs/batch-delete", {
       method: "POST",
       headers: { "content-type": "application/json" },

@@ -23,6 +23,21 @@ export type CandidateDraftEdit = {
   weightKg: string;
 };
 
+export function candidateDraft(candidate: AutoSelectionCandidateRecord, existing?: CandidateDraftEdit): CandidateDraftEdit {
+  if (existing && (!existing.shoeVerification || existing.shoeVerification.productId === candidate.supplierProductId)) return existing;
+  return {
+    productCode: candidate.productCode || candidate.supplierProductId || "",
+    competitorPriceUsd: String(candidate.competitorPriceUsd),
+    supplierPriceCny: candidate.supplierPriceCny !== null ? String(candidate.supplierPriceCny) : "",
+    shippingCostCny: candidate.shippingCostCny !== null ? String(candidate.shippingCostCny) : "0",
+    weightKg: candidate.weightKg !== null ? String(candidate.weightKg) : "",
+  };
+}
+
+export function needsShoeSave(candidate: AutoSelectionCandidateRecord, draft: CandidateDraftEdit) {
+  return candidate.category === "women_shoes" && !!draft.shoeVerification;
+}
+
 export interface AutoSelectionWorkspaceProps {
   initialData: {
     available: boolean;
@@ -196,10 +211,12 @@ export function buildCandidateGateChecklist(candidate: AutoSelectionCandidateRec
     const failedBasic = new Set(recommendation.failedChecks);
 
     if (candidate.category !== "women_bags") {
+      const proof = candidate.supplierMatches[candidate.selectedSupplierIndex]?.shoeVerification;
+      const shoes = candidate.category === "women_shoes";
       const purchaseFailed = failedBasic.has("purchase_price");
       items.push({
         key: "purchase_price",
-        status: purchaseFailed ? "fail" : "pass",
+        status: shoes && (!proof?.unitPrice) ? "skip" : purchaseFailed ? "fail" : "pass",
         label: purchaseFailed
           ? `供货价 ¥${input.supplierPriceCny.toFixed(1)}（超上限 ¥${calc.purchaseLimitCny.toFixed(0)}）`
           : `供货价 ¥${input.supplierPriceCny.toFixed(1)}（≤ ¥${calc.purchaseLimitCny.toFixed(0)}）`,
@@ -209,7 +226,7 @@ export function buildCandidateGateChecklist(candidate: AutoSelectionCandidateRec
       const weightFailed = failedBasic.has("weight");
       items.push({
         key: "weight",
-        status: weightFailed ? "fail" : "pass",
+        status: shoes && (!proof?.packedWeight || candidate.weightEstimated) ? "skip" : weightFailed ? "fail" : "pass",
         label: weightFailed
           ? `重量 ${input.weightKg.toFixed(2)} kg（需 ${params.minimumWeightKg}-${params.maximumWeightKg} kg）`
           : `重量 ${input.weightKg.toFixed(2)} kg（${params.minimumWeightKg}-${params.maximumWeightKg} kg）`,

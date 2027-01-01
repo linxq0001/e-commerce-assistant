@@ -59,6 +59,7 @@ export interface AlibabaSupplierMatch {
   weightKg: number | null;
   packageDimensionsCm?: { length: number; width: number; height: number };
   moq: number | null;
+  shoeVlm?: import("./auto-selection-rules.js").VlmComparisonResult;
   shoeVerification?: import("./shoe-supply.js").ShoeVerification;
   shoeSales?: ReturnType<typeof import("./shoe-supply.js").parseShoeSales>;
   salesRaw?: string;

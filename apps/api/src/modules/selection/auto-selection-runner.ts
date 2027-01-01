@@ -1239,6 +1239,7 @@ async function sourceAndEvaluateCandidate(
         supplierImageUrl: supplierMatch.mainImageUrl,
       });
       vlmBySupplierIdx.set(candidateIdx, vlmResult);
+      if (candidate.category === "women_shoes") supplierMatch.shoeVlm = vlmResult;
       if (vlmResult.status !== "completed") {
         unverifiedIndices.push(candidateIdx);
         continue;

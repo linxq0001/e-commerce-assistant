@@ -450,3 +450,23 @@ describe("auto selection workspace helpers & rendering", () => {
     expect(html).toContain("重新抓价");
   });
 });
+
+test("estimated shipping weight and unverified price are not checked off", async () => {
+  const { buildCandidateGateChecklist } = await import("../../src/components/selection/auto-selection-helpers.js");
+  const { evaluateAutoSelectionWithForwarder } = await import("../../../api/src/modules/selection/product-selection.js");
+  const evaluation = evaluateAutoSelectionWithForwarder({
+    category: "women_shoes", supplierPriceCny: 20, weightKg: 0.55, shippingCostCny: 5, competitorPriceUsd: 25,
+  }, null);
+  const checks = buildCandidateGateChecklist(makeCandidate({ weightEstimated: true, evaluation: { ...evaluation, input: { ...evaluation.input, category: "women_shoes" } } }));
+  expect(checks.items.filter(i => ["weight", "purchase_price"].includes(i.key)).map(i => i.status)).toEqual(["skip", "skip"]);
+});
+
+test("only the active shoe offer can reuse its draft and unsaved proof blocks promotion", async () => {
+  const { candidateDraft, needsShoeSave } = await import("../../src/components/selection/auto-selection-helpers.js");
+  const first = makeCandidate();
+  const draft = { ...candidateDraft(first), shoeVerification: { productId: "1688-1", exact: true } };
+  expect(needsShoeSave(first, candidateDraft(first, draft))).toBe(true);
+  const next = makeCandidate({ supplierProductId: "1688-2", supplierPriceCny: 43 });
+  expect(candidateDraft(next, draft)).toEqual(candidateDraft(next));
+  expect(needsShoeSave(next, candidateDraft(next))).toBe(false);
+});

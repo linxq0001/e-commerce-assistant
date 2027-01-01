@@ -10,6 +10,8 @@ import { readVerification, shoeChecks } from "../../../src/modules/selection/sho
 test("only rolling 30-day pair counts with proven bounds qualify", () => {
   for (const [text, status] of Object.entries({
     "近30天成交29双": "reject", "近30天成交30双": "pass", "近30天成交100+双": "priority",
+    "近30天成交29双至100双": "review", "近30天成交29双或以上": "review",
+    "近30天成交100双/全店": "review", "近30天成交99双": "pass",
     "近30天成交20+双": "review", "近30天成交20-35双": "review", "近30天成交10-29双": "reject",
     "月销200双": "review", "近30天成交200件": "review", "近30天成交200笔": "review",
     "近30天付款100人": "review", "累计成交100双": "review", "回头率50%": "review",
@@ -17,6 +19,10 @@ test("only rolling 30-day pair counts with proven bounds qualify", () => {
     "近30天成交30-120双": "pass", "近30天成交12双 近30天成交300双": "review",
     "近30天低价 3200+件": "review", "近30天成交2万+双": "priority",
   })) assert.equal(parseShoeSales(text).status, status, text);
+  assert.deepEqual(parseShoeSales("近30天成交29双至100双"), {
+    raw: "近30天成交29双至100双", period: "近30天", unit: "双", lower: 29, upper: 100, status: "review",
+  });
+  assert.equal(parseShoeSales("近30天成交29双至100件").status, "review");
   assert.equal(parseShoeSales("近30天成交100件", true).status, "priority");
 });
 

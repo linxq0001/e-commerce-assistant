@@ -9,7 +9,8 @@ export function shoeQuote(cost: number, fx: number) {
 
 export function parseShoeSales(raw: string | null, onePairPerItem = false) {
   // 只在同一段指标里认定周期、成交口径和计量单位，不从低价或回头率标签推断。
-  const text = raw ?? "";
+  // 仅合并两端单位一致的区间，保留原文以便复核。
+  const text = (raw ?? "").replace(/(\d万?)\s*(双|件)\s*[-~至–—到～]\s*(\d+万?)\s*\2/g, "$1-$3$2");
   const matches = [...text.matchAll(/(近30天|最近30天|过去30天|月销|累计)?\s*(成交|已售|销量|付款)?\s*[:：]?\s*(\d+(?:\.\d+)?)(万)?(?:\s*[-~至–]\s*(\d+)(万)?)?(\+)?\s*(双|件|笔|人|元)(?!\s*(?:起批|以上|以下|左右|起售|装|套|\+))/g)];
   const rows = matches.filter(m => m[1] || m[2]);
   const m = rows.length === 1 ? rows[0] : matches.length === 1 ? matches[0] : undefined;
@@ -18,7 +19,9 @@ export function parseShoeSales(raw: string | null, onePairPerItem = false) {
   const lower = m ? Number(m[3]) * (m[4] ? 10000 : 1) : null;
   const upper = !m || m[7] ? null : m[5] ? Number(m[5]) * (m[6] ? 10000 : 1) : lower;
   const prefix = m ? text.slice(Math.max(0, m.index - 8), m.index) : "";
-  const proven = !/店铺|全店|同款合计|预估|预计|约计|全网/.test(prefix) &&
+  const suffix = m ? text.slice(m.index + m[0].length).trimStart() : "";
+  const proven = !/^(?:[-~–—至到～或+＋起]|[/／]?\s*(?:全店|店铺|全网))/.test(suffix) &&
+    !/店铺|全店|同款合计|预估|预计|约计|全网/.test(prefix) &&
     period?.endsWith("30天") && m?.[2] === "成交" &&
     (unit === "双" || (unit === "件" && onePairPerItem)) && lower !== null &&
     Number.isSafeInteger(lower) && (upper === null || (Number.isSafeInteger(upper) && upper >= lower));
