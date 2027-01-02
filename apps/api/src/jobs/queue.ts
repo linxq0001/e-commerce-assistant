@@ -177,6 +177,20 @@ export interface JobStatusCounts {
   cancelled: number;
 }
 
+// Keep historical pauses for auditing, but only offer recovery while the business task is active.
+const actionablePause = sql`CASE WHEN ${platformJobs.status} <> 'paused_auth' THEN true ELSE
+  CASE ${platformJobs.type}
+    WHEN 'logistics.sync_run' THEN EXISTS (
+      SELECT 1 FROM logistics.logistics_sync_runs WHERE run_id = ${platformJobs.payload}->>'runId' AND status IN ('queued','running'))
+    WHEN 'logistics.refresh_run' THEN EXISTS (
+      SELECT 1 FROM logistics.logistics_refresh_runs WHERE refresh_id = ${platformJobs.payload}->>'refreshId' AND status IN ('queued','running'))
+    WHEN 'logistics.bind_run' THEN EXISTS (
+      SELECT 1 FROM logistics.logistics_bind_runs WHERE bind_id = ${platformJobs.payload}->>'bindId' AND status IN ('queued','running'))
+    WHEN 'logistics.import_inbound' THEN EXISTS (
+      SELECT 1 FROM logistics.logistics_inbound_exports WHERE export_id = ${platformJobs.payload}->>'exportId'
+        AND deleted_at IS NULL AND import_status = 'importing')
+    ELSE true END END`;
+
 export async function countJobsByStatus(db: AppDatabase): Promise<JobStatusCounts> {
   const rows = await db
     .select({
@@ -184,6 +198,7 @@ export async function countJobsByStatus(db: AppDatabase): Promise<JobStatusCount
       count: sql<number>`COUNT(*)::int`,
     })
     .from(platformJobs)
+    .where(actionablePause)
     .groupBy(platformJobs.status);
 
   const counts: JobStatusCounts = {
@@ -216,7 +231,7 @@ export async function listJobs(
     ? db
         .select()
         .from(platformJobs)
-        .where(eq(platformJobs.status, options.status))
+        .where(and(eq(platformJobs.status, options.status), options.status === "paused_auth" ? actionablePause : undefined))
         .orderBy(desc(platformJobs.updatedAt))
         .limit(limit)
     : db.select().from(platformJobs).orderBy(desc(platformJobs.updatedAt)).limit(limit);
@@ -461,11 +476,11 @@ export async function resumePausedJob(
       payload: nextPayload,
       updatedAt: now,
     })
-    .where(eq(platformJobs.id, jobId))
+    .where(and(eq(platformJobs.id, jobId), eq(platformJobs.status, "paused_auth"), actionablePause))
     .returning();
 
   if (!updated) {
-    throw new Error("Failed to resume job.");
+    throw new AppError({ status: 409, code: "job_not_paused", title: "Task conflict", detail: "任务已恢复或原业务已结束，请勿重复操作。" });
   }
   const record = mapDrizzleJob(updated);
   notifyJobQueued(record.capability);
@@ -516,7 +531,8 @@ export async function failJob(
   now = new Date(),
 ): Promise<JobRecord> {
   const existing = await assertActiveOwnedJob(db, jobId, input.workerId);
-  const shouldRetry = input.retryable && existing.attempts < existing.maxAttempts;
+  const manualRetry = ["logistics.sync_run", "logistics.import_inbound", "logistics.bind_run"].includes(existing.type);
+  const shouldRetry = !manualRetry && input.retryable && existing.attempts < existing.maxAttempts;
 
   const [updated] = await db
     .update(platformJobs)
@@ -559,6 +575,7 @@ export async function reclaimExpiredLeases(
           AND "lease_expires_at" IS NOT NULL
           AND "lease_expires_at" < $1
           AND "attempts" < "max_attempts"
+          AND type NOT IN ('logistics.sync_run','logistics.import_inbound','logistics.bind_run')
       `,
       [now],
     );
@@ -574,7 +591,7 @@ export async function reclaimExpiredLeases(
         WHERE "status" = 'running'
           AND "lease_expires_at" IS NOT NULL
           AND "lease_expires_at" < $1
-          AND "attempts" >= "max_attempts"
+          AND ("attempts" >= "max_attempts" OR type IN ('logistics.sync_run','logistics.import_inbound','logistics.bind_run'))
         RETURNING *
       `,
       [now],

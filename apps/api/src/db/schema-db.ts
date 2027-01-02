@@ -17,7 +17,7 @@ export interface SchemaQueryable {
 export interface SchemaDatabase extends SchemaQueryable {
   readonly dialect: "postgresql";
   readonly schema: DomainSchemaName;
-  transaction<T>(fn: (tx: SchemaQueryable) => Promise<T>): Promise<T>;
+  transaction<T>(fn: (tx: SchemaQueryable, client: pg.PoolClient) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 }
 
@@ -81,13 +81,13 @@ export function createSchemaDatabase(
     }
   };
 
-  const runScoped = async <T>(fn: (tx: SchemaQueryable) => Promise<T>): Promise<T> => {
+  const runScoped = async <T>(fn: (tx: SchemaQueryable, client: pg.PoolClient) => Promise<T>): Promise<T> => {
     const client = await pool.connect();
     const queryable = makeClientQueryable(client);
     try {
       await client.query("BEGIN");
       await client.query(setLocalSearchPathSql);
-      const result = await fn(queryable);
+      const result = await fn(queryable, client);
       await client.query("COMMIT");
       return result;
     } catch (error) {
@@ -120,7 +120,7 @@ export function createSchemaDatabase(
     exec(sql: string): Promise<void> {
       return runSingle((q) => q.exec(sql));
     },
-    transaction<T>(fn: (tx: SchemaQueryable) => Promise<T>): Promise<T> {
+    transaction<T>(fn: (tx: SchemaQueryable, client: pg.PoolClient) => Promise<T>): Promise<T> {
       return runScoped(fn);
     },
     async close(): Promise<void> {

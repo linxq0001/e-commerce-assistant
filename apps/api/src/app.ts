@@ -16,7 +16,12 @@ import type { Miaoshou1688RuntimeOptions } from "./modules/collection/miaoshou-1
 import { createLogisticsRoutes } from "./modules/logistics/routes.js";
 import type { MiaoshouOpenApiConfig } from "./modules/logistics/miaoshou-openapi.js";
 import { createMaintenanceRoutes } from "./modules/maintenance/routes.js";
-import type { MaintenanceStorePort } from "./modules/maintenance/types.js";
+import type { MaintenanceCatalogPort, MaintenanceStorePort } from "./modules/maintenance/types.js";
+import {
+  matchOnlineProductsByCodes,
+  patchOnlineProductAfterOperation,
+  queryOnlineProductsForOperations,
+} from "./modules/settlement/product-daily-store.js";
 import { triggerReadOnlyInspectionOnFirstListing } from "./modules/marketing/ingestion.js";
 import { createMarketingRoutes } from "./modules/marketing/routes.js";
 import {
@@ -192,9 +197,16 @@ export function createApiApp(options: ApiAppOptions) {
     now,
   });
 
+  const maintenanceCatalogPort: MaintenanceCatalogPort = {
+    queryProducts: (filter) => queryOnlineProductsForOperations(settlementDb, filter),
+    matchProductsByCodes: (input) => matchOnlineProductsByCodes(settlementDb, input),
+    patchProductAfterOperation: (patch, at) => patchOnlineProductAfterOperation(settlementDb, patch, at),
+  };
+
   const maintenanceRouter = createMaintenanceRoutes({
     database: maintenanceDb,
     storePort: maintenanceStorePort,
+    catalogPort: maintenanceCatalogPort,
     now,
   });
 
@@ -215,7 +227,6 @@ export function createApiApp(options: ApiAppOptions) {
 
   const logisticsRouter = createLogisticsRoutes({
     database: logisticsDb,
-    appDb: options.dbCtx.db,
     exportDir: options.logisticsExportDir ?? resolve(options.mediaDir, "../logistics-exports"),
     ...(options.miaoshouOpenApiConfig ? { miaoshouOpenApiConfig: options.miaoshouOpenApiConfig } : {}),
     now,

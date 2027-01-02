@@ -101,6 +101,7 @@ export function createSheinOpenApiClient(config: SheinOpenApiConfig): SheinOpenA
     updateCost: pricingStockOps.updateCost,
     changeInventoryV2: pricingStockOps.changeInventoryV2,
     modifySkcShelf: pricingStockOps.modifySkcShelf,
+    updateSpuTitle: pricingStockOps.updateSpuTitle,
     observeFirstListing: pricingStockOps.observeFirstListing,
     applyFirstListing: pricingStockOps.applyFirstListing,
     uploadPic: mediaOps.uploadPic,

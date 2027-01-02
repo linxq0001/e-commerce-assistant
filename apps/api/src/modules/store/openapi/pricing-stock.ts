@@ -738,8 +738,51 @@ export function createOpenApiPricingStockOps(
     }
   }
 
+  async function updateSpuTitle(
+    credentials: SheinOpenApiStoreCredentials,
+    input: { spuName: string; title: string; language?: string },
+  ): Promise<{ status: "submitted" | "rejected"; reason?: string }> {
+    const spuName = clean(input.spuName);
+    const title = clean(input.title);
+    if (!spuName || !title) {
+      throw new StoreRequestError("invalid_request", "修改标题缺少平台 SPU 或目标标题。", 400);
+    }
+    const permission = await transport
+      .postBusinessApi<{ editable?: boolean; reason?: string }>(
+        credentials,
+        "/open-api/goods/product/check-edit-permission",
+        { spuName },
+        { language: "CN" },
+      )
+      .catch(() => null);
+    if (permission?.editable !== true) {
+      return {
+        status: "rejected",
+        reason: clean(permission?.reason) || "SHEIN 当前不允许编辑该商品标题。",
+      };
+    }
+    try {
+      await transport.postBusinessApi<Record<string, unknown>>(
+        credentials,
+        "/open-api/goods/product/partialEdit",
+        {
+          spu_name: spuName,
+          multi_language_name_list: [{ language: input.language ?? "en", name: title }],
+        },
+        { language: "zh-cn" },
+      );
+      return { status: "submitted" };
+    } catch (error) {
+      if (error instanceof StoreRequestError && error.code === "shein_openapi_rejected") {
+        return { status: "rejected", reason: error.message };
+      }
+      throw error;
+    }
+  }
+
   return {
     partialEdit,
+    updateSpuTitle,
     queryDiscussList: async (
       credentials: SheinOpenApiStoreCredentials,
       input: {

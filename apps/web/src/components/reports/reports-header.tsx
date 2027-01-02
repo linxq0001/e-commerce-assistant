@@ -25,6 +25,14 @@ export function resolveReportsHeaderMeta(pathname: string): ReportsHeaderMeta {
         "每日北京时间 07:10 自动同步全量在架商品 14 天动销、T+7 抢救与 T+14 汰换诊断、断码预警，支持紫鸟多店流量一键采集与 CSV 导出。",
     };
   }
+  if (pathname === "/reports/operations-tools" || pathname.startsWith("/reports/operations-tools/")) {
+    return {
+      eyebrow: "运营报表",
+      title: "运营工具",
+      description:
+        "支持跨多店铺筛选与批量操作商品：一键下架/上架、批量修改库存、批量修改标题与批量调整 USD 供货价，所有变更均支持预览确认、实时进度追踪与失败重试。",
+    };
+  }
   return {
     eyebrow: "运营报表",
     title: "订单汇总",

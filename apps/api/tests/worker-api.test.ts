@@ -594,6 +594,7 @@ describe("Worker & Control-Plane HTTP API", () => {
       "content-type": "application/json",
     };
     const logisticsDb = createSchemaDatabase(dbHandle.ctx.pool, "logistics");
+    await logisticsDb.execute("INSERT INTO platform.workers(worker_id, capabilities) VALUES ('logistics-test', ARRAY['shopmell'])");
     const syncRunRes = await app.request("/api/logistics/sync-runs", {
       method: "POST",
       headers: cpHeaders,
@@ -650,6 +651,10 @@ describe("Worker & Control-Plane HTTP API", () => {
       fileContentBase64: string;
       settings: { shopmellHeadless: boolean };
     };
+    const resumed = await app.request(`/api/worker/logistics/sync-runs/${runId}/prepare`, {
+      method: "POST", headers: workerHeaders, body: JSON.stringify({ startFromNodeKey: "collect_miaoshou" }),
+    });
+    expect(await resumed.json()).toMatchObject({ existingExport: { exportId } });
     expect(exportBody.export.exportId).toBe(exportId);
     expect(exportBody.fileContentBase64.length).toBeGreaterThan(20);
 
@@ -698,6 +703,13 @@ describe("Worker & Control-Plane HTTP API", () => {
       bindCtx.historicalColorPairs.some((p) => p.matchedSku0 === "SPU123_black_38"),
     ).toBe(true);
 
+    const duplicate = await app.request(`/api/worker/logistics/sync-runs/${runId}/node`, {
+      method: "POST", headers: workerHeaders, body: JSON.stringify({
+        nodeKey: "import_shopmell_inbound", status: "running", exportImportStatus: { exportId, status: "importing" },
+      }),
+    });
+    expect(duplicate.status).toBe(409);
+    await logisticsDb.execute("UPDATE logistics_sync_runs SET status = 'completed' WHERE run_id = $1", [runId]);
     const refreshRes = await app.request("/api/logistics/refresh-runs", {
       method: "POST",
       headers: cpHeaders,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiJsonFetch } from "@/lib/api-client";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
@@ -8,7 +8,7 @@ import { useConfirm } from "@/components/ui/confirm-dialog";
 import {
   isUnverifiedFulfillment,
   mergeInboundExports,
-  pausedRefreshReason,
+  logisticsPause,
   type PausedLogisticsJob,
   systemLabel,
 } from "@/components/logistics/logistics-sync-helpers";
@@ -91,17 +91,41 @@ export function useLogisticsSyncState({
   const latestRefreshRun = liveRefreshRuns[0];
   const latestBindRun = liveBindRuns[0];
   const hasActiveRun = activeRun !== undefined;
-  const pausedRefresh = useQuery({
-    queryKey: ["control-plane", "jobs", "paused_auth", "logistics", activeRefreshRun?.refreshId],
-    enabled: Boolean(activeRefreshRun),
-    queryFn: () => apiJsonFetch<{ jobs: PausedLogisticsJob[] }>("/api/control-plane/jobs?status=paused_auth&limit=200"),
-    select: ({ jobs }) => pausedRefreshReason(jobs, activeRefreshRun!.refreshId),
-    refetchInterval: 15_000,
+  const queryClient = useQueryClient();
+  const health = useQuery({
+    queryKey: ["control-plane", "health"],
+    queryFn: () => apiJsonFetch<{ workers: { capabilities: string[]; status: string; lastHeartbeatAt: string }[] }>("/api/control-plane/health"),
+    select: ({ workers }) => workers.some((w) => w.capabilities.includes("shopmell") && w.status !== "draining"
+      && Date.now() - Date.parse(w.lastHeartbeatAt) < 60_000),
+    refetchInterval: 10_000,
   });
-  const refreshPause = activeRefreshRun ? pausedRefresh.data : undefined;
-  const hasActiveRefresh = activeRefreshRun !== undefined && !refreshPause;
+  const offline = health.data === false || health.isError;
   const hasActiveBind = activeBindRun !== undefined;
-  const hasActiveImport = mergedExports.some((item) => item.importStatus === "importing");
+  const activeImport = mergedExports.find((item) => item.importStatus === "importing");
+  const hasActiveImport = Boolean(activeImport);
+  const taskActive = hasActiveRun || hasActiveBind || hasActiveImport || Boolean(activeRefreshRun);
+  const paused = useQuery({
+    queryKey: ["control-plane", "jobs", "paused_auth", "logistics"],
+    enabled: taskActive,
+    queryFn: () => apiJsonFetch<{ jobs: PausedLogisticsJob[] }>("/api/control-plane/jobs?status=paused_auth&limit=200"),
+    refetchInterval: 5_000,
+  });
+  const running = useQuery({
+    queryKey: ["control-plane", "jobs", "running", "logistics", activeRefreshRun?.refreshId],
+    enabled: Boolean(activeRefreshRun),
+    queryFn: () => apiJsonFetch<{ jobs: Array<{ type: string; payload: { refreshId?: string };
+      result?: { progress?: { phase: string; processed: number; total: number; checked: number } } }> }>("/api/control-plane/jobs?status=running&limit=20"),
+    refetchInterval: 3_000,
+  });
+  const refreshProgress = running.data?.jobs.find((job) =>
+    job.type === "logistics.refresh_run" && job.payload.refreshId === activeRefreshRun?.refreshId)?.result?.progress;
+  const jobs = paused.data?.jobs ?? [];
+  const refreshPause = logisticsPause(jobs, "refresh_run", activeRefreshRun?.refreshId, connections);
+  const syncPause = logisticsPause(jobs, "sync_run", activeRun?.runId, connections);
+  const otherPause = logisticsPause(jobs, "bind_run", activeBindRun?.bindId, connections)
+    ?? logisticsPause(jobs, "import_inbound", activeImport?.exportId, connections);
+  const hasActiveRefresh = activeRefreshRun !== undefined && !refreshPause;
+  const actionsBlocked = offline || taskActive || busy !== undefined;
   const needsLoginSystems = connections.filter((item) =>
     item.status === "needs_login" && !(item.system === "miaoshou" && miaoshouSourceMode === "openapi"),
   );
@@ -112,6 +136,7 @@ export function useLogisticsSyncState({
   const trackedFinished = trackedRun !== undefined && trackedRun.status !== "queued" && trackedRun.status !== "running";
   const trackedFailed = trackedFinished && (
     trackedRun.status === "failed"
+    || trackedRun.status === "completed_with_errors"
     || trackedRun.status === "needs_login"
     || Boolean(trackedRun.errorDetail)
   );
@@ -139,7 +164,7 @@ export function useLogisticsSyncState({
       : latestRunWithNodes);
   const trackedRefresh = trackedRefreshId ? liveRefreshRuns.find((run) => run.refreshId === trackedRefreshId) : undefined;
   const trackedRefreshFinished = trackedRefresh !== undefined && trackedRefresh.status !== "queued" && trackedRefresh.status !== "running";
-  const trackedRefreshFailed = trackedRefreshFinished && (trackedRefresh.status === "failed" || trackedRefresh.status === "needs_login");
+  const trackedRefreshFailed = trackedRefreshFinished && (trackedRefresh.status === "completed_with_errors" || trackedRefresh.status === "failed" || trackedRefresh.status === "needs_login");
   const trackedRefreshSummary = trackedRefreshFinished
     ? `物流刷新完成：检查 ${trackedRefresh.checkedOrderCount} 单，更新 ${trackedRefresh.updatedOrderCount} 单，回写 ShopMell ${trackedRefresh.shopmellUpdatedCount} 单${trackedRefresh.errorCount > 0 ? `（异常 ${trackedRefresh.errorCount} 单）` : ""}。`
     : undefined;
@@ -147,6 +172,7 @@ export function useLogisticsSyncState({
   const trackedBindFinished = trackedBind !== undefined && trackedBind.status !== "queued" && trackedBind.status !== "running";
   const trackedBindFailed = trackedBindFinished && (
     trackedBind.status === "failed"
+    || trackedBind.status === "completed_with_errors"
     || trackedBind.status === "needs_login"
     || Boolean(trackedBind.errorDetail)
   );
@@ -164,12 +190,13 @@ export function useLogisticsSyncState({
     ? `已直接导入 ShopMell 建立入库单（${trackedImportExport.fileName}）：${trackedImportExport.importDetail ?? "导入完成。"}`
     : undefined;
   const effectiveError = error
-    || (trackedFailed ? (trackedRun.errorDetail ?? "读取物流清单失败。") : "")
-    || (trackedRefreshFailed ? (trackedRefresh.errorDetail ?? "刷新入库单物流失败。") : "")
-    || (trackedBindFailed ? (trackedBind.errorDetail ?? "ShopMell 商品自动绑定失败。") : "")
+    || (trackedFailed ? (trackedRun.errorDetail ?? trackedRun.nodes?.find((node) => node.status === "failed")?.summary ?? "同步未全部完成，请检查流程节点。") : "")
+    || (trackedRefreshFailed ? (trackedRefresh.errorDetail ?? trackedRefreshSummary ?? "刷新入库单物流失败。") : "")
+    || (trackedBindFailed ? (trackedBind.errorDetail ?? trackedBindSummary ?? "ShopMell 商品自动绑定失败。") : "")
     || (trackedImportFailed ? (trackedImportExport.importDetail ?? "ShopMell 导入建立入库单失败。") : "");
   const pendingConnectResolved = Boolean(
     pendingConnectSystem
+    && ![syncPause, refreshPause, otherPause].some((pause) => pause?.system === pendingConnectSystem && !pause?.resumeJobId)
     && connections.find((item) => item.system === pendingConnectSystem)?.status === "connected",
   );
   const activePendingConnectSystem = pendingConnectResolved ? undefined : pendingConnectSystem;
@@ -188,7 +215,7 @@ export function useLogisticsSyncState({
     || hasActiveBind
     || Boolean(activePendingConnectSystem);
   const effectiveAwaitingServerStart = awaitingServerStart && !hasActiveActivity;
-  const shouldPoll = hasActiveActivity || effectiveAwaitingServerStart;
+  const shouldPoll = taskActive || hasActiveActivity || effectiveAwaitingServerStart;
 
   const wasActive = useRef(hasActiveActivity);
   useEffect(() => {
@@ -319,6 +346,18 @@ export function useLogisticsSyncState({
     }
   }
 
+  async function resumeJob(id: string) {
+    try {
+      await apiJsonFetch(`/api/control-plane/jobs/${encodeURIComponent(id)}/resume`, {
+        method: "POST", body: JSON.stringify({ note: "重新连接后从采购物流页面恢复" }),
+      });
+      await queryClient.invalidateQueries({ queryKey: ["control-plane"] });
+      router.refresh();
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "恢复任务失败。");
+    }
+  }
+
   async function synchronize() {
     setBusy("sync");
     setTrackedRunId(undefined);
@@ -327,6 +366,10 @@ export function useLogisticsSyncState({
     setMessage("");
     setError("");
     try {
+      if (syncPause?.resumeJobId && activeRun) {
+        setTrackedRunId(activeRun.runId);
+        return await resumeJob(syncPause.resumeJobId);
+      }
       const response = await fetch("/api/logistics/sync-runs", { method: "POST" });
       const body = await response.json().catch(() => ({})) as { runId?: string; run?: LogisticsSyncRun | null; detail?: string };
       if (response.ok) {
@@ -391,6 +434,10 @@ export function useLogisticsSyncState({
     setMessage("");
     setError("");
     try {
+      if (refreshPause?.resumeJobId && activeRefreshRun) {
+        setTrackedRefreshId(activeRefreshRun.refreshId);
+        return await resumeJob(refreshPause.resumeJobId);
+      }
       const response = await fetch("/api/logistics/refresh-runs", { method: "POST" });
       const body = await response.json().catch(() => ({})) as { refreshId?: string; detail?: string };
       if (response.ok) {
@@ -572,6 +619,13 @@ export function useLogisticsSyncState({
     liveRuns,
     liveBindRuns,
     refreshPause,
+    syncPause,
+    otherPause,
+    actionsBlocked,
+    offline,
+    syncQueued: activeRun?.status === "queued",
+    refreshQueued: activeRefreshRun?.status === "queued",
+    refreshProgress,
     visibleExports,
     hasPendingInboundExports,
     activeBindRun,

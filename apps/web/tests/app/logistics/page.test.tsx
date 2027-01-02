@@ -6,6 +6,7 @@ vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 const loadLogisticsDashboard = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/logistics-service-client", () => ({ loadLogisticsDashboard }));
 
+import { QueryProvider } from "../../../src/components/providers/query-provider.js";
 import LogisticsPage from "../../../src/app/logistics/page.js";
 
 describe("logistics page", () => {
@@ -20,7 +21,7 @@ describe("logistics page", () => {
         ],
       }],
     });
-    const html = renderToStaticMarkup(await LogisticsPage({ searchParams: Promise.resolve({ q: " match-01 " }) }));
+    const html = renderToStaticMarkup(<QueryProvider>{await LogisticsPage({ searchParams: Promise.resolve({ q: " match-01 " }) })}</QueryProvider>);
     expect(loadLogisticsDashboard).toHaveBeenLastCalledWith("match-01");
     expect(html).toContain('role="search"');
     expect(html).toContain("GSUMATCH");
@@ -148,7 +149,7 @@ describe("logistics page", () => {
       inboundExports: [],
     });
 
-    const html = renderToStaticMarkup(await LogisticsPage({}));
+    const html = renderToStaticMarkup(<QueryProvider>{await LogisticsPage({})}</QueryProvider>);
 
     expect(html).toContain("<main ");
     expect(html).toContain("采购物流入库");
@@ -281,7 +282,7 @@ describe("logistics page", () => {
       shopmellHeadless: false,
     });
 
-    const html = renderToStaticMarkup(await LogisticsPage({}));
+    const html = renderToStaticMarkup(<QueryProvider>{await LogisticsPage({})}</QueryProvider>);
 
     expect(html).toContain("无头模式");
     expect(html).toContain('aria-checked="false"');
@@ -302,7 +303,7 @@ describe("logistics page", () => {
     expect(html).toContain("本入库单商品绑定");
     expect(html).toContain("829765886774_heise_36");
     expect(html).toContain("一键导入 ShopMell 建立入库单");
-    expect(html).toContain("重新导入 ShopMell 建立入库单");
+    expect(html).not.toContain("重新导入 ShopMell 建立入库单");
     expect(html).toContain("3316617194199056286");
     expect(html).toContain("YT7657350523152");
   });
@@ -378,7 +379,7 @@ describe("logistics page", () => {
       inboundExports: [],
     });
 
-    const html = renderToStaticMarkup(await LogisticsPage({}));
+    const html = renderToStaticMarkup(<QueryProvider>{await LogisticsPage({})}</QueryProvider>);
     expect(html.match(/>重试<\/button>/g)).toHaveLength(1);
     expect(html).toContain("ShopMell 同步店铺订单未选中任何店铺。");
   });
@@ -508,7 +509,7 @@ describe("logistics page", () => {
       inboundExports: [failedExport],
     });
 
-    const html = renderToStaticMarkup(await LogisticsPage({}));
+    const html = renderToStaticMarkup(<QueryProvider>{await LogisticsPage({})}</QueryProvider>);
     expect(html.match(/>重试<\/button>/g)).toHaveLength(1);
     expect(html).toContain("从失败节点继续完成");
     expect(html).toContain("shopmell-inbound-05658203.xlsx");
@@ -545,7 +546,7 @@ describe("logistics page", () => {
       ],
     });
 
-    const html = renderToStaticMarkup(await LogisticsPage({}));
+    const html = renderToStaticMarkup(<QueryProvider>{await LogisticsPage({})}</QueryProvider>);
     expect(html).toContain("手工添加入库单");
     expect(html).toContain("手工创建");
     expect(html).toContain("shopmell-inbound-manual-12345678.xlsx");
@@ -673,7 +674,7 @@ describe("parseBatchInboundText", () => {
       ],
     });
 
-    const html = renderToStaticMarkup(await LogisticsPage({}));
+    const html = renderToStaticMarkup(<QueryProvider>{await LogisticsPage({})}</QueryProvider>);
     expect(html).toContain("已全部回填 ShopMell");
     expect(html).toContain("待回填 ShopMell（1/2）");
     expect(html).toContain("已有正式单号");
@@ -704,7 +705,7 @@ describe("parseBatchInboundText", () => {
       inboundExports: exportsList,
     });
 
-    const html = renderToStaticMarkup(await LogisticsPage({}));
+    const html = renderToStaticMarkup(<QueryProvider>{await LogisticsPage({})}</QueryProvider>);
     expect(html).toContain("入库单任务记录分页");
     expect(html).toContain("第 1 / 2 页，共 12 条");
     expect(html).toContain("shopmell-inbound-01.xlsx");

@@ -115,7 +115,7 @@ export interface ShopmellWaybillUpdateInput {
 
 export interface ShopmellWaybillUpdateResult {
   orderNo: string;
-  status: Exclude<ShopmellWaybillSyncStatus, "pending" | "not_needed" | "not_editable">;
+  status: Exclude<ShopmellWaybillSyncStatus, "pending" | "not_needed">;
   planNo?: string;
   detail?: string;
 }

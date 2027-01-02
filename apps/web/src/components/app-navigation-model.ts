@@ -10,6 +10,7 @@ export type NavigationIconName =
   | "orderDetails"
   | "analytics"
   | "productDaily"
+  | "operationsTools"
   | "logistics"
   | "store"
   | "forwarder"
@@ -172,6 +173,15 @@ export const navigationGroups: NavigationGroup[] = [
         keywords: "运营报表 商品每日监控 14天动销 T+7 T+14 汰换 断码 流量",
         matches: (pathname) =>
           pathname === "/reports/product-daily" || pathname.startsWith("/reports/product-daily/"),
+      },
+      {
+        href: "/reports/operations-tools",
+        label: "运营工具",
+        shortLabel: "具",
+        icon: "operationsTools",
+        keywords: "运营报表 运营工具 批量下架 上架 修改库存 修改标题 修改价格 多店批量",
+        matches: (pathname) =>
+          pathname === "/reports/operations-tools" || pathname.startsWith("/reports/operations-tools/"),
       },
     ],
   },

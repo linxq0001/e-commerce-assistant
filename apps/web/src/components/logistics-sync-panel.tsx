@@ -123,7 +123,7 @@ export function LogisticsSyncPanel({
               type="button"
               variant="outline"
               onClick={() => void state.bindShopmellProducts()}
-              disabled={state.busy !== undefined || state.hasActiveBind || !state.hasPendingInboundExports}
+              disabled={state.actionsBlocked || !state.hasPendingInboundExports}
             >
               {state.hasActiveBind ? "绑定商品中…" : "自动绑定 ShopMell 商品"}
             </Button>
@@ -131,9 +131,9 @@ export function LogisticsSyncPanel({
               type="button"
               variant="primary"
               onClick={() => void state.synchronize()}
-              disabled={state.busy !== undefined || state.hasActiveRun}
+              disabled={state.syncPause?.resumeJobId ? state.offline || Boolean(state.busy) : state.actionsBlocked}
             >
-              {state.hasActiveRun ? "同步中" : "立即同步"}
+              {state.syncPause ? (state.syncPause.resumeJobId ? "继续同步" : "等待验证") : state.syncQueued ? "同步排队中" : state.hasActiveRun ? "同步中" : "立即同步"}
             </Button>
           </div>
         </CardHeader>
@@ -169,7 +169,7 @@ export function LogisticsSyncPanel({
                       variant="outline"
                       size="sm"
                       onClick={() => void state.connect(system)}
-                      disabled={state.busy !== undefined}
+                      disabled={state.busy !== undefined || state.offline}
                     >
                       {state.busy === system ? "等待登录" : status === "connected" ? "重新连接" : "连接"}
                     </Button>
@@ -178,7 +178,11 @@ export function LogisticsSyncPanel({
               );
             })}
           </div>
-          {state.hasActiveRun ? (
+          {state.offline ? <AlertBanner tone="warning">无法确认本地物流 Agent 在线。恢复连接后可继续操作。</AlertBanner> : null}
+          {state.otherPause ? <AlertBanner tone="warning">{state.otherPause.reason} 请从顶部「待人工验证」恢复原任务。</AlertBanner> : null}
+          {state.syncPause ? (
+            <AlertBanner tone="warning">{state.syncPause.resumeJobId ? "已重新连接，请点击「继续同步」恢复原任务。" : state.syncPause.reason}</AlertBanner>
+          ) : state.hasActiveRun ? (
             <AlertBanner tone="info">
               {state.activeProgressSummary || "正在执行「采集妙手 → 同步店铺订单 → 绑定商品 → 线上履行 → 导入建入库单」流程…"}
             </AlertBanner>
@@ -186,12 +190,12 @@ export function LogisticsSyncPanel({
           {state.displaySyncRun?.nodes && state.displaySyncRun.nodes.length > 0 ? (
             <SyncNodesTimeline
               nodes={state.displaySyncRun.nodes}
-              canRetry={state.busy === undefined && !state.hasActiveRun}
+              canRetry={!state.actionsBlocked && state.displaySyncRun.inboundExport?.importStatus !== "imported"}
               retryingNodeKey={state.busy?.startsWith("retry:") ? state.busy.slice("retry:".length) : undefined}
               onRetryNode={(nodeKey) => void state.retrySyncNode(state.displaySyncRun!.runId, nodeKey)}
             />
           ) : null}
-          {state.hasActiveBind ? (
+          {state.hasActiveBind && !state.otherPause ? (
             <AlertBanner tone="info">
               正在按入库单任务记录中的订单逐个自动绑定 ShopMell 商品…
             </AlertBanner>
@@ -243,9 +247,9 @@ export function LogisticsSyncPanel({
               type="button"
               variant="outline"
               onClick={() => void state.refreshInboundLogistics()}
-              disabled={state.busy !== undefined || state.hasActiveRefresh || Boolean(state.refreshPause) || state.mergedExports.length === 0}
+              disabled={state.refreshPause?.resumeJobId ? state.offline || Boolean(state.busy) : state.actionsBlocked || state.mergedExports.length === 0}
             >
-              {state.refreshPause ? "等待验证" : state.hasActiveRefresh ? "刷新物流中…" : "立即刷新物流"}
+              {state.refreshPause ? (state.refreshPause.resumeJobId ? "继续刷新物流" : "等待验证") : state.refreshQueued ? "刷新排队中" : state.hasActiveRefresh ? "刷新物流中…" : "立即刷新物流"}
             </Button>
           </div>
         </CardHeader>
@@ -258,10 +262,14 @@ export function LogisticsSyncPanel({
             />
           ) : null}
           {state.refreshPause ? (
-            <AlertBanner tone="warning">物流刷新已暂停。{state.refreshPause} 登录后请在顶部「待人工验证」中恢复该任务。</AlertBanner>
+            <AlertBanner tone="warning">{state.refreshPause.resumeJobId ? "已重新连接，请点击「继续刷新物流」恢复原任务。" : `物流刷新已暂停。${state.refreshPause.reason} 请先重新连接。`}</AlertBanner>
           ) : null}
           {state.hasActiveRefresh ? (
-            <AlertBanner tone="info">正在通过妙手接口核查全部入库单任务记录的采购物流并同步 ShopMell…</AlertBanner>
+            <AlertBanner tone="info">
+              {state.refreshQueued ? "任务已排队，等待本地 Agent 领取。" : state.refreshProgress?.phase === "updating_waybills"
+                ? `已检查 ${state.refreshProgress.checked} 单，ShopMell 运单回写进度 ${state.refreshProgress.processed}/${state.refreshProgress.total}。`
+                : "正在通过妙手接口核查全部入库单任务记录的采购物流并同步 ShopMell…"}
+            </AlertBanner>
           ) : null}
           {state.latestRefreshRun && state.latestRefreshRun.status !== "running" && state.latestRefreshRun.status !== "queued" ? (
             <p className="text-xs text-[var(--text-secondary)]">
@@ -307,7 +315,7 @@ export function LogisticsSyncPanel({
                   record={record}
                   searchQuery={inboundQuery}
                   busy={state.busy}
-                  hasActiveRun={state.hasActiveRun}
+                  hasActiveRun={state.actionsBlocked}
                   hasActiveBind={state.hasActiveBind}
                   activeBindExportId={state.activeBindRun?.exportId ?? undefined}
                   latestBindRun={latestExportBindRun}

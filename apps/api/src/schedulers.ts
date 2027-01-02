@@ -2,6 +2,8 @@ import { EventEmitter } from "node:events";
 import { resolve } from "node:path";
 import type { AppDatabase, DatabaseContext } from "./db/pool.js";
 import { createSchemaDatabase, type SchemaDatabase } from "./db/schema-db.js";
+import { checkLogisticsDispatch, withLogisticsDispatch } from "./modules/logistics/dispatch.js";
+import { LogisticsRequestError } from "./modules/logistics/errors.js";
 import { enqueueJob } from "./jobs/queue.js";
 import {
   createRefreshRun,
@@ -621,11 +623,19 @@ export function startBackgroundSchedulers(options: {
       logisticsRefreshMs > 0 ? logisticsPollMs : 0,
       "Logistics refresh scheduler",
       async () => {
-        await tickLogisticsRefreshScheduler({
-          logisticsDb,
-          appDb: dbCtx.db,
-          refreshIntervalMs: logisticsRefreshMs,
-          now: new Date(),
+        await withLogisticsDispatch(logisticsDb, async ({ database, appDb }) => {
+          try {
+            await checkLogisticsDispatch(database, "refresh");
+          } catch (error) {
+            if (error instanceof LogisticsRequestError) return;
+            throw error;
+          }
+          await tickLogisticsRefreshScheduler({
+            logisticsDb: database,
+            appDb,
+            refreshIntervalMs: logisticsRefreshMs,
+            now: new Date(),
+          });
         });
       },
     ),

@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createRealLogisticsHooks } from "../src/capabilities/logistics-hooks.js";
 import {
   createBrowserLogisticsAutomation,
-  rankShopmellWaybillCandidates,
+  uniqueWaybillPlan,
 } from "../src/logistics/browser-automation.js";
 import { PausedAuthError } from "../src/errors.js";
 import { KeyedMutex } from "../src/locks.js";
@@ -36,7 +36,7 @@ function createTestContext(
       runId: "run-1",
       fileName: "inbound.xlsx",
       rowCount: 1,
-      importStatus: "generated",
+      importStatus: "importing",
       rows: [{ orderNo: "GSU-1", carrier: "YTO", tracking: "YT1", quantity: 1 }],
       fileContentBase64: Buffer.from("fake-xlsx-bytes").toString("base64"),
       settings: { shopmellHeadless: true },
@@ -236,7 +236,7 @@ describe("createRealLogisticsHooks", () => {
 
       const bound = await hooks.onBindRun!(ctx, { bindId: "bind-1", orderNos: ["GSU-1"] });
       expect(bound.status).toBe("completed");
-      expect(bound.fulfillSummary).toBe("fulfilled 1");
+      expect(bound.fulfillSummary).toBeUndefined();
 
       const synced = await hooks.onSyncRun!(ctx, { runId: "run-1" });
       expect(synced.status).toBe("completed");
@@ -370,7 +370,7 @@ describe("createRealLogisticsHooks", () => {
       const ctx = createTestContext(dir, {
         prepareLogisticsSyncRun: vi.fn().mockResolvedValue({
           started: true,
-          run: null,
+          run: { sourceCount: 5, nodes: [{ nodeKey: "sync_shopmell_orders", status: "completed" }] },
           settings: { shopmellHeadless: true },
           historicalColorPairs: [],
           miaoshouSourceMode: "openapi",
@@ -382,6 +382,8 @@ describe("createRealLogisticsHooks", () => {
       expect(result.status).toBe("completed");
       expect(ctx.workerApi.ingestLogisticsSyncMiaoshou).not.toHaveBeenCalled();
       expect(automation.collectMiaoshou).not.toHaveBeenCalled();
+      expect(automation.syncShopmellOrders).not.toHaveBeenCalled();
+      expect(result.sourceCount).toBe(5);
       expect(automation.importShopmellInboundExcel).toHaveBeenCalledOnce();
       expect(ctx.workerApi.updateLogisticsSyncNode).toHaveBeenCalledWith(
         "run-retry",
@@ -452,7 +454,7 @@ describe("createRealLogisticsHooks", () => {
     }
   });
 
-  it("gates online fulfill in onBindRun until all items are bound", async () => {
+  it("never fulfills during manual binding", async () => {
     const dir = await mkdtemp(join(tmpdir(), "eca-logistics-bind-gate-"));
     try {
       const onlineFulfill = vi.fn().mockResolvedValue({
@@ -479,7 +481,7 @@ describe("createRealLogisticsHooks", () => {
       })) as { status: string; fulfillSummary?: string };
       expect(onlineFulfill).not.toHaveBeenCalled();
       expect(partialRes.status).toBe("completed_with_errors");
-      expect(partialRes.fulfillSummary).toBe("存在未绑定成功的订单，已跳过线上履行。");
+      expect(partialRes.fulfillSummary).toBeUndefined();
 
       const okAutomation: LogisticsAutomation = {
         ...partialAutomation,
@@ -493,9 +495,39 @@ describe("createRealLogisticsHooks", () => {
         bindId: "bind-ok",
         orderNos: ["GSU-1", "GSU-2"],
       })) as { status: string; fulfillSummary?: string };
-      expect(onlineFulfill).toHaveBeenCalledWith({ orderNos: ["GSU-1", "GSU-2"] });
+      expect(onlineFulfill).not.toHaveBeenCalled();
       expect(okRes.status).toBe("completed");
-      expect(okRes.fulfillSummary).toBe("fulfilled 2");
+      expect(okRes.fulfillSummary).toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["skipped", "missing", "failedFulfill", "unconfirmed"])("blocks import after %s", async (scenario) => {
+    const dir = await mkdtemp(join(tmpdir(), "eca-logistics-stop-"));
+    try {
+      const automation: LogisticsAutomation = {
+        connect: vi.fn(),
+        collectMiaoshou: vi.fn().mockResolvedValue([]),
+        syncShopmellOrders: vi.fn().mockResolvedValue({ detail: "ok" }),
+        bindShopmellOrderProducts: vi.fn().mockResolvedValue(scenario === "missing" ? [] : [
+          { orderNo: "GSU-1", status: scenario === "skipped" ? "skipped" : "bound" },
+        ]),
+        onlineFulfillShopmellOrders: vi.fn().mockResolvedValue({
+          fulfilledOrderNos: [], alreadyFulfilledOrderNos: [],
+          failedItems: scenario === "failedFulfill" ? [{ orderNo: "GSU-1" }] : [], detail: "partial",
+        }),
+        importShopmellInboundExcel: vi.fn(),
+      };
+      const ctx = createTestContext(dir);
+      const hooks = createRealLogisticsHooks({ createAutomation: () => automation });
+      const result = await hooks.onSyncRun!(ctx, { runId: "run" });
+      expect(result.status).toBe("completed_with_errors");
+      expect(automation.importShopmellInboundExcel).not.toHaveBeenCalled();
+      expect(ctx.workerApi.updateLogisticsSyncNode).toHaveBeenCalledWith("run", expect.objectContaining({
+        nodeKey: scenario === "skipped" || scenario === "missing" ? "bind_shopmell_products" : "online_fulfill_shopmell",
+        status: "failed",
+      }));
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -529,17 +561,10 @@ describe("createRealLogisticsHooks", () => {
     }
   });
 
-  it("ranks duplicate ShopMell waybill plans newest-first and deduplicates planNos", () => {
-    const ranked = rankShopmellWaybillCandidates([
-      { planNo: "SPF20261224001", text: "SPF20261224001 2026-12-24 10:00:00", index: 0 },
-      { planNo: "SPF20261225002", text: "SPF20261225002 2026-12-25 12:30:00", index: 1 },
-      { planNo: "SPF20261225002", text: "SPF20261225002 duplicate clone", index: 2 },
-      { planNo: "SPF20261223003", text: "SPF20261223003 2026-12-23 09:00:00", index: 3 },
-    ]);
-    expect(ranked.map((item) => item.planNo)).toEqual([
-      "SPF20261225002",
-      "SPF20261224001",
-      "SPF20261223003",
-    ]);
+  it("never chooses the newest plan when multiple SPF ids match", () => {
+    const row = { planNo: "SPF1", text: "2026-12-24 10:00:00", index: 0 };
+    expect(uniqueWaybillPlan([row, { ...row, index: 1 }])).toEqual(row);
+    expect(uniqueWaybillPlan([row, { planNo: "SPF2", text: "2026-12-25 12:00:00", index: 1 }])).toBeUndefined();
+    expect(uniqueWaybillPlan([{ ...row, planNo: "" }])).toBeUndefined();
   });
 });

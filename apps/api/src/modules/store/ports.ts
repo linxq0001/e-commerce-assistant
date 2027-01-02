@@ -125,6 +125,21 @@ export function createInProcessMaintenanceStorePort(
     submitCn46Backfill(storeId, plan) {
       return runApi(storeId, ({ client, credentials }) => client.submitCn46Backfill(credentials, plan));
     },
+    listWarehouses(storeId) {
+      return runApi(storeId, ({ client, credentials }) => client.listWarehouses(credentials));
+    },
+    modifySkcShelf(storeId, items) {
+      return runApi(storeId, ({ client, credentials }) => client.modifySkcShelf(credentials, items));
+    },
+    changeInventoryV2(storeId, input) {
+      return runApi(storeId, ({ client, credentials }) => client.changeInventoryV2(credentials, input));
+    },
+    updateCost(storeId, input) {
+      return runApi(storeId, ({ client, credentials }) => client.updateCost(credentials, input));
+    },
+    updateSpuTitle(storeId, input) {
+      return runApi(storeId, ({ client, credentials }) => client.updateSpuTitle(credentials, input));
+    },
   };
 }
 

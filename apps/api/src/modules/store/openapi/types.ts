@@ -281,6 +281,10 @@ export interface SheinOpenApiClient {
     credentials: SheinOpenApiStoreCredentials,
     items: Array<{ skcName: string; shelfState: 1 | 2; siteList?: string[] }>,
   ): Promise<SheinModifyShelfResult>;
+  updateSpuTitle(
+    credentials: SheinOpenApiStoreCredentials,
+    input: { spuName: string; title: string; language?: string },
+  ): Promise<{ status: "submitted" | "rejected"; reason?: string }>;
   observeFirstListing(
     credentials: SheinOpenApiStoreCredentials,
     target: FirstListingTarget,

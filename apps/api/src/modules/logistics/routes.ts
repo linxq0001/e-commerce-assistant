@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { Hono, type Context } from "hono";
-import type { AppDatabase } from "../../db/pool.js";
+import { checkLogisticsDispatch, withLogisticsDispatch, type LogisticsDispatch } from "./dispatch.js";
 import type { SchemaDatabase } from "../../db/schema-db.js";
 import { enqueueJob } from "../../jobs/queue.js";
 import { LogisticsRequestError } from "./errors.js";
@@ -45,7 +45,6 @@ const DEFAULT_LOGISTICS_REFRESH_INTERVAL_MS = 60 * 60_000;
 
 export interface LogisticsRoutesOptions {
   database: SchemaDatabase;
-  appDb: AppDatabase;
   exportDir?: string;
   miaoshouOpenApiConfig?: MiaoshouOpenApiConfig;
   defaultShopmellHeadless?: boolean;
@@ -88,7 +87,7 @@ async function computeNextRefreshAt(
 }
 
 export function createLogisticsRoutes(options: LogisticsRoutesOptions) {
-  const { database, appDb } = options;
+  const { database } = options;
   const now = options.now ?? (() => new Date());
   const defaultHeadless = options.defaultShopmellHeadless ?? true;
   const refreshIntervalMs = options.refreshIntervalMs ?? parseRefreshIntervalMs();
@@ -97,7 +96,15 @@ export function createLogisticsRoutes(options: LogisticsRoutesOptions) {
   const effectiveSourceMode =
     (rawSourceMode === "openapi" || rawSourceMode === "auto") && openApiConfig ? "openapi" : "browser";
 
-  return new Hono()
+  return new Hono<{ Variables: { dispatch: LogisticsDispatch } }>()
+    .use("*", async (c, next) => {
+      if (c.req.method !== "POST") return next();
+      await withLogisticsDispatch(database, async (dispatch) => {
+        c.set("dispatch", dispatch);
+        await next();
+        if (c.error) throw c.error;
+      });
+    })
     .get("/settings", async (c) => {
       return c.json(await getLogisticsSettings(database, defaultHeadless), 200);
     })
@@ -112,6 +119,7 @@ export function createLogisticsRoutes(options: LogisticsRoutesOptions) {
       return c.json({ items: await listConnections(database) }, 200);
     })
     .post("/connections/:system", async (c) => {
+      const { database, appDb } = c.var.dispatch;
       const system = c.req.param("system") as LogisticsSystem;
       if (!logisticsSystems.includes(system)) {
         throw new LogisticsRequestError("not_found", "不支持该物流系统。", 404);
@@ -120,6 +128,7 @@ export function createLogisticsRoutes(options: LogisticsRoutesOptions) {
         await markConnection(database, "miaoshou", "connected", now());
         return c.json({ system, status: "connected" }, 200);
       }
+      await checkLogisticsDispatch(database, "connect");
       const job = await enqueueJob(appDb, {
         type: "logistics.connect_system",
         capability: "shopmell",
@@ -140,6 +149,8 @@ export function createLogisticsRoutes(options: LogisticsRoutesOptions) {
       return c.json({ items: await listSyncRuns(database) }, 200);
     })
     .post("/sync-runs", async (c) => {
+      const { database, appDb } = c.var.dispatch;
+      await checkLogisticsDispatch(database, "sync");
       const created = await createSyncRun(database, "manual", now());
       if (!created.reused) {
         await enqueueJob(appDb, {
@@ -159,6 +170,8 @@ export function createLogisticsRoutes(options: LogisticsRoutesOptions) {
       return c.json({ run: item }, 200);
     })
     .post("/sync-runs/:runId/retry", async (c) => {
+      const { database, appDb } = c.var.dispatch;
+      await checkLogisticsDispatch(database, "sync");
       const runId = c.req.param("runId");
       const body = await readJsonBody<{ nodeKey?: unknown }>(c);
       if (
@@ -200,6 +213,7 @@ export function createLogisticsRoutes(options: LogisticsRoutesOptions) {
       return c.json({ items: await listInboundExports(database, limit, q) }, 200);
     })
     .post("/inbound-exports", async (c) => {
+      const { database, appDb } = c.var.dispatch;
       const body = await readJsonBody<{ rows?: unknown; autoExecute?: unknown; mode?: unknown }>(c);
       if (body.mode !== undefined && body.mode !== "create" && body.mode !== "update") {
         throw new LogisticsRequestError(
@@ -208,6 +222,7 @@ export function createLogisticsRoutes(options: LogisticsRoutesOptions) {
           400,
         );
       }
+      await checkLogisticsDispatch(database, body.autoExecute === true ? "import" : "edit");
       const result = await createManualInboundExport(database, {
         exportDir: options.exportDir,
         rows: body.rows,
@@ -324,6 +339,8 @@ export function createLogisticsRoutes(options: LogisticsRoutesOptions) {
       });
     })
     .post("/inbound-exports/:exportId/import", async (c) => {
+      const { database, appDb } = c.var.dispatch;
+      await checkLogisticsDispatch(database, "import");
       const exportId = c.req.param("exportId");
       const record = await getInboundExport(database, exportId);
       if (!record) {
@@ -368,6 +385,8 @@ export function createLogisticsRoutes(options: LogisticsRoutesOptions) {
       return c.json({ export: updated ?? record, queued: true, jobId: job.id }, 202);
     })
     .post("/inbound-exports/:exportId/bind", async (c) => {
+      const { database, appDb } = c.var.dispatch;
+      await checkLogisticsDispatch(database, "bind");
       const exportId = c.req.param("exportId");
       const record = await getInboundExport(database, exportId);
       if (!record) {
@@ -411,6 +430,8 @@ export function createLogisticsRoutes(options: LogisticsRoutesOptions) {
       );
     })
     .post("/refresh-runs", async (c) => {
+      const { database, appDb } = c.var.dispatch;
+      await checkLogisticsDispatch(database, "refresh");
       const created = await createRefreshRun(database, "manual", now());
       if (!created.reused) {
         await enqueueJob(appDb, {
@@ -426,6 +447,8 @@ export function createLogisticsRoutes(options: LogisticsRoutesOptions) {
       return c.json({ items: await listBindRuns(database) }, 200);
     })
     .post("/bind-runs", async (c) => {
+      const { database, appDb } = c.var.dispatch;
+      await checkLogisticsDispatch(database, "bind");
       const orderNos = await listPendingInboundExportOrderNos(database);
       if (orderNos.length === 0) {
         throw new LogisticsRequestError(

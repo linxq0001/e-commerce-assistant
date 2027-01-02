@@ -58,6 +58,8 @@ describe("reports navigation and split pages", () => {
     expect(resolveReportsHeaderMeta("/reports/analytics").eyebrow).toBe("运营报表");
     expect(resolveReportsHeaderMeta("/reports/product-daily").title).toBe("商品每日监控");
     expect(resolveReportsHeaderMeta("/reports/product-daily").eyebrow).toBe("运营报表");
+    expect(resolveReportsHeaderMeta("/reports/operations-tools").title).toBe("运营工具");
+    expect(resolveReportsHeaderMeta("/reports/operations-tools").eyebrow).toBe("运营报表");
   });
 
   test("parses, serializes, and preserves query parameters across report redirects", () => {

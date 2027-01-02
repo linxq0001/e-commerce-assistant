@@ -725,3 +725,314 @@ export async function listProductCatalogSyncStatuses(
     updatedAt: String(row.updatedAt ?? ""),
   }));
 }
+
+export interface OperationsCatalogQueryFilter {
+  storeIds?: string[];
+  shelfStatus?: "all" | "online" | "offline";
+  q?: string;
+  minPrice?: number;
+  maxPrice?: number;
+  minInventory?: number;
+  maxInventory?: number;
+  stockFilter?: "all" | "out_of_stock" | "has_stockout_size";
+  page?: number;
+  pageSize?: number;
+}
+
+export interface OperationsStoreStat {
+  storeId: string;
+  storeName: string;
+  onlineCount: number;
+  offlineCount: number;
+  totalCount: number;
+  lastSyncedAt: string | null;
+}
+
+export type OperationsProductPatch =
+  | {
+      kind: "shelf_change";
+      storeId: string;
+      skc: string;
+      shelfStatus: "online" | "offline";
+    }
+  | {
+      kind: "update_title";
+      storeId: string;
+      spu: string;
+      title: string;
+    }
+  | {
+      kind: "update_price";
+      storeId: string;
+      skc: string;
+      skuPrices: Array<{ skuCode: string; costPrice: number }>;
+    }
+  | {
+      kind: "update_inventory";
+      storeId: string;
+      skc: string;
+      skuInventories: Array<{ skuCode: string; inventory: number }>;
+    };
+
+export async function queryOnlineProductsForOperations(
+  database: SchemaDatabase,
+  filter: OperationsCatalogQueryFilter = {},
+): Promise<{
+  items: StoreOnlineProductRow[];
+  total: number;
+  page: number;
+  pageSize: number;
+  storeStats: OperationsStoreStat[];
+}> {
+  const page = Math.max(1, Math.trunc(filter.page ?? 1));
+  const pageSize = Math.min(200, Math.max(1, Math.trunc(filter.pageSize ?? 50)));
+  const offset = (page - 1) * pageSize;
+
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+
+  if (filter.storeIds && filter.storeIds.length > 0) {
+    params.push(filter.storeIds);
+    conditions.push(`store_id = ANY($${params.length}::text[])`);
+  }
+  const shelfStatus = filter.shelfStatus ?? "online";
+  if (shelfStatus === "online" || shelfStatus === "offline") {
+    params.push(shelfStatus);
+    conditions.push(`shelf_status = $${params.length}`);
+  }
+  const keyword = filter.q?.trim();
+  if (keyword) {
+    params.push(`%${keyword}%`);
+    const p = `$${params.length}`;
+    conditions.push(
+      `(product_code ILIKE ${p} OR skc ILIKE ${p} OR spu ILIKE ${p} OR title ILIKE ${p} OR color ILIKE ${p})`,
+    );
+  }
+  if (filter.minPrice !== undefined && Number.isFinite(filter.minPrice)) {
+    params.push(filter.minPrice);
+    conditions.push(`min_cost_usd IS NOT NULL AND min_cost_usd >= $${params.length}`);
+  }
+  if (filter.maxPrice !== undefined && Number.isFinite(filter.maxPrice)) {
+    params.push(filter.maxPrice);
+    conditions.push(`min_cost_usd IS NOT NULL AND min_cost_usd <= $${params.length}`);
+  }
+  if (filter.minInventory !== undefined && Number.isFinite(filter.minInventory)) {
+    params.push(Math.round(filter.minInventory));
+    conditions.push(`total_inventory >= $${params.length}`);
+  }
+  if (filter.maxInventory !== undefined && Number.isFinite(filter.maxInventory)) {
+    params.push(Math.round(filter.maxInventory));
+    conditions.push(`total_inventory <= $${params.length}`);
+  }
+  if (filter.stockFilter === "out_of_stock") {
+    conditions.push(`total_inventory <= 0`);
+  } else if (filter.stockFilter === "has_stockout_size") {
+    conditions.push(`out_of_stock_sizes_json <> '[]'`);
+  }
+
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  const countRows = await database.query<{ total: string | number }>(
+    `SELECT COUNT(*)::int AS total FROM store_online_products ${where}`,
+    params,
+  );
+  const total = Number(countRows[0]?.total ?? 0);
+
+  const listParams = [...params, pageSize, offset];
+  const rows = await database.query<Record<string, unknown>>(
+    `
+      SELECT store_id AS "storeId", skc, store_name AS "storeName", spu,
+        product_code AS "productCode", title, image_url AS "imageUrl",
+        category_id AS "categoryId", color, shelf_status AS "shelfStatus",
+        first_shelf_time AS "firstShelfTime", min_cost_usd AS "minCostUsd",
+        total_inventory AS "totalInventory", regular_size_count AS "regularSizeCount",
+        in_stock_regular_size_count AS "inStockRegularSizeCount",
+        out_of_stock_sizes_json AS "outOfStockSizesJson", skus_json AS "skusJson",
+        synced_at AS "syncedAt", updated_at AS "updatedAt"
+      FROM store_online_products
+      ${where}
+      ORDER BY store_name ASC, product_code ASC, skc ASC
+      LIMIT $${listParams.length - 1} OFFSET $${listParams.length}
+    `,
+    listParams,
+  );
+
+  const statRows = await database.query<Record<string, unknown>>(`
+    SELECT store_id AS "storeId",
+      MAX(store_name) AS "storeName",
+      COUNT(*) FILTER (WHERE shelf_status = 'online')::int AS "onlineCount",
+      COUNT(*) FILTER (WHERE shelf_status = 'offline')::int AS "offlineCount",
+      COUNT(*)::int AS "totalCount",
+      MAX(synced_at) AS "lastSyncedAt"
+    FROM store_online_products
+    GROUP BY store_id
+    ORDER BY MAX(store_name), store_id
+  `);
+
+  return {
+    items: rows.map(mapOnlineProductRow),
+    total,
+    page,
+    pageSize,
+    storeStats: statRows.map((row) => ({
+      storeId: String(row.storeId ?? ""),
+      storeName: String(row.storeName ?? ""),
+      onlineCount: intOrZero(row.onlineCount),
+      offlineCount: intOrZero(row.offlineCount),
+      totalCount: intOrZero(row.totalCount),
+      lastSyncedAt: typeof row.lastSyncedAt === "string" && row.lastSyncedAt.trim()
+        ? row.lastSyncedAt
+        : null,
+    })),
+  };
+}
+
+export async function matchOnlineProductsByCodes(
+  database: SchemaDatabase,
+  input: { storeIds?: string[]; tokens: string[] },
+): Promise<{
+  items: StoreOnlineProductRow[];
+  matchedTokens: string[];
+  unmatchedTokens: string[];
+}> {
+  const cleaned = [...new Set(input.tokens.map((token) => token.trim()).filter(Boolean))];
+  if (cleaned.length === 0) {
+    return { items: [], matchedTokens: [], unmatchedTokens: [] };
+  }
+  const lowerTokens = cleaned.map((token) => token.toLowerCase());
+  const params: unknown[] = [lowerTokens];
+  const conditions = [
+    `(LOWER(product_code) = ANY($1::text[]) OR LOWER(skc) = ANY($1::text[]) OR LOWER(spu) = ANY($1::text[]))`,
+  ];
+  if (input.storeIds && input.storeIds.length > 0) {
+    params.push(input.storeIds);
+    conditions.push(`store_id = ANY($${params.length}::text[])`);
+  }
+  const rows = await database.query<Record<string, unknown>>(
+    `
+      SELECT store_id AS "storeId", skc, store_name AS "storeName", spu,
+        product_code AS "productCode", title, image_url AS "imageUrl",
+        category_id AS "categoryId", color, shelf_status AS "shelfStatus",
+        first_shelf_time AS "firstShelfTime", min_cost_usd AS "minCostUsd",
+        total_inventory AS "totalInventory", regular_size_count AS "regularSizeCount",
+        in_stock_regular_size_count AS "inStockRegularSizeCount",
+        out_of_stock_sizes_json AS "outOfStockSizesJson", skus_json AS "skusJson",
+        synced_at AS "syncedAt", updated_at AS "updatedAt"
+      FROM store_online_products
+      WHERE ${conditions.join(" AND ")}
+      ORDER BY store_name ASC, product_code ASC, skc ASC
+    `,
+    params,
+  );
+  const items = rows.map(mapOnlineProductRow);
+  const matchedSet = new Set<string>();
+  for (const item of items) {
+    if (item.productCode) matchedSet.add(item.productCode.toLowerCase());
+    if (item.skc) matchedSet.add(item.skc.toLowerCase());
+    if (item.spu) matchedSet.add(item.spu.toLowerCase());
+  }
+  const matchedTokens = cleaned.filter((token) => matchedSet.has(token.toLowerCase()));
+  const unmatchedTokens = cleaned.filter((token) => !matchedSet.has(token.toLowerCase()));
+  return { items, matchedTokens, unmatchedTokens };
+}
+
+export async function patchOnlineProductAfterOperation(
+  database: SchemaDatabase,
+  patch: OperationsProductPatch,
+  now: Date,
+): Promise<void> {
+  const updatedAt = now.toISOString();
+  if (patch.kind === "shelf_change") {
+    await database.execute(
+      `UPDATE store_online_products SET shelf_status = $1, updated_at = $2 WHERE store_id = $3 AND skc = $4`,
+      [patch.shelfStatus, updatedAt, patch.storeId, patch.skc],
+    );
+    return;
+  }
+  if (patch.kind === "update_title") {
+    await database.execute(
+      `UPDATE store_online_products SET title = $1, updated_at = $2 WHERE store_id = $3 AND spu = $4`,
+      [patch.title, updatedAt, patch.storeId, patch.spu],
+    );
+    return;
+  }
+
+  const rows = await database.query<Record<string, unknown>>(
+    `
+      SELECT skus_json AS "skusJson", min_cost_usd AS "minCostUsd"
+      FROM store_online_products
+      WHERE store_id = $1 AND skc = $2
+    `,
+    [patch.storeId, patch.skc],
+  );
+  const row = rows[0];
+  if (!row) return;
+  const skus = parseJsonArray<OnlineCatalogSku>(row.skusJson);
+
+  if (patch.kind === "update_price") {
+    const priceBySku = new Map(
+      patch.skuPrices.map((entry) => [entry.skuCode, Number(entry.costPrice.toFixed(2))]),
+    );
+    const updatedSkus = skus.map((sku) => {
+      const next = priceBySku.get(sku.skuCode);
+      return next !== undefined ? { ...sku, costPrice: next, currency: "USD" } : sku;
+    });
+    const usdPrices = updatedSkus
+      .filter((sku) => (!sku.currency || sku.currency.toUpperCase() === "USD") && typeof sku.costPrice === "number")
+      .map((sku) => sku.costPrice as number);
+    const minCostUsd = usdPrices.length > 0 ? Math.min(...usdPrices) : finiteOrNull(row.minCostUsd);
+    await database.execute(
+      `UPDATE store_online_products SET skus_json = $1, min_cost_usd = $2, updated_at = $3 WHERE store_id = $4 AND skc = $5`,
+      [JSON.stringify(updatedSkus), minCostUsd, updatedAt, patch.storeId, patch.skc],
+    );
+    return;
+  }
+
+  const invBySku = new Map(
+    patch.skuInventories.map((entry) => [entry.skuCode, Math.max(0, Math.round(entry.inventory))]),
+  );
+  const updatedSkus = skus.map((sku) => {
+    const next = invBySku.get(sku.skuCode);
+    return next !== undefined ? { ...sku, inventory: next } : sku;
+  });
+  let totalInventory = 0;
+  for (const sku of updatedSkus) {
+    if (typeof sku.inventory === "number" && Number.isFinite(sku.inventory)) {
+      totalInventory += Math.max(0, Math.round(sku.inventory));
+    }
+  }
+  const regularSkus = updatedSkus.filter((sku) => sku.isRegularSize);
+  const sizeBasis = regularSkus.length > 0 ? regularSkus : updatedSkus;
+  const stockBySize = new Map<string, number | null>();
+  for (const sku of sizeBasis) {
+    const sizeKey = (sku.size || "DEFAULT").toUpperCase();
+    const prev = stockBySize.get(sizeKey);
+    const inv = typeof sku.inventory === "number" && Number.isFinite(sku.inventory) ? sku.inventory : null;
+    stockBySize.set(sizeKey, prev === null || inv === null ? null : (prev ?? 0) + inv);
+  }
+  let inStockRegularSizeCount = 0;
+  const outOfStockSizes: string[] = [];
+  for (const [size, inv] of stockBySize.entries()) {
+    if (inv === null) continue;
+    if (inv > 0) inStockRegularSizeCount += 1;
+    else outOfStockSizes.push(size);
+  }
+  outOfStockSizes.sort((a, b) => a.localeCompare(b));
+  await database.execute(
+    `UPDATE store_online_products
+     SET skus_json = $1,
+         total_inventory = $2,
+         in_stock_regular_size_count = $3,
+         out_of_stock_sizes_json = $4,
+         updated_at = $5
+     WHERE store_id = $6 AND skc = $7`,
+    [
+      JSON.stringify(updatedSkus),
+      totalInventory,
+      inStockRegularSizeCount,
+      JSON.stringify(outOfStockSizes),
+      updatedAt,
+      patch.storeId,
+      patch.skc,
+    ],
+  );
+}

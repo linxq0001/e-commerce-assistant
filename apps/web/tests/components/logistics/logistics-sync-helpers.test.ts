@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { mergeInboundExports, pausedRefreshReason } from "../../../src/components/logistics/logistics-sync-helpers";
+import { mergeInboundExports, logisticsPause } from "../../../src/components/logistics/logistics-sync-helpers";
 import type { LogisticsInboundExport, LogisticsSyncRun } from "../../../src/lib/logistics-service-client";
 
 test("an imported record from polling replaces the initial pending export", () => {
@@ -14,8 +14,13 @@ test("an imported record from polling replaces the initial pending export", () =
 });
 
 test("only the matching suspended refresh explains a login pause", () => {
-  const jobs = [{ type: "logistics.refresh_run", payload: { refreshId: "old" }, checkpoint: { reason: "请登录" } }];
-  expect(pausedRefreshReason(jobs, "old")).toBe("请登录");
-  expect(pausedRefreshReason(jobs, "new")).toBeUndefined();
-  expect(pausedRefreshReason([{ ...jobs[0]!, type: "logistics.sync_run" }], "old")).toBeUndefined();
+  const jobs = [{ id: "job", updatedAt: "2027-01-02", type: "logistics.refresh_run", payload: { refreshId: "old" },
+    checkpoint: { reason: "请登录", code: "shopmell_login_required" } }];
+  const connection = { system: "shopmell", status: "connected", lastVerifiedAt: "2027-01-03" } as const;
+  expect(logisticsPause(jobs, "refresh_run", "old", [])?.reason).toBe("请登录");
+  expect(logisticsPause(jobs, "refresh_run", "new", [connection])).toBeUndefined();
+  expect(logisticsPause(jobs, "sync_run", "old", [connection])).toBeUndefined();
+  expect(logisticsPause(jobs, "refresh_run", "old", [connection])?.resumeJobId).toBe("job");
+  expect(logisticsPause(jobs, "refresh_run", "old", [{ ...connection, lastVerifiedAt: "2027-01-01" }])?.resumeJobId).toBeUndefined();
+  expect(logisticsPause(jobs, "refresh_run", "old", [{ ...connection, system: "miaoshou" }])?.resumeJobId).toBeUndefined();
 });

@@ -44,6 +44,8 @@ import {
   getInboundExportContent,
   getLogisticsSettings,
   getSyncRun,
+  getRefreshRun,
+  getBindRun,
   linkOrder,
   listAllInboundExportsWithPath,
   listExportedOrderNos,
@@ -282,8 +284,6 @@ const SHOPMELL_RETRYABLE_STATUSES = new Set([
   "pending",
   "failed",
   "needs_login",
-  "not_editable",
-  "ambiguous",
 ]);
 
 const logisticsNodeKeySchema = z.enum(logisticsNodeKeys);
@@ -351,7 +351,7 @@ const workerLogisticsApplyWaybillsSchema = z.object({
     .array(
       z.object({
         orderNo: z.string().min(1),
-        status: z.enum(["synced", "ambiguous", "needs_login", "failed"]),
+        status: z.enum(["synced", "ambiguous", "not_editable", "needs_login", "failed"]),
         planNo: z.string().optional(),
         detail: z.string().optional(),
       }),
@@ -670,7 +670,9 @@ export function createWorkerRoutes(
       }
       const bindId = c.req.query("bindId");
       if (bindId) {
-        await startBindRun(options.logisticsDb, bindId, now());
+        if (!await startBindRun(options.logisticsDb, bindId, now()) && (await getBindRun(options.logisticsDb, bindId))?.status !== "running") {
+          throw new AppError({ status: 409, code: "inactive_bind", title: "Task conflict", detail: "绑定任务已失效" });
+        }
       }
       const [settings, historicalColorPairs] = await Promise.all([
         getLogisticsSettings(options.logisticsDb),
@@ -942,21 +944,23 @@ export function createWorkerRoutes(
           rows: LogisticsInboundExportRow[];
           fileContentBase64: string;
         } | undefined;
-        if (body.startFromNodeKey && body.startFromNodeKey !== "collect_miaoshou") {
-          const byRun = await getInboundExportByRun(options.logisticsDb, runId);
-          if (byRun) {
-            const full = await getInboundExportContent(options.logisticsDb, byRun.exportId);
-            if (full) {
-              const bytes = full.fileContent ?? buildInboundWorkbookBytes(full.rows);
-              existingExport = {
-                exportId: full.exportId,
-                fileName: full.fileName,
-                rowCount: full.rowCount,
-                rows: full.rows,
-                fileContentBase64: Buffer.from(bytes).toString("base64"),
-              };
-            }
+        if (run?.status !== "running") {
+          throw new AppError({ status: 409, code: "inactive_sync", title: "Task conflict", detail: "同步任务已失效" });
+        }
+        if (run.inboundExport) {
+          const full = await getInboundExportContent(options.logisticsDb, run.inboundExport.exportId);
+          if (!full || full.importStatus === "imported" || full.importStatus === "importing") {
+            throw new AppError({ status: 409, code: "inactive_export", title: "Task conflict", detail: "入库单已导入或状态待核实，已阻止重复提交。" });
           }
+          existingExport = {
+            exportId: full.exportId,
+            fileName: full.fileName,
+            rowCount: full.rowCount,
+            rows: full.rows,
+            fileContentBase64: Buffer.from(full.fileContent ?? buildInboundWorkbookBytes(full.rows)).toString("base64"),
+          };
+        } else if (body.startFromNodeKey && body.startFromNodeKey !== "collect_miaoshou") {
+          throw new AppError({ status: 409, code: "missing_export", title: "Task conflict", detail: "找不到待恢复的入库单" });
         }
 
         return c.json(
@@ -987,6 +991,13 @@ export function createWorkerRoutes(
         const runId = c.req.param("runId");
         const body = c.req.valid("json");
         const timestamp = now();
+        if (body.exportImportStatus) {
+          const { exportId, status, detail } = body.exportImportStatus;
+          const record = await getInboundExportByRun(options.logisticsDb, runId);
+          if (record?.exportId !== exportId || !await markInboundExportStatus(options.logisticsDb, exportId, status, detail ?? null, timestamp)) {
+            throw new AppError({ status: 409, code: "import_conflict", title: "Task conflict", detail: "入库单状态已变化，已阻止重复提交。" });
+          }
+        }
         let nodeStatus = body.status;
         let nodeSummary = body.summary;
         let bindCounts: Awaited<ReturnType<typeof recordBindResults>> | undefined;
@@ -1010,15 +1021,15 @@ export function createWorkerRoutes(
           await finishBindRun(
             options.logisticsDb,
             bindId,
-            body.bindResults.status ?? (counts.failedCount > 0 ? "completed_with_errors" : "completed"),
+            body.bindResults.status ?? (counts.failedCount + counts.skippedCount > 0 ? "completed_with_errors" : "completed"),
             counts,
             timestamp,
             undefined,
             body.bindResults.fulfillSummary,
           );
           if (body.nodeKey === "bind_shopmell_products") {
-            nodeStatus = counts.failedCount > 0 ? "failed" : "completed";
-            nodeSummary = `已绑定 ${counts.boundCount}，原已绑定 ${counts.alreadyBoundCount}，失败 ${counts.failedCount}。`;
+            nodeStatus = counts.failedCount + counts.skippedCount > 0 ? "failed" : "completed";
+            nodeSummary = `已绑定 ${counts.boundCount}，原已绑定 ${counts.alreadyBoundCount}，失败 ${counts.failedCount}，跳过 ${counts.skippedCount}。`;
           }
         }
         await updateSyncNode(
@@ -1048,15 +1059,6 @@ export function createWorkerRoutes(
               timestamp,
             );
           }
-        }
-        if (body.exportImportStatus) {
-          await markInboundExportStatus(
-            options.logisticsDb,
-            body.exportImportStatus.exportId,
-            body.exportImportStatus.status,
-            body.exportImportStatus.detail ?? null,
-            timestamp,
-          );
         }
         return c.json({ ok: true, ...(bindCounts ? { bindCounts } : {}) }, 200);
       },
@@ -1202,6 +1204,10 @@ export function createWorkerRoutes(
           };
         }
 
+        await options.logisticsDb.execute(
+          "UPDATE logistics_sync_runs SET source_count = $1, unchanged_count = $2, pending_count = $3, error_count = $4 WHERE run_id = $5",
+          [counts.sourceCount, counts.unchangedCount, counts.pendingCount, counts.errorCount, runId],
+        );
         return c.json(
           {
             counts,
@@ -1226,7 +1232,9 @@ export function createWorkerRoutes(
         const refreshId = c.req.param("refreshId");
         const body = c.req.valid("json");
         const timestamp = now();
-        await startRefreshRun(options.logisticsDb, refreshId, timestamp);
+        if (!await startRefreshRun(options.logisticsDb, refreshId, timestamp) && (await getRefreshRun(options.logisticsDb, refreshId))?.status !== "running") {
+          throw new AppError({ status: 409, code: "inactive_refresh", title: "Task conflict", detail: "刷新任务已失效" });
+        }
         const [exportsList, settings] = await Promise.all([
           listAllInboundExportsWithPath(options.logisticsDb),
           getLogisticsSettings(options.logisticsDb),
@@ -1467,7 +1475,7 @@ export function createWorkerRoutes(
               delete next.previousTracking;
               updatedRows.push(next);
             } else {
-              if (result.status === "ambiguous" || result.status === "failed") {
+              if (result.status === "ambiguous" || result.status === "not_editable" || result.status === "failed") {
                 errorCount += 1;
               }
               updatedRows.push({

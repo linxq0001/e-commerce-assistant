@@ -167,24 +167,22 @@ export function InboundExportRecordCard({
               variant="outline"
               size="sm"
               onClick={() => onBind(record.exportId)}
-              disabled={busy !== undefined || hasActiveBind}
+              disabled={busy !== undefined || hasActiveBind || hasActiveRun}
             >
               {binding ? "绑定商品中…" : "一键绑定商品信息"}
             </Button>
           ) : null}
-          <Button
-            type="button"
-            variant="primary"
-            size="sm"
-            onClick={() => onImport(record.exportId)}
-            disabled={busy !== undefined || record.importStatus === "importing"}
-          >
-            {importing
-              ? "导入中…"
-              : record.importStatus === "imported"
-                ? "重新导入 ShopMell 建立入库单"
-                : "一键导入 ShopMell 建立入库单"}
-          </Button>
+          {record.importStatus !== "imported" ? (
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              onClick={() => onImport(record.exportId)}
+              disabled={busy !== undefined || hasActiveRun || record.importStatus === "importing"}
+            >
+              {importing ? "导入中…" : "一键导入 ShopMell 建立入库单"}
+            </Button>
+          ) : null}
           <Button
             type="button"
             variant="danger"

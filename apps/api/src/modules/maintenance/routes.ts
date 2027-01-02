@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { SchemaDatabase } from "../../db/schema-db.js";
 import { runCn46BackfillTask } from "./cn46-backfill.js";
 import { MaintenanceRequestError } from "./errors.js";
+import { createOperationsRoutes } from "./operations-routes.js";
 import {
   createTask,
   finalizeTaskStop,
@@ -13,6 +14,7 @@ import {
 } from "./store.js";
 import {
   defaultCn46StoreOrder,
+  type MaintenanceCatalogPort,
   type MaintenanceStore,
   type MaintenanceStorePort,
 } from "./types.js";
@@ -24,11 +26,12 @@ const listQuerySchema = z.object({
 export interface MaintenanceRoutesOptions {
   database: SchemaDatabase;
   storePort: MaintenanceStorePort;
+  catalogPort?: MaintenanceCatalogPort;
   now?: () => Date;
 }
 
 export function createMaintenanceRoutes(options: MaintenanceRoutesOptions) {
-  const { database, storePort } = options;
+  const { database, storePort, catalogPort } = options;
   const now = options.now ?? (() => new Date());
   const active = new Set<string>();
 
@@ -49,6 +52,15 @@ export function createMaintenanceRoutes(options: MaintenanceRoutesOptions) {
   };
 
   return new Hono()
+    .route(
+      "/operations",
+      createOperationsRoutes({
+        database,
+        storePort,
+        ...(catalogPort ? { catalogPort } : {}),
+        now,
+      }),
+    )
     .get("/cn46-backfills", async (c) => {
       const parsed = listQuerySchema.safeParse({ limit: c.req.query("limit") });
       const limit = parsed.success ? (parsed.data.limit ?? 10) : 10;

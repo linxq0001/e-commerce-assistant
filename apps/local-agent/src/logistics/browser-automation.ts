@@ -277,7 +277,7 @@ export function createBrowserLogisticsAutomation(
       });
     },
 
-    syncShopmellWaybills(items) {
+    syncShopmellWaybills(items, onProgress) {
       const visible = resolveBindVisible();
       return runWithContext("shopmell", visible, async (context) => {
         const page = await firstPage(context);
@@ -289,12 +289,13 @@ export function createBrowserLogisticsAutomation(
         } catch {
           throw new LogisticsLoginRequiredError("shopmell");
         }
-        await shippedTab.click().catch(() => undefined);
+        await clickWaybillControl(shippedTab);
         await page.waitForTimeout(800);
 
         const results: ShopmellWaybillUpdateResult[] = [];
         const syncedCache = new Map<string, { planNo?: string }>();
         for (const item of items) {
+          await onProgress?.(results.length);
           const cached = findCachedWaybillResult(syncedCache, item);
           if (cached) {
             results.push({
@@ -305,7 +306,21 @@ export function createBrowserLogisticsAutomation(
             });
             continue;
           }
-          const result = await syncSingleShopmellWaybill(page, item);
+          let result: ShopmellWaybillUpdateResult;
+          try {
+            result = await syncSingleShopmellWaybill(page, item);
+          } catch (error) {
+            if (error instanceof LogisticsLoginRequiredError || isTargetClosedError(error)) throw error;
+            const detail = error instanceof Error ? error.message : String(error);
+            results.push({
+              orderNo: item.orderNo,
+              status: "failed",
+              detail: `本单回写未确认：${detail}`,
+            });
+            const dialog = await findVisibleWaybillDialog(page);
+            if (await dialog.isVisible().catch(() => false)) await closeDialogGracefully(dialog);
+            continue;
+          }
           if (result.status === "synced") {
             cacheSyncedWaybillResult(syncedCache, item, result.planNo);
           }
@@ -324,39 +339,9 @@ export interface ShopmellWaybillCandidate {
   index: number;
 }
 
-function parseLatestTimestampMs(text: string): number {
-  const matches = text.match(/\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}(?::\d{2})?/g);
-  if (!matches || matches.length === 0) return 0;
-  let latest = 0;
-  for (const raw of matches) {
-    const normalized = raw.replace(/\//g, "-").replace(" ", "T");
-    const parsed = Date.parse(normalized);
-    if (!Number.isNaN(parsed) && parsed > latest) latest = parsed;
-  }
-  return latest;
-}
-
-export function rankShopmellWaybillCandidates(
-  matches: ShopmellWaybillCandidate[],
-): ShopmellWaybillCandidate[] {
-  const seenPlans = new Set<string>();
-  const deduped: ShopmellWaybillCandidate[] = [];
-  for (const candidate of matches) {
-    const key = candidate.planNo.trim().toUpperCase();
-    if (key) {
-      if (seenPlans.has(key)) continue;
-      seenPlans.add(key);
-    }
-    deduped.push(candidate);
-  }
-  return deduped.sort((a, b) => {
-    const timeDiff = parseLatestTimestampMs(b.text) - parseLatestTimestampMs(a.text);
-    if (timeDiff !== 0) return timeDiff;
-    if (a.planNo && b.planNo && a.planNo !== b.planNo) {
-      return b.planNo.localeCompare(a.planNo);
-    }
-    return a.index - b.index;
-  });
+export function uniqueWaybillPlan(matches: ShopmellWaybillCandidate[]) {
+  const first = matches[0];
+  return first?.planNo && matches.every((row) => row.planNo === first.planNo) ? first : undefined;
 }
 
 async function listMatchingShopmellWaybillRows(
@@ -380,8 +365,8 @@ async function listMatchingShopmellWaybillRows(
 
     const matchedElements: Array<{ row: Element; planNo: string; text: string; index: number }> = [];
     visibleRows.forEach((row, index) => {
-      const text = (row.textContent ?? "").replace(/\s+/g, " ").trim();
-      if (!text.includes(term)) return;
+      const text = Array.from(row.children, (cell) => cell.textContent).join(" ").replace(/\s+/g, " ").trim();
+      if (!text.split(/[^a-zA-Z0-9_-]+/).includes(term)) return;
       if (matchedElements.some((item) => item.row.contains(row))) return;
       const planMatch =
         text.match(/SPF[0-9A-Z]+/i) ?? text.match(/\b(?:SP|IN)[0-9A-Z]{6,}\b/i);
@@ -394,9 +379,9 @@ async function listMatchingShopmellWaybillRows(
 
 async function tagMatchingWaybillRow(
   page: Page,
-  target: { keyword: string; index?: number },
+  target: { keyword: string },
 ): Promise<boolean> {
-  return page.evaluate(({ keyword, index }) => {
+  return page.evaluate(({ keyword }) => {
     document
       .querySelectorAll("[data-logistics-waybill-row], [data-logistics-waybill-fixed-row]")
       .forEach((el) => {
@@ -418,18 +403,9 @@ async function tagMatchingWaybillRow(
       ? rawRows.filter((row) => row.getClientRects().length > 0)
       : rawRows;
 
-    let chosen: Element | undefined;
-    if (index !== undefined && visibleRows[index]) {
-      const candidate = visibleRows[index]!;
-      const text = (candidate.textContent ?? "").replace(/\s+/g, " ").trim();
-      if (text.includes(keyword)) chosen = candidate;
-    }
-    if (!chosen) {
-      chosen = visibleRows.find((row) => {
-        const text = (row.textContent ?? "").replace(/\s+/g, " ").trim();
-        return text.includes(keyword);
-      });
-    }
+    const chosen = visibleRows.find((row) =>
+      Array.from(row.children).some((cell) => (cell.textContent ?? "").split(/[^a-zA-Z0-9_-]+/).includes(keyword)),
+    );
     if (!chosen) return false;
 
     chosen.setAttribute("data-logistics-waybill-row", "target");
@@ -447,9 +423,19 @@ async function tagMatchingWaybillRow(
   }, target);
 }
 
+// CloakBrowser 的模拟滚动可能使表格行或下拉选项失效，直接在当前控件上触发一次点击。
+async function clickWaybillControl(control: ReturnType<Page["locator"]>): Promise<void> {
+  await control.evaluate((element: HTMLElement) => {
+    if (!element.isConnected || !element.getClientRects().length || element.matches(":disabled, [aria-disabled=true]")) {
+      throw new Error("ShopMell 运单控件已失效或不可用。");
+    }
+    element.click();
+  });
+}
+
 async function editTaggedShopmellWaybillRow(
   page: Page,
-  options: { carrier: string; tracking?: string; allowFreeTextCarrier?: boolean },
+  options: { carrier: string; tracking: string },
 ): Promise<{ ok: true } | { ok: false; detail: string }> {
   const candidateRows = [
     page.locator('[data-logistics-waybill-fixed-row="target"]').first(),
@@ -476,7 +462,10 @@ async function editTaggedShopmellWaybillRow(
     };
   }
 
-  await editButton.click();
+  if (await page.locator('[role="dialog"]:visible').count()) {
+    return { ok: false, detail: "上一弹窗尚未关闭，已暂停本单回写。" };
+  }
+  await clickWaybillControl(editButton);
   await page.waitForTimeout(300);
   const dialog = await findVisibleWaybillDialog(page);
   try {
@@ -485,9 +474,7 @@ async function editTaggedShopmellWaybillRow(
     return { ok: false, detail: "未能打开 ShopMell「编辑运单信息」弹窗。" };
   }
 
-  const carrierApplied = await applyShopmellCarrier(page, dialog, options.carrier, {
-    allowFreeText: options.allowFreeTextCarrier === true,
-  });
+  const carrierApplied = await applyShopmellCarrier(page, dialog, options.carrier);
   if (!carrierApplied) {
     await closeDialogGracefully(dialog);
     return { ok: false, detail: `ShopMell 弹窗中未匹配到承运商「${options.carrier}」。` };
@@ -503,11 +490,12 @@ async function editTaggedShopmellWaybillRow(
   }
 
   const confirmButton = dialog.getByRole("button", { name: /^(确认|确定|保存|提交)$/ }).first();
-  await confirmButton.click();
+  await clickWaybillControl(confirmButton);
   const dialogHidden = await dialog.waitFor({ state: "hidden", timeout: 10_000 }).then(() => true).catch(() => false);
 
   const errorNotice = await readShopmellErrorBanner(page, dialog);
   if (errorNotice) {
+    if (!dialogHidden) await closeDialogGracefully(dialog);
     return { ok: false, detail: `ShopMell 保存运单失败：${errorNotice}` };
   }
   if (!dialogHidden && (await dialog.isVisible?.().catch(() => false))) {
@@ -522,74 +510,29 @@ async function syncSingleShopmellWaybill(
   page: Page,
   item: ShopmellWaybillUpdateInput,
 ): Promise<ShopmellWaybillUpdateResult> {
-  const searchTerms = [
-    item.planNo?.trim(),
-    item.previousTracking?.trim(),
-    item.purchaseOrderNo?.trim(),
-    item.tracking.trim(),
-    item.orderNo.trim(),
-  ].filter((value, index, list): value is string => Boolean(value) && list.indexOf(value) === index);
-
-  let matchedTerm = "";
-  let rankedCandidates: ShopmellWaybillCandidate[] = [];
-
+  const searchTerms = item.planNo?.trim()
+    ? [item.planNo.trim()]
+    : [item.purchaseOrderNo?.trim(), item.previousTracking?.trim(), item.tracking.trim()]
+        .filter((value, index, list): value is string => Boolean(value) && list.indexOf(value) === index);
+  let candidate: ShopmellWaybillCandidate | undefined;
   for (const term of searchTerms) {
-    if (!/^SPF/i.test(term) && /^GSU/i.test(term)) {
-      // #/wms/put-in 仅支持按「库存计划单ID」(SPF...) 或「运单号」查询，跳过 GSU 订单号查询
-      continue;
-    }
     await searchShopmellPutInList(page, term);
     const matches = await listMatchingShopmellWaybillRows(page, term);
-    if (matches.length >= 1) {
-      matchedTerm = term;
-      rankedCandidates = rankShopmellWaybillCandidates(matches);
-      break;
+    if (!matches.length) continue;
+    candidate = uniqueWaybillPlan(matches);
+    if (!candidate || (item.planNo?.trim() && candidate.planNo !== item.planNo.trim())) {
+      return { orderNo: item.orderNo, status: "ambiguous", detail: "无法唯一确定 SPF 入库计划，未修改运单，请人工核对。" };
     }
+    break;
   }
-
-  if (rankedCandidates.length === 0) {
+  if (!candidate) {
     return {
       orderNo: item.orderNo,
       status: "failed",
       detail: "在 ShopMell「已发货(已发往仓库)」中未找到匹配的 SPF 入库计划。",
     };
   }
-
-  const newest = rankedCandidates[0]!;
-  const olderDuplicates = rankedCandidates.slice(1);
-  const matchedPlanNo = newest.planNo || item.planNo?.trim() || undefined;
-  let voidedCount = 0;
-  const voidWarnings: string[] = [];
-
-  for (const duplicate of olderDuplicates) {
-    if (duplicate.text.includes("重复作废")) continue;
-    let tagged = duplicate.planNo
-      ? await tagMatchingWaybillRow(page, { keyword: duplicate.planNo })
-      : await tagMatchingWaybillRow(page, { keyword: matchedTerm, index: duplicate.index });
-    if (!tagged && duplicate.planNo) {
-      await searchShopmellPutInList(page, duplicate.planNo);
-      tagged = await tagMatchingWaybillRow(page, { keyword: duplicate.planNo });
-    }
-    if (!tagged) {
-      voidWarnings.push(`${duplicate.planNo || "旧计划"}未定位`);
-      continue;
-    }
-    const voided = await editTaggedShopmellWaybillRow(page, {
-      carrier: "重复作废",
-      allowFreeTextCarrier: true,
-    });
-    if (voided.ok) {
-      voidedCount += 1;
-    } else {
-      voidWarnings.push(`${duplicate.planNo || "旧计划"}标记作废失败：${voided.detail}`);
-    }
-  }
-
-  const duplicateSuffix = [
-    ...(voidedCount > 0 ? [`其余 ${voidedCount} 条重复计划已标记为重复作废`] : []),
-    ...voidWarnings,
-  ].join("；");
-
+  const matchedPlanNo = candidate.planNo;
   const targetTracking = item.tracking.trim();
   const targetCarrier = item.carrier.trim();
   const normalizedCarrier = normalizeCarrierName(targetCarrier);
@@ -597,30 +540,23 @@ async function syncSingleShopmellWaybill(
     targetCarrier &&
     targetCarrier !== "xxx" &&
     targetTracking &&
-    newest.text.includes(targetTracking) &&
-    (newest.text.includes(targetCarrier) || (normalizedCarrier.length >= 2 && newest.text.includes(normalizedCarrier)))
+    candidate.text.split(/[^a-zA-Z0-9_-]+/).includes(targetTracking) &&
+    (candidate.text.includes(targetCarrier) || (normalizedCarrier.length >= 2 && candidate.text.includes(normalizedCarrier)))
   ) {
     return {
       orderNo: item.orderNo,
       ...(matchedPlanNo ? { planNo: matchedPlanNo } : {}),
       status: "synced",
-      detail: `已回写 ShopMell${matchedPlanNo ? `（${matchedPlanNo}）` : ""}：${item.carrier} ${item.tracking}${duplicateSuffix ? `；${duplicateSuffix}` : ""}`,
+      detail: `已回写 ShopMell${matchedPlanNo ? `（${matchedPlanNo}）` : ""}：${item.carrier} ${item.tracking}`,
     };
   }
 
-  let taggedNewest = newest.planNo
-    ? await tagMatchingWaybillRow(page, { keyword: newest.planNo })
-    : await tagMatchingWaybillRow(page, { keyword: matchedTerm, index: newest.index });
-  if (!taggedNewest) {
-    await searchShopmellPutInList(page, newest.planNo || matchedTerm);
-    taggedNewest = await tagMatchingWaybillRow(page, { keyword: newest.planNo || matchedTerm });
-  }
-  if (!taggedNewest) {
+  if (!await tagMatchingWaybillRow(page, { keyword: matchedPlanNo })) {
     return {
       orderNo: item.orderNo,
       ...(matchedPlanNo ? { planNo: matchedPlanNo } : {}),
       status: "failed",
-      detail: "未能重新定位最新的 SPF 入库计划行，将在下次刷新时重试。",
+      detail: "未能重新定位指定的 SPF 入库计划行，将在下次刷新时重试。",
     };
   }
 
@@ -629,11 +565,12 @@ async function syncSingleShopmellWaybill(
     tracking: item.tracking,
   });
   if (!edited.ok) {
+    const locked = candidate.text.includes("完成") && edited.detail.includes("未找到 ShopMell「编辑运单信息」");
     return {
       orderNo: item.orderNo,
-      ...(matchedPlanNo ? { planNo: matchedPlanNo } : {}),
-      status: "failed",
-      detail: edited.detail,
+      planNo: matchedPlanNo,
+      status: locked ? "not_editable" : "failed",
+      detail: locked ? "计划已完成，无法编辑运单，请人工核对。" : edited.detail,
     };
   }
 
@@ -641,7 +578,7 @@ async function syncSingleShopmellWaybill(
     orderNo: item.orderNo,
     ...(matchedPlanNo ? { planNo: matchedPlanNo } : {}),
     status: "synced",
-    detail: `已回写 ShopMell${matchedPlanNo ? `（${matchedPlanNo}）` : ""}：${item.carrier} ${item.tracking}${duplicateSuffix ? `；${duplicateSuffix}` : ""}`,
+    detail: `已回写 ShopMell${matchedPlanNo ? `（${matchedPlanNo}）` : ""}：${item.carrier} ${item.tracking}`,
   };
 }
 
@@ -651,14 +588,14 @@ async function searchShopmellPutInList(page: Page, term: string): Promise<void> 
   if (await prependSelectInput.isVisible().catch(() => false)) {
     const currentMode = (await prependSelectInput.inputValue().catch(() => "")).trim();
     if (currentMode !== targetMode) {
-      await prependSelectInput.click();
+      await clickWaybillControl(prependSelectInput);
       await page.waitForTimeout(200);
       const option = page
         .locator(".el-select-dropdown__item:visible")
         .filter({ hasText: new RegExp(`^${targetMode}$`) })
         .first();
       if (await option.isVisible().catch(() => false)) {
-        await option.click();
+        await clickWaybillControl(option);
         await page.waitForTimeout(200);
       }
     }
@@ -671,7 +608,7 @@ async function searchShopmellPutInList(page: Page, term: string): Promise<void> 
     await pasteInputValue(searchInput, term);
     const searchButton = page.getByRole("button", { name: /^(搜索|查询)$/ }).first();
     if (await searchButton.isVisible().catch(() => false)) {
-      await searchButton.click();
+      await clickWaybillControl(searchButton);
     } else {
       await searchInput.press("Enter").catch(() => undefined);
     }
@@ -704,11 +641,10 @@ async function applyShopmellCarrier(
   page: Page,
   dialog: ReturnType<Page["locator"]>,
   carrier: string,
-  options?: { allowFreeText?: boolean },
 ): Promise<boolean> {
   const selectInput = dialog.locator(".el-select input").first();
   if (await selectInput.isVisible().catch(() => false)) {
-    return selectShopmellCarrierFromDropdown(page, selectInput, carrier, options?.allowFreeText);
+    return selectShopmellCarrierFromDropdown(page, selectInput, carrier);
   }
 
   const carrierFormItem = dialog.locator(".el-form-item").filter({ hasText: "承运商" }).first();
@@ -743,18 +679,14 @@ async function selectShopmellCarrierFromDropdown(
   page: Page,
   selectInput: ReturnType<Page["locator"]>,
   carrier: string,
-  allowFreeText = false,
 ): Promise<boolean> {
-  await selectInput.click();
+  await clickWaybillControl(selectInput);
   await page.waitForTimeout(300);
 
   const normalizedTarget = normalizeCarrierName(carrier);
   const options = page.locator(".el-select-dropdown__item:visible");
   const count = await options.count().catch(() => 0);
-  if (count === 0) {
-    await pasteInputValue(selectInput, carrier).catch(() => undefined);
-    return true;
-  }
+  if (count === 0) return false;
 
   for (let index = 0; index < count; index += 1) {
     const option = options.nth(index);
@@ -764,26 +696,7 @@ async function selectShopmellCarrierFromDropdown(
       normalizeCarrierName(label) === normalizedTarget ||
       (normalizedTarget.length >= 2 && normalizeCarrierName(label).includes(normalizedTarget))
     ) {
-      await option.click();
-      return true;
-    }
-  }
-  if (allowFreeText) {
-    const isReadonly = await selectInput
-      .evaluate((el) => el instanceof HTMLInputElement && el.readOnly)
-      .catch(() => false);
-    if (!isReadonly) {
-      await pasteInputValue(selectInput, carrier).catch(() => undefined);
-      await page.waitForTimeout(200);
-      const createdOption = page
-        .locator(".el-select-dropdown__item:visible")
-        .filter({ hasText: carrier })
-        .first();
-      if (await createdOption.isVisible().catch(() => false)) {
-        await createdOption.click().catch(() => undefined);
-      } else {
-        await selectInput.press("Enter").catch(() => undefined);
-      }
+      await clickWaybillControl(option);
       return true;
     }
   }
@@ -799,14 +712,8 @@ function waybillCacheKeys(item: ShopmellWaybillUpdateInput, resolvedPlanNo?: str
   const tracking = item.tracking.trim();
   if (!carrier || !tracking) return [];
   const suffix = `${carrier}::${tracking}`;
-  const keys: string[] = [];
   const planNo = resolvedPlanNo?.trim() || item.planNo?.trim();
-  if (planNo) keys.push(`plan:${planNo}::${suffix}`);
-  const prev = item.previousTracking?.trim();
-  if (prev) keys.push(`prev:${prev}::${suffix}`);
-  const po = item.purchaseOrderNo?.trim();
-  if (po) keys.push(`po:${po}::${suffix}`);
-  return keys;
+  return planNo ? [`plan:${planNo}::${suffix}`] : [];
 }
 
 function findCachedWaybillResult(
@@ -1822,6 +1729,26 @@ async function bindSingleScrapedCard(
   }
 }
 
+// CloakBrowser's human click runs scroll/stability checks that fail on animating Element UI dialogs.
+export async function clickBindDialogControl(
+  control: ReturnType<Page["locator"]>,
+  label: string,
+): Promise<void> {
+  if (typeof control.waitFor === "function") {
+    await control.waitFor({ state: "visible", timeout: 4_000 });
+  }
+  if (typeof control.evaluate === "function") {
+    await control.evaluate((element: HTMLElement, controlLabel: string) => {
+      if (!element.isConnected || !element.getClientRects().length || element.matches(":disabled, [aria-disabled=true]")) {
+        throw new Error(`绑定商品弹窗中的「${controlLabel}」控件已失效或不可用。`);
+      }
+      element.click();
+    }, label);
+    return;
+  }
+  await control.click({ timeout: 4_000 });
+}
+
 async function ensureBindDialogSpuSearch(
   page: Page,
   dialog: ReturnType<Page["locator"]>,
@@ -1832,7 +1759,7 @@ async function ensureBindDialogSpuSearch(
   if (await selectInput.isVisible().catch(() => false)) {
     const modeValue = (await selectInput.inputValue().catch(() => "")).trim();
     if (modeValue !== "SPU") {
-      await selectInput.click();
+      await clickBindDialogControl(selectInput, "搜索类型");
       const spuOption = page.locator(".el-select-dropdown__item:visible").filter({ hasText: /^SPU$/ }).first();
       if (typeof spuOption.waitFor === "function") {
         await spuOption.waitFor({ state: "visible", timeout: 1_500 }).catch(() => undefined);
@@ -1840,7 +1767,7 @@ async function ensureBindDialogSpuSearch(
         await page.waitForTimeout(200);
       }
       if (await spuOption.isVisible().catch(() => false)) {
-        await spuOption.click();
+        await clickBindDialogControl(spuOption, "SPU 选项");
       }
     }
     exactSpuSearch = (await selectInput.inputValue().catch(() => "")).trim() === "SPU";
@@ -1850,13 +1777,7 @@ async function ensureBindDialogSpuSearch(
   await pasteInputValue(searchInput, spu);
   const searchButton = dialog.getByRole("button", { name: "搜索" }).first();
   const status = await waitForShopmellQuery(page, "/erp/dealer/product/page", spu, async () => {
-    try {
-      await searchButton.click({ timeout: 4_000 });
-    } catch (error) {
-      // CloakBrowser raises this before sending the click while the dialog is moving.
-      if (!(error instanceof Error) || error.name !== "ElementNotStableError") throw error;
-      await searchButton.click({ timeout: 4_000 });
-    }
+    await clickBindDialogControl(searchButton, "搜索");
   }, { requireSuccessCode: true, timeoutMs: 12_000 });
   if (status !== "loaded") {
     const reason = status === "timeout" ? "超时" : "被 ShopMell 拒绝";
@@ -1871,7 +1792,7 @@ async function ensureBindDialogSpuSearch(
 
   const expandIcon = dialog.locator(".el-table__expand-icon:not(.el-table__expand-icon--expanded)").first();
   if (await expandIcon.isVisible().catch(() => false)) {
-    await expandIcon.click();
+    await clickBindDialogControl(expandIcon, "展开子 SKU");
     await dialog.locator(".el-table__expanded-cell .productItem, .el-table__expanded-cell .el-table__empty-block")
       .first().waitFor({ state: "visible", timeout: 4_000 });
   }

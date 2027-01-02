@@ -209,6 +209,10 @@ export async function migrateLogistics(database: SchemaDatabase): Promise<void> 
     SET status = 'failed', error_detail = '服务重启前任务未完成，未自动重放外部写入。',
       completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
     WHERE status IN ('queued', 'running')
+      AND NOT EXISTS (
+        SELECT 1 FROM platform.jobs WHERE type = 'logistics.sync_run'
+          AND status IN ('queued','running','paused_auth') AND payload->>'runId' = run_id
+      )
   `);
   await database.execute(`
     UPDATE logistics_sync_nodes
@@ -223,12 +227,20 @@ export async function migrateLogistics(database: SchemaDatabase): Promise<void> 
     SET status = 'failed', error_detail = '服务重启前物流刷新任务未完成。',
       completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
     WHERE status IN ('queued', 'running')
+      AND NOT EXISTS (
+        SELECT 1 FROM platform.jobs WHERE type = 'logistics.refresh_run'
+          AND status IN ('queued','running','paused_auth') AND payload->>'refreshId' = refresh_id
+      )
   `);
   await database.execute(`
     UPDATE logistics_bind_runs
     SET status = 'failed', error_detail = '服务重启前 ShopMell 商品绑定任务未完成。',
       completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
     WHERE status IN ('queued', 'running')
+      AND NOT EXISTS (
+        SELECT 1 FROM platform.jobs WHERE type = 'logistics.bind_run'
+          AND status IN ('queued','running','paused_auth') AND payload->>'bindId' = bind_id
+      )
   `);
   const existingExports = await database.query<{
     exportId: string;
@@ -236,7 +248,7 @@ export async function migrateLogistics(database: SchemaDatabase): Promise<void> 
     createdAt: string;
   }>(`
     SELECT export_id AS "exportId", rows_json AS "rowsJson", created_at AS "createdAt"
-    FROM logistics_inbound_exports
+    FROM logistics_inbound_exports WHERE deleted_at IS NULL
   `);
   for (const existingExport of existingExports) {
     for (const row of parseExportRows(existingExport.rowsJson)) {
@@ -376,7 +388,7 @@ export async function prepareRetrySyncRun(
     }
     if (
       await tx.queryOne(
-        `SELECT 1 FROM logistics_inbound_exports WHERE run_id = $1 AND deleted_at IS NOT NULL`,
+        `SELECT 1 FROM logistics_inbound_exports WHERE run_id = $1 AND (deleted_at IS NOT NULL OR import_status IN ('imported', 'importing'))`,
         [runId],
       )
     ) {
@@ -642,7 +654,7 @@ export async function finishSyncRun(
   await database.execute(
     `
       UPDATE logistics_sync_runs SET
-        status = $1, source_count = $2, linked_count = $3, updated_count = $4,
+        status = $1, source_count = GREATEST(source_count, $2), linked_count = $3, updated_count = $4,
         unchanged_count = $5, pending_count = $6, error_count = $7, error_detail = $8,
         completed_at = $9, updated_at = $10
       WHERE run_id = $11
@@ -662,6 +674,12 @@ export async function finishSyncRun(
     ],
   );
   if (status === "failed" || status === "needs_login") {
+    await database.execute(
+      `UPDATE logistics_inbound_exports SET import_status = 'import_failed',
+        import_detail = '导入结果未确认，请核对 ShopMell 后再重试。', updated_at = $1
+        WHERE run_id = $2 AND import_status = 'importing' AND deleted_at IS NULL`,
+      [timestamp, runId],
+    );
     await database.execute(
       `
         UPDATE logistics_sync_nodes
@@ -1356,7 +1374,7 @@ export async function markInboundExportStatus(
         import_detail = $2,
         imported_at = CASE WHEN $3 = 'imported' THEN $4 ELSE imported_at END,
         updated_at = $5
-      WHERE export_id = $6 AND deleted_at IS NULL
+      WHERE export_id = $6 AND deleted_at IS NULL AND import_status <> 'imported'
         AND ($7 <> 'importing' OR import_status IN ('generated', 'import_failed'))
     `,
     [status, detail, status, timestamp, timestamp, exportId, status],

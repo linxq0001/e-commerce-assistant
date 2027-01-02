@@ -29,15 +29,27 @@ export function formatLogisticsTime(value: string): string {
 }
 
 export interface PausedLogisticsJob {
+  id: string;
+  updatedAt: string;
   type: string;
-  payload: { refreshId?: string };
-  checkpoint: { reason: string } | null;
+  payload: { refreshId?: string; runId?: string; bindId?: string; exportId?: string };
+  checkpoint: { reason: string; code?: string } | null;
 }
 
-export function pausedRefreshReason(jobs: PausedLogisticsJob[], refreshId: string) {
-  return jobs.find((job) =>
-    job.type === "logistics.refresh_run" && job.payload.refreshId === refreshId
-  )?.checkpoint?.reason;
+export function logisticsPause(
+  jobs: PausedLogisticsJob[],
+  type: "sync_run" | "refresh_run" | "bind_run" | "import_inbound",
+  id: string | undefined,
+  connections: LogisticsConnection[],
+) {
+  if (!id) return;
+  const key = ({ sync_run: "runId", refresh_run: "refreshId", bind_run: "bindId", import_inbound: "exportId" } as const)[type];
+  const job = jobs.find((item) => item.type === `logistics.${type}` && item.payload[key] === id);
+  if (!job?.checkpoint) return;
+  const connection = connections.find((item) => job.checkpoint?.code === `${item.system}_login_required`);
+  const verified = connection?.status === "connected" && connection.lastVerifiedAt
+    && Date.parse(connection.lastVerifiedAt) > Date.parse(job.updatedAt);
+  return { reason: job.checkpoint.reason, system: connection?.system, resumeJobId: verified ? job.id : undefined };
 }
 
 export function mergeInboundExports(

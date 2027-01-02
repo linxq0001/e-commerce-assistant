@@ -61,6 +61,7 @@ function createMockSheinOpenApi(): SheinOpenApiClient {
       items: [],
     })),
     submitCn46Backfill: vi.fn(async () => ({ state: "reviewing" as const, reason: "ok" })),
+    updateSpuTitle: vi.fn(async () => ({ status: "submitted" as const })),
     readOrders: vi.fn(async () => ({
       items: [
         {

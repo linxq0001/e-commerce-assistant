@@ -50,7 +50,7 @@ export interface ShopmellWaybillUpdateInput {
 
 export interface ShopmellWaybillUpdateResult {
   orderNo: string;
-  status: Exclude<ShopmellWaybillSyncStatus, "pending" | "not_needed" | "not_editable">;
+  status: Exclude<ShopmellWaybillSyncStatus, "pending" | "not_needed">;
   planNo?: string;
   detail?: string;
 }
@@ -144,7 +144,7 @@ export interface LogisticsAutomation {
   runShopmellOrdersSession?<T>(
     work: (session: ShopmellOrdersSession) => Promise<T>,
   ): Promise<T>;
-  syncShopmellWaybills?(items: ShopmellWaybillUpdateInput[]): Promise<ShopmellWaybillUpdateResult[]>;
+  syncShopmellWaybills?(items: ShopmellWaybillUpdateInput[], onProgress?: (processed: number) => Promise<void>): Promise<ShopmellWaybillUpdateResult[]>;
 }
 
 export interface LogisticsProductCreationPayload {

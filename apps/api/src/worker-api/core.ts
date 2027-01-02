@@ -131,6 +131,9 @@ export function createWorkerCoreRoutes(
       const body = c.req.valid("json");
       const timestamp = now();
       const job = await failJob(dbCtx.db, jobId, body, timestamp);
+      if (job.status === "queued" && job.type.startsWith("logistics.")) {
+        return c.json({ job, domainSync: { handled: false } }, 200);
+      }
       const domainSync = await dispatchWorkerJobFailure(
         options,
         job,

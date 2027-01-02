@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createApiApp } from "../../../src/app.js";
+import { countJobsByStatus, listJobs, resumePausedJob } from "../../../src/jobs/queue.js";
 import { platformJobs } from "../../../src/db/schema/platform.js";
 import { buildInboundWorkbookBytes } from "../../../src/modules/logistics/inbound-excel.js";
 import { signMiaoshouOpenApiRequest } from "../../../src/modules/logistics/miaoshou-openapi.js";
@@ -56,6 +57,12 @@ describe("logistics Hono module", () => {
       },
       now: () => new Date("2026-10-10T08:00:00.000Z"),
     });
+
+    const offline = await app.request("/api/logistics/sync-runs", { method: "POST" });
+    expect(offline.status).toBe(503);
+    expect(await offline.json()).toMatchObject({ code: "logistics_agent_offline" });
+    await dbHandle.ctx.pool.query(`INSERT INTO platform.workers(worker_id, capabilities, status)
+      VALUES ('test', ARRAY['shopmell'], 'idle')`);
 
     // 1. Settings
     const getSettingsRes = await app.request("/api/logistics/settings");
@@ -204,6 +211,9 @@ describe("logistics Hono module", () => {
       run: { trigger: "export", exportId, status: "queued" },
     });
 
+    const conflict = await app.request(`/api/logistics/inbound-exports/${exportId}/import`, { method: "POST" });
+    expect(conflict.status).toBe(409);
+    await dbHandle.ctx.pool.query("UPDATE logistics.logistics_bind_runs SET status = 'completed'");
     const importRes = await app.request(`/api/logistics/inbound-exports/${exportId}/import`, {
       method: "POST",
     });
@@ -218,6 +228,7 @@ describe("logistics Hono module", () => {
     });
     expect(busyDeleteRes.status).toBe(409);
 
+    await dbHandle.ctx.pool.query("UPDATE logistics.logistics_inbound_exports SET import_status = 'imported'");
     // Create a second idle export and delete it cleanly
     const secondExportRes = await app.request("/api/logistics/inbound-exports", {
       method: "POST",
@@ -234,15 +245,20 @@ describe("logistics Hono module", () => {
     expect(deletedRes.status).toBe(204);
 
     // 5. Sync & Refresh runs
-    const syncRes = await app.request("/api/logistics/sync-runs", { method: "POST" });
-    expect(syncRes.status).toBe(202);
-    const syncBody = (await syncRes.json()) as { runId: string; reused: boolean };
+    await dbHandle.ctx.pool.query("UPDATE logistics.logistics_inbound_exports SET import_status = 'imported'");
+    const [syncRes, other] = (await Promise.all([1, 2].map(() =>
+      app.request("/api/logistics/sync-runs", { method: "POST" }),
+    ))).sort((a, b) => b.status - a.status);
+    expect(other!.status).toBe(200);
+    expect(syncRes!.status).toBe(202);
+    const syncBody = (await syncRes!.json()) as { runId: string; reused: boolean };
     expect(syncBody.reused).toBe(false);
 
     const getSyncRes = await app.request(`/api/logistics/sync-runs/${syncBody.runId}`);
     expect(getSyncRes.status).toBe(200);
     expect(await getSyncRes.json()).toMatchObject({ run: { runId: syncBody.runId, status: "queued" } });
 
+    await dbHandle.ctx.pool.query("UPDATE logistics.logistics_sync_runs SET status = 'completed'");
     const refreshPostRes = await app.request("/api/logistics/refresh-runs", { method: "POST" });
     expect(refreshPostRes.status).toBe(202);
 
@@ -254,7 +270,16 @@ describe("logistics Hono module", () => {
 
     // Verify queued jobs in platform.jobs all carry capability "shopmell"
     const jobs = await dbHandle.ctx.db.select().from(platformJobs);
+    expect(jobs.filter((job) => job.type === "logistics.sync_run")).toHaveLength(1);
     expect(jobs.length).toBeGreaterThanOrEqual(5);
     expect(jobs.every((job) => job.capability === "shopmell")).toBe(true);
+
+    await dbHandle.ctx.pool.query("UPDATE platform.jobs SET status = 'paused_auth' WHERE type IN ('logistics.sync_run','logistics.refresh_run')");
+    const paused = await listJobs(dbHandle.ctx.db, { status: "paused_auth" });
+    expect(paused.map((job) => job.type)).toEqual(["logistics.refresh_run"]);
+    expect((await countJobsByStatus(dbHandle.ctx.db)).paused_auth).toBe(1);
+    await expect(resumePausedJob(dbHandle.ctx.db, jobs.find((job) => job.type === "logistics.sync_run")!.id)).rejects.toMatchObject({ status: 409 });
+    const attempts = await Promise.allSettled([1, 2].map(() => resumePausedJob(dbHandle.ctx.db, paused[0]!.id)));
+    expect(attempts.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
   });
 });

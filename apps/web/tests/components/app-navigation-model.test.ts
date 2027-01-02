@@ -34,6 +34,7 @@ describe("app navigation model", () => {
       "/reports/order-summary",
       "/reports/analytics",
       "/reports/product-daily",
+      "/reports/operations-tools",
       "/stores",
       "/forwarders",
       "/control-plane",
@@ -52,9 +53,10 @@ describe("app navigation model", () => {
       { href: "/reports/order-summary", label: "订单汇总", icon: "orderDetails" },
       { href: "/reports/analytics", label: "运营分析", icon: "analytics" },
       { href: "/reports/product-daily", label: "商品每日监控", icon: "productDaily" },
+      { href: "/reports/operations-tools", label: "运营工具", icon: "operationsTools" },
     ]);
 
-    const [orderDetailsItem, analyticsItem, productDailyItem] = reportsGroup.items;
+    const [orderDetailsItem, analyticsItem, productDailyItem, operationsToolsItem] = reportsGroup.items;
     expect(orderDetailsItem?.shortLabel).toBe("汇");
     expect(orderDetailsItem?.subItems).toBeUndefined();
     expect(isNavigationItemActive(orderDetailsItem!, "/reports")).toBe(true);
@@ -71,6 +73,11 @@ describe("app navigation model", () => {
     expect(isNavigationItemActive(productDailyItem!, "/reports/order-summary")).toBe(false);
     expect(isNavigationItemActive(productDailyItem!, "/reports/analytics")).toBe(false);
     expect(isNavigationItemActive(productDailyItem!, "/reports")).toBe(false);
+    expect(isNavigationItemActive(productDailyItem!, "/reports/operations-tools")).toBe(false);
+
+    expect(isNavigationItemActive(operationsToolsItem!, "/reports/operations-tools")).toBe(true);
+    expect(isNavigationItemActive(operationsToolsItem!, "/reports/product-daily")).toBe(false);
+    expect(operationsToolsItem?.shortLabel).toBe("具");
   });
 
   test("选品中心 matches all 4 selection sub-routes and keeps default entry at /selection", () => {
@@ -172,6 +179,11 @@ describe("app navigation model", () => {
       itemLabel: "商品每日监控",
       itemHref: "/reports/product-daily",
     });
+    expect(resolveNavigationBreadcrumb("/reports/operations-tools")).toEqual({
+      groupLabel: "运营报表",
+      itemLabel: "运营工具",
+      itemHref: "/reports/operations-tools",
+    });
   });
 
   test("exposes all sub-views inside quickJumpTargets for Cmd+K search", () => {
@@ -186,6 +198,7 @@ describe("app navigation model", () => {
     expect(targetHrefs).toContain("/reports/order-summary");
     expect(targetHrefs).toContain("/reports/analytics");
     expect(targetHrefs).toContain("/reports/product-daily");
+    expect(targetHrefs).toContain("/reports/operations-tools");
 
     const orderDetailsTarget = quickJumpTargets.find(
       (item) => item.href === "/reports/order-summary",
@@ -214,5 +227,14 @@ describe("app navigation model", () => {
       icon: "productDaily",
     });
     expect(productDailyTarget?.keywords).toContain("14天动销");
+    const operationsToolsTarget = quickJumpTargets.find(
+      (item) => item.href === "/reports/operations-tools",
+    );
+    expect(operationsToolsTarget).toMatchObject({
+      label: "运营工具",
+      groupLabel: "运营报表",
+      icon: "operationsTools",
+    });
+    expect(operationsToolsTarget?.keywords).toContain("批量下架");
   });
 });
