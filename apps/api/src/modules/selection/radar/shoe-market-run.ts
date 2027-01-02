@@ -134,10 +134,10 @@ export async function createShoeMarketRun(
   const orders = await orderEvidence(database, port);
   const csv = typeof body.csvText === "string" ? body.csvText : "";
   const supplement = createHash("sha256").update(csv.trim()).digest("hex");
-  return database.transaction(async (tx) => {
+  return database.transaction(async (tx, client) => {
     await tx.query("SELECT pg_advisory_xact_lock(hashtext('shoe-us-daily'))");
     // 让现有入池及任务操作使用同一连接，失败时连同当日快照一起回滚。
-    const scoped: SchemaDatabase = { ...database, ...tx, transaction: (fn) => fn(tx) };
+    const scoped: SchemaDatabase = { ...database, ...tx, transaction: (fn) => fn(tx, client) };
     const rows = await tx.query<{ id: string; data: string }>(
       `
       SELECT snapshot_id AS id,items_json AS data FROM auto_selection_market_ranking_snapshots
