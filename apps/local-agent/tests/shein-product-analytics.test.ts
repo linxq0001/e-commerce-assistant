@@ -77,9 +77,9 @@ describe("shein-product-analytics scraper", () => {
         setRequestHeader(...args: string[]) { void args; }
         send(body: string) { void body; }
       }
-      return runInNewContext(sheinProductAnalyticsScript({ dateUs: "2026-12-29", maxPages }), {
+      return runInNewContext(sheinProductAnalyticsScript({ seller: "store", dateUs: "2026-12-29", maxPages }), {
         location: { origin: "https://sso.geiwohuo.com", href: "https://sso.geiwohuo.com/#/sbn/merchandise/details" },
-        document: { body: { innerText: "商品明细" } },
+        document: { body: { innerText: "半托管店铺\nstore\n商品明细 SKC列表" }, hasFocus: () => false, querySelector: () => null },
         XMLHttpRequest: MockRequest,
         setTimeout(resolve: () => void) {
           const request = new MockRequest();
@@ -103,8 +103,52 @@ describe("shein-product-analytics scraper", () => {
     await expect(execute("20261229", 2, 1)).rejects.toThrow("traffic_incomplete");
     await expect(execute("20261229", 2, 2)).rejects.toThrow("traffic_page_failed");
     expect(parseSheinProductAnalyticsPayload(await execute("20261230", 1, 1))).toMatchObject({
-      dateUs: "2026-12-29", period7dStart: "2026-12-23", items: [{ ctr7dPct: 0.5, ctr1dPct: 0.5 }],
+      dateUs: "2026-12-29", period7dStart: "2026-12-23", pageCounts: { daily: [1], weekly: [1] }, items: [{ ctr7dPct: 0.5, ctr1dPct: 0.5 }],
     });
+  });
+
+  test("refreshes only a verified idle dedicated tab on a stale date", async () => {
+    for (const active of [true, false]) {
+      let reloads = 0;
+      const result = await runInNewContext(sheinProductAnalyticsScript({ seller: "shop", refreshOnly: true }), {
+        location: {
+          origin: "https://sso.geiwohuo.com", href: "https://sso.geiwohuo.com/#/sbn/merchandise/details",
+          reload: () => reloads++,
+        },
+        document: {
+          body: { innerText: "半托管店铺\nshop\n商品明细 SKC列表" },
+          hasFocus: () => active, querySelector: () => null,
+        },
+      });
+      expect(result.code).toBe(active ? "traffic_tab_busy" : "traffic_refreshing");
+      expect(reloads).toBe(active ? 0 : 1);
+    }
+  });
+
+  test("rejects focused or wrong-seller pages before interacting with the page", async () => {
+    for (const [seller, focus] of [["wrong", false], ["shop", true]] as const) {
+      const result = await runInNewContext(sheinProductAnalyticsScript({ seller: "shop" }), {
+        location: { origin: "https://sso.geiwohuo.com", href: "https://sso.geiwohuo.com/#/sbn/merchandise/details" },
+        document: { body: { innerText: `半托管店铺\n${seller}\n商品明细 SKC列表` }, hasFocus: () => focus, querySelector: () => null },
+      });
+      expect(result.code).toBe("traffic_tab_busy");
+    }
+  });
+
+  test("rejects duplicate or partial receipts when page totals are supplied", () => {
+    for (const items of [[{ skc: "A" }], [{ skc: "A" }, { skc: "A" }]]) {
+      expect(() => parseSheinProductAnalyticsPayload({
+        items, totalSkcs: 2, pageCounts: { daily: [1, 1], weekly: [2] },
+      })).toThrow("traffic_incomplete");
+    }
+  });
+
+  test("stops at a security challenge before refreshing the analytics tab", async () => {
+    const result = await runInNewContext(sheinProductAnalyticsScript({ seller: "shop", refreshOnly: true }), {
+      location: { origin: "https://sso.geiwohuo.com", href: "https://sso.geiwohuo.com/#/sbn/merchandise/details" },
+      document: { body: { innerText: "半托管店铺\nshop\n商品明细 SKC列表\n请完成安全验证" }, querySelector: () => null },
+    });
+    expect(result.code).toBe("blocked_captcha");
   });
 
   test("returns needsLogin cleanly when Seller Center session expired", () => {
@@ -118,7 +162,7 @@ describe("shein-product-analytics scraper", () => {
   });
 
   test("builds syntactically valid browser extraction script", () => {
-    const script = sheinProductAnalyticsScript({ maxPages: 5, pageSize: 100 });
+    const script = sheinProductAnalyticsScript({ seller: "store", maxPages: 5, pageSize: 100 });
     expect(script).toContain("/sbn/new_goods/get_skc_diagnose_list");
     expect(script).toContain("x-gw-auth");
     expect(script).toContain("MAX_PAGES = 5");
