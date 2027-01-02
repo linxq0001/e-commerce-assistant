@@ -149,7 +149,7 @@ export interface ProductSelectionRecord extends ProductSelectionEvaluation {
     platform?: string | null;
     draftId?: string | null;
     sourceProductId: string | null;
-    result: { taskId?: string; draftId?: string | null; status?: string } | null;
+    result: { templateId?:string; target?:string; kind?: string; stores?: import("@/components/selection/shoe-publishing").ShoeStore[]; taskId?: string; draftId?: string | null; status?: string } | null;
     errorDetail: string | null;
   };
   createdAt: string;

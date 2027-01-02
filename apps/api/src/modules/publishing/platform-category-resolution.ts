@@ -56,7 +56,7 @@ export async function enqueueMissingCategoryResolutionJobs(
     SELECT p.platform_product_id AS "platformProductId", p.platform,
       r.content_json AS "contentJson"
     FROM platform_products p
-    JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
+    JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id WHERE p.shoe_store_id=''
   `);
   for (const row of rows) {
     const content = JSON.parse(row.contentJson) as PlatformProductContent;
@@ -241,6 +241,7 @@ async function identifyPlatformProductCategory(
   if (!unchanged) {
     // 只提交类目与识别结果，避免并发文案或媒体更新被旧快照覆盖。
     await savePlatformProductRevision(database, platformProductId, {
+    baseRevisionId: latest.revisionId,
       categoryId,
       categoryResolution: record,
     }, now);

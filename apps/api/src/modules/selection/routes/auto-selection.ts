@@ -1,3 +1,5 @@
+import { shoeDay } from "../shoe-review.js";
+import { createShoeMarketRun, storeBoards } from "../radar/shoe-market-run.js";
 import { schedulerWakeBus } from "../../../schedulers.js";
 import { Hono } from "hono";
 import type { SchemaDatabase } from "../../../db/schema-db.js";
@@ -12,6 +14,7 @@ import {
   deleteAutoSelectionRun,
   getAutoSelectionRun,
   getKeywordsOverview,
+  holdShoe,
   listAutoSelectionCandidates,
   listAutoSelectionRuns,
   parseCompetitorImportCsv,
@@ -37,12 +40,19 @@ import { asObject, parseBoundedInteger, readJsonBody } from "./helpers.js";
 export interface SelectionAutoSelectionRouteDeps {
   database: SchemaDatabase;
   collectionPort: SelectionCollectionPort;
+  settlementFeedbackPort?: import("../ports.js").SettlementFeedbackPort;
   storePort?: SelectionStorePort;
   now: () => Date;
 }
 
 export function createAutoSelectionRoutes(deps: SelectionAutoSelectionRouteDeps) {
   return new Hono()
+    .get("/shoe-day", async c => c.json(await shoeDay(deps.database,deps.now())))
+    .post("/candidates/:candidateId/hold", async c => {
+      const body = asObject(await readJsonBody(c));
+      const item = await holdShoe(deps.database,c.req.param("candidateId"),body.note,deps.now());
+      return c.json({ item });
+    })
     .get("/image-proxy", async (c) => {
       const rawUrl = c.req.query("url")?.trim() ?? "";
       if (!rawUrl) {
@@ -96,19 +106,30 @@ export function createAutoSelectionRoutes(deps: SelectionAutoSelectionRouteDeps)
           409,
         );
       }
+      const body = asObject(await readJsonBody(c));
+      if (body.category === "women_shoes" && body.threeBoards === true) {
+        const now = deps.now();
+        const market = await storeBoards(deps.storePort, body.storeId, body.target, now);
+        const item = await createShoeMarketRun(deps.database, { ...body, market }, now, deps.settlementFeedbackPort);
+        return c.json({ item }, 201);
+      }
       const run = await createTrendingProductsAutoSelectionRun(
         deps.database,
         deps.storePort,
-        await readJsonBody(c),
+        body,
         deps.now(),
       );
       return c.json({ item: run }, 201);
     })
     .post("/runs/import-competitors", async (c) => {
       const body = asObject(await readJsonBody(c));
+      if (body.market !== undefined) {
+        const item = await createShoeMarketRun(deps.database, body, deps.now(), deps.settlementFeedbackPort);
+        return c.json({ item }, 201);
+      }
       const seeds =
         typeof body.csvText === "string"
-          ? parseCompetitorImportCsv(body.csvText)
+          ? parseCompetitorImportCsv(body.csvText, (body.category ?? "women_shoes") === "women_shoes")
           : Array.isArray(body.competitors)
             ? body.competitors.filter(
                 (item): item is Parameters<typeof createSeededAutoSelectionRun>[1]["seeds"][number] =>
@@ -315,6 +336,8 @@ export function createAutoSelectionRoutes(deps: SelectionAutoSelectionRouteDeps)
         candidateId,
         deps.now(),
         {
+          batch: rawBody.batch === true,
+          confirmed: rawBody.confirmed === true,
           ...(reason ? { reason } : {}),
           ...(cooldownDays !== undefined ? { cooldownDays } : {}),
         },

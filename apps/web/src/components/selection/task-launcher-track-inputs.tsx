@@ -1,5 +1,6 @@
 "use client";
 
+import { ShoeBoards } from "./shoe-market";
 import { StatusBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { AutoSelectionKeywordEntry } from "@/lib/auto-selection-types";
@@ -108,7 +109,14 @@ export function TaskLauncherTrackInputs({
                 <div className="font-medium text-emerald-950">
                   读取已绑定紫鸟店铺的 SHEIN 商家后台「热销商品榜 ({activeStrategyPack.displayName})」。
                 </div>
-                <div className="flex flex-wrap items-center gap-4">
+                {activeStrategyPack.categoryCode === "women_shoes" && (
+                  <div className="space-y-2">
+                    <label><input type="checkbox" checked={state.storeMarket} onChange={e=>state.setStoreMarket(e.target.checked)} /> 联动人气、增速和商品榜</label>
+                    {state.storeMarket && <p>各榜需完整 200 名和相同日期，短榜请用 CSV。全店共享每日目标 <input type="number" className="w-16 border" min={10} max={20}
+                      value={state.boards.target} onChange={e=>state.setBoards({...state.boards,target:Number(e.target.value)})}/> 款，每鞋型最多 4 款，覆盖本批数量，不启用定时任务。</p>}
+                  </div>
+                )}
+                <div hidden={activeStrategyPack.categoryCode === "women_shoes" && state.storeMarket} className="flex flex-wrap items-center gap-4">
                   <label className="flex items-center gap-2">
                     <span className="text-[var(--text-secondary)]">拉取榜单前</span>
                     <input
@@ -131,15 +139,16 @@ export function TaskLauncherTrackInputs({
                       onChange={(e) => setBenchmarkPriceUsd(Math.max(1, Number(e.target.value) || 25))}
                       className="h-8 w-20 rounded-md border border-[var(--border)] bg-[var(--bg-card)] px-2 text-sm"
                     />
-                    <span className="text-[var(--text-secondary)]">（后台榜无售价列时用于初算毛利）</span>
+                    <span className="text-[var(--text-secondary)]">（女鞋仅作前台价参考）</span>
                   </label>
                 </div>
               </div>
             ) : discoveryTrack === "csv_import" ? (
               <div className="space-y-2 rounded-md border border-[var(--border)] p-3">
+                {activeStrategyPack.categoryCode === "women_shoes" && <ShoeBoards state={state} />}
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="text-[var(--text-secondary)]">
-                    支持外部选品表格 CSV，必填列：`url, title, priceUsd, imageUrl`（可选 `reviews, keyword, productId`）。
+                    支持外部选品表格 CSV，必填列：`url, title, priceUsd, imageUrl`（女鞋可省略 priceUsd，可选 `reviews, keyword, productId`）。
                   </span>
                   <div className="flex items-center gap-2">
                     <input

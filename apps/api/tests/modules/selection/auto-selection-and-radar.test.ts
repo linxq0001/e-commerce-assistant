@@ -2,12 +2,19 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { desc, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import { createApiApp } from "../../../src/app.js";
 import { createSchemaDatabase } from "../../../src/db/schema-db.js";
 import { platformJobs } from "../../../src/db/schema/platform.js";
 import { createIsolatedTestDatabase } from "../../helpers/test-db.js";
 import { selectBestForwarderForCandidate } from "../../../src/modules/selection/auto-selection-store.js";
+
+function verifiedShoe(productId: string) {
+  return {
+    productId, sales: "近30天成交100双", target: "黑色 36", exact: true, dropship: true,
+    singlePair: true, dispatch48h: true, packedWeight: true, unitPrice: true, freight: true, inStock: true,
+  };
+}
 
 describe("auto-selection & radar Hono modules", () => {
   let mediaDir = "";
@@ -34,8 +41,8 @@ describe("auto-selection & radar Hono modules", () => {
     // 1. Import competitors CSV -> creates run & candidates
     const csvText = [
       "url,title,priceUsd,imageUrl,reviews,sales,keyword",
-      "https://us.shein.com/Women-Suede-Clogs-Slippers-p-12345678.html,Women Suede Platform Clogs Slippers,26.99,https://img.shein.com/12345678.jpg,18,220,suede clogs",
-      "https://us.shein.com/Women-Mesh-Ballet-Flats-p-87654321.html,Women Mesh Ballet Flats Soft Sole,24.50,https://img.shein.com/87654321.jpg,12,140,mesh flats",
+      "https://us.shein.com/Women-Suede-Clogs-Slippers-p-12345678.html,Women Suede Platform Clogs Slippers,,https://img.shein.com/12345678.jpg,18,220,suede clogs",
+      "https://us.shein.com/Women-Mesh-Ballet-Flats-p-87654321.html,Women Mesh Ballet Flats Soft Sole,,https://img.shein.com/87654321.jpg,12,140,mesh flats",
     ].join("\n");
 
     const importRes = await app.request("/api/selection/auto-selection/runs/import-competitors", {
@@ -107,6 +114,12 @@ describe("auto-selection & radar Hono modules", () => {
     const firstCand = candsBody.items[0]!;
     const secondCand = candsBody.items[1]!;
 
+    const unchanged = await app.request(`/api/selection/auto-selection/candidates/${firstCand.candidateId}`, {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ competitorPriceUsd: 25, priceManuallyVerified: true }),
+    });
+    expect(await unchanged.json()).toMatchObject({ item: { priceEstimated: true } });
+
     // 5. Patch candidate 1 to bind 1688 URL/price/weight & supplierMatches, then promote
     const patchRes = await app.request(
       `/api/selection/auto-selection/candidates/${firstCand.candidateId}`,
@@ -151,6 +164,50 @@ describe("auto-selection & radar Hono modules", () => {
       },
     });
 
+    for (const action of ["promote", "reject"]) {
+      const blocked = await app.request(`/api/selection/auto-selection/candidates/${firstCand.candidateId}/${action}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ batch: true }),
+      });
+      expect(blocked.status).toBe(409);
+    }
+    await dbHandle.ctx.pool.query(
+      `UPDATE selection.auto_selection_candidates SET ai_score_detail_json =
+        jsonb_set(ai_score_detail_json::jsonb, '{vlm}', '{"status":"completed","matchLevel":"exact"}')::text
+        WHERE candidate_id = $1`, [firstCand.candidateId],
+    );
+    const switchSource = async (body: object) => {
+      const res = await app.request(`/api/selection/auto-selection/candidates/${firstCand.candidateId}`, {
+        method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(200);
+      return res.json();
+    };
+    expect(await switchSource({ supplierProductUrl: "https://detail.1688.com/offer/777888999001.html", supplierPriceCny: 24 }))
+      .not.toMatchObject({ item: { aiScoreDetail: { vlm: { matchLevel: "exact" } } } });
+    expect(await switchSource({ selectedSupplierIndex: 1 }))
+      .toMatchObject({ item: { aiScoreDetail: { vlm: { matchLevel: "exact" } } } });
+    const wrongSource = await app.request(`/api/selection/auto-selection/candidates/${firstCand.candidateId}`, {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ shoeVerification: verifiedShoe("777888999001") }),
+    });
+    expect(wrongSource.status).toBe(409);
+    const verify = await app.request(`/api/selection/auto-selection/candidates/${firstCand.candidateId}`, {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ shoeVerification: verifiedShoe("777888999000") }),
+    });
+    expect(verify.status).toBe(200);
+    expect(await verify.json()).toMatchObject({ item: {
+      priceEstimated: true, moq: 1, aiScoreDetail: { gateFailures: [] },
+      currentPricingPlan: { discountRate: 0.65 },
+    } });
+    await switchSource({ selectedSupplierIndex: 0 });
+    expect(await switchSource({ selectedSupplierIndex: 1, supplierPriceCny: 37, shippingCostCny: 6, weightKg: 0.75 }))
+      .toMatchObject({ item: {
+        aiScoreDetail: { gateFailures: ["GATE_SHOE_REVIEW_REQUIRED"] },
+        supplierMatches: [expect.anything(), { shoeVerification: { unitPrice: false, freight: false, packedWeight: false } }],
+      } });
+    await switchSource({ supplierPriceCny: 36, shippingCostCny: 0, weightKg: 0.45, shoeVerification: verifiedShoe("777888999000") });
+    vi.stubEnv("SHEIN_US_SHOE_STORE_IDS", "s1,s2,s3,s4,s5,s6,s7");
     const promoteRes = await app.request(
       `/api/selection/auto-selection/candidates/${firstCand.candidateId}/promote`,
       {
@@ -159,6 +216,7 @@ describe("auto-selection & radar Hono modules", () => {
         body: JSON.stringify({}),
       },
     );
+    vi.unstubAllEnvs();
     expect(promoteRes.status).toBe(201);
     const promoteBody = (await promoteRes.json()) as {
       candidate: { candidateId: string; reviewStatus: string; promotedSelectionId: string };
@@ -180,6 +238,49 @@ describe("auto-selection & radar Hono modules", () => {
         productCode: "AUTO-SHOE-01",
       },
     });
+
+    const db4 = createSchemaDatabase(dbHandle.ctx.pool, "selection");
+    const collection = {
+      createBatch: vi.fn(async () => ({ batchId: "unexpected" })),
+      getBatch: async (batchId: string) => ({ batchId, status: "succeeded", items: [{ status: "succeeded", sourceProductId: "actual" }] }),
+    };
+    const claimed = vi.fn(async (sourceProductId: string, platform: string, key: string) => ({
+      items: [{ sourceProductId, platform, draftId: key, platformProductId: key, existing: false }],
+    }));
+    const { processProductSelectionPublishing } = await import("../../../src/modules/selection/product-selection.js");
+    const tick = () => processProductSelectionPublishing(db4, now, collection, { claimPublishingDraft: claimed });
+    await Promise.all([tick(), tick()]);
+    await tick();
+    expect(collection.createBatch).not.toHaveBeenCalled();
+    expect(claimed).toHaveBeenCalledTimes(7);
+    expect(new Set(claimed.mock.calls.map(c => c[2])).size).toBe(7);
+
+    const reviewShoeDraft = vi.fn(async (_draft:string, store:string, revision?:string) => {
+      if (revision && store==="s2") throw new Error("模拟超时");
+      return revision ? {ok:true,attemptId:"attempt-"+store,detail:"已提交"} : {ok:true,revisionId:"v1",detail:"通过"};
+    });
+    const api = createApiApp({dbCtx:dbHandle.ctx,mediaDir,selectionCollectionPort:collection,
+      selectionPublishingPort:{claimPublishingDraft:claimed,reviewShoeDraft,
+        shoeAttempt:async()=>({status:"published",detail:"已发布"})}});
+    const act = (action:string,storeId:string,confirmed=false,revisionId="v1") =>
+      api.request(`/api/selection/product-selections/${promoteBody.selection.selectionId}/shoe-publishing`,{
+        method:"POST", headers:{"content-type":"application/json"},body:JSON.stringify({action,storeId,confirmed,revisionId}),
+      });
+    expect((await act("publish","s1",true)).status).toBe(409);
+    expect((await act("preflight","s1")).status).toBe(200);
+    expect((await act("publish","s1")).status).toBe(409);
+    expect((await act("publish","s1",true,"old")).status).toBe(409);
+    expect(reviewShoeDraft).toHaveBeenCalledTimes(1);
+    const confirmed=await Promise.all([act("publish","s1",true),act("publish","s1",true)]);
+    expect(confirmed.map(r=>r.status).sort()).toEqual([200,409]);
+    expect(reviewShoeDraft).toHaveBeenCalledTimes(2);
+    expect(await (await act("refresh","s1")).json()).toMatchObject({publishing:{result:{
+      stores:expect.arrayContaining([expect.objectContaining({storeId:"s1",status:"published"})])}}});
+    await act("preflight","s2");
+    expect(await (await act("publish","s2",true)).json()).toMatchObject({publishing:{result:{
+      stores:expect.arrayContaining([expect.objectContaining({storeId:"s2",status:"unknown"})])}}});
+    expect((await act("publish","s2",true)).status).toBe(409);
+    expect(claimed).toHaveBeenCalledTimes(7);
 
     // 6. Reject second candidate
     const rejectRes = await app.request(
@@ -270,6 +371,24 @@ describe("auto-selection & radar Hono modules", () => {
     await app.request(`/api/selection/auto-selection/runs/${encodeURIComponent(batchRunId)}/cancel`, {
       method: "POST",
     });
+    const protectedBatch = await app.request("/api/selection/auto-selection/runs/batch-delete", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "failed_or_cancelled" }),
+    });
+    expect(await protectedBatch.json()).toMatchObject({ skippedRunIds: [batchRunId], deletedCandidates: 0 });
+    await dbHandle.ctx.pool.query(
+      "UPDATE selection.auto_selection_candidates SET review_status = 'rejected' WHERE run_id = $1", [batchRunId],
+    );
+    const setStatus = (status: string) => dbHandle.ctx.pool.query(
+      "UPDATE selection.auto_selection_runs SET status = $1 WHERE run_id = $2", [status, batchRunId],
+    );
+    await setStatus("paused_auth");
+    const paused = await app.request("/api/selection/auto-selection/runs/batch-delete", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ runIds: [batchRunId] }),
+    });
+    expect(await paused.json()).toMatchObject({ skippedRunIds: [batchRunId], deletedCandidates: 0 });
+    await setStatus("cancelled");
     const batchCleanRes = await app.request("/api/selection/auto-selection/runs/batch-delete", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -542,7 +661,7 @@ describe("auto-selection & radar Hono modules", () => {
     });
   });
 
-  test("selectBestForwarderForCandidate and promoteAutoSelectionCandidate default to primary forwarder", async () => {
+  test("shoe promotion keeps the task forwarder despite a conflicting request", async () => {
     const app = createApiApp({
       dbCtx: dbHandle.ctx,
       mediaDir,
@@ -615,7 +734,7 @@ describe("auto-selection & radar Hono modules", () => {
     const candA = cands[0]!;
     const candB = cands[1]!;
 
-    // Seed both candidates with the cheaper non-primary forwarder (simulating legacy runs)
+    // A conflicting draft must not override the task forwarder.
     for (const [idx, cand] of [candA, candB].entries()) {
       const offerId = idx === 0 ? "999000111222" : "999000333444";
       const patchRes = await app.request(
@@ -629,6 +748,7 @@ describe("auto-selection & radar Hono modules", () => {
             shippingCostCny: 5,
             weightKg: 0.45,
             forwarderId: cheapFwd.forwarderId,
+            shoeVerification: verifiedShoe(offerId),
           }),
         },
       );
@@ -652,7 +772,7 @@ describe("auto-selection & radar Hono modules", () => {
     expect(promoteDefaultBody.candidate.forwarderId).toBe(primaryFwd.forwarderId);
     expect(promoteDefaultBody.selection.forwarder.forwarderId).toBe(primaryFwd.forwarderId);
 
-    // Promoting with explicit forwarderId must respect the user's choice
+    // Promotion must use the same task forwarder as recalculation.
     const promoteExplicitRes = await app.request(
       `/api/selection/auto-selection/candidates/${candB.candidateId}/promote`,
       {
@@ -666,7 +786,7 @@ describe("auto-selection & radar Hono modules", () => {
       candidate: { forwarderId: string };
       selection: { selectionId: string; forwarder: { forwarderId: string } };
     };
-    expect(promoteExplicitBody.candidate.forwarderId).toBe(cheapFwd.forwarderId);
-    expect(promoteExplicitBody.selection.forwarder.forwarderId).toBe(cheapFwd.forwarderId);
+    expect(promoteExplicitBody.candidate.forwarderId).toBe(primaryFwd.forwarderId);
+    expect(promoteExplicitBody.selection.forwarder.forwarderId).toBe(primaryFwd.forwarderId);
   });
 });

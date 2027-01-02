@@ -1,3 +1,6 @@
+import { runShoePublishing } from "./shoe-publishing.js";
+import { discountedShoePrice } from "@commerce/contracts";
+import { shoeQuote } from "./shoe-supply.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   addColumnIfMissing,
@@ -545,7 +548,9 @@ async function ensurePresetPricingPlans(
         (plan) => plan.name === PRESET_65_10_PLAN_NAME || plan.name === LEGACY_PRESET_65_10_PLAN_NAME,
       )
     ) {
-      const quoteUsd = calculateQuoteUsdForProfitRate(
+      const quoteUsd = evaluation.input.category === "women_shoes"
+        ? shoeQuote(evaluation.calculations.totalCostCny, evaluation.parameters.exchangeRateCnyPerUsd).quoteUsd
+        : calculateQuoteUsdForProfitRate(
         evaluation.calculations.totalCostCny,
         evaluation.parameters.exchangeRateCnyPerUsd,
         PRESET_65_10_DISCOUNT_RATE,
@@ -836,14 +841,16 @@ function evaluateProductSelectionWithForwarder(
   forwarder: ForwarderRecord,
   includeShippingSubsidy = true,
 ): ProductSelectionEvaluation {
+  const shoes = input.category === "women_shoes";
   const parameters: ProductSelectionParameters = {
     ...globalSelectionParameters,
-    shippingSubsidyCny: includeShippingSubsidy ? globalSelectionParameters.shippingSubsidyCny : 0,
+    shippingSubsidyCny: !shoes && includeShippingSubsidy ? globalSelectionParameters.shippingSubsidyCny : 0,
     internationalFreightCnyPerKg: forwarder.internationalFreightCnyPerKg,
     packingFeeCny: forwarder.packingFeeCny,
     operationFeeCny: forwarder.operationFeeCny,
     lastMileFeeCny: forwarder.lastMileFeeCny,
-    discountRate: resolveOriginalDiscountRate(input.category),
+    discountRate: shoes ? PRESET_65_10_DISCOUNT_RATE : resolveOriginalDiscountRate(input.category),
+    ...(shoes ? { marketingDiscountRate: PRESET_65_10_DISCOUNT_RATE, targetGrossMargin: PRESET_65_10_PROFIT_RATE / (1 + PRESET_65_10_PROFIT_RATE), minimumCompetitorMargin: 0 } : {}),
   };
   const purchaseLimitCny =
     input.category === "women_shoes"
@@ -863,17 +870,18 @@ function evaluateProductSelectionWithForwarder(
     + parameters.packingFeeCny
     + parameters.operationFeeCny
     + parameters.lastMileFeeCny;
-  const targetRevenueCny = totalCostCny / (1 - parameters.targetGrossMargin);
+  const pricing = shoes ? shoeQuote(round(totalCostCny), parameters.exchangeRateCnyPerUsd) : null;
+  const targetRevenueCny = pricing?.supplyCny ?? totalCostCny / (1 - parameters.targetGrossMargin);
   const targetShippingSubsidyCny =
     targetRevenueCny < parameters.targetShippingSubsidyThresholdCny ? parameters.shippingSubsidyCny : 0;
   const targetProductRevenueCny = targetRevenueCny - targetShippingSubsidyCny;
   const productOriginalPriceCny =
     targetProductRevenueCny / (parameters.discountRate * parameters.effectiveDiscountRate);
-  const requotedPriceUsd = productOriginalPriceCny / parameters.exchangeRateCnyPerUsd;
-  const suggestedListPriceCny = productOriginalPriceCny;
+  const requotedPriceUsd = pricing?.quoteUsd ?? productOriginalPriceCny / parameters.exchangeRateCnyPerUsd;
+  const suggestedListPriceCny = pricing ? pricing.quoteUsd * parameters.exchangeRateCnyPerUsd : productOriginalPriceCny;
   const suggestedListPriceUsd = requotedPriceUsd;
   const suggestedSalePriceUsd = requotedPriceUsd;
-  const unsubsidizedSuggestedSalePriceUsd =
+  const unsubsidizedSuggestedSalePriceUsd = pricing?.quoteUsd ??
     targetRevenueCny
     / (parameters.discountRate * parameters.effectiveDiscountRate)
     / parameters.exchangeRateCnyPerUsd;
@@ -893,7 +901,7 @@ function evaluateProductSelectionWithForwarder(
       failedChecks.push("weight");
     }
   }
-  if (competitorMargin < parameters.minimumCompetitorMargin) failedChecks.push("competitor_margin");
+  if (!shoes && competitorMargin < parameters.minimumCompetitorMargin) failedChecks.push("competitor_margin");
   return {
     input,
     forwarder: toForwarderSummary(forwarder),
@@ -1378,13 +1386,15 @@ function parseBackupSupplierProductUrls(value: unknown, primarySupplierProductUr
 }
 
 function calculateMarketingPricing(
-  evaluation: Pick<ProductSelectionEvaluation, "parameters" | "calculations">,
+  evaluation: Pick<ProductSelectionEvaluation, "parameters" | "calculations" | "input">,
   quoteUsd: number,
   marketingDiscountRate: number,
 ): ProductSelectionMarketingPricing {
   const parameters = evaluation.parameters;
   const productOriginalPriceCny = quoteUsd * parameters.exchangeRateCnyPerUsd;
-  const productRevenueCny = productOriginalPriceCny * marketingDiscountRate;
+  const productRevenueCny = evaluation.input.category === "women_shoes"
+    ? discountedShoePrice(quoteUsd, marketingDiscountRate, parameters.exchangeRateCnyPerUsd).supplyCny
+    : productOriginalPriceCny * marketingDiscountRate;
   const shippingSubsidyCny = 0;
   const totalRevenueCny = productRevenueCny;
   const grossProfitCny = productRevenueCny - evaluation.calculations.totalCostCny;
@@ -1603,6 +1613,8 @@ export async function startProductSelectionCollection(
   if (!selection) {
     throw new SelectionRequestError("not_found", "The product selection does not exist.", 404);
   }
+  if (selection.collectionBatchId && selection.publishingResultJson && JSON.parse(selection.publishingResultJson)?.kind === "shoe-us-v1")
+    return getProductSelection(database, selectionId, collectionPort);
   const force = options?.force === true;
   if (selection.collectionBatchId) {
     const existing = await getProductSelection(database, selectionId, collectionPort);
@@ -1636,6 +1648,8 @@ export async function startProductSelectionPublishing(
   if (!selection) {
     throw new SelectionRequestError("not_found", "The product selection does not exist.", 404);
   }
+  if (selection.publishingResultJson && JSON.parse(selection.publishingResultJson)?.kind === "shoe-us-v1")
+    throw new SelectionRequestError("shoe_publishing","请在七店工作台逐店预检和确认",409);
   const targetPlatform = validatePublishingPlatform(platform);
   if (selection.publishStatus === "draft_created" && selection.publishingPlatform === targetPlatform) {
     return await getProductSelection(database, selectionId, collectionPort);
@@ -1665,7 +1679,10 @@ export async function processProductSelectionPublishing(
   now: Date,
   collectionPort: SelectionCollectionPort,
   publishingPort: SelectionPublishingPort,
+  shoesOnly = false,
 ): Promise<boolean> {
+  if (await runShoePublishing(database, now, collectionPort, publishingPort)) return true;
+  if (shoesOnly) return false;
   const row = await database.queryOne<{
     selectionId: string;
     collectionBatchId: string;
@@ -1676,7 +1693,7 @@ export async function processProductSelectionPublishing(
       publishing_platform AS "publishingPlatform",
       publish_status AS "publishStatus"
     FROM product_selections
-    WHERE collection_batch_id IS NOT NULL AND publish_status IN ('collecting', 'publishing')
+    WHERE collection_batch_id IS NOT NULL AND publishing_result_json::jsonb->>'kind' IS DISTINCT FROM 'shoe-us-v1' AND publish_status IN ('collecting', 'publishing')
     ORDER BY updated_at, selection_id LIMIT 1
   `);
   if (!row) return false;

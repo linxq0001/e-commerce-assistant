@@ -48,6 +48,7 @@ export function TaskLauncherParamsGrid({
     scheduleCron,
     setScheduleCron,
   } = state;
+  const shoes = activeStrategyPack.categoryCode === "women_shoes";
 
   return (
     <>
@@ -81,6 +82,7 @@ export function TaskLauncherParamsGrid({
                     className="h-9 w-full rounded-md border border-[var(--border)] bg-[var(--bg-card)] px-2 text-sm"
                   />
                 </label>
+                {shoes ? <p className="col-span-2 text-xs">前台价仅供参考。报价按综合成本加价 10% 后反推 65 折，不计运补。</p> : <>
                 <label className="text-xs space-y-1">
                   <span className="text-[var(--text-secondary)]">最低价 ($)</span>
                   <input
@@ -99,12 +101,14 @@ export function TaskLauncherParamsGrid({
                     className="h-9 w-full rounded-md border border-[var(--border)] bg-[var(--bg-card)] px-2 text-sm"
                   />
                 </label>
+                </>}
               </>)}
               <label className="text-xs space-y-1">
                 <span className="text-[var(--text-secondary)]">单批竞品上限</span>
                 <input
                   type="number"
-                  value={maxCompetitors}
+                  disabled={state.dailyShoes}
+                  value={state.dailyShoes ? state.boards.target : maxCompetitors}
                   onChange={(e) => setMaxCompetitors(Number(e.target.value) || 1)}
                   className="h-9 w-full rounded-md border border-[var(--border)] bg-[var(--bg-card)] px-2 text-sm"
                 />
@@ -122,7 +126,8 @@ export function TaskLauncherParamsGrid({
                 <span className="text-[var(--text-secondary)]">起批量上限</span>
                 <input
                   type="number"
-                  value={maxMoq}
+                  disabled={shoes}
+                  value={shoes ? 1 : maxMoq}
                   onChange={(e) => setMaxMoq(Number(e.target.value) || 1)}
                   className="h-9 w-full rounded-md border border-[var(--border)] bg-[var(--bg-card)] px-2 text-sm"
                 />
@@ -212,12 +217,13 @@ export function TaskLauncherParamsGrid({
               <label className="flex items-center gap-2 text-[var(--text-secondary)]">
                 <input
                   type="checkbox"
-                  checked={scheduleEnabled}
+                  disabled={state.dailyShoes}
+                  checked={!state.dailyShoes && scheduleEnabled}
                   onChange={(e) => setScheduleEnabled(e.target.checked)}
                 />
                 <span>启用定时自动跑批</span>
               </label>
-              {scheduleEnabled && (
+              {!state.dailyShoes && scheduleEnabled && (
                 <select
                   aria-label="定时跑批频率"
                   value={scheduleCron}

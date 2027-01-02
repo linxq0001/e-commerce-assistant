@@ -1,3 +1,4 @@
+import { parseShoeSales } from "./shoe-supply.js";
 import { runSourcingWindow } from "./sourcing-window.js";
 import type { SchemaQueryable, SchemaDatabase } from "../../db/schema-db.js";
 import {
@@ -204,6 +205,7 @@ async function runDiscoveryForKeywordEntry(
               })
             : await collectionService.searchSheinCompetitors!({
                 keyword: effectiveSearchKeyword,
+                category: run.config.category,
                 sort: run.config.sort,
                 limit: run.config.perKeywordLimit,
               });
@@ -586,9 +588,10 @@ export async function processAutoSelectionRuns(
       FROM auto_selection_candidates
       WHERE run_id = $1
         AND filter_status = 'passed'
+        AND (category <> 'women_shoes' OR review_status = 'pending')
         AND supplier_matches_json IS NULL
         AND sourcing_error IS NULL
-      ORDER BY created_at ASC, candidate_id ASC
+      ORDER BY CASE WHEN rank_signal LIKE 'shoe:%' THEN left(rank_signal, 10) END ASC NULLS LAST, created_at ASC, candidate_id ASC
       LIMIT $2
     `,
     [run.runId, batchLimit],
@@ -810,7 +813,7 @@ export async function refreshAutoSelectionCandidatePrice(
     limit: 3,
     forceCleanSession: true,
   });
-  const matched = pickMatchingSheinProductForSkc(skc, candidate.competitorTitle, skcItems);
+  const matched = pickMatchingSheinProductForSkc(skc, candidate.competitorTitle, skcItems, candidate.category === "women_shoes");
   if (!matched || !(matched.priceUsd > 0)) {
     throw new SelectionRequestError(
       "not_found",
@@ -845,7 +848,7 @@ export async function refreshAutoSelectionCandidatePrice(
   ) {
     const forwarder = await requestForwarder(
       database,
-      candidate.forwarderId ? { forwarderId: candidate.forwarderId } : {},
+      candidate.category === "women_shoes" && run?.config.forwarderId ? { forwarderId: run.config.forwarderId } : candidate.forwarderId ? { forwarderId: candidate.forwarderId } : {},
     );
     evaluation = evaluateAutoSelectionWithForwarder({
       category: candidate.category,
@@ -982,7 +985,7 @@ async function sourceAndEvaluateCandidate(
     let competitorPriceSuspect = false;
 
     // 仅对缺失真实售价的候选按需回查，优先使用历史快照/缓存价格
-    if (priceEstimated && candidate.competitorProductId) {
+    if (candidate.category !== "women_shoes" && priceEstimated && candidate.competitorProductId) {
       const historyMap = await hydrateSkcPricesFromHistory(database, [candidate.competitorProductId]);
       const historical = historyMap.get(candidate.competitorProductId);
       if (historical) {
@@ -1016,7 +1019,7 @@ async function sourceAndEvaluateCandidate(
         const matched = pickMatchingSheinProductForSkc(
           candidate.competitorProductId,
           candidate.competitorTitle,
-          skcItems ?? [],
+          skcItems ?? [], false,
         );
         if (matched && matched.priceUsd > 0) {
           competitorPriceUsd = matched.priceUsd;
@@ -1057,6 +1060,9 @@ async function sourceAndEvaluateCandidate(
     });
 
     searching1688 = false;
+    if (candidate.category === "women_shoes") {
+      for (const item of matches) item.shoeSales = parseShoeSales(item.salesRaw ?? item.salesHint);
+    }
 
     // 检查搜图直出场景中可能已带的 1688 详情风控告警
     const searchAuthBlocked = matches.find((m) => m.detailAuthBlocked);
@@ -1109,14 +1115,14 @@ async function sourceAndEvaluateCandidate(
       context.supplierRisk.deprioritized,
     ).filter((index) => {
       const { productId } = matches[index]!;
-      return !usedSuppliers.has(productId) && !context.supplierRisk.blocked.has(productId);
+      return matches[index]?.shoeSales?.status !== "reject" && !usedSuppliers.has(productId) && !context.supplierRisk.blocked.has(productId);
     });
     if (rankedIndices.length === 0) {
       if (context.beforeCommit && !await context.beforeCommit()) return { kind: "busy" };
       await database.execute(
         `
           UPDATE auto_selection_candidates
-          SET supplier_matches_json = CASE WHEN supplier_product_id IS NULL THEN '[]' ELSE supplier_matches_json END,
+          SET supplier_matches_json = CASE WHEN supplier_product_id IS NULL THEN $9 ELSE supplier_matches_json END,
               sourcing_error = $8, recommended = CASE WHEN $8 = 'no_1688_matches' THEN recommended ELSE 0 END,
               competitor_price_usd = $1, price_estimated = $2,
               competitor_review_count = $3, competitor_product_url = $4,
@@ -1132,7 +1138,9 @@ async function sourceAndEvaluateCandidate(
           now.toISOString(),
           candidate.candidateId,
           usedSuppliers.size > 0 ? "匹配货源已用于其他候选或已入选商品"
+            : matches.some(m => m.shoeSales?.status === "reject") ? "货源成交不足30双或不可用"
             : matches.length > 0 ? "匹配货源已被禁用" : "no_1688_matches",
+          JSON.stringify(matches.filter(m => m.shoeSales?.status === "reject")),
         ],
       );
       return { kind: "failed_sourcing" };
@@ -1232,7 +1240,12 @@ async function sourceAndEvaluateCandidate(
         supplierImageUrl: supplierMatch.mainImageUrl,
       });
       vlmBySupplierIdx.set(candidateIdx, vlmResult);
+      if (candidate.category === "women_shoes") supplierMatch.shoeVlm = vlmResult;
       if (vlmResult.status !== "completed") {
+        unverifiedIndices.push(candidateIdx);
+        continue;
+      }
+      if (candidate.category === "women_shoes" && vlmResult.matchLevel === "close_variant") {
         unverifiedIndices.push(candidateIdx);
         continue;
       }
@@ -1280,8 +1293,8 @@ async function sourceAndEvaluateCandidate(
         for (let i = 0; i < indicesNeedingDetail.length; i += 1) {
           const idx = indicesNeedingDetail[i]!;
           const enrichedItem = enrichRes.items[i];
-          if (enrichedItem) {
-            matches[idx] = enrichedItem;
+          if (enrichedItem && enrichedItem.productId === matches[idx]?.productId) {
+            matches[idx] = { ...matches[idx]!, ...enrichedItem };
             await writeSupplierDetailCache(database, enrichedItem, now);
           }
         }
@@ -1371,6 +1384,12 @@ async function sourceAndEvaluateCandidate(
       }
       if (current.funnel.recommended !== bestResult.funnel.recommended) continue;
 
+      if (candidate.category === "women_shoes") {
+        const priority = (match: AlibabaSupplierMatch) => match.shoeSales?.status === "priority" ? 2 : match.shoeSales?.status === "pass" ? 1 : 0;
+        const delta = priority(current.match) - priority(bestResult.match);
+        if (delta > 0) bestResult = current;
+        if (delta !== 0) continue;
+      }
       const cost = current.evaluation.calculations.totalCostCny;
       const bestCost = bestResult.evaluation.calculations.totalCostCny;
       const lowestCost = Math.min(cost, bestCost);
@@ -1580,15 +1599,17 @@ export function pickMatchingSheinProductForSkc(
   skc: string,
   title: string,
   items: readonly SheinSearchCompetitorItem[],
+  strict = true,
 ): SheinSearchCompetitorItem | null {
   if (items.length === 0) return null;
   const normalizedSkc = skc.trim().toLowerCase();
-  const exact = items.find(
-    (item) =>
-      item.goodsSn?.trim().toLowerCase() === normalizedSkc ||
-      item.productId.trim().toLowerCase() === normalizedSkc,
-  );
-  if (exact) return exact;
+  if (strict && !normalizedSkc) return null;
+  const exact = items.find((item) => {
+    const goodsSn = item.goodsSn?.trim().toLowerCase();
+    if (strict && goodsSn && !/^\d+$/.test(normalizedSkc)) return goodsSn === normalizedSkc;
+    return goodsSn === normalizedSkc || item.productId.trim().toLowerCase() === normalizedSkc;
+  });
+  if (exact || strict) return exact ?? null;
   if (items.length === 1) return items[0]!;
 
   const tokenize = (text: string) =>

@@ -1,3 +1,4 @@
+import { syncGeneratedShoes } from "./modules/publishing/shoe-content.js";
 import { EventEmitter } from "node:events";
 import { resolve } from "node:path";
 import type { AppDatabase, DatabaseContext } from "./db/pool.js";
@@ -16,6 +17,8 @@ import {
 import {
   createInProcessCloudPublishingAdapters,
   createInProcessPublishingCollectionPort,
+  createInProcessPublishingSelectionPort,
+  createInProcessSelectionPublishingPort,
   createInProcessPublishingStorePort,
 } from "./modules/publishing/ports.js";
 import type { CollectionServiceConnection } from "./modules/publishing/collection-service-import.js";
@@ -60,6 +63,7 @@ import {
 } from "./modules/publishing/publication-lifecycle.js";
 import type { PublishingAdapters } from "./modules/publishing/publishing-browser.js";
 import type { StoreServiceClient } from "./modules/publishing/store-service-client.js";
+import { processProductSelectionPublishing } from "./modules/selection/product-selection.js";
 import { processAutoSelectionRuns } from "./modules/selection/auto-selection-runner.js";
 import { triggerScheduledAutoSelectionRuns } from "./modules/selection/auto-selection-store.js";
 import {
@@ -606,7 +610,15 @@ export function startBackgroundSchedulers(options: {
     });
   }
 
+  const shoePort = createInProcessSelectionPublishingPort({
+    publishingDb, dataDir: resolvedPublishingDataDir, collectionPort: publishingCollectionPort,
+    selectionPort: createInProcessPublishingSelectionPort({selectionDb}), now: () => new Date(),
+  });
   const handles = [
+    scheduleGuardedInterval(autoSelectionRunnerMs, "Shoe selection drafts", async () => {
+      await processProductSelectionPublishing(selectionDb,new Date(),selectionCollectionPort,shoePort,true);
+      await syncGeneratedShoes(publishingDb,new Date());
+    }),
     scheduleGuardedInterval(autoSelectionCronMs, "Auto-selection cron scheduler", async () => {
       await triggerScheduledAutoSelectionRuns(selectionDb, new Date(), selectionStorePort);
     }),

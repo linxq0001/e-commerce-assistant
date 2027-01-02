@@ -1,5 +1,6 @@
 "use client";
 
+import { ShoeDay } from "./shoe-review";
 import { StatusBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -41,7 +42,9 @@ export function CandidatePoolSection({ state }: { state: AutoSelectionWorkspaceS
   } = state;
 
   return (
-      <Card className="p-4 space-y-3">
+      <Card className="p-3 sm:p-4 space-y-3">
+        {(activeRun?.category === "women_shoes" || (!activeRun && (!runCandidates.length || runCandidates.some(c=>c.category==="women_shoes")))) &&
+          <ShoeDay runId={activeRun?.runId} selected={poolSummary.promoted} />}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <h2 className="text-sm font-semibold text-[var(--text-primary)]">
@@ -178,6 +181,7 @@ export function CandidatePoolSection({ state }: { state: AutoSelectionWorkspaceS
             }
             onRecalculate={(draft) =>
               void updateCandidateField(currentRapidCandidate, {
+                shoeVerification: draft.shoeVerification,
                 productCode: draft.productCode.trim() || undefined,
                 competitorPriceUsd: Number(draft.competitorPriceUsd) || undefined,
                 supplierPriceCny: Number(draft.supplierPriceCny) || undefined,
@@ -188,6 +192,7 @@ export function CandidatePoolSection({ state }: { state: AutoSelectionWorkspaceS
               })
             }
             onPromote={() => void promoteCandidate(currentRapidCandidate)}
+            onHold={() => void state.holdShoe(currentRapidCandidate)}
             onReject={(reason) => void rejectCandidate(currentRapidCandidate, reason)}
             onWatchlist={() => void enrollWatchlist(currentRapidCandidate)}
             onReSource={() => void reSourceCandidate(currentRapidCandidate)}

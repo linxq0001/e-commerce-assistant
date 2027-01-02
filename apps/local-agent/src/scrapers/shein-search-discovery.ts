@@ -156,7 +156,7 @@ export function buildSheinDiscoveryUrl(input: SheinSearchInput): string {
 export function parseSheinSearchItemsFromPayload(
   rawItems: unknown,
   limit = 25,
-  options?: { channel?: SheinDiscoveryChannel },
+  options?: { channel?: SheinDiscoveryChannel; category?: string },
 ): SheinSearchCompetitor[] {
   if (!Array.isArray(rawItems)) return [];
   const boundedLimit = Math.max(1, Math.min(100, Math.trunc(limit)));
@@ -246,7 +246,7 @@ export function parseSheinSearchItemsFromPayload(
     const isNewArrival = Boolean(
       rec.is_new ?? rec.isNew ?? rec.isNewArrival ?? rec.newArrival ?? false,
     );
-    if (!productId || !canonicalUrl || !title || !mainImageUrl || priceUsd === null || priceUsd <= 0) {
+    if (!productId || !canonicalUrl || !title || !mainImageUrl || (options?.category !== "women_shoes" && (priceUsd === null || priceUsd <= 0))) {
       continue;
     }
     if (seen.has(productId)) continue;
@@ -259,8 +259,8 @@ export function parseSheinSearchItemsFromPayload(
       ...(platformCategoryName ? { platformCategoryName } : {}),
       canonicalUrl,
       title,
-      priceUsd,
-      ...(retailPriceUsd !== null && retailPriceUsd > priceUsd ? { retailPriceUsd } : {}),
+      priceUsd: priceUsd ?? 0,
+      ...(retailPriceUsd !== null && priceUsd !== null && retailPriceUsd > priceUsd ? { retailPriceUsd } : {}),
       ...(discountPercent !== undefined && discountPercent > 0 ? { discountPercent } : {}),
       ...(isPromotion ? { isPromotion: true } : {}),
       ...(priceSuspect ? { priceSuspect: true } : {}),
@@ -430,7 +430,7 @@ export async function searchSheinCompetitors(
     const parsedRaw = parseSheinSearchItemsFromPayload(
       extracted,
       channel === "promotions" ? Math.min(100, limit * 2) : limit,
-      input.channel ? { channel: input.channel } : undefined,
+      { channel, ...(input.category ? { category: input.category } : {}) },
     );
     const parsed = channel === "promotions" && parsedRaw.some((item) => item.isPromotion)
       ? parsedRaw.filter((item) => item.isPromotion).slice(0, limit)

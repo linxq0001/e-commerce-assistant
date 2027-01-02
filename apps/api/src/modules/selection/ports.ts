@@ -50,6 +50,7 @@ export interface SheinSearchCompetitorItem {
 }
 
 export interface AlibabaSupplierMatch {
+  supplierName?: string;
   productId: string;
   canonicalUrl: string;
   title: string;
@@ -59,6 +60,10 @@ export interface AlibabaSupplierMatch {
   weightKg: number | null;
   packageDimensionsCm?: { length: number; width: number; height: number };
   moq: number | null;
+  shoeVlm?: import("./auto-selection-rules.js").VlmComparisonResult;
+  shoeVerification?: import("./shoe-supply.js").ShoeVerification;
+  shoeSales?: ReturnType<typeof import("./shoe-supply.js").parseShoeSales>;
+  salesRaw?: string;
   salesHint: string | null;
   availableSizes: string[];
   coreSizeCoverage: {
@@ -157,7 +162,13 @@ export interface SelectionPublishingPort {
     sourceProductId: string,
     platform: string,
     idempotencyKey: string,
+    scope?: import("./shoe-publishing.js").ShoeScope,
   ): Promise<PublishingClaimResult>;
+  prepareShoeTemplate?(source:string,scope:import("./shoe-publishing.js").ShoeScope):Promise<string>;
+  reviewShoeDraft?(draftId:string,storeId:string,revisionId?:string):Promise<{ok:boolean;detail:string;revisionId?:string;attemptId?:string}>;
+  findShoeAttempt?(draftId:string,storeId:string,revisionId:string):Promise<string|undefined>;
+  retryShoeUpload?(attemptId:string):Promise<void>;
+  shoeAttempt?(attemptId:string,storeId:string):Promise<{status:string;detail:string}|undefined>;
 }
 
 export interface SelectionStoreSummary {

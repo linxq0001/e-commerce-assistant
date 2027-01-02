@@ -627,6 +627,9 @@ export async function queueAutoReviewedSheinDrafts(
   const configuredIds = [...new Set(process.env.SHEIN_AUTO_PUBLISH_STORE_IDS?.split(",").map((id) => id.trim()).filter(Boolean))];
   if (!configuredIds.length || !collectionService) return false;
   const drafts = await listPlatformProducts(database, "shein-us-marketplace");
+  const manualOnly = new Set((await database.query<{id:string}>(
+    "SELECT platform_product_id AS id FROM platform_products WHERE shoe_selection_id<>''"
+  )).map(row=>row.id));
   const cachedRules: PlatformDraftPreflightOptions = { ...options, storeRules: new Map() };
   const stores = await database.query<{ storeId: string }>(`
     SELECT store_id AS "storeId" FROM target_stores
@@ -637,6 +640,7 @@ export async function queueAutoReviewedSheinDrafts(
     // 严格审核店铺仍可由运营从现有发布入口提交。
     if (sheinAiReviewMode(storeId) !== "auto") continue;
     for (const draft of drafts) {
+      if (manualOnly.has(draft.draftId)) continue;
       const category = draft.content.categoryResolution;
       const copy = draft.copyGeneration ?? draft.content.copyGeneration;
       if (category?.selectedCategoryId !== draft.content.categoryId
@@ -711,8 +715,12 @@ export async function confirmPlatformDraftStore(
   options?: Pick<PlatformDraftPreflightOptions,
     "firstListingWarehouses" | "firstListingQuote" | "checkedFirstListingMedia" | "publishQuotas" | "remainingQuotaByStore"> & {
       immediateListing?: boolean;
+      shoeOperatorConfirmed?: boolean;
     },
 ): Promise<PublicationItem> {
+  if (!options?.shoeOperatorConfirmed && await database.queryOne(
+    "SELECT 1 FROM platform_products WHERE platform_product_id=$1 AND shoe_selection_id<>''",[draftId],
+  )) throw new PublishingRequestError("publication_confirmation_required","请在已入选商品中逐店预检并确认发布",409);
   const recoveredAttemptId = await findConfirmedPlatformDraftStore(database, draftId, storeId, idempotencyKey);
   if (recoveredAttemptId) return { storeId, ok: true, attemptId: recoveredAttemptId, issues: [] };
   const draft = await getPlatformProduct(database, draftId);
@@ -785,7 +793,7 @@ export async function confirmPlatformDraftStore(
       const review = storeAiReview(draft, rules, snapshot.dynamicFields, storeId);
       let content: DraftContent = { ...snapshot, dynamicFields: review.fields, defaults: { ...snapshot.defaults, ...defaults } };
       if (quote) {
-        const prepared = prepareFirstListingSnapshot(draft, content, quote, dataDir, rules);
+        const prepared = prepareFirstListingSnapshot(draft, content, quote, dataDir, rules, options?.shoeOperatorConfirmed);
         content = prepared.content;
         firstListing = prepared.plan;
       }
@@ -830,6 +838,23 @@ async function resolveFirstListing(
   storeId: string, connection: SelectionServiceConnection | undefined,
   cache?: Map<string, ReturnType<typeof readFirstListingQuote>>,
 ) {
+  const scope = await database.queryOne<{store:string;selection:string}>(`
+    SELECT shoe_store_id AS store, shoe_selection_id AS selection FROM platform_products
+    WHERE platform_product_id=$1 AND shoe_selection_id<>''`,[draft.draftId]);
+  if (scope) {
+    if (scope.store!==storeId) throw new PublishingRequestError("shoe_store_mismatch","草稿与目标店铺不符",409);
+    if (await database.queryOne(`SELECT 1 FROM placement_tasks WHERE source_product_id=$1 AND store_id=$2
+      AND platform_product_id IS DISTINCT FROM $3`,[draft.sourceProductId,storeId,draft.draftId]))
+      throw new PublishingRequestError("shoe_placement_conflict","该店已有其他同货源任务，请先核对发布记录",409);
+    if(await database.queryOne(`SELECT 1 FROM platform_products child JOIN platform_products base
+      ON child.shoe_selection_id=base.shoe_selection_id AND base.shoe_store_id=''
+      WHERE child.platform_product_id=$1 AND child.shoe_parent_revision IS DISTINCT FROM base.current_revision_id`,[draft.draftId]))
+      throw new PublishingRequestError("draft_revision_changed","共用稿已更新，等待同步后重新预检",409);
+    const verified = await readFirstListingQuote(connection,draft.draftId,draft.sourceProductId);
+    if (!verified || verified.selectionId!==scope.selection || draft.content.defaults.currency!=="USD"
+      || draft.content.skus.some(s=>s.enabled && Number(s.price?.amount)!==verified.quoteCents/100))
+      throw new PublishingRequestError("shoe_price_changed","请核对原货代和65折报价",409);
+  }
   if (draft.platform !== "shein-us-marketplace" || !await isFirstListingEnabled(database, storeId)) return undefined;
   // 首次上架（CN 单码 / 32 & 48 / 垫图 / JFK 仓）仅适用于女鞋；胸针等配饰和女装走常规发布流程。
   if (isNonShoeDraft(draft)) return undefined;
@@ -889,6 +914,7 @@ async function assertFirstListingWarehouse(
 function prepareFirstListingSnapshot(
   draft: Awaited<ReturnType<typeof getPlatformProduct>>, snapshot: DraftContent,
   quote: NonNullable<Awaited<ReturnType<typeof readFirstListingQuote>>>, dataDir: string, rules: PlatformRuleSet,
+  keepVerifiedQuote = false,
 ) {
   let padResourceIds = draft.content.firstListingPadResourceIds ?? [];
   let media = snapshot.media ?? [];
@@ -902,7 +928,7 @@ function prepareFirstListingSnapshot(
     padResourceIds = prepared.ids;
   }
   const { initial } = firstListingMedia(media, padResourceIds);
-  const skus = firstListingSkuTargets(snapshot, quote.quoteCents);
+  const skus = firstListingSkuTargets(snapshot, quote.quoteCents, keepVerifiedQuote);
   const content = {
     ...snapshot,
     media: initial,

@@ -2,6 +2,7 @@ import { AppError } from "../../middleware/errors.js";
 
 export type SelectionErrorCode =
   | "invalid_request"
+  | "shoe_publishing"
   | "idempotency_key_reused"
   | "idempotency_key_required"
   | "conflict"
@@ -15,6 +16,7 @@ export type SelectionErrorCode =
   | "collection_discovery_conflict"
   | "invalid_run_state"
   | "candidate_already_promoted"
+  | "shoe_review_required"
   | "candidate_missing_supplier";
 
 export class SelectionRequestError extends AppError {

@@ -173,7 +173,25 @@ export interface AutoSelectionRunRecord {
   rejectedCount?: number;
 }
 
+export type ShoeVerification = {
+  productId: string;
+  target?: string;
+  sales?: string;
+  onePairPerItem?: boolean;
+  dropship?: boolean;
+  singlePair?: boolean;
+  dispatch48h?: boolean;
+  inStock?: boolean;
+  packedWeight?: boolean;
+  unitPrice?: boolean;
+  exact?: boolean;
+  freight?: boolean;
+};
+
 export interface AlibabaSupplierMatch {
+  supplierName?: string;
+  shoeVlm?: VlmComparisonResult;
+  shoeVerification?: ShoeVerification;
   productId: string;
   canonicalUrl: string;
   title: string;
@@ -183,6 +201,8 @@ export interface AlibabaSupplierMatch {
   weightKg: number | null;
   packageDimensionsCm?: { length: number; width: number; height: number };
   moq: number | null;
+  shoeSales?: { period: string | null; unit: string | null; lower: number | null; upper: number | null; status: string };
+  salesRaw?: string;
   salesHint: string | null;
   availableSizes: string[];
   coreSizeCoverage: {
@@ -209,6 +229,8 @@ export interface NicheMetaSummary {
 }
 
 export type HardGateCode =
+  | "GATE_SHOE_REVIEW_REQUIRED"
+  | "GATE_SHOE_SALES"
   | "GATE_MARGIN"
   | "GATE_PRICE_RESILIENCE"
   | "GATE_MOQ"
@@ -337,6 +359,8 @@ export interface AutoSelectionCandidateRecord {
   aiScore?: number | null;
   aiScoreDetail?: CandidateScoreBreakdown | null;
   reviewStatus: "pending" | "promoted" | "rejected";
+  shoeBlocked?: boolean;
+  shoeReviewNote?: string | null;
   rejectionReason?: string | null;
   cooldownUntil: string | null;
   promotedSelectionId: string | null;

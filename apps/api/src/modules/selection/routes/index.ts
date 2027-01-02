@@ -29,6 +29,7 @@ export function createSelectionRoutes(options: SelectionRoutesOptions) {
     database: options.database,
     collectionPort: options.collectionPort,
     ...(options.storePort ? { storePort: options.storePort } : {}),
+    ...(options.settlementFeedbackPort ? { settlementFeedbackPort: options.settlementFeedbackPort } : {}),
     now,
   });
   return new Hono()

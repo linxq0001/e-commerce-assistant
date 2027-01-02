@@ -54,6 +54,8 @@ export interface AlibabaSupplierCandidate {
   weightKg: number | null;
   packageDimensionsCm?: NonNullable<PackageParameters["dimensionsCm"]>;
   moq: number | null;
+  supplierName?: string;
+  salesRaw?: string;
   salesHint: string | null;
   availableSizes: string[];
   coreSizeCoverage: CoreSizeCoverage;
@@ -70,6 +72,8 @@ export interface SearchCardHint {
   freeShipping?: boolean;
   shippingCostCny?: number | null;
   moq?: number | null;
+  supplierName?: string;
+  salesRaw?: string;
   salesHint?: string | null;
   priceCny?: number | null;
 }
@@ -160,6 +164,8 @@ export function parse1688SearchCandidateLinks(
         ? { shippingCostCny: rawShipping }
         : {}),
       moq: Number.isFinite(moqNum) && moqNum >= 1 ? Math.trunc(moqNum) : null,
+      ...(typeof rec.supplierName === "string" && rec.supplierName.trim() ? { supplierName: rec.supplierName.trim() } : {}),
+      ...(typeof rec.cardText === "string" ? { salesRaw: rec.cardText } : {}),
       salesHint: typeof rec.salesHint === "string" && rec.salesHint.trim() ? rec.salesHint.trim() : extractSalesHint(String(rec.cardText ?? "")),
       priceCny: Number.isFinite(priceNum) && priceNum > 0 ? priceNum : null,
     });
@@ -196,6 +202,8 @@ export function build1688CandidateFromSearchCard(
     shippingCostCny,
     weightKg: null,
     moq: hint.moq ?? null,
+    ...(hint?.supplierName ? { supplierName: hint.supplierName } : {}),
+    ...(hint?.salesRaw ? { salesRaw: hint.salesRaw } : {}),
     salesHint: hint.salesHint ?? null,
     availableSizes: [],
     coreSizeCoverage: extractCoreSizeCoverage([], targetSizes),
@@ -256,6 +264,8 @@ export function extract1688SupplierDetailsFromProduct(
     weightKg,
     ...(packageDimensionsCm ? { packageDimensionsCm } : {}),
     moq,
+    ...(hint?.supplierName ? { supplierName: hint.supplierName } : {}),
+    ...(hint?.salesRaw ? { salesRaw: hint.salesRaw } : {}),
     salesHint: hint?.salesHint ?? null,
     availableSizes,
     coreSizeCoverage,
@@ -476,6 +486,7 @@ export async function search1688ByImage(
             url: detailAnchor?.href || (offerId ? "https://detail.1688.com/offer/" + offerId + ".html" : rawHref),
             offerId,
             title,
+            supplierName: card.querySelector("[class*='companyName'],[class*='shopName']")?.textContent?.trim(),
             mainImageUrl: pickCardImage(card),
             ...parseCardText(text),
           };

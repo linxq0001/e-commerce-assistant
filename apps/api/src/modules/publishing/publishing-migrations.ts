@@ -167,3 +167,15 @@ export async function migratePublishing(database: SchemaDatabase): Promise<void>
   await migratePublishingAi(database);
   await migratePublishingOperationLog(database);
 }
+
+export async function migrateShoeDraftScope(database: SchemaDatabase) {
+  await database.exec(`
+    ALTER TABLE platform_products ADD COLUMN IF NOT EXISTS shoe_store_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE platform_products ADD COLUMN IF NOT EXISTS shoe_selection_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE platform_products ADD COLUMN IF NOT EXISTS shoe_parent_revision TEXT;
+    ALTER TABLE platform_products ADD COLUMN IF NOT EXISTS shoe_overrides JSONB NOT NULL DEFAULT '[]';
+    CREATE UNIQUE INDEX IF NOT EXISTS scoped_platform_product_idx
+      ON platform_products(source_product_id, platform, shoe_selection_id, shoe_store_id);
+    ALTER TABLE platform_products DROP CONSTRAINT IF EXISTS platform_products_source_product_id_platform_key;
+  `);
+}

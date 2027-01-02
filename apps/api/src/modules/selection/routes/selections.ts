@@ -1,3 +1,4 @@
+import { runShoePublishing } from "../shoe-publishing.js";
 import { Hono, type Context } from "hono";
 import type { SchemaDatabase } from "../../../db/schema-db.js";
 import { SelectionRequestError } from "../errors.js";
@@ -177,6 +178,14 @@ export function createSelectionProductRoutes(deps: SelectionProductRouteDeps) {
         { force: body?.force === true },
       );
       return c.json(result, 202);
+    })
+    .post("/product-selections/:selectionId/shoe-publishing", async (c) => {
+      const id = c.req.param("selectionId");
+      const body = await readJsonBody(c) as Record<string,unknown>;
+      if (!deps.publishingPort || !["preflight","publish","retry","refresh","retry-upload"].includes(String(body?.action)))
+        throw new SelectionRequestError("invalid_request","请指定七店任务操作",400);
+      await runShoePublishing(deps.database,deps.now(),deps.collectionPort,deps.publishingPort,{...body,id});
+      return c.json(await getProductSelection(deps.database,id,deps.collectionPort));
     })
     .post("/product-selections/:selectionId/publish", async (c) => {
       if (!deps.publishingPort) {

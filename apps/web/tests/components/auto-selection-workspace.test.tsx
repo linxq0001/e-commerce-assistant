@@ -272,6 +272,10 @@ describe("auto selection workspace helpers & rendering", () => {
 
     expect(completedHtml).toContain("抓 30 → 过滤入池 18 → 1688 匹配 15 → 绿灯推荐 3");
     expect(completedHtml).toContain("展开执行详情");
+    expect(completedHtml).toContain("近30天成交判定");
+    expect(completedHtml).toContain("目标色码均有现货");
+    expect(completedHtml).toContain("保存核验并重算");
+    expect(completedHtml).not.toContain("压价10%毛利");
     expect(completedHtml).toContain("删除批次");
     expect(completedHtml).toContain("收起批次栏");
     expect(completedHtml).toContain("清理已审完");
@@ -445,4 +449,45 @@ describe("auto selection workspace helpers & rendering", () => {
     expect(html).toContain("改价");
     expect(html).toContain("重新抓价");
   });
+});
+
+test("estimated shipping weight and unverified price are not checked off", async () => {
+  const { buildCandidateGateChecklist } = await import("../../src/components/selection/auto-selection-helpers.js");
+  const { evaluateAutoSelectionWithForwarder } = await import("../../../api/src/modules/selection/product-selection.js");
+  const evaluation = evaluateAutoSelectionWithForwarder({
+    category: "women_shoes", supplierPriceCny: 20, weightKg: 0.55, shippingCostCny: 5, competitorPriceUsd: 25,
+  }, null);
+  const checks = buildCandidateGateChecklist(makeCandidate({ weightEstimated: true, evaluation: { ...evaluation, input: { ...evaluation.input, category: "women_shoes" } } }));
+  expect(checks.items.filter(i => ["weight", "purchase_price"].includes(i.key)).map(i => i.status)).toEqual(["skip", "skip"]);
+});
+
+test("only the active shoe offer can reuse its draft and unsaved proof blocks promotion", async () => {
+  const { candidateDraft, needsShoeSave } = await import("../../src/components/selection/auto-selection-helpers.js");
+  const first = makeCandidate();
+  const draft = { ...candidateDraft(first), shoeVerification: { productId: "1688-1", exact: true } };
+  expect(needsShoeSave(first, candidateDraft(first, draft))).toBe(true);
+  const next = makeCandidate({ supplierProductId: "1688-2", supplierPriceCny: 43 });
+  expect(candidateDraft(next, draft)).toEqual(candidateDraft(next));
+  expect(needsShoeSave(next, candidateDraft(next))).toBe(false);
+});
+
+test("shoe opportunity shows coverage, source and the first-stage warning", async () => {
+  const { ShoeEvidence } = await import("../../src/components/selection/shoe-market.js");
+  expect(renderToStaticMarkup(<ShoeEvidence signal="new_entry" />)).toBe("");
+  const html = renderToStaticMarkup(<ShoeEvidence signal="shoe:00001|机会 55/100 · 2026-12-20 至 2026-12-26 · 商品#4 · 证据不足 · 覆盖 3/6 · 来源 鞋01、鞋07" />);
+  expect(html).toContain("覆盖 3/6");
+  expect(html).toContain("鞋01、鞋07");
+  expect(html).toContain("仍需人工核实货源");
+});
+
+test("shoe operators can compare exact, similar and unknown offers separately", async () => {
+  const { ShoeComparison } = await import("../../src/components/selection/shoe-review.js");
+  const base = makeCandidate().supplierMatches[0]!;
+  const candidate = makeCandidate({supplierMatches:[
+    {...base,supplierName:"示例鞋厂",shoeVlm:{status:"completed",matchLevel:"exact"}},
+    {...base,productId:"2",supplierPriceCny:40,shoeVlm:{status:"completed",matchLevel:"close_variant"}},
+    {...base,productId:"3",weightKg:null},
+  ]});
+  const html = renderToStaticMarkup(<ShoeComparison candidate={candidate} busy={false} onSwitch={()=>{}}/>);
+  for (const label of ["示例鞋厂","相似款","待比对","重量待核","+5.00"]) expect(html).toContain(label);
 });
