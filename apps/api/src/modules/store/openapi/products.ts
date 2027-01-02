@@ -49,6 +49,26 @@ import type {
   StagedOpenApiPublication,
 } from "./types.js";
 
+function describeSpuInfoFailure(error: unknown) {
+  const requestError = error instanceof StoreRequestError ? error : undefined;
+  const httpStatus = finiteNumber(requestError?.details.status) ?? null;
+  const code = clean(requestError?.details.sheinCode);
+  const errorCode = requestError?.code ?? "unexpected_error";
+  const detail = requestError?.message ?? "";
+  // Upstream messages can echo credentials. Log a fixed description of the failure.
+  let message = "SPU detail request failed.";
+  if (errorCode === "shein_openapi_network_error") {
+    message = "Network request failed.";
+  } else if (httpStatus === 429 || /rate.limit|too many requests|限流|请求过于频繁/i.test(`${code} ${detail}`)) {
+    message = "SHEIN OpenAPI rate limit exceeded.";
+  } else if (httpStatus === 401 || httpStatus === 403
+    || /unauthori[sz]ed|forbidden|invalid (?:signature|token)|token expired|鉴权|签名错误|授权失败/i.test(`${code} ${detail}`)) {
+    message = "SHEIN OpenAPI authentication or authorization failed.";
+  }
+  const sheinCode = /^\d{1,12}$/.test(code) ? code : null;
+  return { httpStatus, errorCode, sheinCode, message };
+}
+
 export function collectSpuSkuCodes(rawInfo: unknown): string[] {
   const info = asRecord(rawInfo);
   const skcList = Array.isArray(info.skcInfoList) ? info.skcInfoList.map(asRecord) : [];
@@ -1795,7 +1815,7 @@ export function createOpenApiProductsOps(
     },
     readOnlineProduct: async (credentials: SheinOpenApiStoreCredentials, input: { spu: string; itemCode: string }) =>
       (await readMaintenanceSource(credentials, input)).snapshot,
-    readOnlineProductCatalog: async (credentials: SheinOpenApiStoreCredentials) => {
+    readOnlineProductCatalog: async (credentials: SheinOpenApiStoreCredentials, storeCode?: string) => {
       const listRes = await (async (): Promise<OnlineProductList> => {
         const bySpu = new Map<string, OnlineProductSummary>();
         let expectedCount: number | undefined;
@@ -1845,8 +1865,19 @@ export function createOpenApiProductsOps(
                 { language: "zh-cn" },
               );
               spuDetails.push({ summary, spuInfo });
-            } catch {
+            } catch (error) {
               failedSpuCount += 1;
+              const safeIdentifier = (value: string | undefined) =>
+                value && /^[a-z\d_-]{1,80}$/i.test(value)
+                  && ![credentials.openKeyId, credentials.secretKey].some((secret) => secret && value.includes(secret))
+                  ? value
+                  : null;
+              console.warn(JSON.stringify({
+                event: "shein_catalog_spu_info_failed",
+                storeCode: safeIdentifier(storeCode),
+                spuName: safeIdentifier(summary.spu),
+                ...describeSpuInfoFailure(error),
+              }));
             }
           }
         },

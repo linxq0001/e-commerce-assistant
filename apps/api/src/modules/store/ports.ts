@@ -134,15 +134,16 @@ export function createInProcessSettlementStoreCommercePort(
   const runApi = async <T>(storeId: string, fn: (api: {
     client: SheinOpenApiClient;
     credentials: SheinOpenApiStoreCredentials;
+    storeCode: string;
   }) => Promise<T>): Promise<T> => {
     try {
-      await getStore(deps.database, storeId);
+      const store = await getStore(deps.database, storeId);
       const creds = await getStoreOpenApiCredentials(deps.database, storeId);
       const resolved = resolveOpenApiCredentialsSyncError(deps.sheinOpenApi, creds);
       if (resolved instanceof StoreRequestError) {
         throw resolved;
       }
-      return await fn(resolved);
+      return await fn({ ...resolved, storeCode: store.platformStoreId });
     } catch (error) {
       if (error instanceof StoreRequestError) {
         throw new StoreCommerceError(error.code, error.message, error.status);
@@ -216,7 +217,8 @@ export function createInProcessSettlementStoreCommercePort(
       return runApi(storeId, ({ client, credentials }) => client.readReturns(credentials, query));
     },
     readOnlineProductCatalog(storeId) {
-      return runApi(storeId, ({ client, credentials }) => client.readOnlineProductCatalog(credentials));
+      return runApi(storeId, ({ client, credentials, storeCode }) =>
+        client.readOnlineProductCatalog(credentials, storeCode));
     },
   };
 }
