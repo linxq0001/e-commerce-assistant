@@ -28,6 +28,7 @@ export function RapidCandidateDetails({
   onDraftChange,
   onRecalculate,
   onPromote,
+  onHold,
   onReject,
   onWatchlist,
 }: {
@@ -43,13 +44,39 @@ export function RapidCandidateDetails({
   onDraftChange: (next: CandidateDraftEdit) => void;
   onRecalculate: (draft: CandidateDraftEdit) => void;
   onPromote: () => void;
+  onHold: () => void;
   onReject: (reason?: RejectionReason) => void;
   onWatchlist: () => void;
 }) {
   const [detailsExpanded, setDetailsExpanded] = useState(false);
 
+  const proof = draft.shoeVerification ?? activeMatch?.shoeVerification ?? { productId: activeMatch?.productId ?? "" };
+  const confirm = (change: Partial<typeof proof>) => onDraftChange({
+    ...draft, shoeVerification: { ...proof, ...change },
+  });
   return (
     <>
+      {candidate.category === "women_shoes" && activeMatch && (
+        <fieldset className="min-w-0 space-y-2 rounded border p-3 text-xs" disabled={busy || candidate.reviewStatus !== "pending"}>
+          <legend>逐货源核实 · #{activeMatch.productId} · 资质仅供参考</legend>
+          <p>原始记录 {activeMatch.salesRaw ?? activeMatch.salesHint ?? "暂无"} · 前台价仅供参考</p>
+          <p>近30天成交判定 · {activeMatch.shoeSales?.status === "priority" ? "至少100双，优先" :
+            activeMatch.shoeSales?.status === "pass" ? "至少30双，合格" :
+            activeMatch.shoeSales?.status === "reject" ? "不足30双，淘汰此货源" : "待复核"}</p>
+          <label>成交原文 <input className="max-w-full border p-1" placeholder="近30天成交100双" value={proof.sales ?? ""}
+            onChange={e => confirm({ sales: e.target.value })} /></label>
+          <label> 目标色码 <input className="max-w-full border p-1" placeholder="黑色 35–39" value={proof.target ?? ""}
+            onChange={e => confirm({ target: e.target.value, inStock: false })} /></label>
+          <div className="flex flex-wrap gap-3">
+            {([["exact","同款"],["onePairPerItem","已证实一件一双"],["dropship","一件代发"],["singlePair","一双起批"],
+              ["dispatch48h","48小时发货"],["inStock","目标色码均有现货"],["packedWeight","包装重量"],
+              ["unitPrice","单双采购价"],["freight","国内运费"]] as const).map(([key,label]) =>
+              <label key={key}><input type="checkbox" checked={proof[key] === true}
+                onChange={e => confirm({ [key]: e.target.checked })} /> {label}</label>)}
+          </div>
+          <p>核实后点击重算保存，再确认入选。相似款独立复核，不合并成交。</p>
+        </fieldset>
+      )}
       <div className="rounded-md border border-[var(--border)]">
         <button
           type="button"
@@ -95,10 +122,10 @@ export function RapidCandidateDetails({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold text-[var(--text-primary)]">
-                      四维量化分：市场 {scoreDetail.dimensions.market}/30 · 抗核价 {scoreDetail.dimensions.price}/25 · 供应链 {scoreDetail.dimensions.supply}/20 · 视觉 {scoreDetail.dimensions.vlm}/25
+                      四维量化分：市场 {scoreDetail.dimensions.market}/30 · {candidate.category === "women_shoes" ? "成本定价" : "抗核价"} {scoreDetail.dimensions.price}/25 · 供应链 {scoreDetail.dimensions.supply}/20 · 视觉 {scoreDetail.dimensions.vlm}/25
                     </span>
                     <span className="text-[var(--text-secondary)]">
-                      · 压价10%毛利 {(scoreDetail.stressedMargin10Pct * 100).toFixed(1)}%
+                      {candidate.category === "women_shoes" ? "综合成本加价10% · 65折 · 无运补" : `压价10%毛利 ${(scoreDetail.stressedMargin10Pct * 100).toFixed(1)}%`}
                     </span>
                     {scoreDetail.largeSizesCovered.length > 0 && (
                       <StatusBadge tone="info">大码覆盖 {scoreDetail.largeSizesCovered.join("/")}</StatusBadge>
@@ -119,8 +146,8 @@ export function RapidCandidateDetails({
                 )}
                 {scoreDetail.profitSandbox && (
                   <div className="flex flex-wrap items-center gap-2 rounded border border-[var(--border)] bg-[var(--bg-card)] px-2.5 py-1.5">
-                    <StatusBadge tone={scoreDetail.profitSandbox.returnAdjustedNetMarginPct >= 15 ? "success" : "warning"}>
-                      最优货代：{scoreDetail.profitSandbox.bestForwarderName}
+                    <StatusBadge tone={candidate.category === "women_shoes" ? "neutral" : scoreDetail.profitSandbox.returnAdjustedNetMarginPct >= 15 ? "success" : "warning"}>
+                      {candidate.category === "women_shoes" ? "任务货代" : "最优货代"}：{scoreDetail.profitSandbox.bestForwarderName}
                     </StatusBadge>
                     <span className="text-[var(--text-primary)]">
                       含 {Math.round(scoreDetail.profitSandbox.returnBufferRate * 100)}% 退货损耗净利 ${scoreDetail.profitSandbox.returnAdjustedNetProfitUsd.toFixed(2)}（{scoreDetail.profitSandbox.returnAdjustedNetMarginPct}%）
@@ -206,7 +233,9 @@ export function RapidCandidateDetails({
                   type="number"
                   step="0.01"
                   value={draft.supplierPriceCny}
-                  onChange={(e) => onDraftChange({ ...draft, supplierPriceCny: e.target.value })}
+                  onChange={(e) => onDraftChange({ ...draft, supplierPriceCny: e.target.value,
+                    ...(candidate.category === "women_shoes" ? { shoeVerification: { ...proof, unitPrice: false } } : {}),
+                  })}
                   disabled={candidate.reviewStatus === "promoted"}
                   className="h-8 w-full rounded border border-[var(--border)] px-2 text-xs"
                 />
@@ -219,7 +248,9 @@ export function RapidCandidateDetails({
                   type="number"
                   step="0.5"
                   value={draft.shippingCostCny}
-                  onChange={(e) => onDraftChange({ ...draft, shippingCostCny: e.target.value })}
+                  onChange={(e) => onDraftChange({ ...draft, shippingCostCny: e.target.value,
+                    ...(candidate.category === "women_shoes" ? { shoeVerification: { ...proof, freight: false } } : {}),
+                  })}
                   disabled={candidate.reviewStatus === "promoted"}
                   className="h-8 w-full rounded border border-[var(--border)] px-2 text-xs"
                 />
@@ -233,7 +264,9 @@ export function RapidCandidateDetails({
                   type="number"
                   step="0.01"
                   value={draft.weightKg}
-                  onChange={(e) => onDraftChange({ ...draft, weightKg: e.target.value })}
+                  onChange={(e) => onDraftChange({ ...draft, weightKg: e.target.value,
+                    ...(candidate.category === "women_shoes" ? { shoeVerification: { ...proof, packedWeight: false } } : {}),
+                  })}
                   disabled={candidate.reviewStatus === "promoted"}
                   className="h-8 w-full rounded border border-[var(--border)] px-2 text-xs"
                 />
@@ -270,11 +303,15 @@ export function RapidCandidateDetails({
               <Button
                 type="button"
                 variant="outline"
-                disabled={busy || !activeMatch}
+                disabled={busy || !activeMatch || (candidate.category === "women_shoes" && candidate.reviewStatus !== "pending")}
                 onClick={() => onRecalculate(draft)}
               >
-                重算毛利
+                保存核验并重算
               </Button>
+              {candidate.category === "women_shoes" && candidate.reviewStatus === "pending" &&
+                <Button type="button" variant="outline" disabled={busy} onClick={onHold}>
+                  {candidate.shoeReviewNote ? "解除待复核" : "待复核"}
+                </Button>}
               <Button
                 type="button"
                 variant="outline"
@@ -294,7 +331,7 @@ export function RapidCandidateDetails({
               </Button>
               <Button
                 type="button"
-                disabled={busy || !activeMatch}
+                disabled={busy || !activeMatch || (candidate.category === "women_shoes" && (!!candidate.shoeReviewNote || candidate.reviewStatus !== "pending" || !!draft.shoeVerification || !activeMatch.shoeVerification || !!scoreDetail?.gateFailures.length))}
                 onClick={onPromote}
               >
                 确认入选并采集 (A)

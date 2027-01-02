@@ -78,6 +78,8 @@ export function PlatformProductSpecSelector({
     sourceAttributeCount,
   } = state;
 
+  const shared = platformProduct.shoeSelectionId && !platformProduct.shoeStoreId;
+  const [follow,setFollow] = useState<string[]>([]);
   const formRef = useRef<HTMLFormElement>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | undefined>();
@@ -93,7 +95,7 @@ export function PlatformProductSpecSelector({
       const response = await fetch(`/api/publishing/platform-products/${encodedId}/revisions`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(platformProduct.shoeSelectionId ? {...payload,baseRevisionId:currentRevisionId,follow} : payload),
       });
       if (!response.ok) {
         const body = (await response.json().catch(() => null)) as {
@@ -119,7 +121,8 @@ export function PlatformProductSpecSelector({
       const destination = new URL(safeReturnPath, window.location.origin);
       const returnPlatform = String(form.get("returnPlatform") ?? "");
       if (returnPlatform) destination.searchParams.set("platform", returnPlatform);
-      destination.searchParams.set("success", "发布草稿已保存");
+      const report = platformProduct.shoeSelectionId ? (await response.json()).report as string[] : [];
+      destination.searchParams.set("success", report?.length ? report.join("；") : "发布草稿已保存");
       window.location.assign(`${destination.pathname}${destination.search}`);
     } catch {
       setSaveError("发布草稿保存失败，请检查网络连接后重试。");
@@ -135,6 +138,15 @@ export function PlatformProductSpecSelector({
 
   return (
     <>
+      {platformProduct.shoeSelectionId && <div className="mb-4 rounded-lg border bg-white p-4 text-sm">
+        <strong>{shared?"七店共用编辑":"单店编辑 · "+platformProduct.shoeStoreId}</strong>
+        <p>{shared?"保存后同步标题、描述、图片、属性及规格启用状态。跳过单店覆盖、已提交及结果不明的店铺。SKU 映射、报价和物流请在单店维护。":"改动的字段仅本店生效。勾选下列字段后保存，恢复跟随共用稿。"}</p>
+        {platformProduct.shoeOverrides?.map(key=><label key={key} className="mr-4 inline-flex gap-2">
+          <input type="checkbox" checked={follow.includes(key)} onChange={e=>{setIsDirty(true);setFollow(e.target.checked?[...follow,key]:follow.filter(v=>v!==key))}}/>
+          恢复跟随 {key}
+        </label>)}
+        <a className="ml-2 underline" href="/selections">返回已入选商品逐店预检</a>
+      </div>}
       <div className="lg:grid lg:grid-cols-[220px_minmax(0,1fr)] lg:items-start lg:gap-6">
         {/* 左侧固定章节导航栏 + 就绪状态 + 1688 对照抽屉入口 */}
         <div className="mb-4 lg:sticky lg:top-16 lg:mb-0">
@@ -283,7 +295,7 @@ export function PlatformProductSpecSelector({
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <button
+                {!platformProduct.shoeSelectionId && <button
                   type="button"
                   disabled={!canOpenPublish}
                   title={isDirty ? "请先保存发布草稿后再发布" : !currentRevisionId ? "请先保存形成草稿版本" : undefined}
@@ -291,14 +303,14 @@ export function PlatformProductSpecSelector({
                   className={secondaryButtonClass}
                 >
                   发布到店铺
-                </button>
+                </button>}
                 <button
                   type="button"
                   disabled={saving}
                   onClick={() => { if (formRef.current) void submitDraft(formRef.current); }}
                   className={primaryButtonClass}
                 >
-                  {saving ? "保存中..." : "保存发布草稿"}
+                  {saving ? "保存中..." : shared ? "保存并同步可编辑店铺" : "保存发布草稿"}
                 </button>
               </div>
             </div>

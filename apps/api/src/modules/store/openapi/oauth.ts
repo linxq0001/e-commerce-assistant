@@ -282,6 +282,7 @@ export function createOpenApiTransport(config: SheinOpenApiConfig): OpenApiTrans
         409,
         {
           apiPath: normalizedPath,
+          status: response.status,
           sheinCode: code,
           traceId: clean(payload.traceId),
         },

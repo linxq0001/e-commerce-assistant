@@ -1,6 +1,7 @@
 "use client";
 /* eslint-disable @next/next/no-img-element */
 
+import { ShoeEvidence } from "./shoe-market";
 import Link from "next/link";
 import { StatusBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,7 +28,6 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
     selectedCandidateIds,
     setSelectedCandidateIds,
     batchActing,
-    poolSummary,
     filteredCandidates,
     pendingFilteredCandidates,
     selectedPendingCandidates,
@@ -42,7 +42,7 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
 
   return (
           <div className="space-y-3">
-            {(selectedPendingCandidates.length > 0 || poolSummary.cleanupCandidatesCount > 0) && (
+            {(selectedPendingCandidates.length > 0 || cleanupPendingCandidates.length > 0) && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
                   {selectedPendingCandidates.length > 0 ? (
@@ -66,7 +66,7 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
                     </span>
                   )}
                 </div>
-                {poolSummary.cleanupCandidatesCount > 0 && (
+                {cleanupPendingCandidates.length > 0 && (
                   <Button
                     type="button"
                     size="sm"
@@ -76,7 +76,7 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
                   >
                     {batchActing
                       ? "批量清理中..."
-                      : `一键淘汰红灯/无货源 (${poolSummary.cleanupCandidatesCount})`}
+                      : `一键淘汰红灯/无货源 (${cleanupPendingCandidates.length})`}
                   </Button>
                 )}
               </div>
@@ -119,7 +119,7 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
                             type="checkbox"
                             aria-label={`选择 ${item.competitorTitle}`}
                             checked={isChecked}
-                            disabled={item.reviewStatus !== "pending" || batchActing}
+                            disabled={!pendingFilteredCandidates.includes(item) || batchActing}
                             onChange={(e) => {
                               setSelectedCandidateIds((prev) =>
                                 e.target.checked
@@ -156,10 +156,12 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
                                   {" "}· {formatSourceLabel(item.sourceKeyword)}
                                 </span>
                                 {isEstimatedCompetitorPrice(item) && (
-                                  <span title="市场分析榜单未返回美区售价，且暂未查到美区实时售价，利润按参考价估算">
+                                  <span title="市场分析榜单未返回美区售价，且暂未查到美区实时售价，女鞋按成本加价定价">
                                     <StatusBadge tone="warning">参考价</StatusBadge>
                                   </span>
                                 )}
+                                {item.shoeReviewNote && <span className="text-amber-800">待复核 · {item.shoeReviewNote}</span>}
+                                <ShoeEvidence signal={item.rankSignal} />
                                 {item.nicheMeta && (
                                   <StatusBadge tone="info">雷达：{item.nicheMeta.displayName}</StatusBadge>
                                 )}
@@ -213,6 +215,13 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
                         <td className="py-2.5 pr-3">
                           {item.currentPricingPlan ? (() => {
                             const plan = item.currentPricingPlan;
+                            if (item.category === "women_shoes") return (
+                              <div className="text-xs">
+                                <div>报价 ${plan.quoteUsd.toFixed(2)} · 折后供货 ${plan.effectivePriceUsd.toFixed(2)}</div>
+                                <div>利润 ¥{plan.profitCny.toFixed(2)} · 成本加价 {(plan.profitRate * 100).toFixed(1)}%</div>
+                                <div>{item.aiScoreDetail?.deductions.join("；")}</div>
+                              </div>
+                            );
                             const profitColor = plan.stressedProfitRate10Pct >= 0.1
                               ? "text-emerald-700"
                               : plan.competitorProfitRate >= 0.1
@@ -310,7 +319,7 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
                                   <StatusBadge key={code} tone="danger">{HARD_GATE_LABELS[code] ?? code}</StatusBadge>
                                 ))}
                                 {rejectLabel && (
-                                  <StatusBadge tone="neutral">淘汰：{rejectLabel}</StatusBadge>
+                                  <StatusBadge tone="neutral">{item.shoeBlocked ? "长期拉黑" : "淘汰"} · {rejectLabel}</StatusBadge>
                                 )}
                               </div>
                             );
@@ -354,7 +363,7 @@ export function CandidateTableView({ state }: { state: AutoSelectionWorkspaceSta
                                 <Button
                                   type="button"
                                   size="sm"
-                                  disabled={actingCandidateId === item.candidateId}
+                                  disabled={actingCandidateId === item.candidateId || (item.category === "women_shoes" && (!!item.shoeReviewNote || !item.supplierMatches[item.selectedSupplierIndex]?.shoeVerification || !!item.aiScoreDetail?.gateFailures.length))}
                                   onClick={() => void promoteCandidate(item)}
                                 >
                                   入选

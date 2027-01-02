@@ -11,6 +11,7 @@ import type {
 } from "@/lib/auto-selection-types";
 import {
   type AutoSelectionWorkspaceProps,
+  type CandidateDraftEdit,
   type CandidateGradeFilter,
   type DiscoveryTrackMode,
   type KeywordSourceMode,
@@ -18,7 +19,10 @@ import {
   type ReviewStatusFilter,
   type ReviewViewMode,
   FALLBACK_STRATEGY_PACKS,
+  REJECTION_REASON_LABELS,
   buildPlatformChannelOptions,
+  candidateDraft,
+  needsShoeSave,
   deriveFallbackStages,
   deriveFallbackWarnings,
   classifyCandidateGrade,
@@ -66,6 +70,14 @@ export function useAutoSelectionWorkspace({
   const [enableVlmReview, setEnableVlmReview] = useState(true);
   const [trendingFetchLimit, setTrendingFetchLimit] = useState(50);
   const [benchmarkPriceUsd, setBenchmarkPriceUsd] = useState(25);
+  const [storeMarket, setStoreMarket] = useState(false);
+  const [marketMode, setMarketMode] = useState(false);
+  const dailyShoes = activeStrategyPack.categoryCode === "women_shoes" &&
+    ((marketMode && discoveryTrack === "csv_import") || (storeMarket && discoveryTrack === "trending"));
+  const [boards, setBoards] = useState(() => {
+    const blank = { site: "US", category: "women_shoes", start: "", end: "", total: 200, csv: "" };
+    return { store: "", target: 15, products: blank, popular: blank, rising: blank };
+  });
   const [competitorCsvText, setCompetitorCsvText] = useState("");
   const [sourceMode, setSourceMode] = useState<KeywordSourceMode>(
     initialData.keywords.latestSnapshot ? "latest" : "csv",
@@ -143,13 +155,7 @@ export function useAutoSelectionWorkspace({
   const [pinnedRapidCandidateId, setPinnedRapidCandidateId] = useState<string | null>(null);
   const [selectedCandidateIds, setSelectedCandidateIds] = useState<string[]>([]);
   const [batchActing, setBatchActing] = useState(false);
-  const [draftEdits, setDraftEdits] = useState<Record<string, {
-    productCode: string;
-    competitorPriceUsd: string;
-    supplierPriceCny: string;
-    shippingCostCny: string;
-    weightKg: string;
-  }>>({});
+  const [draftEdits, setDraftEdits] = useState<Record<string, CandidateDraftEdit>>({});
 
   const activeRun = useMemo(
     () => runs.find((r) => r.runId === selectedRunId) ?? runs[0] ?? null,
@@ -304,9 +310,15 @@ export function useAutoSelectionWorkspace({
     [gradeFilter, pinnedRapidCandidateId, reviewStatusFilter, runCandidates],
   );
 
+  const canBatchReject = useCallback((item: AutoSelectionCandidateRecord) =>
+    item.reviewStatus === "pending" && (item.category !== "women_shoes" || (
+      runs.some(r => r.runId === item.runId && r.status === "completed") &&
+      !draftEdits[item.candidateId] && !item.shoeReviewNote && !item.sourcingError && !!item.supplierMatches[item.selectedSupplierIndex]?.shoeVerification &&
+      !!item.aiScoreDetail && !item.aiScoreDetail.gateFailures.some(g => g.endsWith("REVIEW_REQUIRED"))
+    )), [runs, draftEdits]);
   const pendingFilteredCandidates = useMemo(
-    () => filteredCandidates.filter((item) => item.reviewStatus === "pending"),
-    [filteredCandidates],
+    () => filteredCandidates.filter(canBatchReject),
+    [filteredCandidates, canBatchReject],
   );
 
   const selectedPendingCandidates = useMemo(
@@ -320,11 +332,11 @@ export function useAutoSelectionWorkspace({
 
   const cleanupPendingCandidates = useMemo(
     () => runCandidates.filter((item) => {
-      if (item.reviewStatus !== "pending") return false;
+      if (!canBatchReject(item)) return false;
       const grade = classifyCandidateGrade(item);
       return grade === "red" || grade === "unmatched";
     }),
-    [runCandidates],
+    [runCandidates, canBatchReject],
   );
 
   const activeStages = useMemo(
@@ -390,16 +402,8 @@ export function useAutoSelectionWorkspace({
     setGradeFilter(next);
   }, []);
 
-  const getDraftForCandidate = useCallback((candidate: AutoSelectionCandidateRecord) => {
-    const existing = draftEdits[candidate.candidateId];
-    if (existing) return existing;
-    return {
-      productCode: candidate.productCode || candidate.supplierProductId || "",
-      competitorPriceUsd: String(candidate.competitorPriceUsd),
-      supplierPriceCny: candidate.supplierPriceCny !== null ? String(candidate.supplierPriceCny) : "",
-      shippingCostCny: candidate.shippingCostCny !== null ? String(candidate.shippingCostCny) : "0",
-      weightKg: candidate.weightKg !== null ? String(candidate.weightKg) : "",
-    };
+  const getDraftForCandidate = useCallback((candidate: AutoSelectionCandidateRecord): CandidateDraftEdit => {
+    return candidateDraft(candidate, draftEdits[candidate.candidateId]);
   }, [draftEdits]);
 
   const handleStrategyChange = useCallback(async (nextId: string) => {
@@ -422,7 +426,39 @@ export function useAutoSelectionWorkspace({
     }
   }, [strategyPacks]);
 
+  const hasChanges = useCallback((candidate: AutoSelectionCandidateRecord) => {
+    if (candidate.category !== "women_shoes" || !draftEdits[candidate.candidateId]) return false;
+    setError("该款有未保存修改，请先保存核验并重算。");
+    return true;
+  }, [draftEdits]);
+
+  useEffect(() => {
+    if (!candidates.some(c => c.category === "women_shoes" && draftEdits[c.candidateId])) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [candidates, draftEdits]);
+
+  const holdShoe = async (candidate: AutoSelectionCandidateRecord) => {
+    if (hasChanges(candidate)) return;
+    const note = candidate.shoeReviewNote ? "" : window.prompt("待复核原因（仅当前候选，保留在待审核池，解除前不可入选或批量淘汰）")?.trim();
+    if (!candidate.shoeReviewNote && !note) return;
+    setActingCandidateId(candidate.candidateId);
+    setError("");
+    try {
+      const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(candidate.candidateId)}/hold`, {
+        method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({note}),
+      });
+      const body = await res.json() as { item?: AutoSelectionCandidateRecord; detail?: string };
+      const saved = body.item;
+      if (!res.ok || !saved) return setError(body.detail ?? "保存复核状态失败");
+      setCandidates(prev=>prev.map(c=>c.candidateId===candidate.candidateId?saved:c));
+      setNotice(note ? "已标记待复核 · "+note : "已解除待复核，仍需按货源核验");
+    } catch {setError("复核状态保存失败，请刷新确认")} finally {setActingCandidateId(null)}
+  };
+
   const reSourceCandidate = useCallback(async (candidate: AutoSelectionCandidateRecord) => {
+    if (hasChanges(candidate)) return;
     setActingCandidateId(candidate.candidateId);
     setError("");
     setNotice("");
@@ -456,9 +492,10 @@ export function useAutoSelectionWorkspace({
     } finally {
       setActingCandidateId(null);
     }
-  }, []);
+  }, [hasChanges]);
 
   const refreshCandidatePrice = useCallback(async (candidate: AutoSelectionCandidateRecord) => {
+    if (hasChanges(candidate)) return;
     setActingCandidateId(candidate.candidateId);
     setError("");
     setNotice("");
@@ -493,7 +530,7 @@ export function useAutoSelectionWorkspace({
     } finally {
       setActingCandidateId(null);
     }
-  }, []);
+  }, [hasChanges]);
 
   const retryRunSource = useCallback(async (runId: string, sourceKey?: string) => {
     setRetryingSourceKey(sourceKey ?? "__all__");
@@ -532,6 +569,7 @@ export function useAutoSelectionWorkspace({
     candidate: AutoSelectionCandidateRecord,
     patch: Record<string, unknown>,
   ) => {
+    if (!("shoeVerification" in patch) && hasChanges(candidate)) return;
     setActingCandidateId(candidate.candidateId);
     setError("");
     try {
@@ -556,13 +594,18 @@ export function useAutoSelectionWorkspace({
     } finally {
       setActingCandidateId(null);
     }
-  }, []);
+  }, [hasChanges]);
 
   const promoteCandidate = useCallback(async (candidate: AutoSelectionCandidateRecord) => {
+    if (hasChanges(candidate) || candidate.shoeReviewNote) return;
+    const draft = getDraftForCandidate(candidate);
+    if (needsShoeSave(candidate, draft)) {
+      setError("请先保存货源核验并重算");
+      return;
+    }
     setActingCandidateId(candidate.candidateId);
     setError("");
     setNotice("");
-    const draft = getDraftForCandidate(candidate);
     try {
       const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(candidate.candidateId)}/promote`, {
         method: "POST",
@@ -589,12 +632,20 @@ export function useAutoSelectionWorkspace({
     } finally {
       setActingCandidateId(null);
     }
-  }, [getDraftForCandidate]);
+  }, [hasChanges, getDraftForCandidate]);
 
   const rejectCandidate = useCallback(async (
     candidate: AutoSelectionCandidateRecord,
     reason: RejectionReason = "temporary",
   ) => {
+    if (hasChanges(candidate)) return;
+    const block = candidate.category === "women_shoes" && reason !== "temporary";
+    if (block) {
+      const why = window.prompt("选择拉黑原因：1 侵权风险，2 工艺不支持，3 非目标鞋型");
+      if (!why || !["1","2","3"].includes(why)) return;
+      reason = why === "1" ? "infringement" : why === "2" ? "craft_unsupported" : "wrong_category";
+      if (!window.confirm("确认因"+REJECTION_REASON_LABELS[reason]+"拉黑美国女鞋商品 #"+candidate.competitorProductId+"？七店共享 180 天，清理批次后仍生效。")) return;
+    }
     setActingCandidateId(candidate.candidateId);
     setError("");
     setNotice("");
@@ -602,7 +653,7 @@ export function useAutoSelectionWorkspace({
       const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(candidate.candidateId)}/reject`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ reason }),
+        body: JSON.stringify({ reason, confirmed: block }),
       });
       const body = await res.json().catch(() => ({})) as {
         item?: AutoSelectionCandidateRecord;
@@ -616,7 +667,7 @@ export function useAutoSelectionWorkspace({
       setCandidates((prev) => prev.map((c) => {
         if (c.candidateId === body.item!.candidateId) return body.item!;
         if (
-          body.item!.productRelationId &&
+          c.category !== "women_shoes" && body.item!.productRelationId &&
           c.runId === body.item!.runId &&
           c.productRelationId === body.item!.productRelationId &&
           c.reviewStatus === "pending"
@@ -631,21 +682,21 @@ export function useAutoSelectionWorkspace({
         return c;
       }));
       const cooldownDaysLabel = reason === "temporary" ? "30" : "180";
-      setNotice(`已淘汰该款式${candidate.productRelationId ? "（含同组配色）" : ""}并加入 ${cooldownDaysLabel} 天冷却期去重池。`);
+      setNotice(candidate.category === "women_shoes" ? (block ? "已长期拉黑该商品 · 七店共享 180 天" : "已淘汰当前候选 · 30 天冷却，未拉黑") : `已淘汰该款式${candidate.productRelationId ? "（含同组配色）" : ""}并加入 ${cooldownDaysLabel} 天冷却期去重池。`);
     } finally {
       setActingCandidateId(null);
     }
-  }, []);
+  }, [hasChanges]);
 
   const batchRejectCandidates = useCallback(async (
     targets: AutoSelectionCandidateRecord[],
     reason: RejectionReason = "temporary",
   ) => {
-    const pendingTargets = targets.filter((item) => item.reviewStatus === "pending");
+    const pendingTargets = targets.filter(canBatchReject);
     if (pendingTargets.length === 0) return;
     if (
       typeof window !== "undefined" &&
-      !window.confirm(`确认批量淘汰这 ${pendingTargets.length} 款待审核商品（加入 30 天冷却期，含同组配色去重）？`)
+      !window.confirm(`确认批量淘汰这 ${pendingTargets.length} 款待审核商品（加入 30 天冷却期，女鞋逐款处理）？`)
     ) {
       return;
     }
@@ -661,14 +712,14 @@ export function useAutoSelectionWorkspace({
 
     try {
       for (const item of pendingTargets) {
-        const relationKey = item.productRelationId ? `${item.runId}::${item.productRelationId}` : null;
+        const relationKey = item.category !== "women_shoes" && item.productRelationId ? `${item.runId}::${item.productRelationId}` : null;
         if (relationKey && handledRelationKeys.has(relationKey)) {
           continue;
         }
         const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(item.candidateId)}/reject`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ reason }),
+          body: JSON.stringify({ reason, batch: true }),
         });
         const body = await res.json().catch(() => ({})) as {
           item?: AutoSelectionCandidateRecord;
@@ -679,7 +730,7 @@ export function useAutoSelectionWorkspace({
         }
         rejectedCount += 1;
         updatedItems.set(body.item.candidateId, body.item);
-        if (body.item.productRelationId) {
+        if (body.item.category !== "women_shoes" && body.item.productRelationId) {
           const key = `${body.item.runId}::${body.item.productRelationId}`;
           handledRelationKeys.add(key);
           propagatedRelations.add(key);
@@ -714,7 +765,7 @@ export function useAutoSelectionWorkspace({
     } finally {
       setBatchActing(false);
     }
-  }, []);
+  }, [canBatchReject]);
 
   const enrollWatchlist = useCallback(async (candidate: AutoSelectionCandidateRecord) => {
     setActingCandidateId(candidate.candidateId);
@@ -869,12 +920,13 @@ export function useAutoSelectionWorkspace({
           body: JSON.stringify({
             ...sharedConfig,
             storeId: selectedStoreId,
+            ...(dailyShoes ? { threeBoards: true, target: boards.target } : {}),
             fetchLimit: trendingFetchLimit,
             benchmarkPriceUsd,
           }),
         });
       } else if (discoveryTrack === "csv_import") {
-        if (!competitorCsvText.trim()) {
+        if (!dailyShoes && !competitorCsvText.trim()) {
           setError("请先上传或粘贴竞品 CSV 数据。");
           return;
         }
@@ -884,6 +936,7 @@ export function useAutoSelectionWorkspace({
           body: JSON.stringify({
             ...sharedConfig,
             csvText: competitorCsvText,
+            ...(dailyShoes ? { market: boards } : {}),
           }),
         });
       } else {
@@ -920,7 +973,8 @@ export function useAutoSelectionWorkspace({
       }
       setPoolScope("run");
       setSelectedRunId(body.item.runId);
-      setRuns((prev) => [body.item!, ...prev]);
+      if (dailyShoes && !runs.some(run => run.runId === body.item!.runId)) setRunsTotal(total => total + 1);
+      setRuns((prev) => [body.item!, ...prev.filter(run => run.runId !== body.item!.runId)]);
       setShowLauncher(false);
       setProgressExpandedOverride(null);
       setSourceDetailsOpen(null);
@@ -928,7 +982,7 @@ export function useAutoSelectionWorkspace({
       setRapidIndex(0);
       await loadCandidatesForScope("run", body.item.runId);
       setNotice(
-        discoveryTrack === "platform_channels"
+        dailyShoes ? `今日全店共用三榜批次，入池 ${body.item.progress.passedCompetitors} 款，需人工确认。` : discoveryTrack === "platform_channels"
           ? "已启动自动选品任务，后台将按所选渠道（新品/促销品/热销排行/平台热销品）抓取并匹配 1688 货源。"
           : discoveryTrack === "keyword_search"
             ? "自动选品任务已入队，后台 Worker 正在执行（48h 缓存命中免抓前台）。"
@@ -1067,10 +1121,10 @@ export function useAutoSelectionWorkspace({
       }
       await loadCandidatesForScope(poolScope, nextRunId || undefined);
       if (deletedIds.length === 0) {
-        setNotice(skippedCount > 0 ? `已跳过 ${skippedCount} 个运行中/排队中批次。` : "没有符合清理条件的历史批次。");
+        setNotice(skippedCount > 0 ? `已跳过 ${skippedCount} 个处理中或含待审女鞋的批次。` : "没有符合清理条件的历史批次。");
       } else {
         setNotice(
-          `已删除 ${deletedIds.length} 个历史批次（清理 ${deletedCandidates} 条候选记录）${skippedCount > 0 ? `，已跳过 ${skippedCount} 个运行中批次` : ""}。`,
+          `已删除 ${deletedIds.length} 个历史批次（清理 ${deletedCandidates} 条候选记录）${skippedCount > 0 ? `，已跳过 ${skippedCount} 个处理中或含待审女鞋的批次` : ""}。`,
         );
       }
     } finally {
@@ -1109,6 +1163,7 @@ export function useAutoSelectionWorkspace({
     setTrendingFetchLimit,
     benchmarkPriceUsd,
     setBenchmarkPriceUsd,
+    dailyShoes, boards, setBoards, marketMode, setMarketMode, storeMarket, setStoreMarket,
     competitorCsvText,
     setCompetitorCsvText,
     sourceMode,
@@ -1216,6 +1271,7 @@ export function useAutoSelectionWorkspace({
     retryRunSource,
     updateCandidateField,
     promoteCandidate,
+    holdShoe,
     rejectCandidate,
     batchRejectCandidates,
     enrollWatchlist,

@@ -1,5 +1,6 @@
 "use client";
 
+import { ShoePublishing } from "./shoe-publishing";
 import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
@@ -384,14 +385,14 @@ export function SelectedProductRow({
               <input type="hidden" name="selectionId" value={baselineItem.selectionId} />
               <Button type="submit" variant="danger" size="sm" className="min-w-14 px-3 text-xs">删除</Button>
             </form>
-            <button type="button" onClick={onPublish} disabled={productChanged || savingCost} title={productChanged ? "请先更新保存修改" : undefined} className="inline-flex min-h-9 min-w-14 items-center justify-center whitespace-nowrap rounded-md bg-[#351b35] px-3 text-xs font-semibold text-[#fff0e7] transition-colors hover:bg-[#4b2c4b] active:translate-y-px disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffc8b4]">{publishing.status === "failed" ? "重试发布" : "发布"}</button>
+            {publishing.result?.kind !== "shoe-us-v1" && <button type="button" onClick={onPublish} disabled={productChanged || savingCost} title={productChanged ? "请先更新保存修改" : undefined} className="inline-flex min-h-9 min-w-14 items-center justify-center whitespace-nowrap rounded-md bg-[#351b35] px-3 text-xs font-semibold text-[#fff0e7] transition-colors hover:bg-[#4b2c4b] active:translate-y-px disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ffc8b4]">{publishing.status === "failed" ? "重试发布" : "发布"}</button>}
           </div>
           <div className="mt-2 flex min-h-5 flex-wrap items-center gap-x-3 gap-y-1 text-xs">
             {baselineItem.collection.sourceProductId
               ? <Link href={`/collection/products/${encodeURIComponent(baselineItem.collection.sourceProductId)}`} className="font-semibold text-[#9a3d58] underline decoration-[#d9c0c6] underline-offset-4 hover:text-[#351b35]">查看采集商品</Link>
               : <span className={`font-medium ${collectionFailed ? "text-rose-700" : "text-[#835c71]"}`}>{collectionFailed ? "采集失败" : "待采集"}</span>}
             {productChanged ? <span className="font-medium text-[#9a3d58]">修改未保存</span> : null}
-            {publishing.status !== "not_started" ? <PublishingStatus status={publishing.status} errorDetail={publishing.errorDetail} /> : null}
+            {publishing.result?.kind !== "shoe-us-v1" && publishing.status !== "not_started" ? <PublishingStatus status={publishing.status} errorDetail={publishing.errorDetail} /> : null}
             {publishing.status === "draft_created" && publishing.draftId
               ? <Link href={`/publishing/drafts/${encodeURIComponent(publishing.draftId)}`} className="font-semibold text-[#9a3d58] underline decoration-[#d9c0c6] underline-offset-4 hover:text-[#351b35]">编辑发布草稿</Link>
               : null}
@@ -427,6 +428,7 @@ export function SelectedProductRow({
       </tr>
       <tr className="bg-[#fffdfb]">
         <td colSpan={12} className="px-5 py-3">
+          {publishing.result?.kind === "shoe-us-v1" && <ShoePublishing item={baselineItem} disabled={productChanged || savingCost} />}
           <SelectionDataPanel item={baselineItem} compact />
         </td>
       </tr>

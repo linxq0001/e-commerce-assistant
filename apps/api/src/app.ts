@@ -164,6 +164,7 @@ export function createApiApp(options: ApiAppOptions) {
       dataDir: publishingDataDir,
       collectionPort: publishingCollectionPort,
       selectionPort: publishingSelectionPort,
+      adapters: publishingAdapters, storePort: publishingStorePort,
       now,
     });
 

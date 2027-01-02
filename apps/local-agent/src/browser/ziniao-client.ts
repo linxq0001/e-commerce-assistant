@@ -1,5 +1,10 @@
 import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
+import { z } from "zod";
+import { FatalJobError } from "../errors.js";
 import {
   parseSheinMarketKeywordsPayload,
   parseSheinTrendingProductsPayload,
@@ -371,6 +376,12 @@ function parsePageExecResult(stdout: string): Record<string, unknown> | undefine
   return outer;
 }
 
+const analyticsTab = z.object({
+  externalStoreId: z.string().min(1),
+  targetId: z.string().min(1),
+  seller: z.string().min(1),
+});
+
 const TARGET_CACHE_TTL_MS = 60_000;
 
 interface CachedStoreTarget {
@@ -380,6 +391,7 @@ interface CachedStoreTarget {
 }
 
 export class CliZiniaoBridge implements ZiniaoBridge {
+  private readonly analyticsTabsFile: string;
   private readonly bin: string;
   private readonly execCommand: CommandExecutor;
   private readonly timeoutMs: number;
@@ -389,11 +401,13 @@ export class CliZiniaoBridge implements ZiniaoBridge {
 
   constructor(options: {
     bin: string;
+    analyticsTabsFile?: string;
     execCommand?: CommandExecutor;
     timeoutMs?: number;
     sessionId?: string;
   }) {
     this.bin = options.bin;
+    this.analyticsTabsFile = options.analyticsTabsFile ?? join(homedir(), ".eca-local-agent", "product-analytics-tabs.json");
     this.execCommand = options.execCommand ?? defaultCommandExecutor;
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.cliSessionId = options.sessionId?.trim() || undefined;
@@ -903,50 +917,65 @@ export class CliZiniaoBridge implements ZiniaoBridge {
     maxPages?: number;
     dateUs?: string;
   }): Promise<SheinProductAnalyticsResult> {
-    const { externalStoreId } = options;
-    const pages = await this.listPages(externalStoreId).catch(() => []);
-    if (!pages.length) {
-      await this.runCli(
-        ["store", "open", "--id", externalStoreId, "--request-timeout", "120s"],
-        Math.max(this.timeoutMs, 135_000),
-      );
+    const { storeId, externalStoreId, dateUs } = options;
+    const config = await readFile(this.analyticsTabsFile, "utf8").catch(() => "");
+    const tab = analyticsTab.safeParse(tryParseJson(config)?.[storeId]);
+    if (!dateUs || !tab.success || tab.data.externalStoreId !== externalStoreId) {
+      throw new FatalJobError("traffic_tab_unbound", "已跳过，缺少目标日或本店未绑定商品明细专用页。");
     }
-    const url = sheinProductAnalyticsUrl;
-    const { stdout } = await this.runCli([
-      "page", "visit", "--store-id", externalStoreId, "--new-page", "--url", url,
-      "--wait-until", "domcontentloaded", "--timeout", "30000",
-    ]);
-    const targetId = findStringProperty(tryParseJson(stdout), "targetId");
-    if (!targetId || pages.some((page) => page.targetId === targetId)) {
-      throw new Error("紫鸟未返回独立采集页，已停止以保护现有标签页。");
-    }
-    const target = ["--store-id", externalStoreId, "--target-id", targetId];
-    const script = sheinProductAnalyticsScript(options);
-    const collect = () => this.execPageScript({ externalStoreId, script, targetId, timeoutMs: 180_000 });
+    const { targetId, seller } = tab.data;
+    const checkTab = async () => {
+      const { stdout } = await this.runCli(["page", "list", "--store-id", externalStoreId]);
+      const list = tryParseJson(stdout);
+      if (list?.ok !== true || findObjectProperty(list, "data")?.storeId !== externalStoreId) {
+        throw new FatalJobError("traffic_wrong_store", "已跳过，紫鸟店铺身份与绑定不符。");
+      }
+      const pages = extractPagesFromListOutput(stdout);
+      const pinned = pages.find((page) => page.targetId === targetId);
+      if (pinned?.url?.startsWith("https://sso.geiwohuo.com/#/login/")) return "login";
+      if (pinned?.url !== sheinProductAnalyticsUrl
+        || pages.filter((page) => page.url === sheinProductAnalyticsUrl).length !== 1) {
+        throw new FatalJobError("traffic_tab_missing", "已跳过，请检查专用页登录、页签绑定及商品明细页是否唯一。");
+      }
+      return "ready";
+    };
+    const loginRequired = () => parseSheinProductAnalyticsPayload({ ok: false, code: "needs_login" });
     try {
-      let parsed = await collect();
-      if (parsed?.ok === false && parsed.code === "needs_login") {
-        const login = await this.tryAutoSubmitLogin(externalStoreId, targetId);
-        if (login.loggedIn) {
-          if (login.href && !login.href.startsWith(url)) {
-            if (!login.href.startsWith(DEFAULT_ZINIAO_SSO_URL)) return parseSheinProductAnalyticsPayload(parsed);
-            await this.runCli([
-              "page", "visit", ...target, "--url", url, "--wait-until", "domcontentloaded", "--timeout", "30000",
-            ]);
-          }
-          parsed = await collect();
+      await this.ensureCliSession();
+      if (await checkTab() === "login") return loginRequired();
+      const collect = (refreshOnly = false) => this.execPageScript({
+        externalStoreId, targetId, timeoutMs: 180_000, verifyTarget: true,
+        script: sheinProductAnalyticsScript({ ...options, seller, refreshOnly }),
+      });
+      let result = await collect();
+      // An overnight SPA may retain yesterday's cutoff. Refresh only the same idle,
+      // revalidated page once, before requesting either traffic window.
+      if (result?.code === "traffic_date_not_ready") {
+        if (await checkTab() === "login") return loginRequired();
+        result = await collect(true);
+        if (result?.code === "traffic_refreshing") {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+          if (await checkTab() === "login") return loginRequired();
+          result = await collect();
         }
       }
-      return parseSheinProductAnalyticsPayload(parsed);
-    } catch (error) {
-      if (isAuthErrorMessage(error)) return parseSheinProductAnalyticsPayload({ ok: false, code: "needs_login" });
-      throw error;
-    } finally {
-      // Leave login challenges and pages repurposed by the operator untouched.
-      const current = await this.listPages(externalStoreId).catch(() => []);
-      if (current.some((page) => page.targetId === targetId && page.url === url)) {
-        await this.runCli(["page", "close", ...target]).catch(() => undefined);
+      if (result?.code === "traffic_tab_busy") {
+        throw new FatalJobError("traffic_tab_busy", "已跳过，专用页正在使用或店铺身份与绑定不符。");
       }
+      if (result?.code === "blocked_captcha") {
+        throw new FatalJobError("blocked_captcha", "专用页检测到安全验证，已停止流量采集。");
+      }
+      if (result?.code === "traffic_date_not_ready") {
+        throw new FatalJobError("traffic_date_not_ready", "平台尚未提供目标日流量，出数后请按店重试。");
+      }
+      const analytics = parseSheinProductAnalyticsPayload(result);
+      if (!analytics.needsLogin && !analytics.pageCounts) throw new Error("traffic_incomplete");
+      return analytics;
+    } catch (error) {
+      if (error instanceof FatalJobError) throw error;
+      // An SSO redirect can destroy the execution context before the script reports login expiry.
+      if (isAuthErrorMessage(error) || await checkTab().catch(() => null) === "login") return loginRequired();
+      throw new FatalJobError("traffic_incomplete", "专用页或分页回执未通过校验，未写入流量，请按店检查。");
     }
   }
 
@@ -962,7 +991,18 @@ export class CliZiniaoBridge implements ZiniaoBridge {
 
     return {
       ensureStoreReady: async ({ storeId, externalStoreName }) => {
-        let pages = await this.listPages(externalStoreId).catch(() => []);
+        const config = await readFile(this.analyticsTabsFile, "utf8").catch(() => "");
+        const tab = analyticsTab.safeParse(tryParseJson(config)?.[storeId]);
+        const reservedTargetId = tab.success && tab.data.externalStoreId === externalStoreId
+          ? tab.data.targetId
+          : undefined;
+        let pages = reservedTargetId
+          ? await this.listPages(externalStoreId)
+          : await this.listPages(externalStoreId).catch(() => []);
+        if (reservedTargetId) {
+          pages = pages.filter((page) => page.targetId !== reservedTargetId);
+          if (!pages.length) return { connected: false, detailCode: "marketing_tab_unavailable" };
+        }
         if (pages.length === 0) {
           const opened = await this.openStore({
             externalStoreId,
@@ -1104,6 +1144,7 @@ export class CliZiniaoBridge implements ZiniaoBridge {
     script: string;
     timeoutMs?: number;
     targetId?: string;
+    verifyTarget?: boolean;
   }): Promise<Record<string, unknown> | undefined> {
     const timeoutMs = options.timeoutMs ?? 60_000;
     const timeoutSeconds = Math.min(300, Math.max(60, Math.ceil(timeoutMs / 1000) + 15));
@@ -1124,6 +1165,14 @@ export class CliZiniaoBridge implements ZiniaoBridge {
       ],
       Math.max(this.timeoutMs, timeoutMs + 15_000),
     );
+    if (options.verifyTarget) {
+      const response = tryParseJson(stdout);
+      const data = findObjectProperty(response, "data");
+      if (response?.ok !== true || data?.storeId !== options.externalStoreId
+        || findObjectProperty(data, "data")?.targetId !== options.targetId) {
+        throw new FatalJobError("traffic_wrong_target", "专用页回执身份不符，拒绝回写。");
+      }
+    }
     return parsePageExecResult(stdout);
   }
 }

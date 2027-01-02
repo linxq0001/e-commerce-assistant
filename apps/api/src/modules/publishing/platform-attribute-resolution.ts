@@ -189,6 +189,7 @@ async function fillAttributes(
   }
   // 只写回类目与合并后的属性，避免覆盖并发写入的英文文案或媒体分组。
   const saved = await savePlatformProductRevision(database, platformProductId, {
+    baseRevisionId: latest.revisionId,
     categoryId: schema.categoryId,
     dynamicFields,
   }, now);

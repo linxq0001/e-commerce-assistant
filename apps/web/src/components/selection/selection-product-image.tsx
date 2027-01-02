@@ -68,11 +68,13 @@ export function SelectionProductImage({
   alt,
   className,
   emptyLabel = "无主图",
+  recoverEarlyFailure = false,
 }: {
   src: string | null | undefined;
   alt: string;
   className: string;
   emptyLabel?: string;
+  recoverEarlyFailure?: boolean;
 }) {
   const sources = resolveSelectionImageSources(src ?? "");
   const sourceKey = sources.join("|");
@@ -97,6 +99,11 @@ export function SelectionProductImage({
 
   return (
     <img
+      key={recoverEarlyFailure ? activeSrc : undefined}
+      ref={recoverEarlyFailure ? (image) => {
+        // 服务端图片可能在 React 接管前已触发 error。
+        if (image?.complete && !image.naturalWidth) setFailedState({ key: sourceKey, index: activeIndex + 1 });
+      } : undefined}
       src={activeSrc}
       alt={alt}
       referrerPolicy="no-referrer"

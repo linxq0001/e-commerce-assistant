@@ -380,7 +380,7 @@ export async function enqueueMissingDraftCopyJobs(
       r.content_json AS "contentJson", p.copy_generation_json AS "copyGenerationJson"
     FROM platform_products p
     JOIN platform_product_revisions r ON r.revision_id = p.current_revision_id
-    WHERE p.platform = 'shein-us-marketplace'
+    WHERE p.platform = 'shein-us-marketplace' AND p.shoe_store_id=''
   `);
   for (const row of rows) {
     if (activeProductIds.has(row.platformProductId)) continue;

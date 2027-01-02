@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import type { FirstListingTarget } from "@commerce/contracts";
 import {
   buildFirstListingObservationFromOpenApi,
@@ -586,6 +586,46 @@ describe("shein-openapi pure functions", () => {
     expect(item.regularSizeCount).toBe(3); // CN36, CN37, CN38 (excludes CN32 & CN48)
     expect(item.inStockRegularSizeCount).toBe(2);
     expect(item.outOfStockSizes).toEqual(["CN37"]);
+  });
+
+  test.each([
+    [429, "12001", "Too many requests", "shein_openapi_http_error", "SHEIN OpenAPI rate limit exceeded."],
+    [401, "12002", "Unauthorized", "shein_openapi_http_error", "SHEIN OpenAPI authentication or authorization failed."],
+    [200, "12003", "Invalid signature", "shein_openapi_rejected", "SHEIN OpenAPI authentication or authorization failed."],
+    [null, null, "fetch failed", "shein_openapi_network_error", "Network request failed."],
+  ])("logs a safe spu-info failure for HTTP %s and retains the partial sync result", async (
+    httpStatus, sheinCode, upstreamMessage, errorCode, message,
+  ) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const credentials = { openKeyId: "private-key-id", secretKey: "private-secret-value" };
+    const echoedMessage = `${upstreamMessage}: ${credentials.openKeyId} ${credentials.secretKey} Bearer upstream-token`;
+    const client = createSheinOpenApiClient({
+      env: "test",
+      baseUrl: "https://openapi-test.example",
+      authorizeBaseUrl: "https://auth.example",
+      appId: "app-1",
+      appSecret: "1234567890abcdef",
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/searchProduct")) {
+          return Response.json({ code: "0", info: {
+            meta: { count: 1 }, data: [{ spuName: "SPU-1", supplierCode: "P1" }],
+          } });
+        }
+        if (httpStatus === null) throw new Error(echoedMessage);
+        return Response.json({ code: sheinCode, msg: echoedMessage }, { status: httpStatus });
+      },
+    });
+    try {
+      await expect(client.readOnlineProductCatalog(credentials, "GS123")).resolves.toMatchObject({
+        scannedSpuCount: 0, failedSpuCount: 1, items: [],
+      });
+      expect(warn).toHaveBeenCalledExactlyOnceWith(JSON.stringify({
+        event: "shein_catalog_spu_info_failed",
+        storeCode: "GS123", spuName: "SPU-1", httpStatus, errorCode, sheinCode, message,
+      }));
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test("readOnlineProductCatalog paginates searchProduct, reads spu-info, and falls back stock-query from VI to warehouseType=2", async () => {

@@ -1,3 +1,4 @@
+import { checkShoeQuote, discountedShoePrice } from "@commerce/contracts/shoe-quote";
 import type {
   ForwarderDirectory,
   ProductSelectionInput,
@@ -13,20 +14,24 @@ export function productSettingsForForwarder(
   return item.forwarderSettings?.find((settings) => settings.forwarderId === effectiveForwarderId);
 }
 
+type PricingInput = Pick<ProductSelectionRecord, "parameters" | "calculations"> & { input?: { category: string } };
+
 export function temporaryGrossMargin(
   quoteUsd: number,
-  item: Pick<ProductSelectionRecord, "parameters" | "calculations">,
+  item: PricingInput,
 ): number {
   return temporaryPricingFromQuote(quoteUsd, item).grossMargin;
 }
 
 export function temporaryPricingFromQuote(
   quoteUsd: number,
-  item: Pick<ProductSelectionRecord, "parameters" | "calculations">,
+  item: PricingInput,
 ) {
   const productOriginalPriceCny = quoteUsd * item.parameters.exchangeRateCnyPerUsd;
   const discountedPriceCny = productOriginalPriceCny * item.parameters.marketingDiscountRate;
-  const productRevenueCny = Math.round(discountedPriceCny * 100) / 100;
+  const productRevenueCny = item.input?.category === "women_shoes"
+    ? discountedShoePrice(quoteUsd, item.parameters.marketingDiscountRate, item.parameters.exchangeRateCnyPerUsd).supplyCny
+    : Math.round(discountedPriceCny * 100) / 100;
   const shippingSubsidyCny = 0;
   const revenueCny = productRevenueCny;
   const grossProfitCny = revenueCny - item.calculations.totalCostCny;
@@ -45,11 +50,13 @@ export function temporaryPricingFromQuote(
 
 export function minimumFloorPricing(
   quoteUsd: number,
-  item: Pick<ProductSelectionRecord, "parameters" | "calculations">,
+  item: PricingInput,
 ) {
-  const minSupplyPriceCny = Math.round(item.calculations.totalCostCny * 1.1 * 100) / 100;
+  const shoes = item.input?.category === "women_shoes";
+  const target = item.calculations.totalCostCny * 1.1 * 100;
+  const minSupplyPriceCny = (shoes ? Math.ceil(target - 1e-8) : Math.round(target)) / 100;
   const minQuoteUsd = temporaryQuoteUsd(0.1, item);
-  const discountedPriceCny = quoteUsd
+  const discountedPriceCny = shoes ? temporaryPricingFromQuote(quoteUsd, item).productRevenueCny : quoteUsd
     * item.parameters.exchangeRateCnyPerUsd
     * item.parameters.marketingDiscountRate;
   return {
@@ -62,7 +69,7 @@ export function minimumFloorPricing(
 
 export function calculateTemporaryPpCodePricing(
   mainProductPriceUsd: number,
-  item: Pick<ProductSelectionRecord, "parameters" | "calculations">,
+  item: PricingInput,
 ) {
   const totalCostCny = item.calculations.ppCodeTotalCostCny;
   const candidateSubsidyCny = totalCostCny - item.parameters.shippingSubsidyCny < item.parameters.targetShippingSubsidyThresholdCny
@@ -116,13 +123,16 @@ export function calculateTemporaryPpCodePricing(
 
 export function temporaryQuoteUsd(
   profitRate: number,
-  item: Pick<ProductSelectionRecord, "parameters" | "calculations">,
+  item: PricingInput,
 ): number {
   const targetSupplyPriceCny = item.calculations.totalCostCny * (1 + profitRate);
   const rawQuoteUsd = targetSupplyPriceCny
     / item.parameters.marketingDiscountRate
     / item.parameters.exchangeRateCnyPerUsd;
-  return Math.max(0.01, Math.ceil((rawQuoteUsd - 1e-9) * 100) / 100);
+  const floor = Math.max(0.01, Math.ceil((rawQuoteUsd - 1e-9) * 100) / 100);
+  return item.input?.category === "women_shoes" && targetSupplyPriceCny > 0 && Number.isFinite(floor)
+    ? checkShoeQuote(floor, targetSupplyPriceCny, item.parameters.marketingDiscountRate, item.parameters.exchangeRateCnyPerUsd).quoteUsd
+    : floor;
 }
 
 export function hasTemporaryPricing(

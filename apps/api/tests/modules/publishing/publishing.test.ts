@@ -152,12 +152,15 @@ describe("publishing Hono module & in-process cross-module ports", () => {
         standardCategoryId: "women-shoes.boots",
         attributes: [{ name: "重量", value: "520g" }],
         variants: {
-          axes: [{ code: "color", name: "颜色", values: [{ valueId: "c1", label: "黑色" }] }],
+          axes: [
+            { code: "color", name: "颜色", values: [{ valueId: "c1", label: "黑色" }] },
+            { code: "size", name: "尺码", values: [{ valueId: "36", label: "36" }] },
+          ],
           skus: [
             {
               sourceSkuId: "sku-pub-1",
               enabled: true,
-              selections: [{ axisCode: "color", valueId: "c1" }],
+              selections: [{ axisCode: "color", valueId: "c1" }, { axisCode: "size", valueId: "36" }],
             },
           ],
         },
@@ -338,6 +341,79 @@ describe("publishing Hono module & in-process cross-module ports", () => {
         sourceProductId: collected2.sourceProductId,
       },
     });
+
+    const scopedPort = createInProcessSelectionPublishingPort({
+      publishingDb, dataDir: publishingDataDir, now: () => now,
+      collectionPort: createInProcessPublishingCollectionPort({collectionDb,mediaDir}),
+      selectionPort: createInProcessPublishingSelectionPort({selectionDb}),
+    });
+    const scopedIds = new Set<string>();
+    for(let index=0;index<7;index++){
+      const storeId = "scope-"+index;
+      await publishingDb.execute(`INSERT INTO target_stores(store_id,name,platform,connection_status,created_at)
+        VALUES ($1,$1,'shein-us-marketplace','connected',$2)`,[storeId,now.toISOString()]);
+      const claim = () => scopedPort.claimPublishingDraft(collected1.sourceProductId,"shein-us-marketplace",
+        "test-"+storeId,{storeId,selectionId,offerId:"88001122",quoteUsd:16.42,weightGrams:510});
+      const draftId = (await claim()).items[0]!.draftId;
+      expect((await claim()).items[0]!.draftId).toBe(draftId);
+      const data = await publishingDb.queryOne(`SELECT content_json::jsonb AS content FROM platform_product_revisions
+        WHERE platform_product_id=$1`,[draftId]);
+      expect(data?.content).toMatchObject({package:{weightGrams:510},defaults:{currency:"USD"},
+        skus:[{sourceSkuId:"sku-pub-1",price:{amount:"16.42"}}]});
+      scopedIds.add(draftId);
+    }
+    expect(scopedIds.size).toBe(7);
+    expect(scopedIds.has(claimedId)).toBe(false);
+    const {confirmPlatformDraftStore} = await import("../../../src/modules/publishing/platform-draft-publication.js");
+    const scopedDraftId = [...scopedIds][0]!;
+    await expect(confirmPlatformDraftStore(publishingDb,publishingDataDir,undefined,scopedDraftId,
+      "r1","scope-0","shein-auto-review:blocked",now)).rejects.toMatchObject({code:"publication_confirmation_required"});
+
+    const template = await publishingDb.queryOne<{id:string}>(`SELECT platform_product_id AS id FROM platform_products
+      WHERE shoe_selection_id=$1 AND shoe_store_id=''`,[selectionId]);
+    expect(template?.id).toBeTruthy();
+    const [first, second, third] = [...scopedIds];
+    const stores = [...scopedIds].map((draftId,i)=>({draftId,storeId:"scope-"+i,status:"ready",revisionId:"old"}));
+    await selectionDb.execute("UPDATE product_selections SET publishing_result_json=$1 WHERE selection_id=$2",
+      [JSON.stringify({kind:"shoe-us-v1",stores}),selectionId]);
+    const {getPlatformProduct,savePlatformProductRevision} = await import("../../../src/modules/publishing/platform-products.js");
+    const edit = async(id:string,body:object) => savePlatformProductRevision(publishingDb,id,
+      {...body,baseRevisionId:(await getPlatformProduct(publishingDb,id)).revisionId},now);
+    const read = async(id:string) => (await getPlatformProduct(publishingDb,id)).content;
+    await edit(template!.id,{title:{value:"Shared Chelsea Boots"}});
+    for(const id of scopedIds)expect((await read(id)).title.value).toBe("Shared Chelsea Boots");
+    await edit(first!,{title:{value:"Local Boots"},defaults:{warehouse:"local"},skus:[{sourceSkuId:"sku-pub-1",name:"local-sku"}]});
+    const state = await selectionDb.queryOne<{flow:{stores:typeof stores}}>(
+      "SELECT publishing_result_json::jsonb AS flow FROM product_selections WHERE selection_id=$1",[selectionId]);
+    expect(state?.flow.stores.every(s=>s.status==="draft" && !s.revisionId)).toBe(true);
+    state!.flow.stores[1]!.status="published";
+    state!.flow.stores[2]!.status="unknown";
+    await selectionDb.execute("UPDATE product_selections SET publishing_result_json=$1 WHERE selection_id=$2",
+      [JSON.stringify(state!.flow),selectionId]);
+    const common={title:{value:"New Chelsea Boots"}, description:{value:"Black boots"},dynamicFields:{heel:{value:"mid"}},
+      skus:[{sourceSkuId:"sku-pub-1",enabled:false,price:{amount:"1",confirmed:true}}],defaults:{warehouse:"wrong"}};
+    await edit(template!.id,common);
+    expect(await read(first!)).toMatchObject({title:{value:"Local Boots"},description:{value:"Black boots"},
+      dynamicFields:{heel:{value:"mid"}},defaults:{warehouse:"local"},skus:[{enabled:false,name:"local-sku",price:{amount:"16.42"}}]});
+    for(const id of [second!,third!]) expect((await read(id)).title.value).toBe("Shared Chelsea Boots");
+    await expect(edit(second!,common)).rejects.toMatchObject({code:"shoe_draft_locked"});
+    const before = (await getPlatformProduct(publishingDb,first!)).revisionId;
+    await edit(template!.id,common);
+    expect((await getPlatformProduct(publishingDb,first!)).revisionId).toBe(before);
+    await edit(first!,{follow:["title"]});
+    expect((await read(first!)).title.value).toBe("New Chelsea Boots");
+    const {writePlatformProductRevision} = await import("../../../src/modules/publishing/platform-products.js");
+    const generated=await getPlatformProduct(publishingDb,template!.id);
+    await writePlatformProductRevision(publishingDb,template!.id,
+      {...generated.content,description:{value:"Updated generated copy",source:"ai_suggestion"}},
+      generated.version+1,now);
+    expect((await read(first!)).description.value).toBe("Updated generated copy");
+    expect((await read(second!)).description.value).not.toBe("Updated generated copy");
+    const {syncGeneratedShoes}=await import("../../../src/modules/publishing/shoe-content.js");
+    await publishingDb.execute("UPDATE platform_products SET shoe_parent_revision=NULL WHERE platform_product_id=$1",[first]);
+    await syncGeneratedShoes(publishingDb,now);
+    expect(await publishingDb.queryOne("SELECT 1 FROM platform_products WHERE platform_product_id=$1 AND shoe_parent_revision IS NULL",[first])).toBeUndefined();
+    await selectionDb.execute("UPDATE product_selections SET publishing_result_json=NULL WHERE selection_id=$1",[selectionId]);
 
     // 4. Cloud job queue: POST /platform-drafts/batch-publish -> 202 + platform.jobs row
     const batchPubRes = await app.request("/api/publishing/platform-drafts/batch-publish", {
@@ -527,4 +603,19 @@ describe("publishing Hono module & in-process cross-module ports", () => {
     expect(mockFillBody.aiFill?.error).toBeUndefined();
     expect(mockFillBody.aiFill?.filledFieldIds).toEqual(["heel_height"]);
   });
+});
+
+test("verified shoe selection keeps the approved quote for the smallest size", async () => {
+  const { firstListingSkuTargets } = await import("../../../src/modules/publishing/first-listing-rules.js");
+  const content = {
+    variantAxes: [
+      { axisCode: "color", values: [{ valueId: "black", sourceLabel: "黑色" }] },
+      { axisCode: "size", values: [{ valueId: "36", platformValueId: "s36", platformValueLabel: "CN 36" }] },
+    ],
+    skus: [{ enabled: true, storeSku: "boot-36", selections: [
+      { axisCode: "color", valueId: "black" }, { axisCode: "size", valueId: "36" },
+    ] }],
+  };
+  expect(firstListingSkuTargets(content, 3534)[0]?.priceCents).toBe(1767);
+  expect(firstListingSkuTargets(content, 3534, true)[0]?.priceCents).toBe(3534);
 });

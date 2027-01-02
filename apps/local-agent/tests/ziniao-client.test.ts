@@ -1,4 +1,7 @@
 import { runInNewContext } from "node:vm";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
   buildSheinAutoLoginScript,
@@ -564,130 +567,93 @@ describe("CliZiniaoBridge", () => {
     expect(calls.some((c) => c[0] === "page" && c[1] === "exec" && c.includes("--base64"))).toBe(true);
   });
 
-  test("stops without navigating or closing an active tab when no independent target is returned", async () => {
-    const calls: string[][] = [];
-    const bridge = new CliZiniaoBridge({
-      bin: "ziniao-cli",
-      execCommand: async (_bin, args) => {
-        calls.push(args);
-        const data = args[1] === "list" ? { pages: [{ targetId: "USER", selected: true }] } : { targetId: "USER" };
-        return { stdout: JSON.stringify({ ok: true, data }), stderr: "" };
-      },
-    });
-    await expect(bridge.runProductAnalytics({ storeId: "a", externalStoreId: "a" })).rejects.toThrow("独立采集页");
-    expect(calls.map((args) => args[1])).toEqual(["list", "visit"]);
-    expect(calls[1]).toContain("--new-page");
+  test("marketing leaves the dedicated analytics tab in place", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "marketing-"));
+    const file = join(dir, "tabs.json");
+    try {
+      await writeFile(file, JSON.stringify({ shop: { externalStoreId: "external", targetId: "PIN", seller: "s" } }));
+      const calls: string[][] = [];
+      const pinned = { targetId: "PIN", selected: true };
+      const pages = [pinned];
+      const bridge = new CliZiniaoBridge({
+        bin: "ziniao-cli",
+        analyticsTabsFile: file,
+        execCommand: async (_bin, args) => {
+          calls.push(args);
+          const data = args[1] === "list" ? { pages } : { result: { blockedCaptcha: false } };
+          return { stdout: JSON.stringify({ ok: true, data }), stderr: "" };
+        },
+      });
+      const driver = bridge.createPageDriver("external");
+      const shop = { storeId: "shop", externalStoreId: "external" };
+      await expect(driver.ensureStoreReady(shop)).resolves.toMatchObject({ connected: false });
+      expect(calls.map((args) => args[1])).toEqual(["list"]);
+      pages.push({ targetId: "MARKETING", selected: false });
+      await expect(driver.ensureStoreReady(shop)).resolves.toMatchObject({ connected: true });
+      expect(calls.at(-1)).toContain("MARKETING");
+    } finally {
+      await rm(dir, { recursive: true });
+    }
   });
 
-  test("runProductAnalytics auto-clicks SHEIN login on needs_login and retries analytics extraction", async () => {
-    const ssoOrigin = ["https:", "", "sso.geiwohuo.com"].join("/");
-    const loginUrl = `${ssoOrigin}/#/login/GMPSSO/xyz`;
-    const detailsUrl = `${ssoOrigin}/#/sbn/merchandise/details`;
-    let execCount = 0;
-    let visited = false;
-    let closed = false;
+  test("analytics uses only a unique pinned shop tab and checks both CLI receipts", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "analytics-"));
+    const file = join(dir, "tabs.json");
+    const url = "https://sso.geiwohuo.com/#/sbn/merchandise/details";
+    const tab = { url, targetId: "PIN" };
+    const input = { storeId: "shop", externalStoreId: "external", dateUs: "2026-12-29" };
+    const calls: string[] = [];
+    let pages = [tab];
+    let storeId = "external";
+    let targetId = "PIN";
+    let redirect = false;
+    let stale = false;
     const bridge = new CliZiniaoBridge({
-      bin: "ziniao-cli",
+      bin: "ziniao-cli", sessionId: "test", analyticsTabsFile: file,
       execCommand: async (_bin, args) => {
-        if (args[1] === "visit") {
-          expect(args).toContain("--new-page");
-          visited = true;
-          return { stdout: JSON.stringify({ data: { targetId: "NEW" } }), stderr: "" };
-        }
-        if (args[1] === "close") {
-          closed = args.includes("NEW") && !args.includes("TAB-ANALYTICS");
-        }
-        if (args[0] === "page" && args[1] === "list") {
-          return {
-            stdout: JSON.stringify({
-              ok: true,
-              data: {
-                data: {
-                  pages: [{ targetId: "TAB-ANALYTICS", selected: true, url: detailsUrl }, ...(visited ? [{ targetId: "NEW", url: detailsUrl }] : [])],
-                },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        if (args[0] === "page" && args[1] === "exec") {
-          expect(args).toContain("NEW");
-          execCount += 1;
-          if (execCount === 1) {
-            return {
-              stdout: JSON.stringify({
-                ok: true,
-                data: { result: JSON.stringify({ ok: false, code: "needs_login", href: loginUrl }) },
-              }),
-              stderr: "",
-            };
+        calls.push(args[1]!);
+        expect(args[args.indexOf("--store-id") + 1]).toBe("external");
+        if (args[1] === "exec") expect(args[args.indexOf("--target-id") + 1]).toBe("PIN");
+        if (redirect && args[1] === "exec") {
+          pages = [{ targetId, url: "https://sso.geiwohuo.com/#/login/SBN/" }];
+          if (stale) {
+            return { stdout: JSON.stringify({ ok: true, data: { storeId, data: {
+              targetId, result: { ok: false, code: "traffic_date_not_ready" },
+            } } }), stderr: "" };
           }
-          if (execCount === 2) {
-            return {
-              stdout: JSON.stringify({
-                ok: true,
-                data: {
-                  result: JSON.stringify({
-                    attempted: true,
-                    loggedIn: true,
-                    reason: "auto_login_succeeded",
-                    href: detailsUrl,
-                  }),
-                },
-              }),
-              stderr: "",
-            };
-          }
-          return {
-            stdout: JSON.stringify({
-              ok: true,
-              data: {
-                result: JSON.stringify({
-                  ok: true,
-                  siteUsed: "shein-us",
-                  dateUs: "2026-12-29",
-                  period7dStart: "2026-12-23",
-                  period7dEnd: "2026-12-29",
-                  totalSkcs: 1,
-                  items: [
-                    {
-                      spu: "spu-1",
-                      skc: "skc-1",
-                      productCode: "P001",
-                      title: "Test Shoe",
-                      imageUrl: "",
-                      onsaleFlag: "1",
-                      saleFlag: "1",
-                      impressions1d: 100,
-                      clicks1d: 10,
-                      ctr1dPct: 10,
-                      addToCart1d: 2,
-                      visitors1d: 10,
-                      impressions7d: 700,
-                      clicks7d: 70,
-                      ctr7dPct: 10,
-                      addToCart7d: 14,
-                      visitors7d: 70,
-                    },
-                  ],
-                }),
-              },
-            }),
-            stderr: "",
-          };
+          throw new Error("Execution context destroyed");
         }
-        return { stdout: JSON.stringify({ ok: true }), stderr: "" };
+        const data = args[1] === "list" ? { pages } : { targetId, result: { ok: false, code: "needs_login" } };
+        return { stdout: JSON.stringify({ ok: true, data: { storeId, data } }), stderr: "" };
       },
     });
-
-    const analytics = await bridge.runProductAnalytics({
-      externalStoreId: "ext-analytics",
-      storeId: "store-analytics",
-    });
-    expect(analytics.needsLogin).toBeUndefined();
-    expect(analytics.totalSkcs).toBe(1);
-    expect(analytics.items[0]?.skc).toBe("skc-1");
-    expect(execCount).toBe(3);
-    expect(closed).toBe(true);
+    try {
+      await expect(bridge.runProductAnalytics(input)).rejects.toMatchObject({ code: "traffic_tab_unbound" });
+      await writeFile(file, JSON.stringify({ shop: { externalStoreId: "external", targetId, seller: "s" } }));
+      await expect(bridge.runProductAnalytics({ ...input, externalStoreId: "other" })).rejects.toThrow("跳过");
+      expect(calls).toEqual([]);
+      for (pages of [[], [{ ...tab, targetId: "USER" }], [tab, { ...tab, targetId: "USER" }], [{ ...tab, url: url + "?other" }]]) {
+        await expect(bridge.runProductAnalytics(input)).rejects.toThrow("跳过");
+      }
+      pages = [tab];
+      storeId = "other";
+      await expect(bridge.runProductAnalytics(input)).rejects.toThrow("跳过");
+      storeId = "external";
+      targetId = "USER";
+      await expect(bridge.runProductAnalytics(input)).rejects.toThrow("回执身份");
+      targetId = "PIN";
+      await expect(bridge.runProductAnalytics(input)).resolves.toMatchObject({ needsLogin: true });
+      expect(calls).toEqual(["list", "list", "list", "list", "list", "list", "exec", "list", "exec"]);
+      redirect = true;
+      await expect(bridge.runProductAnalytics(input)).resolves.toMatchObject({ needsLogin: true });
+      await expect(bridge.runProductAnalytics(input)).resolves.toMatchObject({ needsLogin: true });
+      expect(calls.slice(-4)).toEqual(["list", "exec", "list", "list"]);
+      stale = true;
+      pages = [tab];
+      await expect(bridge.runProductAnalytics(input)).resolves.toMatchObject({ needsLogin: true });
+      expect(calls.slice(-3)).toEqual(["list", "exec", "list"]);
+    } finally {
+      await rm(dir, { recursive: true });
+    }
   });
 });

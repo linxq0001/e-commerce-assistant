@@ -223,6 +223,7 @@ export interface SheinOpenApiClient {
   ): Promise<OnlineProductSnapshot>;
   readOnlineProductCatalog(
     credentials: SheinOpenApiStoreCredentials,
+    storeCode?: string,
   ): Promise<OnlineCatalogSnapshot>;
   readOnlineSkcSnapshots?(
     credentials: SheinOpenApiStoreCredentials,
