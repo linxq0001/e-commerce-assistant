@@ -85,7 +85,7 @@ test("one shared daily run, cap four per shoe type and preserve previous on inva
     );
     expect(rows.rows).toHaveLength(5);
     expect(rows.rows[0].rank_signal).toContain("鞋07");
-    const search = vi.fn(async (_: { imageUrl: string }) => []);
+    const search = vi.fn<(_: { imageUrl: string }) => Promise<never[]>>().mockResolvedValue([]);
     await processAutoSelectionRuns(
       createSchemaDatabase(db.ctx.pool, "selection"),
       now,

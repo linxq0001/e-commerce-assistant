@@ -446,7 +446,7 @@ export function useAutoSelectionWorkspace({
     setActingCandidateId(candidate.candidateId);
     setError("");
     try {
-      const res = await fetch("/api/selection/auto/candidates/"+encodeURIComponent(candidate.candidateId)+"/hold", {
+      const res = await fetch(`/api/selection/auto/candidates/${encodeURIComponent(candidate.candidateId)}/hold`, {
         method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({note}),
       });
       const body = await res.json() as { item?: AutoSelectionCandidateRecord; detail?: string };

@@ -1,4 +1,4 @@
-import { checkShoeQuote, discountedShoePrice } from "@commerce/contracts";
+import { checkShoeQuote, discountedShoePrice } from "@commerce/contracts/shoe-quote";
 import type {
   ForwarderDirectory,
   ProductSelectionInput,
