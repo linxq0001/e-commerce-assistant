@@ -31,7 +31,9 @@ describe("claimed product row data", () => {
         { storeId: "ali", name: "Other platform store", platform: "aliexpress-global" },
       ],
     });
-    const html = renderToStaticMarkup(await PlatformProductsPage({}));
+    const html = renderToStaticMarkup(
+      await PlatformProductsPage({ searchParams: Promise.resolve({ filter: "all" }) }),
+    );
     expect(loadPublishingDraftList).toHaveBeenCalledWith(undefined);
     expect(html).toContain("751455613338");
     expect(html).toContain("CNY 60.00");

@@ -8,11 +8,14 @@ import {
   PlatformProductClaimTrigger,
   PlatformProductPool,
 } from "@/components/platform-product-pool";
+import type { DraftFilter } from "@/components/publishing/platform-product-pool-types";
 import { loadPublishingDraftList } from "@/lib/publishing-service-client";
 
 export const dynamic = "force-dynamic";
 
-type DraftSearchParams = { success?: string; error?: string; platform?: string };
+type DraftSearchParams = { success?: string; error?: string; platform?: string; filter?: string };
+
+const validDraftFilters = new Set<DraftFilter>(["all", "ready", "published", "needs_input"]);
 
 export default async function PublishingDraftsPage({
   searchParams,
@@ -20,6 +23,9 @@ export default async function PublishingDraftsPage({
   searchParams?: Promise<DraftSearchParams>;
 }) {
   const params = await (searchParams ?? Promise.resolve<DraftSearchParams>({}));
+  const initialFilter = params.filter && validDraftFilters.has(params.filter as DraftFilter)
+    ? (params.filter as DraftFilter)
+    : undefined;
   const data = await loadPublishingDraftList(params.platform);
   const { platforms, selectedPlatform, stores, platformProducts, claimableProducts } = data;
 
@@ -74,6 +80,7 @@ export default async function PublishingDraftsPage({
           stores={stores}
           selectedPlatform={selectedPlatform}
           claimableProducts={claimableProducts}
+          {...(initialFilter ? { initialFilter } : {})}
         />
       )}
     </PageShell>

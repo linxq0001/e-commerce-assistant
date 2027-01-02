@@ -125,6 +125,38 @@ async function discoverWebApiCalls(): Promise<DiscoveredCall[]> {
   return calls;
 }
 
+async function discoverNextApiRoutes(): Promise<RouteEntry[]> {
+  const apiDir = join(WEB_SRC_DIR, "app", "api");
+  let files: string[] = [];
+  try {
+    files = await walkFiles(apiDir);
+  } catch {
+    return [];
+  }
+  const appRoot = join(WEB_SRC_DIR, "app");
+  const nextRoutes: RouteEntry[] = [];
+  for (const file of files) {
+    if (!/\/route\.tsx?$/.test(file)) continue;
+    const rel = relative(appRoot, file)
+      .replace(/\\/g, "/")
+      .replace(/\/route\.tsx?$/, "")
+      .replace(/\[\.\.\.([^\]]+)\]/g, "*")
+      .replace(/\[([^\]]+)\]/g, ":$1");
+    const routePath = `/${rel}`;
+    const content = await readFile(file, "utf8");
+    const methodRe = /\bexport\s+(?:async\s+)?(?:function|const)\s+(GET|POST|PUT|PATCH|DELETE|HEAD)\b/g;
+    for (const match of content.matchAll(methodRe)) {
+      const method = match[1]!.toUpperCase();
+      nextRoutes.push({
+        method,
+        path: routePath,
+        regex: routePathToRegex(routePath),
+      });
+    }
+  }
+  return nextRoutes;
+}
+
 describe("Web <-> API route & contract parity", () => {
   let mediaDir = "";
   let dbHandle: Awaited<ReturnType<typeof createIsolatedTestDatabase>>;
@@ -139,13 +171,15 @@ describe("Web <-> API route & contract parity", () => {
       mediaDir,
     });
 
-    routes = app.routes
+    const apiRoutes = app.routes
       .filter((r) => r.method !== "ALL")
       .map((r) => ({
         method: r.method.toUpperCase(),
         path: r.path,
         regex: routePathToRegex(r.path),
       }));
+    const nextRoutes = await discoverNextApiRoutes();
+    routes = [...apiRoutes, ...nextRoutes];
   });
 
   afterAll(async () => {
