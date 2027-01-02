@@ -289,6 +289,7 @@ export function createStoreHandlers(): JobHandlerDefinition[] {
           period7dEnd: analytics.period7dEnd,
           siteUsed: analytics.siteUsed,
           totalSkcs: analytics.totalSkcs,
+          pageCounts: analytics.pageCounts,
           collectedAt: new Date().toISOString(),
           items: analytics.items,
         };
