@@ -31,6 +31,8 @@ type Flow = {
   templateId?:string;
   stores: ShoeTarget[];
   quoteUsd: number;
+  unitRevenue: number;
+  unitCost: number;
   forwarderId: string | null;
   weightKg: number;
   url: string;
@@ -48,7 +50,7 @@ function targets(): ShoeTarget[] {
 export function shoeFlow(
   item: {
     input: { supplierProductUrl: string; weightKg: number; supplierPriceCny: number; shippingCostCny: number };
-    calculations: { suggestedSalePriceUsd: number };
+    calculations: { suggestedSalePriceUsd: number; targetRevenueCny:number; totalCostCny:number };
     forwarderId: string | null;
   },
   target: string,
@@ -63,6 +65,7 @@ export function shoeFlow(
     freight: item.input.shippingCostCny,
     forwarderId: item.forwarderId,
     quoteUsd: item.calculations.suggestedSalePriceUsd,
+    unitRevenue:item.calculations.targetRevenueCny,unitCost:item.calculations.totalCostCny,
   };
 }
 

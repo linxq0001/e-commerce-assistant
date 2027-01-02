@@ -1,3 +1,4 @@
+import { performanceReport,applyFeedback } from "../shoe-performance.js";
 import { createHash } from "node:crypto";
 import type { SchemaDatabase } from "../../../db/schema-db.js";
 import {
@@ -34,7 +35,7 @@ async function orderEvidence(database: SchemaDatabase, port?: SettlementFeedback
   return result;
 }
 
-function candidates(current: Boards, history: Boards[], orders: Map<string, number>, now: Date, csv: string) {
+function candidates(current: Boards, history: Boards[], orders: Map<string, number>, now: Date, csv: string, groups:Awaited<ReturnType<typeof performanceReport>>["groups"]) {
   const list: { seed: ImportedCompetitorSeedInput; sources: Set<string>; detail: string; score: number }[] = [];
   const ids = new Map<string, (typeof list)[number]>();
   function add(seed: ImportedCompetitorSeedInput, source: string, detail: string, score: number) {
@@ -50,7 +51,7 @@ function candidates(current: Boards, history: Boards[], orders: Map<string, numb
     for (const key of keys) ids.set(key, entry);
     if (!existing) list.push(entry);
   }
-  for (const { item, detail, score } of rankShoes(current, history, orders, now)) {
+  for (const { item, detail, score } of applyFeedback(rankShoes(current, history, orders, now),groups)) {
     add(
       {
         productId: item.id,
@@ -83,7 +84,7 @@ function candidates(current: Boards, history: Boards[], orders: Map<string, numb
     terms: seed.sourceKeyword ? [seed.sourceKeyword] : [],
   }));
   const extraSeeds = new Map(extraItems.map((item, i) => [item, extra[i]!]));
-  for (const { item, score, detail } of rankShoes({ ...current, items: extraItems }, [], orders, now)) {
+  for (const { item, score, detail } of applyFeedback(rankShoes({ ...current, items: extraItems }, [], orders, now),groups)) {
     const seed = extraSeeds.get(item)!;
     if (!/^https:\/\/us\.shein\.com\//i.test(seed.canonicalUrl))
       throw new SelectionRequestError("invalid_request", "补充竞品需为美国站", 400);
@@ -175,7 +176,7 @@ export async function createShoeMarketRun(
     }
     if (history.some((h) => h.end > current.end))
       throw new SelectionRequestError("conflict", "统计期早于已接收快照，未创建任务", 409);
-    const seeds = candidates(current, history, orders, now, csv);
+    const seeds = candidates(current, history, orders, now, csv,(await performanceReport(scoped,30,false,now)).groups);
     const run = await createSeededAutoSelectionRun(
       scoped,
       {

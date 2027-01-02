@@ -1,3 +1,4 @@
+import { performanceReport,savePerformance } from "../shoe-performance.js";
 import { runShoePublishing } from "../shoe-publishing.js";
 import { Hono, type Context } from "hono";
 import type { SchemaDatabase } from "../../../db/schema-db.js";
@@ -46,6 +47,8 @@ function parseBoundedInteger(raw: string | undefined, fallback: number, max: num
 
 export function createSelectionProductRoutes(deps: SelectionProductRouteDeps) {
   return new Hono()
+    .get("/shoe-performance",async c=>c.json(await performanceReport(deps.database,Number(c.req.query("days")??30),c.req.query("simulated")==="true",deps.now())))
+    .post("/shoe-performance",async c=>c.json(await savePerformance(deps.database,await readJsonBody(c),deps.now())))
     .post("/product-selection-previews", async (c) => {
       const body = await readJsonBody(c);
       const evaluation = evaluateWithForwarder(body, await requestForwarder(deps.database, body));

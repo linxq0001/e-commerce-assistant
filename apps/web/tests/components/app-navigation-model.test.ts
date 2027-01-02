@@ -89,6 +89,7 @@ describe("app navigation model", () => {
     expect(selectionCenterTabs.map((tab) => tab.href)).toEqual([
       "/selection",
       "/selections",
+      "/shoe-performance",
       "/selection-radar",
       "/selection/auto",
     ]);

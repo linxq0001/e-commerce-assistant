@@ -64,6 +64,7 @@ describe("navigation prefetch", () => {
     expect(renderedLinks.map(({ href }) => href)).toEqual([
       "/selection",
       "/selections",
+      "/shoe-performance",
       "/selection-radar",
       "/selection/auto",
       "/publishing/drafts",

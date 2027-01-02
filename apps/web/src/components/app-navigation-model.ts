@@ -57,6 +57,7 @@ export interface QuickJumpTarget {
 export const selectionCenterTabs: readonly NavigationSubItem[] = [
   { href: "/selection", label: "选品评估" },
   { href: "/selections", label: "已入选商品" },
+  { href: "/shoe-performance", label: "经营复盘" },
   { href: "/selection-radar", label: "商机雷达" },
   { href: "/selection/auto", label: "自动选品" },
 ];
@@ -96,6 +97,7 @@ export const navigationGroups: NavigationGroup[] = [
           pathname === "/selection" ||
           pathname === "/selections" ||
           pathname === "/selection-radar" ||
+          pathname === "/shoe-performance" ||
           pathname === "/selection/auto",
       },
       {

@@ -1,3 +1,4 @@
+import { migrateShoePerformance } from "../modules/selection/shoe-performance.js";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type pg from "pg";
@@ -190,6 +191,11 @@ export async function runAllMigrations(pool: pg.Pool): Promise<void> {
       domain: "selection.shoe-review-v1",
       checksum: computeMigrationChecksum("selection.shoe-review-v1", [migrateShoeReview]),
       run: async () => migrateShoeReview(createSchemaDatabase(pool, "selection")),
+    },
+    {
+      domain: "selection.shoe-performance-v1",
+      checksum: computeMigrationChecksum("selection.shoe-performance-v1", [migrateShoePerformance]),
+      run: async () => migrateShoePerformance(createSchemaDatabase(pool, "selection")),
     },
     {
       domain: "settlement",
