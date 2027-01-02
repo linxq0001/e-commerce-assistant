@@ -1,6 +1,11 @@
+import { z } from "zod";
+import { buildCaptchaProbeScript } from "../marketing/shein-marketing-common.js";
+
 export const sheinProductAnalyticsUrl = "https://sso.geiwohuo.com/#/sbn/merchandise/details";
 
 export interface SheinProductAnalyticsOptions {
+  seller: string;
+  refreshOnly?: boolean;
   maxPages?: number;
   dateUs?: string;
   pageSize?: number;
@@ -34,6 +39,7 @@ export interface SheinProductAnalyticsResult {
   period7dEnd: string;
   siteUsed: string;
   totalSkcs: number;
+  pageCounts?: { daily: number[]; weekly: number[] };
   items: SheinProductAnalyticsItem[];
 }
 
@@ -107,7 +113,7 @@ function extractWindowMetrics(row: Record<string, unknown>) {
  * Captures live SPA XHR auth headers (`x-gw-auth`, etc.) and replays
  * POST /sbn/new_goods/get_skc_diagnose_list for yesterday (T-1) and 7-day windows.
  */
-export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOptions = {}): string {
+export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOptions): string {
   const maxPages = Math.min(40, Math.max(1, Math.floor(options.maxPages ?? 40)));
   const pageSize = Math.min(100, Math.max(10, Math.floor(options.pageSize ?? 100)));
   return `(async () => {
@@ -129,6 +135,24 @@ export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOption
       return { ok: false, code: "needs_login", href: location.href, title: document.title };
     }
 
+    const isDedicatedTab = () => {
+      if ((${buildCaptchaProbeScript()}).blockedCaptcha) throw new Error("blocked_captcha");
+      const text = document.body?.innerText || "";
+      return location.href === ${JSON.stringify(sheinProductAnalyticsUrl)}
+        && text.split("半托管店铺\\n")[1]?.split("\\n")[0] === ${JSON.stringify(options.seller)}
+        && text.includes("商品明细") && text.includes("SKC列表")
+        && !document.hasFocus() && !document.querySelector('[role="dialog"]');
+    };
+    try {
+      if (!isDedicatedTab()) return { ok: false, code: "traffic_tab_busy" };
+    } catch (error) {
+      if (error.message === "blocked_captcha") return { ok: false, code: "blocked_captcha" };
+      throw error;
+    }
+    if (${options.refreshOnly === true}) {
+      location.reload();
+      return { ok: false, code: "traffic_refreshing" };
+    }
     const captured = { headers: null, body: null };
     const origOpen = XMLHttpRequest.prototype.open;
     const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
@@ -191,6 +215,7 @@ export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOption
       };
 
       const clickDateRadio = (labelText) => {
+        if (!isDedicatedTab()) throw new Error("traffic_tab_busy");
         const nodes = Array.from(document.querySelectorAll("label, button, span"));
         for (const el of nodes) {
           const txt = String(el.textContent || "").trim();
@@ -283,9 +308,11 @@ export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOption
 
       const fetchWindow = async (startDate, endDate) => {
         const rows = [];
+        const pageCounts = [];
         const seen = new Set();
         let expected;
         for (let page = 1; page <= MAX_PAGES; page++) {
+          if (!isDedicatedTab()) throw new Error("traffic_tab_busy");
           const result = await postPage(startDate, endDate, ["shein-us"], page);
           if (String(result?.code) !== "0") {
             if (/登录|login|unauth/i.test(String(result?.msg))) throw new Error("needs_login");
@@ -296,13 +323,14 @@ export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOption
           if (!Number.isSafeInteger(count) || count <= 0 || (expected !== undefined && expected !== count)
             || !Array.isArray(batch) || !batch.length) throw new Error("traffic_incomplete");
           expected = count;
+          pageCounts.push(batch.length);
           for (const row of batch) {
             const key = String(row.skc || "").trim();
             if (!key || seen.has(key)) throw new Error("traffic_invalid_skc");
             seen.add(key);
             rows.push(row);
           }
-          if (rows.length === expected) return { siteUsed: "shein-us", rows };
+          if (rows.length === expected) return { siteUsed: "shein-us", rows, pageCounts };
           if (rows.length > expected) break;
         }
         throw new Error("traffic_incomplete");
@@ -397,7 +425,11 @@ export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOption
         item.addToCart7d = cart !== null ? Math.round(cart) : null;
       }
 
+      if (!isDedicatedTab()) return { ok: false, code: "traffic_tab_busy" };
       const items = Array.from(bySkc.values());
+      if (items.length !== win1d.rows.length || items.length !== win7d.rows.length) {
+        throw new Error("traffic_incomplete");
+      }
       const dateUs = dt.slice(0, 4) + "-" + dt.slice(4, 6) + "-" + dt.slice(6, 8);
       const period7dStart = start7d.slice(0, 4) + "-" + start7d.slice(4, 6) + "-" + start7d.slice(6, 8);
       return {
@@ -407,9 +439,12 @@ export function sheinProductAnalyticsScript(options: SheinProductAnalyticsOption
         period7dStart,
         period7dEnd: dateUs,
         totalSkcs: items.length,
+        pageCounts: { daily: win1d.pageCounts, weekly: win7d.pageCounts },
         items,
       };
     } catch (error) {
+      if (error.message === "blocked_captcha") return { ok: false, code: "blocked_captcha" };
+      if (error.message === "traffic_tab_busy") return { ok: false, code: "traffic_tab_busy" };
       if (error.message === "needs_login") return { ok: false, code: "needs_login" };
       throw error;
     } finally {
@@ -526,6 +561,12 @@ export function parseSheinProductAnalyticsPayload(raw: unknown): SheinProductAna
     }
   }
 
+  const counts = z.array(z.number().int().positive()).min(1);
+  const pageCounts = z.object({ daily: counts, weekly: counts }).optional().parse(root.pageCounts);
+  if (pageCounts && (rawItems.length !== bySkc.size || root.totalSkcs !== bySkc.size
+    || Object.values(pageCounts).some((pages) => pages.reduce((sum, n) => sum + n, 0) !== bySkc.size))) {
+    throw new Error("traffic_incomplete");
+  }
   const dateUs = formatYyyymmddToDateUs(cleanString(root.dateUs));
   const period7dEnd = formatYyyymmddToDateUs(cleanString(root.period7dEnd)) || dateUs;
   const period7dStart = formatYyyymmddToDateUs(cleanString(root.period7dStart)) || dateUs;
@@ -536,6 +577,7 @@ export function parseSheinProductAnalyticsPayload(raw: unknown): SheinProductAna
     period7dEnd,
     siteUsed: cleanString(root.siteUsed),
     totalSkcs: items.length,
+    ...(pageCounts ? { pageCounts } : {}),
     items,
   };
 }
